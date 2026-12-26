@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export type AppView = 'inbox' | 'reconciliation' | 'policies' | 'keys';
+export type AppView = 'inbox' | 'reconciliation' | 'duplicates' | 'policies' | 'keys';
 
 export const ControlResultSchema = z.enum([
   'clean',
@@ -1249,4 +1249,293 @@ export async function revokeMcpApiKey(keyId: string): Promise<McpApiKeySummary> 
     throw await parseApiError(res, 'API key revoke failed');
   }
   return McpApiKeySummarySchema.parse(await res.json());
+}
+
+// ---------------------------------------------------------------------------
+// Control #3 — Economic & Documentary Duplicate Detection (cl.duplicate_obligation)
+// ---------------------------------------------------------------------------
+
+export const RcvSnapshotSummarySchema = z.object({
+  id: z.string(),
+  status: SnapshotStatusSchema,
+  effectiveAt: z.string(),
+  validUntil: z.string(),
+  recordedAt: z.string(),
+});
+export type RcvSnapshotSummary = z.infer<typeof RcvSnapshotSummarySchema>;
+
+export const DuplicateAssessmentSummarySchema = z.object({
+  id: z.string(),
+  result: ControlResultSchema,
+  reasonCode: z.string(),
+  summary: z.string(),
+  cleanValidUntil: z.string().nullable(),
+  recordedAt: z.string(),
+});
+export type DuplicateAssessmentSummary = z.infer<typeof DuplicateAssessmentSummarySchema>;
+
+export const DuplicateItemSchema = z.object({
+  obligationId: z.string(),
+  issuerRut: z.string(),
+  folio: z.string(),
+  documentType: z.string(),
+  amountClp: z.number(),
+  issuedAt: z.string(),
+  ingestionCount: z.number().int().nonnegative(),
+  matchedPeerObligationIds: z.array(z.string()),
+  minDayDelta: z.number().nullable(),
+  annulledPeerObligationIds: z.array(z.string()),
+  latestAssessment: DuplicateAssessmentSummarySchema.nullable(),
+});
+export type DuplicateItem = z.infer<typeof DuplicateItemSchema>;
+
+export const DuplicatesResponseSchema = z.object({
+  count: z.number().int().nonnegative(),
+  windowDays: z.number().int().nonnegative(),
+  latestRcvSnapshot: RcvSnapshotSummarySchema.nullable(),
+  items: z.array(DuplicateItemSchema),
+});
+export type DuplicatesResponse = z.infer<typeof DuplicatesResponseSchema>;
+
+export const ScanDuplicateResultItemSchema = z.object({
+  obligationId: z.string(),
+  folio: z.string(),
+  result: ControlResultSchema,
+  reasonCode: z.string(),
+  cleanValidUntil: z.string().nullable(),
+});
+export type ScanDuplicateResultItem = z.infer<typeof ScanDuplicateResultItemSchema>;
+
+export const ScanDuplicatesResponseSchema = z.object({
+  scannedCount: z.number().int().nonnegative(),
+  windowDays: z.number().int().nonnegative(),
+  exceptionCount: z.number().int().nonnegative(),
+  cleanCount: z.number().int().nonnegative(),
+  missingEvidenceCount: z.number().int().nonnegative(),
+  notApplicableCount: z.number().int().nonnegative(),
+  results: z.array(ScanDuplicateResultItemSchema),
+});
+export type ScanDuplicatesResponse = z.infer<typeof ScanDuplicatesResponseSchema>;
+
+export interface DuplicateReasonMeta {
+  code: string;
+  label: string;
+  detail: string;
+}
+
+export function describeDuplicateReason(reasonCode: string): DuplicateReasonMeta {
+  switch (reasonCode) {
+    case 'ECONOMIC_DUPLICATE_CANDIDATE':
+      return {
+        code: reasonCode,
+        label: 'Candidato a duplicado económico',
+        detail:
+          'Existe otra factura de distinto folio del mismo emisor y monto dentro de la ventana de días configurada.',
+      };
+    case 'DOCUMENTARY_AMOUNT_MISMATCH':
+      return {
+        code: reasonCode,
+        label: 'Conflicto documental de monto',
+        detail:
+          'La misma clave documental (RUT emisor, tipo DTE y folio) fue ingestada con montos CLP contradictorios.',
+      };
+    case 'IDEMPOTENT_REINGESTION_CLEAN':
+      return {
+        code: reasonCode,
+        label: 'Re-ingesta idempotente (seguro)',
+        detail:
+          'El mismo documento se importó más de una vez con monto idéntico; no constituye duplicado económico.',
+      };
+    case 'REINVOICED_AFTER_CREDIT_NOTE_ANNULMENT':
+      return {
+        code: reasonCode,
+        label: 'Refacturación tras anulación con NC (DTE 61)',
+        detail:
+          'La factura anterior de igual monto fue anulada totalmente por Nota de Crédito (DTE 61) antes de la refacturación.',
+      };
+    case 'NO_DUPLICATE_DETECTED':
+      return {
+        code: reasonCode,
+        label: 'Sin duplicados detectados',
+        detail:
+          'No se detectaron conflictos documentales ni duplicados económicos bajo un snapshot SII RCV complete vigente.',
+      };
+    case 'RCV_SNAPSHOT_MISSING':
+      return {
+        code: reasonCode,
+        label: 'Sin snapshot SII RCV (nunca falso clean)',
+        detail:
+          'No existe un snapshot sii_rcv registrado para respaldar cobertura completa de Control #3.',
+      };
+    case 'RCV_SNAPSHOT_INCOMPLETE':
+      return {
+        code: reasonCode,
+        label: 'Snapshot SII RCV incompleto',
+        detail:
+          'El último snapshot sii_rcv tiene estado partial o failed; nunca se degrada a clean.',
+      };
+    case 'RCV_SNAPSHOT_EXPIRED':
+      return {
+        code: reasonCode,
+        label: 'Snapshot SII RCV expirado (TTL vencido)',
+        detail:
+          'El último snapshot sii_rcv superó su ventana de validez; ingeste un RCV actualizado o re-escanee.',
+      };
+    case 'NON_INVOICE_DOCUMENT_TYPE':
+      return {
+        code: reasonCode,
+        label: 'Documento no factura (DTE 61)',
+        detail:
+          'Las Notas de Crédito no se evalúan como facturas duplicadas; actúan como respaldo de anulación.',
+      };
+    default:
+      return {
+        code: reasonCode,
+        label: reasonCode === 'NO_ASSESSMENT' ? 'Sin evaluación Control #3' : reasonCode,
+        detail: 'Ejecute un escaneo de duplicados o ingeste un snapshot SII RCV completo.',
+      };
+  }
+}
+
+export function isRcvSnapshotFresh(
+  snapshot: RcvSnapshotSummary | null,
+  nowMs = Date.now(),
+): {
+  coverageOk: boolean;
+  expired: boolean;
+  label: string;
+} {
+  if (!snapshot) {
+    return {
+      coverageOk: false,
+      expired: true,
+      label: 'Sin snapshot sii_rcv',
+    };
+  }
+  const validUntilMs = Date.parse(snapshot.validUntil);
+  const expired = Number.isNaN(validUntilMs) || validUntilMs <= nowMs;
+  if (snapshot.status !== 'complete') {
+    return {
+      coverageOk: false,
+      expired,
+      label: `Snapshot ${snapshot.status.toUpperCase()} (sin cobertura complete)`,
+    };
+  }
+  if (expired) {
+    return {
+      coverageOk: false,
+      expired: true,
+      label: 'Snapshot COMPLETE expirado (TTL vencido)',
+    };
+  }
+  return {
+    coverageOk: true,
+    expired: false,
+    label: 'Cobertura RCV COMPLETE vigente',
+  };
+}
+
+export interface DuplicateItemsSummary {
+  economicDuplicates: number;
+  documentaryConflicts: number;
+  idempotentReingestions: number;
+  creditNoteExemptions: number;
+  missingEvidence: number;
+  clean: number;
+  exceptions: number;
+  notApplicable: number;
+}
+
+export function summarizeDuplicateItems(
+  items: readonly DuplicateItem[],
+): DuplicateItemsSummary {
+  let economicDuplicates = 0;
+  let documentaryConflicts = 0;
+  let idempotentReingestions = 0;
+  let creditNoteExemptions = 0;
+  let missingEvidence = 0;
+  let clean = 0;
+  let exceptions = 0;
+  let notApplicable = 0;
+
+  for (const item of items) {
+    const result = item.latestAssessment?.result ?? 'missing_evidence';
+    const reasonCode = item.latestAssessment?.reasonCode ?? 'NO_ASSESSMENT';
+
+    if (result === 'exception') {
+      exceptions += 1;
+    } else if (result === 'clean') {
+      clean += 1;
+    } else if (result === 'not_applicable') {
+      notApplicable += 1;
+    } else {
+      missingEvidence += 1;
+    }
+
+    if (reasonCode === 'ECONOMIC_DUPLICATE_CANDIDATE') {
+      economicDuplicates += 1;
+    }
+    if (reasonCode === 'DOCUMENTARY_AMOUNT_MISMATCH') {
+      documentaryConflicts += 1;
+    }
+    if (
+      reasonCode === 'IDEMPOTENT_REINGESTION_CLEAN' ||
+      (result === 'clean' && item.ingestionCount > 1)
+    ) {
+      idempotentReingestions += 1;
+    }
+    if (
+      reasonCode === 'REINVOICED_AFTER_CREDIT_NOTE_ANNULMENT' ||
+      (result === 'clean' && item.annulledPeerObligationIds.length > 0)
+    ) {
+      creditNoteExemptions += 1;
+    }
+  }
+
+  return {
+    economicDuplicates,
+    documentaryConflicts,
+    idempotentReingestions,
+    creditNoteExemptions,
+    missingEvidence,
+    clean,
+    exceptions,
+    notApplicable,
+  };
+}
+
+export async function fetchDuplicates(
+  filter: 'exceptions' | 'all',
+  windowDays?: number,
+): Promise<DuplicatesResponse> {
+  const parts: string[] = [];
+  if (filter === 'exceptions') {
+    parts.push('results=exception,missing_evidence');
+  }
+  if (windowDays !== undefined && Number.isFinite(windowDays) && windowDays >= 0) {
+    parts.push(`windowDays=${encodeURIComponent(String(Math.floor(windowDays)))}`);
+  }
+  const qs = parts.length > 0 ? `?${parts.join('&')}` : '';
+  const res = await fetch(`/api/duplicates${qs}`, { credentials: 'include' });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Duplicates fetch failed');
+  }
+  return DuplicatesResponseSchema.parse(await res.json());
+}
+
+export async function scanDuplicates(windowDays?: number): Promise<ScanDuplicatesResponse> {
+  const payload =
+    windowDays !== undefined && Number.isFinite(windowDays) && windowDays >= 0
+      ? { windowDays: Math.floor(windowDays) }
+      : {};
+  const res = await fetch('/api/duplicates/scan', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Duplicate scan failed');
+  }
+  return ScanDuplicatesResponseSchema.parse(await res.json());
 }

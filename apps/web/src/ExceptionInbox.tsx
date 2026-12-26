@@ -24,6 +24,7 @@ import {
 import { ApiKeysPanel } from './ApiKeysPanel';
 import { AuditDrawer } from './AuditDrawer';
 import { CoveragePill } from './CoveragePill';
+import { DuplicatesPanel } from './DuplicatesPanel';
 import { PaymentBatchBar } from './PaymentBatchBar';
 import { PolicyPanel } from './PolicyPanel';
 import { ReconciliationPanel } from './ReconciliationPanel';
@@ -124,6 +125,7 @@ export function ExceptionInbox({
       void queryClient.invalidateQueries({ queryKey: ['session'] });
       void queryClient.invalidateQueries({ queryKey: ['queue'] });
       void queryClient.invalidateQueries({ queryKey: ['reconciliation'] });
+      void queryClient.invalidateQueries({ queryKey: ['duplicates'] });
       void queryClient.invalidateQueries({ queryKey: ['policies'] });
       void queryClient.invalidateQueries({ queryKey: ['apiKeys'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
@@ -567,6 +569,13 @@ export function ExceptionInbox({
                   </button>
                   <button
                     type="button"
+                    className={`btn btn-seg ${view === 'duplicates' ? 'active' : ''}`}
+                    onClick={() => onChangeView('duplicates')}
+                  >
+                    Duplicados
+                  </button>
+                  <button
+                    type="button"
                     className={`btn btn-seg ${view === 'policies' ? 'active' : ''}`}
                     onClick={() => onChangeView('policies')}
                   >
@@ -633,6 +642,22 @@ export function ExceptionInbox({
       ) : view === 'reconciliation' ? (
         <>
           <ReconciliationPanel
+            {...(onChangeView ? { onBackToInbox: () => onChangeView('inbox') } : {})}
+            onInspectObligation={(id) => setAuditObligationId(id)}
+          />
+          {auditObligationId && (
+            <AuditDrawer
+              obligationId={auditObligationId}
+              {...(initialAsOf && auditObligationId === initialAuditId
+                ? { initialAsOf }
+                : {})}
+              onClose={() => setAuditObligationId(null)}
+            />
+          )}
+        </>
+      ) : view === 'duplicates' ? (
+        <>
+          <DuplicatesPanel
             {...(onChangeView ? { onBackToInbox: () => onChangeView('inbox') } : {})}
             onInspectObligation={(id) => setAuditObligationId(id)}
           />

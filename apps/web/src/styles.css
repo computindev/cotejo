@@ -1665,3 +1665,74 @@ kbd {
     grid-template-columns: 1fr;
   }
 }
+
+/* Control #3 Economic & Documentary Duplicates Panel */
+.dup-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.dup-kpi-strip {
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+}
+
+.dup-control-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+}
+
+.dup-window-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dup-window-field .select-compact {
+  min-width: 112px;
+}
+
+.dup-scan-feedback {
+  padding: 0 16px 14px;
+}
+
+.pill-dup-safe {
+  background: var(--success-bg);
+  color: var(--success-text);
+  border-color: var(--success-border);
+  text-transform: none;
+}
+
+.dup-peer-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.dup-peer-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dup-delta-pill {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  border: 1px solid var(--warning-border);
+  white-space: nowrap;
+}
+
+.dup-chip-annulled {
+  border-color: var(--success-border);
+  color: var(--success-text);
+  background: var(--success-bg);
+}

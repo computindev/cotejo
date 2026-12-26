@@ -1,0 +1,1125 @@
+import fs from 'node:fs/promises';
+import { z } from 'zod';
+import {
+  parseBankStatement,
+  parseSiiRcvCsv,
+  parseSiiRpetcCsv,
+  parseSiiRpetcXml,
+} from '@cotejo/adapters';
+import { ControlResultSchema, type ControlResult } from '@cotejo/core';
+import { CliError, CotejoHttpClient, type FetchLike } from './http-client.js';
+
+export const CLI_VERSION = '0.0.1';
+export const DEFAULT_COTEJO_URL = 'http://127.0.0.1:4100';
+
+export const EXIT_CODES = {
+  OK: 0,
+  ERROR: 1,
+  EXCEPTIONS_FOUND: 2,
+} as const;
+
+export type ExitCode = (typeof EXIT_CODES)[keyof typeof EXIT_CODES];
+
+export interface CliDeps {
+  env?: Record<string, string | undefined>;
+  fetchImpl?: FetchLike;
+  readFile?: (filePath: string) => Promise<string>;
+  stdout?: (text: string) => void;
+  stderr?: (text: string) => void;
+}
+
+export type CheckFileKindOption = 'auto' | 'rcv' | 'rpetc-csv' | 'rpetc-xml' | 'bank';
+export type DetectedFileKind = 'rcv' | 'rpetc-csv' | 'rpetc-xml' | 'bank-csv' | 'bank-ofx';
+
+export interface ErrorEnvelope {
+  ok: false;
+  error: string;
+  code: string;
+  status?: number | undefined;
+  detail?: unknown;
+}
+
+const AssessmentSummarySchema = z
+  .object({
+    id: z.string(),
+    result: ControlResultSchema,
+    reasonCode: z.string(),
+    summary: z.string().optional(),
+    cleanValidUntil: z.string().nullable().optional(),
+    recordedAt: z.string().optional(),
+  })
+  .passthrough();
+
+const ControlQueueItemSchema = z
+  .object({
+    obligationId: z.string(),
+    issuerRut: z.string().optional(),
+    folio: z.string().optional(),
+    documentType: z.string().optional(),
+    amountClp: z.number().optional(),
+    latestAssessment: AssessmentSummarySchema.nullable().optional(),
+  })
+  .passthrough();
+
+const QueueResponseSchema = z
+  .object({
+    count: z.number().int().nonnegative().optional(),
+    items: z.array(ControlQueueItemSchema),
+  })
+  .passthrough();
+
+const ReconciliationResponseSchema = z
+  .object({
+    count: z.number().int().nonnegative().optional(),
+    latestBankSnapshot: z.record(z.unknown()).nullable().optional(),
+    items: z.array(ControlQueueItemSchema),
+  })
+  .passthrough();
+
+const DuplicatesResponseSchema = z
+  .object({
+    count: z.number().int().nonnegative().optional(),
+    windowDays: z.number().int().nonnegative().optional(),
+    latestRcvSnapshot: z.record(z.unknown()).nullable().optional(),
+    items: z.array(ControlQueueItemSchema),
+  })
+  .passthrough();
+
+const PoliciesResponseSchema = z
+  .object({
+    count: z.number().int().nonnegative().optional(),
+    policies: z.array(
+      z
+        .object({
+          ruleKey: z.string(),
+          version: z.number().optional(),
+          mode: z.string(),
+          shadowMatches: z.number().optional(),
+          shadowConflicts: z.number().optional(),
+          definition: z.record(z.unknown()).optional(),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
+
+const HealthResponseSchema = z
+  .object({
+    ok: z.boolean(),
+    service: z.string().optional(),
+    version: z.string().optional(),
+  })
+  .passthrough();
+
+const McpToolsListResultSchema = z
+  .object({
+    tools: z.array(
+      z
+        .object({
+          name: z.string(),
+          description: z.string().optional(),
+          inputSchema: z.unknown().optional(),
+        })
+        .passthrough(),
+    ),
+  })
+  .passthrough();
+
+const McpToolCallResultSchema = z
+  .object({
+    content: z
+      .array(
+        z
+          .object({
+            type: z.string(),
+            text: z.string().optional(),
+          })
+          .passthrough(),
+      )
+      .default([]),
+    isError: z.boolean().optional(),
+  })
+  .passthrough();
+
+const CheckFileKindSchema = z.enum(['auto', 'rcv', 'rpetc-csv', 'rpetc-xml', 'bank']);
+
+interface ParsedArgs {
+  command: string | null;
+  positionals: string[];
+  global: {
+    url?: string | undefined;
+    apiKey?: string | undefined;
+    cookie?: string | undefined;
+    pretty: boolean;
+    help: boolean;
+    version: boolean;
+  };
+  flags: Map<string, string | boolean>;
+}
+
+const VALUE_FLAGS = new Set([
+  'url',
+  'api-key',
+  'cookie',
+  'window-days',
+  'as-of',
+  'args',
+  'kind',
+  'limit',
+  'sample',
+]);
+
+const BOOLEAN_FLAGS = new Set(['pretty', 'help', 'version', 'all', 'include-archived']);
+
+const ALLOWED_COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
+  health: new Set(),
+  queue: new Set(['all', 'limit']),
+  reconciliation: new Set(['all', 'limit']),
+  duplicates: new Set(['all', 'window-days', 'limit']),
+  audit: new Set(['as-of']),
+  policies: new Set(['include-archived']),
+  'mcp-tools': new Set(),
+  'mcp-call': new Set(['args']),
+  'check-file': new Set(['kind', 'sample']),
+};
+
+export function renderHelpText(): string {
+  return [
+    `cotejo v${CLI_VERSION} — AX-First Robot CLI for Cotejo (Read-Only & Offline Inspection)`,
+    '',
+    'Usage:',
+    '  cotejo <command> [arguments] [options]',
+    '',
+    'Commands:',
+    '  health                                  Check server health (GET /api/health)',
+    '  queue [--all] [--limit N]               Inspect Control #1 cession queue (exit 2 on exceptions)',
+    '  reconciliation [--all] [--limit N]      Inspect Control #2 bank reconciliation (exit 2 on exceptions)',
+    '  duplicates [--all] [--window-days N]    Inspect Control #3 duplicate queue (exit 2 on exceptions)',
+    '  audit <obligationId> [--as-of ISO]      Fetch bitemporal obligation audit pack',
+    '  policies [--include-archived]           List versioned policy rules',
+    '  mcp-tools                               List read-only / draft tools from POST /mcp',
+    '  mcp-call <toolName> [--args \'<json>\']   Invoke a read-only / draft tool via POST /mcp',
+    '  check-file <path> [--kind <kind>]       100% offline parser & sanity check (auto|rcv|rpetc-csv|rpetc-xml|bank)',
+    '',
+    'Global Options:',
+    `  --url <baseUrl>        API base URL (env: COTEJO_URL, default: ${DEFAULT_COTEJO_URL})`,
+    '  --api-key <key>        MCP Bearer API key (env: COTEJO_API_KEY)',
+    '  --cookie <cookie>      Session Cookie header for human /api/* endpoints (env: COTEJO_COOKIE)',
+    '  --pretty               Render human-readable table/summary output (default: compact JSON)',
+    '  -h, --help             Show this help message',
+    '  -v, --version          Print CLI version',
+    '',
+    'Exit Codes:',
+    '  0  Clean / OK',
+    '  1  Usage, network, authentication, or parse error',
+    '  2  Exceptions or missing_evidence found (queue, reconciliation, duplicates)',
+  ].join('\n');
+}
+
+function parseArgv(argv: readonly string[]): ParsedArgs {
+  const global: ParsedArgs['global'] = {
+    pretty: false,
+    help: false,
+    version: false,
+  };
+  const flags = new Map<string, string | boolean>();
+  const positionals: string[] = [];
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
+
+    if (token === '--') {
+      for (let j = i + 1; j < argv.length; j += 1) {
+        positionals.push(argv[j]!);
+      }
+      break;
+    }
+
+    if (token === '-h' || token === '--help') {
+      global.help = true;
+      continue;
+    }
+    if (token === '-v' || token === '--version') {
+      global.version = true;
+      continue;
+    }
+
+    if (token.startsWith('--')) {
+      const eqIdx = token.indexOf('=');
+      const rawName = eqIdx >= 0 ? token.slice(2, eqIdx) : token.slice(2);
+      const inlineValue = eqIdx >= 0 ? token.slice(eqIdx + 1) : undefined;
+
+      if (BOOLEAN_FLAGS.has(rawName)) {
+        if (inlineValue !== undefined) {
+          throw new CliError(
+            'USAGE_ERROR',
+            `Flag --${rawName} does not take a value (received "${inlineValue}").`,
+          );
+        }
+        if (rawName === 'pretty') {
+          global.pretty = true;
+        } else {
+          flags.set(rawName, true);
+        }
+        continue;
+      }
+
+      if (VALUE_FLAGS.has(rawName)) {
+        let value: string | undefined = inlineValue;
+        if (value === undefined) {
+          const next = argv[i + 1];
+          if (next === undefined) {
+            throw new CliError('USAGE_ERROR', `Missing required value for --${rawName}.`);
+          }
+          value = next;
+          i += 1;
+        }
+        if (rawName === 'url') {
+          global.url = value;
+        } else if (rawName === 'api-key') {
+          global.apiKey = value;
+        } else if (rawName === 'cookie') {
+          global.cookie = value;
+        } else {
+          flags.set(rawName, value);
+        }
+        continue;
+      }
+
+      throw new CliError('USAGE_ERROR', `Unknown flag "--${rawName}". Run with --help for usage.`);
+    }
+
+    if (token.startsWith('-') && token.length > 1) {
+      throw new CliError('USAGE_ERROR', `Unknown short flag "${token}". Run with --help for usage.`);
+    }
+
+    positionals.push(token);
+  }
+
+  const command = positionals[0] ?? null;
+  const restPositionals = positionals.slice(1);
+
+  if (command && ALLOWED_COMMAND_FLAGS[command]) {
+    const allowed = ALLOWED_COMMAND_FLAGS[command]!;
+    for (const flagName of flags.keys()) {
+      if (!allowed.has(flagName)) {
+        throw new CliError(
+          'USAGE_ERROR',
+          `Flag --${flagName} is not supported by command "${command}".`,
+        );
+      }
+    }
+  }
+
+  return {
+    command,
+    positionals: restPositionals,
+    global,
+    flags,
+  };
+}
+
+function parseNonNegativeIntFlag(
+  flags: Map<string, string | boolean>,
+  name: string,
+  min = 0,
+): number | undefined {
+  const raw = flags.get(name);
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) {
+    throw new CliError('USAGE_ERROR', `Flag --${name} must be an integer >= ${min}.`);
+  }
+  const value = Number.parseInt(raw.trim(), 10);
+  if (!Number.isSafeInteger(value) || value < min) {
+    throw new CliError('USAGE_ERROR', `Flag --${name} must be an integer >= ${min}.`);
+  }
+  return value;
+}
+
+interface VerdictCounts {
+  exceptionCount: number;
+  missingEvidenceCount: number;
+  cleanCount: number;
+  notApplicableCount: number;
+  hasExceptions: boolean;
+}
+
+function countItemVerdicts(
+  items: readonly Array<{ latestAssessment?: { result: ControlResult } | null | undefined }>[number][],
+): VerdictCounts {
+  let exceptionCount = 0;
+  let missingEvidenceCount = 0;
+  let cleanCount = 0;
+  let notApplicableCount = 0;
+
+  for (const item of items) {
+    const verdict = item.latestAssessment?.result ?? 'missing_evidence';
+    if (verdict === 'exception') {
+      exceptionCount += 1;
+    } else if (verdict === 'missing_evidence') {
+      missingEvidenceCount += 1;
+    } else if (verdict === 'clean') {
+      cleanCount += 1;
+    } else {
+      notApplicableCount += 1;
+    }
+  }
+
+  return {
+    exceptionCount,
+    missingEvidenceCount,
+    cleanCount,
+    notApplicableCount,
+    hasExceptions: exceptionCount > 0 || missingEvidenceCount > 0,
+  };
+}
+
+function normalizeHeaderLine(line: string): string[] {
+  const delimiter = line.includes(';') ? ';' : ',';
+  return line
+    .split(delimiter)
+    .map((cell) =>
+      cell
+        .trim()
+        .replace(/^"|"$/g, '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_|_$/g, ''),
+    );
+}
+
+export function detectOfflineFileKind(content: string): Exclude<CheckFileKindOption, 'auto'> {
+  const clean = content.replace(/^\uFEFF/, '').trimStart();
+  if (!clean) {
+    throw new CliError('PARSE_ERROR', 'File is empty.');
+  }
+
+  if (/^OFXHEADER:/i.test(clean) || /<OFX[\s>]/i.test(clean) || /<STMTTRN>/i.test(clean)) {
+    return 'bank';
+  }
+
+  if (/<Cesion\b/i.test(clean) || /<AEC[\s>]/i.test(clean) || /^<\?xml\b/i.test(clean)) {
+    return 'rpetc-xml';
+  }
+
+  const lines = clean
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  for (let i = 0; i < Math.min(lines.length, 15); i += 1) {
+    const headers = normalizeHeaderLine(lines[i]!);
+    const hasHeader = (aliases: readonly string[]) =>
+      headers.some((h) => aliases.some((a) => h === a || h.includes(a)));
+
+    // Check RPETC CSV before RCV CSV because RPETC also contains tipo_dte + folio
+    const isRpetc =
+      hasHeader(['rut_cesionario', 'rut_factoring', 'fecha_cesion', 'cesionario']) &&
+      hasHeader(['folio']);
+    if (isRpetc) return 'rpetc-csv';
+
+    const isRcv =
+      hasHeader(['tipo_doc', 'tipo_dte', 'tipo_documento']) &&
+      hasHeader(['folio']) &&
+      hasHeader(['monto_total', 'rut_proveedor', 'fecha_docto']);
+    if (isRcv) return 'rcv';
+
+    const isBank =
+      hasHeader(['fecha', 'fecha_movimiento', 'fecha_contable', 'fecha_transaccion', 'date']) &&
+      hasHeader([
+        'cargo',
+        'cargos',
+        'abono',
+        'abonos',
+        'debito',
+        'credito',
+        'monto',
+        'importe',
+        'amount',
+      ]);
+    if (isBank) return 'bank';
+  }
+
+  throw new CliError(
+    'PARSE_ERROR',
+    'Could not auto-detect file kind. Pass --kind rcv|rpetc-csv|rpetc-xml|bank explicitly.',
+  );
+}
+
+export interface CheckFileSummary {
+  ok: true;
+  command: 'check-file';
+  path: string;
+  kind: DetectedFileKind;
+  rowCount: number;
+  payloadSha256: string;
+  warnings: string[];
+  deduplicatedFitIds?: string[] | undefined;
+  sampleRows: Array<Record<string, unknown>>;
+}
+
+function serializeCheckFile(
+  filePath: string,
+  content: string,
+  requestedKind: CheckFileKindOption,
+  sampleLimit: number,
+): CheckFileSummary {
+  const effectiveKind =
+    requestedKind === 'auto' ? detectOfflineFileKind(content) : requestedKind;
+
+  try {
+    if (effectiveKind === 'rcv') {
+      const parsed = parseSiiRcvCsv(content);
+      return {
+        ok: true,
+        command: 'check-file',
+        path: filePath,
+        kind: 'rcv',
+        rowCount: parsed.rows.length,
+        payloadSha256: parsed.payloadSha256,
+        warnings: parsed.warnings,
+        sampleRows: parsed.rows.slice(0, sampleLimit).map((r) => ({
+          issuerRut: r.issuerRut,
+          issuerName: r.issuerName,
+          documentType: r.documentType,
+          folio: r.folio,
+          amountClp: r.amountClp,
+          issuedAt: r.issuedAt.toISOString(),
+          rawHash: r.rawHash,
+        })),
+      };
+    }
+
+    if (effectiveKind === 'rpetc-csv') {
+      const parsed = parseSiiRpetcCsv(content);
+      return {
+        ok: true,
+        command: 'check-file',
+        path: filePath,
+        kind: 'rpetc-csv',
+        rowCount: parsed.cessions.length,
+        payloadSha256: parsed.payloadSha256,
+        warnings: parsed.warnings,
+        sampleRows: parsed.cessions.slice(0, sampleLimit).map((c) => ({
+          issuerRut: c.issuerRut,
+          documentType: c.documentType,
+          folio: c.folio,
+          cessionaireRut: c.cessionaireRut,
+          cessionaireName: c.cessionaireName,
+          effectiveAt: c.effectiveAt.toISOString(),
+          rawHash: c.rawHash,
+        })),
+      };
+    }
+
+    if (effectiveKind === 'rpetc-xml') {
+      const parsed = parseSiiRpetcXml(content);
+      return {
+        ok: true,
+        command: 'check-file',
+        path: filePath,
+        kind: 'rpetc-xml',
+        rowCount: parsed.cessions.length,
+        payloadSha256: parsed.payloadSha256,
+        warnings: parsed.warnings,
+        sampleRows: parsed.cessions.slice(0, sampleLimit).map((c) => ({
+          issuerRut: c.issuerRut,
+          documentType: c.documentType,
+          folio: c.folio,
+          cessionaireRut: c.cessionaireRut,
+          cessionaireName: c.cessionaireName,
+          effectiveAt: c.effectiveAt.toISOString(),
+          rawHash: c.rawHash,
+        })),
+      };
+    }
+
+    const parsed = parseBankStatement(content);
+    return {
+      ok: true,
+      command: 'check-file',
+      path: filePath,
+      kind: parsed.format === 'ofx' ? 'bank-ofx' : 'bank-csv',
+      rowCount: parsed.transactions.length,
+      payloadSha256: parsed.payloadSha256,
+      warnings: parsed.warnings,
+      deduplicatedFitIds: parsed.deduplicatedFitIds,
+      sampleRows: parsed.transactions.slice(0, sampleLimit).map((tx) => ({
+        fitId: tx.fitId,
+        direction: tx.direction,
+        amountClp: tx.amountClp,
+        postedAt: tx.postedAt.toISOString(),
+        counterpartyRut: tx.counterpartyRut,
+        counterpartyName: tx.counterpartyName,
+        referenceFolio: tx.referenceFolio,
+        description: tx.description,
+      })),
+    };
+  } catch (err) {
+    if (err instanceof CliError) throw err;
+    throw new CliError(
+      'PARSE_ERROR',
+      `Failed to parse ${filePath} as ${effectiveKind}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
+
+function formatTable(headers: readonly string[], rows: readonly (readonly string[])[]): string {
+  const widths = headers.map((h, colIdx) => {
+    let max = h.length;
+    for (const row of rows) {
+      const cell = row[colIdx] ?? '';
+      if (cell.length > max) max = cell.length;
+    }
+    return max;
+  });
+
+  const padRow = (cells: readonly string[]) =>
+    cells.map((cell, idx) => cell.padEnd(widths[idx] ?? cell.length)).join('  ');
+
+  const separator = widths.map((w) => '-'.repeat(w)).join('  ');
+  return [padRow(headers), separator, ...rows.map(padRow)].join('\n');
+}
+
+function formatClp(amount: number | undefined): string {
+  if (amount === undefined) return '-';
+  return `$${amount.toLocaleString('en-US')}`;
+}
+
+function renderPrettyOutput(payload: Record<string, unknown>): string {
+  const command = payload['command'];
+
+  if (command === 'health') {
+    const service = String(payload['service'] ?? 'cotejo-server');
+    const version = String(payload['version'] ?? 'unknown');
+    const url = String(payload['url'] ?? '');
+    return `OK  ${service} v${version} (${url})`;
+  }
+
+  if (command === 'queue' || command === 'reconciliation' || command === 'duplicates') {
+    const title =
+      command === 'queue'
+        ? 'Cotejo Cession Queue'
+        : command === 'reconciliation'
+          ? 'Cotejo Bank Reconciliation'
+          : 'Cotejo Duplicate Obligations';
+    const filter = String(payload['filter'] ?? 'exceptions');
+    const count = Number(payload['count'] ?? 0);
+    const exCount = Number(payload['exceptionCount'] ?? 0);
+    const missCount = Number(payload['missingEvidenceCount'] ?? 0);
+    const items = Array.isArray(payload['items'])
+      ? (payload['items'] as Array<Record<string, unknown>>)
+      : [];
+
+    const header = `${title} [${filter}] — ${count} item(s) (${exCount} exception, ${missCount} missing_evidence)`;
+    if (items.length === 0) {
+      return `${header}\nNo matching items.`;
+    }
+
+    const rows = items.map((item) => {
+      const assessment = (item['latestAssessment'] ?? null) as Record<string, unknown> | null;
+      return [
+        String(item['obligationId'] ?? '').slice(0, 12),
+        String(item['issuerRut'] ?? '-'),
+        String(item['documentType'] ?? '-'),
+        String(item['folio'] ?? '-'),
+        formatClp(typeof item['amountClp'] === 'number' ? item['amountClp'] : undefined),
+        String(assessment?.['result'] ?? 'missing_evidence'),
+        String(assessment?.['reasonCode'] ?? 'NO_ASSESSMENT'),
+      ];
+    });
+
+    return `${header}\n\n${formatTable(
+      ['OBLIGATION', 'ISSUER RUT', 'DOC', 'FOLIO', 'AMOUNT CLP', 'VERDICT', 'REASON'],
+      rows,
+    )}`;
+  }
+
+  if (command === 'policies') {
+    const policies = Array.isArray(payload['policies'])
+      ? (payload['policies'] as Array<Record<string, unknown>>)
+      : [];
+    const header = `Cotejo Policies — ${policies.length} rule(s)`;
+    if (policies.length === 0) {
+      return `${header}\nNo policies found.`;
+    }
+    const rows = policies.map((p) => {
+      const def = (p['definition'] ?? null) as Record<string, unknown> | null;
+      return [
+        String(p['ruleKey'] ?? '-'),
+        `v${String(p['version'] ?? '?')}`,
+        String(p['mode'] ?? '-'),
+        String(p['shadowMatches'] ?? 0),
+        String(p['shadowConflicts'] ?? 0),
+        String(def?.['recommendedAction'] ?? '-'),
+      ];
+    });
+    return `${header}\n\n${formatTable(
+      ['RULE KEY', 'VER', 'MODE', 'MATCHES', 'CONFLICTS', 'RECOMMENDED ACTION'],
+      rows,
+    )}`;
+  }
+
+  if (command === 'mcp-tools') {
+    const tools = Array.isArray(payload['tools'])
+      ? (payload['tools'] as Array<Record<string, unknown>>)
+      : [];
+    const header = `Cotejo MCP Tools (Read-Only + Draft-Only) — ${tools.length} tool(s)`;
+    if (tools.length === 0) {
+      return `${header}\nNo tools registered.`;
+    }
+    const rows = tools.map((t) => [
+      String(t['name'] ?? '-'),
+      String(t['description'] ?? '').slice(0, 80),
+    ]);
+    return `${header}\n\n${formatTable(['TOOL', 'DESCRIPTION'], rows)}`;
+  }
+
+  if (command === 'check-file') {
+    const kind = String(payload['kind'] ?? 'unknown');
+    const filePath = String(payload['path'] ?? '');
+    const rowCount = Number(payload['rowCount'] ?? 0);
+    const sha = String(payload['payloadSha256'] ?? '');
+    const warnings = Array.isArray(payload['warnings'])
+      ? (payload['warnings'] as string[])
+      : [];
+    const sampleRows = Array.isArray(payload['sampleRows'])
+      ? (payload['sampleRows'] as Array<Record<string, unknown>>)
+      : [];
+
+    const lines = [
+      `Offline Check OK: ${filePath}`,
+      `  Kind:     ${kind}`,
+      `  Rows:     ${rowCount}`,
+      `  SHA-256:  ${sha}`,
+      `  Warnings: ${warnings.length}`,
+    ];
+    if (warnings.length > 0) {
+      for (const w of warnings.slice(0, 5)) {
+        lines.push(`    - ${w}`);
+      }
+    }
+    if (sampleRows.length > 0) {
+      lines.push('');
+      lines.push(`Sample (${sampleRows.length} of ${rowCount}):`);
+      lines.push(JSON.stringify(sampleRows, null, 2));
+    }
+    return lines.join('\n');
+  }
+
+  return JSON.stringify(payload, null, 2);
+}
+
+function writeSuccess(
+  stdout: (text: string) => void,
+  payload: Record<string, unknown>,
+  pretty: boolean,
+): void {
+  const rendered = pretty ? renderPrettyOutput(payload) : JSON.stringify(payload);
+  stdout(`${rendered}\n`);
+}
+
+function writeError(
+  stderr: (text: string) => void,
+  err: unknown,
+  pretty: boolean,
+): void {
+  const envelope: ErrorEnvelope =
+    err instanceof CliError
+      ? {
+          ok: false,
+          error: err.message,
+          code: err.code,
+          ...(err.status !== undefined ? { status: err.status } : {}),
+          ...(err.detail !== undefined ? { detail: err.detail } : {}),
+        }
+      : {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          code: 'UNEXPECTED_ERROR',
+        };
+
+  const rendered = pretty ? JSON.stringify(envelope, null, 2) : JSON.stringify(envelope);
+  stderr(`${rendered}\n`);
+}
+
+/**
+ * Pure, injectable entrypoint for `@cotejo/cli`.
+ * Never calls `process.exit()` — returns deterministic exit code (`0`, `1`, or `2`).
+ */
+export async function runCli(
+  argv: readonly string[],
+  deps: CliDeps = {},
+): Promise<ExitCode> {
+  const env = deps.env ?? process.env;
+  const stdout = deps.stdout ?? ((text: string) => process.stdout.write(text));
+  const stderr = deps.stderr ?? ((text: string) => process.stderr.write(text));
+  const readFile = deps.readFile ?? ((p: string) => fs.readFile(p, 'utf8'));
+  const prettyHint = argv.includes('--pretty');
+
+  try {
+    const parsed = parseArgv(argv);
+    const pretty = parsed.global.pretty;
+
+    if (parsed.global.help || (!parsed.command && !parsed.global.version)) {
+      stdout(`${renderHelpText()}\n`);
+      return EXIT_CODES.OK;
+    }
+
+    if (parsed.global.version && !parsed.command) {
+      const payload = { ok: true, name: '@cotejo/cli', version: CLI_VERSION };
+      stdout(
+        pretty
+          ? `@cotejo/cli v${CLI_VERSION}\n`
+          : `${JSON.stringify(payload)}\n`,
+      );
+      return EXIT_CODES.OK;
+    }
+
+    const command = parsed.command!;
+    if (!(command in ALLOWED_COMMAND_FLAGS)) {
+      throw new CliError(
+        'UNKNOWN_COMMAND',
+        `Unknown command "${command}". Run with --help to list supported read-only commands.`,
+      );
+    }
+
+    // 100% OFFLINE command (zero network/server required)
+    if (command === 'check-file') {
+      const filePath = parsed.positionals[0];
+      if (!filePath) {
+        throw new CliError(
+          'USAGE_ERROR',
+          'Missing required file path. Usage: cotejo check-file <path> [--kind auto|rcv|rpetc-csv|rpetc-xml|bank]',
+        );
+      }
+
+      const rawKind = parsed.flags.get('kind');
+      const kindParsed = CheckFileKindSchema.safeParse(rawKind ?? 'auto');
+      if (!kindParsed.success) {
+        throw new CliError(
+          'USAGE_ERROR',
+          `Invalid --kind "${String(rawKind)}". Expected one of: auto, rcv, rpetc-csv, rpetc-xml, bank.`,
+        );
+      }
+
+      const sampleLimit = parseNonNegativeIntFlag(parsed.flags, 'sample', 0) ?? 5;
+
+      let content: string;
+      try {
+        content = await readFile(filePath);
+      } catch (err) {
+        throw new CliError(
+          'FILE_READ_ERROR',
+          `Could not read file "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      const summary = serializeCheckFile(filePath, content, kindParsed.data, sampleLimit);
+      writeSuccess(stdout, summary as unknown as Record<string, unknown>, pretty);
+      return EXIT_CODES.OK;
+    }
+
+    const baseUrl = parsed.global.url ?? env['COTEJO_URL'] ?? DEFAULT_COTEJO_URL;
+    const apiKey = parsed.global.apiKey ?? env['COTEJO_API_KEY'];
+    const cookie = parsed.global.cookie ?? env['COTEJO_COOKIE'];
+
+    const client = new CotejoHttpClient({
+      baseUrl,
+      apiKey,
+      cookie,
+      fetchImpl: deps.fetchImpl,
+    });
+
+    if (command === 'health') {
+      const raw = await client.getJson('/api/health');
+      const data = HealthResponseSchema.safeParse(raw);
+      if (!data.success) {
+        throw new CliError('INVALID_RESPONSE', 'Unexpected payload from GET /api/health.', {
+          detail: raw,
+        });
+      }
+      writeSuccess(
+        stdout,
+        {
+          ...data.data,
+          ok: true,
+          command: 'health',
+          url: client.baseUrl,
+        },
+        pretty,
+      );
+      return data.data.ok ? EXIT_CODES.OK : EXIT_CODES.ERROR;
+    }
+
+    if (command === 'queue') {
+      const showAll = parsed.flags.get('all') === true;
+      const limit = parseNonNegativeIntFlag(parsed.flags, 'limit', 1);
+      const raw = await client.getJson('/api/queue', {
+        results: showAll ? undefined : 'exception,missing_evidence',
+        limit,
+      });
+      const data = QueueResponseSchema.safeParse(raw);
+      if (!data.success) {
+        throw new CliError('INVALID_RESPONSE', 'Unexpected payload from GET /api/queue.', {
+          detail: raw,
+        });
+      }
+      const verdicts = countItemVerdicts(data.data.items);
+      writeSuccess(
+        stdout,
+        {
+          ok: true,
+          command: 'queue',
+          filter: showAll ? 'all' : 'exceptions',
+          count: data.data.count ?? data.data.items.length,
+          ...verdicts,
+          items: data.data.items,
+        },
+        pretty,
+      );
+      return verdicts.hasExceptions ? EXIT_CODES.EXCEPTIONS_FOUND : EXIT_CODES.OK;
+    }
+
+    if (command === 'reconciliation') {
+      const showAll = parsed.flags.get('all') === true;
+      const limit = parseNonNegativeIntFlag(parsed.flags, 'limit', 1);
+      const raw = await client.getJson('/api/reconciliation', {
+        results: showAll ? undefined : 'exception,missing_evidence',
+        limit,
+      });
+      const data = ReconciliationResponseSchema.safeParse(raw);
+      if (!data.success) {
+        throw new CliError(
+          'INVALID_RESPONSE',
+          'Unexpected payload from GET /api/reconciliation.',
+          { detail: raw },
+        );
+      }
+      const verdicts = countItemVerdicts(data.data.items);
+      writeSuccess(
+        stdout,
+        {
+          ok: true,
+          command: 'reconciliation',
+          filter: showAll ? 'all' : 'exceptions',
+          count: data.data.count ?? data.data.items.length,
+          ...verdicts,
+          latestBankSnapshot: data.data.latestBankSnapshot ?? null,
+          items: data.data.items,
+        },
+        pretty,
+      );
+      return verdicts.hasExceptions ? EXIT_CODES.EXCEPTIONS_FOUND : EXIT_CODES.OK;
+    }
+
+    if (command === 'duplicates') {
+      const showAll = parsed.flags.get('all') === true;
+      const windowDays = parseNonNegativeIntFlag(parsed.flags, 'window-days', 0);
+      const limit = parseNonNegativeIntFlag(parsed.flags, 'limit', 1);
+      const raw = await client.getJson('/api/duplicates', {
+        results: showAll ? undefined : 'exception,missing_evidence',
+        windowDays,
+        limit,
+      });
+      const data = DuplicatesResponseSchema.safeParse(raw);
+      if (!data.success) {
+        throw new CliError('INVALID_RESPONSE', 'Unexpected payload from GET /api/duplicates.', {
+          detail: raw,
+        });
+      }
+      const verdicts = countItemVerdicts(data.data.items);
+      writeSuccess(
+        stdout,
+        {
+          ok: true,
+          command: 'duplicates',
+          filter: showAll ? 'all' : 'exceptions',
+          ...(data.data.windowDays !== undefined
+            ? { windowDays: data.data.windowDays }
+            : windowDays !== undefined
+              ? { windowDays }
+              : {}),
+          count: data.data.count ?? data.data.items.length,
+          ...verdicts,
+          latestRcvSnapshot: data.data.latestRcvSnapshot ?? null,
+          items: data.data.items,
+        },
+        pretty,
+      );
+      return verdicts.hasExceptions ? EXIT_CODES.EXCEPTIONS_FOUND : EXIT_CODES.OK;
+    }
+
+    if (command === 'audit') {
+      const obligationId = parsed.positionals[0];
+      if (!obligationId) {
+        throw new CliError(
+          'USAGE_ERROR',
+          'Missing required obligationId. Usage: cotejo audit <obligationId> [--as-of ISO]',
+        );
+      }
+      const asOfRaw = parsed.flags.get('as-of');
+      let asOf: string | undefined;
+      if (typeof asOfRaw === 'string') {
+        const parsedDate = Date.parse(asOfRaw);
+        if (Number.isNaN(parsedDate)) {
+          throw new CliError(
+            'USAGE_ERROR',
+            `Invalid --as-of timestamp "${asOfRaw}". Provide a valid ISO-8601 timestamp.`,
+          );
+        }
+        asOf = asOfRaw;
+      }
+
+      const raw = await client.getJson(
+        `/api/obligations/${encodeURIComponent(obligationId)}/audit`,
+        { asOf },
+      );
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new CliError(
+          'INVALID_RESPONSE',
+          'Unexpected payload from GET /api/obligations/:id/audit.',
+          { detail: raw },
+        );
+      }
+      writeSuccess(
+        stdout,
+        {
+          ok: true,
+          command: 'audit',
+          ...(raw as Record<string, unknown>),
+        },
+        pretty,
+      );
+      return EXIT_CODES.OK;
+    }
+
+    if (command === 'policies') {
+      const includeArchived = parsed.flags.get('include-archived') === true;
+      const raw = await client.getJson('/api/policies', {
+        includeArchived,
+      });
+      const data = PoliciesResponseSchema.safeParse(raw);
+      if (!data.success) {
+        throw new CliError('INVALID_RESPONSE', 'Unexpected payload from GET /api/policies.', {
+          detail: raw,
+        });
+      }
+      writeSuccess(
+        stdout,
+        {
+          ok: true,
+          command: 'policies',
+          includeArchived,
+          count: data.data.count ?? data.data.policies.length,
+          policies: data.data.policies,
+        },
+        pretty,
+      );
+      return EXIT_CODES.OK;
+    }
+
+    if (command === 'mcp-tools') {
+      const raw = await client.mcpRequest('tools/list', {});
+      const data = McpToolsListResultSchema.safeParse(raw);
+      if (!data.success) {
+        throw new CliError('INVALID_MCP_RESPONSE', 'Unexpected tools/list result from /mcp.', {
+          detail: raw,
+        });
+      }
+      writeSuccess(
+        stdout,
+        {
+          ok: true,
+          command: 'mcp-tools',
+          count: data.data.tools.length,
+          tools: data.data.tools,
+        },
+        pretty,
+      );
+      return EXIT_CODES.OK;
+    }
+
+    if (command === 'mcp-call') {
+      const toolName = parsed.positionals[0];
+      if (!toolName) {
+        throw new CliError(
+          'USAGE_ERROR',
+          'Missing required toolName. Usage: cotejo mcp-call <toolName> [--args \'<json>\']',
+        );
+      }
+
+      const rawArgs = parsed.flags.get('args');
+      let toolArgs: Record<string, unknown> = {};
+      if (typeof rawArgs === 'string') {
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawArgs) as unknown;
+        } catch (err) {
+          throw new CliError(
+            'USAGE_ERROR',
+            `Invalid JSON passed to --args: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        if (!parsedJson || typeof parsedJson !== 'object' || Array.isArray(parsedJson)) {
+          throw new CliError('USAGE_ERROR', '--args must be a JSON object (e.g. \'{"limit":10}\').');
+        }
+        toolArgs = parsedJson as Record<string, unknown>;
+      }
+
+      const raw = await client.mcpRequest('tools/call', {
+        name: toolName,
+        arguments: toolArgs,
+      });
+      const data = McpToolCallResultSchema.safeParse(raw);
+      if (!data.success) {
+        throw new CliError('INVALID_MCP_RESPONSE', 'Unexpected tools/call result from /mcp.', {
+          detail: raw,
+        });
+      }
+
+      const firstText = data.data.content.find(
+        (c): c is { type: string; text: string } => typeof c.text === 'string',
+      )?.text;
+
+      let parsedData: unknown = null;
+      if (firstText !== undefined) {
+        try {
+          parsedData = JSON.parse(firstText) as unknown;
+        } catch {
+          parsedData = firstText;
+        }
+      }
+
+      if (data.data.isError) {
+        throw new CliError(
+          'MCP_TOOL_ERROR',
+          firstText ?? `MCP tool "${toolName}" returned an error.`,
+          { detail: parsedData ?? data.data },
+        );
+      }
+
+      writeSuccess(
+        stdout,
+        {
+          ok: true,
+          command: 'mcp-call',
+          tool: toolName,
+          data: parsedData,
+          content: data.data.content,
+        },
+        pretty,
+      );
+      return EXIT_CODES.OK;
+    }
+
+    throw new CliError('UNKNOWN_COMMAND', `Unhandled command "${command}".`);
+  } catch (err) {
+    writeError(stderr, err, prettyHint);
+    return EXIT_CODES.ERROR;
+  }
+}
+
+export { CliError, CotejoHttpClient, type FetchLike } from './http-client.js';

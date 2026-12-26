@@ -1,0 +1,22 @@
+# Dependencies & build artifacts
+node_modules
+**/node_modules
+.turbo
+**/.turbo
+dist
+**/dist
+coverage
+
+# VCS & local workspace state
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+
+# Docs, scratch & test outputs
+docs/research
+HANDOFF.md
+test-results
+playwright-report
+*.log

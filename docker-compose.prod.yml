@@ -1,0 +1,68 @@
+# Production-style single-origin Cotejo stack (PostgreSQL 17 + Idempotent Migrator + App)
+#
+# Quick start:
+#   cp .env.example .env
+#   # Replace every CHANGE_ME_* secret in .env with strong random values
+#   docker compose -f docker-compose.prod.yml up -d --build
+#
+# Validation (with env template):
+#   docker compose --env-file .env.example -f docker-compose.prod.yml config -q
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-cotejo}
+    volumes:
+      - cotejo_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER:-postgres}\" -d \"$${POSTGRES_DB:-cotejo}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${COTEJO_IMAGE:-cotejo:local}
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["node", "scripts/migrate-db.mjs"]
+    environment:
+      DATABASE_ADMIN_URL: postgres://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-cotejo}
+      APP_RUNTIME_PASSWORD: ${APP_RUNTIME_PASSWORD:?APP_RUNTIME_PASSWORD is required}
+      AUTH_RUNTIME_PASSWORD: ${AUTH_RUNTIME_PASSWORD:?AUTH_RUNTIME_PASSWORD is required}
+      DISPATCHER_PASSWORD: ${DISPATCHER_PASSWORD:-}
+
+  cotejo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${COTEJO_IMAGE:-cotejo:local}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "${PORT:-4100}:4100"
+    environment:
+      NODE_ENV: production
+      PORT: "4100"
+      # Least-privilege non-superuser roles (verified at startup via assertRuntimeRole)
+      DATABASE_URL: postgres://app_runtime:${APP_RUNTIME_PASSWORD:?APP_RUNTIME_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-cotejo}
+      DATABASE_AUTH_URL: postgres://auth_runtime:${AUTH_RUNTIME_PASSWORD:?AUTH_RUNTIME_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-cotejo}
+      WEB_BASE_URL: ${WEB_BASE_URL:?WEB_BASE_URL is required}
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-${WEB_BASE_URL:?WEB_BASE_URL is required}}
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?BETTER_AUTH_SECRET is required}
+      DRAFT_SIGNING_SECRET: ${DRAFT_SIGNING_SECRET:?DRAFT_SIGNING_SECRET is required}
+
+volumes:
+  cotejo_pgdata:

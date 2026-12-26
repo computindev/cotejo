@@ -18,6 +18,7 @@
     "test:e2e": "pnpm --filter @cotejo/server test:integration",
     "test:browser": "playwright test",
     "build:web": "pnpm --filter @cotejo/web build",
+    "db:migrate": "node scripts/migrate-db.mjs",
     "db:up": "docker compose up -d postgres",
     "db:down": "docker compose down -v"
   },

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import { z } from 'zod';
 import {
@@ -6,7 +7,7 @@ import {
   parseSiiRpetcCsv,
   parseSiiRpetcXml,
 } from '@cotejo/adapters';
-import { ControlResultSchema, type ControlResult } from '@cotejo/core';
+import { ControlResultSchema, DocumentTypeSchema, type ControlResult } from '@cotejo/core';
 import { CliError, CotejoHttpClient, type FetchLike } from './http-client.js';
 
 export const CLI_VERSION = '0.0.1';
@@ -24,6 +25,7 @@ export interface CliDeps {
   env?: Record<string, string | undefined>;
   fetchImpl?: FetchLike;
   readFile?: (filePath: string) => Promise<string>;
+  writeFile?: (filePath: string, content: string) => Promise<void>;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
 }
@@ -143,6 +145,285 @@ const McpToolCallResultSchema = z
 
 const CheckFileKindSchema = z.enum(['auto', 'rcv', 'rpetc-csv', 'rpetc-xml', 'bank']);
 
+const HexSha256Schema = z.string().regex(/^[0-9a-f]{64}$/);
+const HexFingerprintSchema = z.string().regex(/^[0-9a-f]{16}$/);
+
+const SignedAuditBundleSchema = z
+  .object({
+    payload: z
+      .object({
+        schemaVersion: z.literal('cotejo.audit_bundle.v1'),
+        exportedAt: z.string().min(1),
+        asOfRecordedAt: z.string().min(1),
+        tenantId: z.string().uuid(),
+        legalEntityId: z.string().uuid(),
+        issuerLabel: z.string().min(1),
+        obligation: z.object({
+          id: z.string().uuid(),
+          issuerRut: z.string().min(1),
+          folio: z.string().min(1),
+          documentType: DocumentTypeSchema,
+          amountClp: z.number().int().nonnegative(),
+          issuedAt: z.string().min(1),
+          recordedAt: z.string().min(1),
+        }),
+        ingestions: z.array(
+          z.object({
+            id: z.string().uuid(),
+            source: z.string(),
+            rawHash: z.string(),
+            isDuplicate: z.boolean(),
+            recordedAt: z.string().min(1),
+          }),
+        ),
+        linkedCreditNotes: z.array(
+          z.object({
+            linkId: z.string().uuid(),
+            creditNoteObligationId: z.string().uuid(),
+            issuerRut: z.string().min(1),
+            folio: z.string().min(1),
+            documentType: DocumentTypeSchema,
+            amountClp: z.number().int().nonnegative(),
+            issuedAt: z.string().min(1),
+            linkedAt: z.string().min(1),
+          }),
+        ),
+        assessments: z.array(
+          z.object({
+            id: z.string().uuid(),
+            controlKey: z.string().min(1),
+            result: z.string().min(1),
+            reasonCode: z.string().min(1),
+            summary: z.string(),
+            cleanValidUntil: z.string().nullable(),
+            recordedAt: z.string().min(1),
+          }),
+        ),
+        evidence: z.array(
+          z.object({
+            id: z.string().uuid(),
+            kind: z.string().min(1),
+            sourceSnapshotId: z.string().uuid(),
+            payload: z.unknown(),
+            effectiveAt: z.string().min(1),
+            recordedAt: z.string().min(1),
+          }),
+        ),
+        decisions: z.array(
+          z.object({
+            id: z.string().uuid(),
+            assessmentId: z.string().uuid(),
+            actorId: z.string().min(1),
+            action: z.string().min(1),
+            rationale: z.string(),
+            recordedAt: z.string().min(1),
+            events: z.array(
+              z.object({
+                id: z.string().uuid(),
+                status: z.string().min(1),
+                causedByAssessmentId: z.string().uuid().nullable(),
+                reason: z.string(),
+                recordedAt: z.string().min(1),
+              }),
+            ),
+          }),
+        ),
+      })
+      .strict(),
+    integrity: z
+      .object({
+        algorithm: z.literal('HMAC-SHA256'),
+        payloadSha256: HexSha256Schema,
+        signature: HexSha256Schema,
+        keyFingerprint: HexFingerprintSchema,
+      })
+      .strict(),
+  })
+  .strict();
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function canonicalizeJson(value: unknown): string {
+  if (value === null) {
+    return 'null';
+  }
+  const valueType = typeof value;
+  if (valueType === 'boolean' || valueType === 'string') {
+    return JSON.stringify(value);
+  }
+  if (valueType === 'number') {
+    return Number.isFinite(value as number) ? JSON.stringify(value) : 'null';
+  }
+  if (valueType === 'undefined' || valueType === 'function' || valueType === 'symbol') {
+    return 'null';
+  }
+  if (valueType === 'bigint') {
+    return JSON.stringify((value as bigint).toString());
+  }
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    'toJSON' in value &&
+    typeof (value as { toJSON?: unknown }).toJSON === 'function'
+  ) {
+    return canonicalizeJson((value as { toJSON: () => unknown }).toJSON());
+  }
+  if (Array.isArray(value)) {
+    const items = value.map((item) => {
+      if (item === undefined || typeof item === 'function' || typeof item === 'symbol') {
+        return 'null';
+      }
+      return canonicalizeJson(item);
+    });
+    return `[${items.join(',')}]`;
+  }
+
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort(compareCodeUnits);
+  const parts: string[] = [];
+  for (const key of keys) {
+    const entryValue = record[key];
+    if (
+      entryValue === undefined ||
+      typeof entryValue === 'function' ||
+      typeof entryValue === 'symbol'
+    ) {
+      continue;
+    }
+    parts.push(`${JSON.stringify(key)}:${canonicalizeJson(entryValue)}`);
+  }
+  return `{${parts.join(',')}}`;
+}
+
+function sha256Hex(input: string): string {
+  return crypto.createHash('sha256').update(input, 'utf8').digest('hex');
+}
+
+function hmacSha256Hex(secret: string, message: string): string {
+  return crypto.createHmac('sha256', secret).update(message, 'utf8').digest('hex');
+}
+
+function timingSafeEqualHex(a: string, b: string): boolean {
+  if (a.length !== b.length || a.length % 2 !== 0) {
+    return false;
+  }
+  const bufA = Buffer.from(a, 'hex');
+  const bufB = Buffer.from(b, 'hex');
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export interface OfflineBundleVerificationResult {
+  valid: boolean;
+  reason: 'OK' | 'OK_HASH_ONLY' | 'INVALID_SCHEMA' | 'PAYLOAD_HASH_MISMATCH' | 'SIGNATURE_MISMATCH';
+  hmacVerified: boolean;
+  payloadSha256?: string | undefined;
+  computedSha256?: string | undefined;
+  keyFingerprint?: string | undefined;
+  obligationId?: string | undefined;
+  folio?: string | undefined;
+  asOfRecordedAt?: string | undefined;
+}
+
+export function verifyAuditBundleOffline(
+  bundle: unknown,
+  signingSecret?: string,
+): OfflineBundleVerificationResult {
+  const parsed = SignedAuditBundleSchema.safeParse(bundle);
+  if (!parsed.success) {
+    return {
+      valid: false,
+      reason: 'INVALID_SCHEMA',
+      hmacVerified: false,
+    };
+  }
+
+  const rawPayload = (bundle as { payload: unknown }).payload;
+  const computedSha256 = sha256Hex(canonicalizeJson(rawPayload));
+  const { payload, integrity } = parsed.data;
+
+  if (!timingSafeEqualHex(computedSha256, integrity.payloadSha256)) {
+    return {
+      valid: false,
+      reason: 'PAYLOAD_HASH_MISMATCH',
+      hmacVerified: false,
+      payloadSha256: integrity.payloadSha256,
+      computedSha256,
+      keyFingerprint: integrity.keyFingerprint,
+      obligationId: payload.obligation.id,
+      folio: payload.obligation.folio,
+      asOfRecordedAt: payload.asOfRecordedAt,
+    };
+  }
+
+  if (signingSecret !== undefined) {
+    if (signingSecret.length === 0) {
+      return {
+        valid: false,
+        reason: 'SIGNATURE_MISMATCH',
+        hmacVerified: false,
+        payloadSha256: integrity.payloadSha256,
+        computedSha256,
+        keyFingerprint: integrity.keyFingerprint,
+        obligationId: payload.obligation.id,
+        folio: payload.obligation.folio,
+        asOfRecordedAt: payload.asOfRecordedAt,
+      };
+    }
+
+    const expectedSig = hmacSha256Hex(
+      signingSecret,
+      `${computedSha256}:${payload.tenantId}:${payload.legalEntityId}:${payload.asOfRecordedAt}`,
+    );
+    const expectedFingerprint = sha256Hex(signingSecret).slice(0, 16);
+
+    if (
+      !timingSafeEqualHex(expectedSig, integrity.signature) ||
+      !timingSafeEqualHex(expectedFingerprint, integrity.keyFingerprint)
+    ) {
+      return {
+        valid: false,
+        reason: 'SIGNATURE_MISMATCH',
+        hmacVerified: false,
+        payloadSha256: integrity.payloadSha256,
+        computedSha256,
+        keyFingerprint: integrity.keyFingerprint,
+        obligationId: payload.obligation.id,
+        folio: payload.obligation.folio,
+        asOfRecordedAt: payload.asOfRecordedAt,
+      };
+    }
+
+    return {
+      valid: true,
+      reason: 'OK',
+      hmacVerified: true,
+      payloadSha256: integrity.payloadSha256,
+      computedSha256,
+      keyFingerprint: integrity.keyFingerprint,
+      obligationId: payload.obligation.id,
+      folio: payload.obligation.folio,
+      asOfRecordedAt: payload.asOfRecordedAt,
+    };
+  }
+
+  return {
+    valid: true,
+    reason: 'OK_HASH_ONLY',
+    hmacVerified: false,
+    payloadSha256: integrity.payloadSha256,
+    computedSha256,
+    keyFingerprint: integrity.keyFingerprint,
+    obligationId: payload.obligation.id,
+    folio: payload.obligation.folio,
+    asOfRecordedAt: payload.asOfRecordedAt,
+  };
+}
+
 interface ParsedArgs {
   command: string | null;
   positionals: string[];
@@ -167,6 +448,8 @@ const VALUE_FLAGS = new Set([
   'kind',
   'limit',
   'sample',
+  'out',
+  'secret',
 ]);
 
 const BOOLEAN_FLAGS = new Set(['pretty', 'help', 'version', 'all', 'include-archived']);
@@ -177,6 +460,8 @@ const ALLOWED_COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
   reconciliation: new Set(['all', 'limit']),
   duplicates: new Set(['all', 'window-days', 'limit']),
   audit: new Set(['as-of']),
+  'audit-bundle': new Set(['as-of', 'out']),
+  'verify-bundle': new Set(['secret']),
   policies: new Set(['include-archived']),
   'mcp-tools': new Set(),
   'mcp-call': new Set(['args']),
@@ -191,15 +476,17 @@ export function renderHelpText(): string {
     '  cotejo <command> [arguments] [options]',
     '',
     'Commands:',
-    '  health                                  Check server health (GET /api/health)',
-    '  queue [--all] [--limit N]               Inspect Control #1 cession queue (exit 2 on exceptions)',
-    '  reconciliation [--all] [--limit N]      Inspect Control #2 bank reconciliation (exit 2 on exceptions)',
-    '  duplicates [--all] [--window-days N]    Inspect Control #3 duplicate queue (exit 2 on exceptions)',
-    '  audit <obligationId> [--as-of ISO]      Fetch bitemporal obligation audit pack',
-    '  policies [--include-archived]           List versioned policy rules',
-    '  mcp-tools                               List read-only / draft tools from POST /mcp',
-    '  mcp-call <toolName> [--args \'<json>\']   Invoke a read-only / draft tool via POST /mcp',
-    '  check-file <path> [--kind <kind>]       100% offline parser & sanity check (auto|rcv|rpetc-csv|rpetc-xml|bank)',
+    '  health                                          Check server health (GET /api/health)',
+    '  queue [--all] [--limit N]                       Inspect Control #1 cession queue (exit 2 on exceptions)',
+    '  reconciliation [--all] [--limit N]              Inspect Control #2 bank reconciliation (exit 2 on exceptions)',
+    '  duplicates [--all] [--window-days N]            Inspect Control #3 duplicate queue (exit 2 on exceptions)',
+    '  audit <obligationId> [--as-of ISO]              Fetch bitemporal obligation audit pack',
+    '  audit-bundle <id> [--as-of ISO] [--out <path>]  Download signed tamper-evident bitemporal audit bundle',
+    '  verify-bundle <path> [--secret <secret>]        100% offline SHA-256 + HMAC-SHA256 audit bundle verification',
+    '  policies [--include-archived]                   List versioned policy rules',
+    '  mcp-tools                                       List read-only / draft tools from POST /mcp',
+    '  mcp-call <toolName> [--args \'<json>\']           Invoke a read-only / draft tool via POST /mcp',
+    '  check-file <path> [--kind <kind>]               100% offline parser & sanity check (auto|rcv|rpetc-csv|rpetc-xml|bank)',
     '',
     'Global Options:',
     `  --url <baseUrl>        API base URL (env: COTEJO_URL, default: ${DEFAULT_COTEJO_URL})`,
@@ -211,8 +498,8 @@ export function renderHelpText(): string {
     '',
     'Exit Codes:',
     '  0  Clean / OK',
-    '  1  Usage, network, authentication, or parse error',
-    '  2  Exceptions or missing_evidence found (queue, reconciliation, duplicates)',
+    '  1  Usage, network, authentication, file, or parse error',
+    '  2  Exceptions/missing_evidence found or audit bundle verification failed',
   ].join('\n');
 }
 
@@ -709,6 +996,34 @@ function renderPrettyOutput(payload: Record<string, unknown>): string {
     return lines.join('\n');
   }
 
+  if (command === 'audit-bundle') {
+    const savedTo = String(payload['savedTo'] ?? '');
+    const folio = String(payload['folio'] ?? '-');
+    const obligationId = String(payload['obligationId'] ?? '-');
+    const sha = String(payload['payloadSha256'] ?? '');
+    const sig = String(payload['signature'] ?? '');
+    return [
+      `Signed Audit Bundle Saved: ${savedTo}`,
+      `  Obligation: ${obligationId} (Folio ${folio})`,
+      `  SHA-256:    ${sha}`,
+      `  HMAC:       ${sig}`,
+    ].join('\n');
+  }
+
+  if (command === 'verify-bundle') {
+    const valid = Boolean(payload['valid']);
+    const reason = String(payload['reason'] ?? 'UNKNOWN');
+    const filePath = String(payload['path'] ?? '');
+    const hmacVerified = Boolean(payload['hmacVerified']);
+    const computedSha = String(payload['computedSha256'] ?? '-');
+    const statusLabel = valid ? 'VALID' : 'INVALID';
+    return [
+      `Audit Bundle Verification ${statusLabel} [${reason}]: ${filePath}`,
+      `  HMAC Verified: ${hmacVerified ? 'yes' : 'no (hash-only)'}`,
+      `  Computed SHA:  ${computedSha}`,
+    ].join('\n');
+  }
+
   return JSON.stringify(payload, null, 2);
 }
 
@@ -757,6 +1072,7 @@ export async function runCli(
   const stdout = deps.stdout ?? ((text: string) => process.stdout.write(text));
   const stderr = deps.stderr ?? ((text: string) => process.stderr.write(text));
   const readFile = deps.readFile ?? ((p: string) => fs.readFile(p, 'utf8'));
+  const writeFile = deps.writeFile ?? ((p: string, content: string) => fs.writeFile(p, content, 'utf8'));
   const prettyHint = argv.includes('--pretty');
 
   try {
@@ -820,6 +1136,71 @@ export async function runCli(
       const summary = serializeCheckFile(filePath, content, kindParsed.data, sampleLimit);
       writeSuccess(stdout, summary as unknown as Record<string, unknown>, pretty);
       return EXIT_CODES.OK;
+    }
+
+    // 100% OFFLINE tamper-evident audit bundle verification (zero network/server required)
+    if (command === 'verify-bundle') {
+      const filePath = parsed.positionals[0];
+      if (!filePath) {
+        throw new CliError(
+          'USAGE_ERROR',
+          'Missing required file path. Usage: cotejo verify-bundle <filepath> [--secret <secret>]',
+        );
+      }
+
+      let rawContent: string;
+      try {
+        rawContent = await readFile(filePath);
+      } catch (err) {
+        throw new CliError(
+          'FILE_READ_ERROR',
+          `Could not read file "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      let parsedBundle: unknown;
+      try {
+        parsedBundle = JSON.parse(rawContent) as unknown;
+      } catch (err) {
+        throw new CliError(
+          'PARSE_ERROR',
+          `Could not parse JSON in "${filePath}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      const hasSecretFlag = parsed.flags.has('secret');
+      const secret = hasSecretFlag
+        ? String(parsed.flags.get('secret'))
+        : env['COTEJO_SIGNING_SECRET'];
+
+      const verification = verifyAuditBundleOffline(parsedBundle, secret);
+      const output: Record<string, unknown> = {
+        ok: verification.valid,
+        command: 'verify-bundle',
+        path: filePath,
+        valid: verification.valid,
+        reason: verification.reason,
+        hmacVerified: verification.hmacVerified,
+        ...(verification.payloadSha256 !== undefined
+          ? { payloadSha256: verification.payloadSha256 }
+          : {}),
+        ...(verification.computedSha256 !== undefined
+          ? { computedSha256: verification.computedSha256 }
+          : {}),
+        ...(verification.keyFingerprint !== undefined
+          ? { keyFingerprint: verification.keyFingerprint }
+          : {}),
+        ...(verification.obligationId !== undefined
+          ? { obligationId: verification.obligationId }
+          : {}),
+        ...(verification.folio !== undefined ? { folio: verification.folio } : {}),
+        ...(verification.asOfRecordedAt !== undefined
+          ? { asOfRecordedAt: verification.asOfRecordedAt }
+          : {}),
+      };
+
+      writeSuccess(stdout, output, pretty);
+      return verification.valid ? EXIT_CODES.OK : EXIT_CODES.EXCEPTIONS_FOUND;
     }
 
     const baseUrl = parsed.global.url ?? env['COTEJO_URL'] ?? DEFAULT_COTEJO_URL;
@@ -993,6 +1374,72 @@ export async function runCli(
         },
         pretty,
       );
+      return EXIT_CODES.OK;
+    }
+
+    if (command === 'audit-bundle') {
+      const obligationId = parsed.positionals[0];
+      if (!obligationId) {
+        throw new CliError(
+          'USAGE_ERROR',
+          'Missing required obligationId. Usage: cotejo audit-bundle <obligationId> [--as-of ISO] [--out <filepath>]',
+        );
+      }
+      const asOfRaw = parsed.flags.get('as-of');
+      let asOf: string | undefined;
+      if (typeof asOfRaw === 'string') {
+        const parsedDate = Date.parse(asOfRaw);
+        if (Number.isNaN(parsedDate)) {
+          throw new CliError(
+            'USAGE_ERROR',
+            `Invalid --as-of timestamp "${asOfRaw}". Provide a valid ISO-8601 timestamp.`,
+          );
+        }
+        asOf = asOfRaw;
+      }
+
+      const raw = await client.getJson(
+        `/api/obligations/${encodeURIComponent(obligationId)}/audit-bundle`,
+        { asOf },
+      );
+      const parsedBundle = SignedAuditBundleSchema.safeParse(raw);
+      if (!parsedBundle.success) {
+        throw new CliError(
+          'INVALID_RESPONSE',
+          'Unexpected payload from GET /api/obligations/:id/audit-bundle.',
+          { detail: raw },
+        );
+      }
+
+      const outPath = parsed.flags.get('out');
+      if (typeof outPath === 'string') {
+        try {
+          await writeFile(outPath, `${JSON.stringify(raw, null, 2)}\n`);
+        } catch (err) {
+          throw new CliError(
+            'FILE_WRITE_ERROR',
+            `Could not write audit bundle to "${outPath}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+
+        writeSuccess(
+          stdout,
+          {
+            ok: true,
+            command: 'audit-bundle',
+            savedTo: outPath,
+            obligationId: parsedBundle.data.payload.obligation.id,
+            folio: parsedBundle.data.payload.obligation.folio,
+            payloadSha256: parsedBundle.data.integrity.payloadSha256,
+            signature: parsedBundle.data.integrity.signature,
+          },
+          pretty,
+        );
+        return EXIT_CODES.OK;
+      }
+
+      const renderedBundle = pretty ? JSON.stringify(raw, null, 2) : JSON.stringify(raw);
+      stdout(`${renderedBundle}\n`);
       return EXIT_CODES.OK;
     }
 

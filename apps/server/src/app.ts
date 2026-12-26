@@ -14,6 +14,7 @@ import {
 } from '@cotejo/adapters';
 import { ControlResultSchema, RuleDefinitionSchema, RuleModeSchema } from '@cotejo/core';
 import {
+  buildSignedAuditBundle,
   createMcpApiKey,
   createRuleVersion,
   evaluateAndPersistCession,
@@ -35,6 +36,7 @@ import {
   recordSourceSnapshot,
   revokeMcpApiKey,
   transitionRuleMode,
+  verifySignedAuditBundle,
   verifyUserMembership,
   type TenantScope,
 } from '@cotejo/db';
@@ -775,6 +777,68 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json({ error: 'NOT_FOUND' }, 404);
     }
     return c.json(pack);
+  });
+
+  app.get('/api/obligations/:id/audit-bundle', async (c) => {
+    const session = c.get('session');
+    const parsedId = UuidParamSchema.safeParse(c.req.param('id'));
+    if (!parsedId.success) {
+      return c.json({ error: 'INVALID_OBLIGATION_ID' }, 400);
+    }
+
+    const asOfRaw = c.req.query('asOf');
+    const asOf = asOfRaw ? new Date(asOfRaw) : undefined;
+    if (asOf && Number.isNaN(asOf.getTime())) {
+      return c.json({ error: 'INVALID_AS_OF_TIMESTAMP' }, 400);
+    }
+
+    const bundle = await buildSignedAuditBundle(pool, session.scope, parsedId.data, {
+      ...(asOf ? { asOf } : {}),
+      signingSecret: draftSigningSecret,
+      issuerLabel: 'cotejo-server',
+    });
+    if (!bundle) {
+      return c.json({ error: 'NOT_FOUND' }, 404);
+    }
+
+    const safeFolio = bundle.payload.obligation.folio.replace(/[^a-zA-Z0-9._-]/g, '_');
+    return new Response(JSON.stringify(bundle), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'content-disposition': `attachment; filename="cotejo-audit-${safeFolio}.json"`,
+        'x-cotejo-bundle-sha256': bundle.integrity.payloadSha256,
+        'x-cotejo-bundle-signature': bundle.integrity.signature,
+      },
+    });
+  });
+
+  app.post('/api/audit-bundles/verify', async (c) => {
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
+
+    if (
+      !rawBody ||
+      typeof rawBody !== 'object' ||
+      Array.isArray(rawBody) ||
+      !('bundle' in rawBody)
+    ) {
+      return c.json({ error: 'INVALID_BODY' }, 400);
+    }
+
+    const verification = verifySignedAuditBundle(
+      (rawBody as { bundle: unknown }).bundle,
+      draftSigningSecret,
+    );
+
+    if (verification.valid) {
+      return c.json(verification, 200);
+    }
+    return c.json(verification, 422);
   });
 
   app.get('/api/drafts/verify', (c) => {

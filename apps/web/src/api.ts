@@ -161,6 +161,42 @@ export const AuditPackSchema = z.object({
 });
 export type AuditPack = z.infer<typeof AuditPackSchema>;
 
+export const SignedAuditBundleIntegritySchema = z.object({
+  algorithm: z.literal('HMAC-SHA256'),
+  payloadSha256: z.string().regex(/^[0-9a-f]{64}$/i, 'Invalid SHA-256 hex digest'),
+  signature: z.string().regex(/^[0-9a-f]{64}$/i, 'Invalid HMAC-SHA256 hex signature'),
+  keyFingerprint: z.string().min(8),
+});
+export type SignedAuditBundleIntegrity = z.infer<typeof SignedAuditBundleIntegritySchema>;
+
+export const SignedAuditBundlePayloadSchema = z
+  .object({
+    schemaVersion: z.string().min(1),
+    exportedAt: z.string(),
+    asOfRecordedAt: z.string(),
+    tenantId: z.string(),
+    legalEntityId: z.string(),
+    issuerLabel: z.string().optional(),
+    obligation: AuditObligationSchema.passthrough(),
+    ingestions: z.array(z.unknown()).optional(),
+    linkedCreditNotes: z.array(z.unknown()).optional(),
+    assessments: z.array(AuditAssessmentSchema.passthrough()),
+    evidence: z.array(AuditEvidenceSchema.passthrough()),
+    decisions: z.array(
+      AuditDecisionSchema.extend({
+        events: z.array(AuditDecisionEventSchema.passthrough()),
+      }).passthrough(),
+    ),
+  })
+  .passthrough();
+export type SignedAuditBundlePayload = z.infer<typeof SignedAuditBundlePayloadSchema>;
+
+export const SignedAuditBundleSchema = z.object({
+  payload: SignedAuditBundlePayloadSchema,
+  integrity: SignedAuditBundleIntegritySchema,
+});
+export type SignedAuditBundle = z.infer<typeof SignedAuditBundleSchema>;
+
 export const BlockedPaymentItemSchema = z.object({
   obligationId: z.string(),
   folio: z.string(),
@@ -592,6 +628,23 @@ export async function fetchObligationAudit(
     throw await parseApiError(res, 'Audit pack fetch failed');
   }
   return AuditPackSchema.parse(await res.json());
+}
+
+export async function fetchSignedAuditBundle(
+  obligationId: string,
+  asOf?: string,
+): Promise<SignedAuditBundle> {
+  const params = new URLSearchParams();
+  if (asOf && asOf.trim().length > 0) {
+    params.set('asOf', asOf.trim());
+  }
+  const qs = params.toString();
+  const url = `/api/obligations/${encodeURIComponent(obligationId)}/audit-bundle${qs ? `?${qs}` : ''}`;
+  const res = await fetch(url, { credentials: 'include' });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Signed audit bundle fetch failed');
+  }
+  return SignedAuditBundleSchema.parse(await res.json());
 }
 
 export async function exportPaymentBatch(

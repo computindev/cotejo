@@ -20,6 +20,7 @@ import {
   ReconciliationResponseSchema,
   ScanDuplicatesResponseSchema,
   SessionResponseSchema,
+  SignedAuditBundleSchema,
   buildMcpClientSnippet,
   classifyBlockedReason,
   createMcpApiKey,
@@ -34,6 +35,7 @@ import {
   fetchPolicies,
   fetchReconciliation,
   fetchSession,
+  fetchSignedAuditBundle,
   getMcpApiKeyStatus,
   ingestBankStatement,
   isBankSnapshotFresh,
@@ -1820,5 +1822,140 @@ describe('Control #3 Duplicates Schemas, Helpers & Client', () => {
         body: JSON.stringify({ windowDays: 14 }),
       }),
     );
+  });
+});
+
+describe('SignedAuditBundleSchema & fetchSignedAuditBundle', () => {
+  const sampleSignedBundle = {
+    payload: {
+      schemaVersion: 'cotejo.audit_bundle.v1',
+      exportedAt: '2026-12-26T18:30:00.000Z',
+      asOfRecordedAt: '2026-12-26T18:00:00.000Z',
+      tenantId: '11111111-1111-4111-8111-111111111111',
+      legalEntityId: '22222222-2222-4222-8222-222222222221',
+      issuerLabel: 'cotejo-server',
+      obligation: {
+        id: 'obl-4002',
+        issuerRut: '76555444-K',
+        folio: '4002',
+        documentType: 'dte_33',
+        amountClp: 22_900_000,
+        issuedAt: '2026-11-02T10:30:00.000Z',
+        recordedAt: '2026-12-26T10:00:00.000Z',
+      },
+      ingestions: [{ id: 'ing-1', source: 'sii_rcv_csv' }],
+      linkedCreditNotes: [],
+      assessments: [
+        {
+          id: 'ass-4002',
+          controlKey: 'cl.sii.rpetc_cession',
+          result: 'exception',
+          reasonCode: 'CESSION_DETECTED',
+          summary: 'DTE cedido a Factoring Austral S.A.',
+          cleanValidUntil: null,
+          recordedAt: '2026-12-26T14:00:00.000Z',
+        },
+      ],
+      evidence: [
+        {
+          id: 'ev-4002',
+          kind: 'sii_rpetc_cession',
+          sourceSnapshotId: 'snap-1',
+          payload: {
+            cessionaireRut: '96888777-2',
+            cessionaireName: 'Factoring Austral S.A.',
+          },
+          effectiveAt: '2026-11-03T15:00:00.000Z',
+          recordedAt: '2026-12-26T13:59:00.000Z',
+        },
+      ],
+      decisions: [],
+    },
+    integrity: {
+      algorithm: 'HMAC-SHA256',
+      payloadSha256: 'a'.repeat(64),
+      signature: 'b'.repeat(64),
+      keyFingerprint: '0123456789abcdef',
+    },
+  };
+
+  it('validates SignedAuditBundleSchema and preserves canonical payload fields', () => {
+    const parsed = SignedAuditBundleSchema.parse(sampleSignedBundle);
+    expect(parsed.payload.schemaVersion).toBe('cotejo.audit_bundle.v1');
+    expect(parsed.payload.obligation.folio).toBe('4002');
+    expect(parsed.integrity.algorithm).toBe('HMAC-SHA256');
+    expect(parsed.integrity.payloadSha256).toBe('a'.repeat(64));
+    expect(parsed.integrity.keyFingerprint).toBe('0123456789abcdef');
+    expect(parsed.payload.assessments[0]).toHaveProperty('controlKey', 'cl.sii.rpetc_cession');
+  });
+
+  it('rejects malformed SignedAuditBundle payloads (wrong algorithm or truncated hash)', () => {
+    expect(
+      SignedAuditBundleSchema.safeParse({
+        ...sampleSignedBundle,
+        integrity: { ...sampleSignedBundle.integrity, algorithm: 'MD5' },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      SignedAuditBundleSchema.safeParse({
+        ...sampleSignedBundle,
+        integrity: { ...sampleSignedBundle.integrity, payloadSha256: 'not-a-sha256' },
+      }).success,
+    ).toBe(false);
+  });
+
+  it('calls GET /api/obligations/:id/audit-bundle with and without asOf and surfaces ApiError', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(sampleSignedBundle), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ...sampleSignedBundle,
+            payload: {
+              ...sampleSignedBundle.payload,
+              asOfRecordedAt: '2026-12-26T10:05:00.000Z',
+            },
+          }),
+          {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'NOT_FOUND' }), {
+          status: 404,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const current = await fetchSignedAuditBundle('obl-4002');
+    expect(current.integrity.keyFingerprint).toBe('0123456789abcdef');
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/obligations/obl-4002/audit-bundle', {
+      credentials: 'include',
+    });
+
+    const historical = await fetchSignedAuditBundle('obl-4002', '2026-12-26T10:05:00.000Z');
+    expect(historical.payload.asOfRecordedAt).toBe('2026-12-26T10:05:00.000Z');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/obligations/obl-4002/audit-bundle?asOf=2026-12-26T10%3A05%3A00.000Z',
+      { credentials: 'include' },
+    );
+
+    await expect(fetchSignedAuditBundle('missing-obl')).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).status).toBe(404);
+      expect((err as ApiError).code).toBe('NOT_FOUND');
+      return true;
+    });
   });
 });

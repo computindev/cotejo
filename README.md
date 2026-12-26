@@ -26,7 +26,7 @@ pnpm build:web && pnpm --filter @cotejo/server dev
    - **Control #3 — Economic & Documentary Duplicates (`Duplicados`):** inspect `sii_rcv` snapshot coverage TTL, configure the economic duplicate window (`3`, `7`, `14`, `30` days), trigger on-demand scans (`POST /api/duplicates/scan`), and separate real economic duplicates (`Folio 4005` ↔ `Folio 4008`) & documentary amount conflicts from safe idempotent re-ingestions and re-invoices protected by full `DTE 61` credit-note annulments.
    - **Control #4 — Ley 19.983 8-Day Claim Window (`Plazo 8d`):** inspect `sii_rcv` coverage TTL, configure urgent deadline alerts (`1`, `2`, `3` days), run on-demand scans (`POST /api/claim-window/scan`), track 8-day claim countdowns & irrevocable acceptance (`Art. 3`), and flag post-cession credit notes that are legally unenforceable (`CREDIT_NOTE_INOPONIBLE_LEY_19983`, `Art. 9` — demonstrated live on ceded `Folio 4002` + `DTE 61 Folio 801`).
    - **Policy Engine (`Políticas` — `shadow → propose → enforce`):** create shadow rules, record `+ Match` / `+ Conflict` outcomes (including automatic `enforce → propose` demotion on conflict), test deterministic `409` lifecycle guards, and apply inline policy suggestions in `ExceptionInbox` with explicit human confirmation.
-   - **Self-Service Scoped MCP Keys (`Claves MCP`):** issue revocable SHA-256-hashed `ctk_...` API keys (`mcp:read`, `mcp:draft`) scoped to the active legal entity, copy a ready-to-paste Streamable HTTP MCP JSON snippet for Claude / Gemini / Codex, and revoke keys in one click.
+   - **Self-Service Scoped MCP Keys & Credential Vault (`Claves MCP`):** issue revocable SHA-256-hashed `ctk_...` API keys (`mcp:read`, `mcp:draft`) scoped to the active legal entity, copy a ready-to-paste Streamable HTTP MCP JSON snippet for Claude / Gemini / Codex, and govern private **Kody Lock** connector credentials (create / narrow / CAS owner-confirmed widen / terminal revoke — zero ciphertext exposed over HTTP).
 
 ### Calling the Read-Only `/mcp` Surface with a Scoped API Key
 
@@ -68,7 +68,7 @@ cp .env.example .env
 docker compose -f docker-compose.prod.yml up -d --build
 ```
 
-- **Idempotent Migrations (`pnpm db:migrate`):** tracks applied files and SHA-256 checksums in `schema_migrations`, safely baselines pre-initialized Docker dev databases, fails closed on checksum drift, and rotates `app_runtime` / `auth_runtime` passwords from environment variables in production.
+- **Idempotent Migrations (`pnpm db:migrate`):** tracks applied files and SHA-256 checksums in `schema_migrations`, safely baselines pre-initialized Docker dev databases, fails closed on checksum drift, and rotates `app_runtime` / `auth_runtime` / `dispatcher_role` / `vault_runtime` passwords from environment variables in production.
 - **Health Check:** `GET /api/health` (wired into the Docker `HEALTHCHECK`).
 - **Config Validation:** `docker compose --env-file .env.example -f docker-compose.prod.yml config -q` (running without `.env` intentionally fails closed when required secrets are unset).
 
@@ -81,15 +81,17 @@ docker compose -f docker-compose.prod.yml up -d --build
 - **Tamper-Evident Signed Audit Pack Bundles (`cotejo.audit_bundle.v1`):** Canonical JSON + `SHA-256` + `HMAC-SHA256` bitemporal audit exports (`GET /api/obligations/:id/audit-bundle`, `POST /api/audit-bundles/verify`, one-click download in `AuditDrawer.tsx`, and offline CLI verification).
 - **Local Better-auth PG17 Sessions & Self-Service Scoped `/mcp` API Keys:** `httpOnly` cookie sessions (`auth_runtime`), explicit JSON CSRF protection (`jsonCsrfGuard`), and revocable entity-scoped `ctk_...` API keys managed via **Claves MCP**.
 - **Cumulative Policy Engine (`shadow → propose → enforce`):** Append-only versioned rules, formal `tla-ts` lifecycle model, live **Políticas** UI, and inline suggestions requiring authenticated human confirmation.
+- **PG17 Credential Vault, Hardened Egress Broker & 6th TLA+ Model (`004_credential_vault.sql`, `@cotejo/db/vault`, `@cotejo/adapters/broker`):** Private `vault` schema with strict 4-role isolation (`app_runtime` zero privileges, `auth_runtime` zero ciphertext `SELECT`, `vault_runtime` worker-only with zero ledger privileges, `dispatcher_role` 4-column discovery only), RSA-OAEP-SHA256 + AES-256-GCM envelope encryption into non-serializable `OpaqueCredentialHandle`, DNS/TLS IP-pinned SSRF-guarded egress broker, and Kody-style monotonic lock machine formally verified by `credential_vault.tla.ts`.
+- **Honest-Coverage Pull Adapter SPI, `SyncDispatcher` & Zero-OTel `onEvent` Telemetry (`@cotejo/adapters/live`, `003_sync_coverage.sql`):** Pure fail-closed `deriveCoverage(proof)` (`fast-check` fault-injected), hardened `BancoChileProvider` (Node 22 `node:crypto` RS256, zero env reads, exhaustive pagination) and experimental `SiiPullAdapter` (both `readiness: 'fixture_only'`, writing `sync_runs` only so manual snapshots are never overwritten), membership `role` RBAC (`403 FORBIDDEN_ROLE`), and a zero-dependency redacted `onEvent` telemetry hook (route templates only, zero OTel/PII).
 - **Real-Browser Playwright E2E Suite (`pnpm test:browser`):** Headless Chromium E2E across all 6 UI views, Multi-RUT FORCE RLS switching, fail-closed payment batch blocking, and signed audit bundle download.
 
 ## Monorepo Architecture (5 + 2)
 
 | Package | Responsibility |
 |---|---|
-| `packages/core` (`@cotejo/core`) | Pure deterministic domain logic (cession, reconciliation, economic duplicates, 8-day claim window, policy engine) + 5 `tla-ts` formal TLA+ models + BDD/`fast-check` tests (zero I/O) |
-| `packages/db` (`@cotejo/db`) | PostgreSQL 17 bitemporal append-only ledger + `FORCE ROW LEVEL SECURITY` (`app_runtime`) + least-privilege auth store (`auth_runtime`) + tamper-evident signed audit bundle builder/verifier |
-| `packages/adapters` (`@cotejo/adapters`) | Chilean RUT Modulo 11, SII RCV CSV, SII RPETC CSV/XML, Chilean Bank CSV & OFX/QFX parsers, fail-closed payment batch CSV exporter |
+| `packages/core` (`@cotejo/core`) | Pure deterministic domain logic (cession, reconciliation, economic duplicates, 8-day claim window, policy engine, fail-closed `deriveCoverage`) + 6 `tla-ts` formal TLA+ models + BDD/`fast-check` tests (zero I/O) |
+| `packages/db` (`@cotejo/db`) | PostgreSQL 17 bitemporal append-only ledger + `FORCE ROW LEVEL SECURITY` (`app_runtime`) + least-privilege auth store (`auth_runtime`) + private `@cotejo/db/vault` subpath (`vault_runtime`) + tamper-evident signed audit bundle builder/verifier |
+| `packages/adapters` (`@cotejo/adapters`) | Chilean RUT Modulo 11, SII RCV CSV, SII RPETC CSV/XML, Chilean Bank CSV & OFX/QFX parsers, fail-closed payment batch CSV exporter, plus isolated `@cotejo/adapters/broker` & `@cotejo/adapters/live` subpaths (forbidden in MCP & Web UI) |
 | `packages/mcp` (`@cotejo/mcp`) | Strictly read-only + signed draft-proposal MCP server — **11 tools** (`check_cession`, `check_claim_window`, `check_duplicates`, `check_reconciliation`, `get_audit_pack`, `get_claim_window_queue`, `get_duplicate_queue`, `get_exception_queue`, `get_reconciliation_queue`, `list_policies`, `propose_decision_draft`) |
 | `packages/cli` (`@cotejo/cli`) | AX-First Robot CLI with structured JSON output, deterministic exit codes (`0`/`2`/`1`), `claim-window`, `/mcp` caller, offline SII/Bank file parser, and offline signed audit bundle verification |
 | `apps/server` (`@cotejo/server`) | Single-origin Hono API + Better-auth local PG17 sessions + explicit JSON CSRF guard + signed audit bundle endpoints + scoped `/mcp` API keys & Streamable HTTP mount |

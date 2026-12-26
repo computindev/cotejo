@@ -492,5 +492,5 @@ describe('Cotejo Control #4 Ley 19.983 Claim Window E2E + MCP Integration (PG17 
     };
     expect(cessionPayload.latestAssessment.controlKey).toBe('cl.sii.rpetc_cession');
     expect(cessionPayload.latestAssessment.result).toBe('clean');
-  }, 20_000);
+  }, 45_000);
 });

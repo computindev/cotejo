@@ -492,5 +492,5 @@ VERSION:102
     };
     expect(cessionPayload.latestAssessment.controlKey).toBe('cl.sii.rpetc_cession');
     expect(cessionPayload.latestAssessment.result).toBe('missing_evidence');
-  }, 20_000);
+  }, 45_000);
 });

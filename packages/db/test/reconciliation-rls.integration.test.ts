@@ -1,0 +1,434 @@
+import crypto from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import pg from 'pg';
+import {
+  assertRuntimeRole,
+  createPool,
+  getObligationReconciliation,
+  ingestBankStatementAndReconcile,
+  ingestObligation,
+  linkCreditNoteToObligation,
+  listReconciliationStatus,
+  recordCessionEvidence,
+  recordSourceSnapshot,
+  withTenantTx,
+} from '../src/index.js';
+
+const ADMIN_URL =
+  process.env.DATABASE_ADMIN_URL ??
+  'postgres://postgres:postgres_dev_only@127.0.0.1:5439/cotejo_dev';
+const RUNTIME_URL =
+  process.env.DATABASE_URL ??
+  'postgres://app_runtime:app_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
+
+describe('PostgreSQL 17 Control #2 Bank Reconciliation & FORCE RLS Integration', () => {
+  let adminPool: pg.Pool;
+  let runtimePool: pg.Pool;
+
+  const tenantA = crypto.randomUUID();
+  const entityA1 = crypto.randomUUID();
+  const entityA2 = crypto.randomUUID();
+  const tenantB = crypto.randomUUID();
+  const entityB1 = crypto.randomUUID();
+
+  beforeAll(async () => {
+    adminPool = createPool(ADMIN_URL);
+    runtimePool = createPool(RUNTIME_URL);
+
+    await assertRuntimeRole(runtimePool, 'app_runtime');
+
+    await adminPool.query(
+      `INSERT INTO tenants (id, name) VALUES ($1, 'Recon Alfa'), ($2, 'Recon Beta')`,
+      [tenantA, tenantB],
+    );
+    await adminPool.query(
+      `INSERT INTO legal_entities (tenant_id, id, legal_name, country_code)
+       VALUES
+         ($1, $2, 'Recon Alfa SpA', 'CL'),
+         ($1, $3, 'Recon Alfa Sur Ltda', 'CL'),
+         ($4, $5, 'Recon Beta S.A.', 'CL')`,
+      [tenantA, entityA1, entityA2, tenantB, entityB1],
+    );
+  });
+
+  afterAll(async () => {
+    await runtimePool.end();
+    await adminPool.end();
+  });
+
+  it('enforces No False Clean on partial snapshot, exact match -> clean, idempotent re-ingest, partial CN net payable, overpayment, duplicate payment, post-cession CN guard, and FORCE RLS isolation', async () => {
+    const scopeA1 = { tenantId: tenantA, legalEntityId: entityA1 };
+    const scopeA2 = { tenantId: tenantA, legalEntityId: entityA2 };
+    const scopeB1 = { tenantId: tenantB, legalEntityId: entityB1 };
+
+    // 1. Seed obligations in Entity A1 under app_runtime
+    const oblExact = await ingestObligation(runtimePool, scopeA1, {
+      issuerRut: '76086428-5',
+      folio: '1001',
+      documentType: 'dte_33',
+      amountClp: 4_500_000,
+      issuedAt: new Date('2026-11-01T12:00:00Z'),
+      effectiveAt: new Date('2026-11-01T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-1001-${tenantA}`,
+    });
+
+    const oblNetTarget = await ingestObligation(runtimePool, scopeA1, {
+      issuerRut: '76555444-3',
+      folio: '1002',
+      documentType: 'dte_33',
+      amountClp: 1_000_000,
+      issuedAt: new Date('2026-11-02T12:00:00Z'),
+      effectiveAt: new Date('2026-11-02T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-1002-${tenantA}`,
+    });
+
+    const cnPartial = await ingestObligation(runtimePool, scopeA1, {
+      issuerRut: '76555444-3',
+      folio: '6102',
+      documentType: 'dte_61',
+      amountClp: 300_000,
+      issuedAt: new Date('2026-11-03T12:00:00Z'),
+      effectiveAt: new Date('2026-11-03T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-6102-${tenantA}`,
+    });
+
+    const oblOverpayTarget = await ingestObligation(runtimePool, scopeA1, {
+      issuerRut: '77234567-6',
+      folio: '1003',
+      documentType: 'dte_33',
+      amountClp: 2_000_000,
+      issuedAt: new Date('2026-11-02T12:00:00Z'),
+      effectiveAt: new Date('2026-11-02T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-1003-${tenantA}`,
+    });
+
+    const cnOverpay = await ingestObligation(runtimePool, scopeA1, {
+      issuerRut: '77234567-6',
+      folio: '6103',
+      documentType: 'dte_61',
+      amountClp: 500_000,
+      issuedAt: new Date('2026-11-03T12:00:00Z'),
+      effectiveAt: new Date('2026-11-03T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-6103-${tenantA}`,
+    });
+
+    const oblDup = await ingestObligation(runtimePool, scopeA1, {
+      issuerRut: '77890123-4',
+      folio: '1004',
+      documentType: 'dte_33',
+      amountClp: 1_500_000,
+      issuedAt: new Date('2026-11-02T12:00:00Z'),
+      effectiveAt: new Date('2026-11-02T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-1004-${tenantA}`,
+    });
+
+    const oblCeded = await ingestObligation(runtimePool, scopeA1, {
+      issuerRut: '76999888-5',
+      folio: '1005',
+      documentType: 'dte_33',
+      amountClp: 3_000_000,
+      issuedAt: new Date('2026-11-01T12:00:00Z'),
+      effectiveAt: new Date('2026-11-01T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-1005-${tenantA}`,
+    });
+
+    const cnPostCession = await ingestObligation(runtimePool, scopeA1, {
+      issuerRut: '76999888-5',
+      folio: '6105',
+      documentType: 'dte_61',
+      amountClp: 400_000,
+      issuedAt: new Date('2026-11-05T12:00:00Z'),
+      effectiveAt: new Date('2026-11-05T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-6105-${tenantA}`,
+    });
+
+    // Record RPETC cession on oblCeded BEFORE linking cnPostCession
+    const rpetcSnap = await recordSourceSnapshot(runtimePool, scopeA1, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      payloadSha256: `rpetc-snap-${tenantA}`,
+    });
+    await recordCessionEvidence(runtimePool, scopeA1, {
+      obligationId: oblCeded.obligationId,
+      sourceSnapshotId: rpetcSnap.id,
+      cessionaireRut: '96888777-K',
+      cessionaireName: 'Factoring Austral S.A.',
+      effectiveAt: new Date('2026-11-02T10:00:00Z'),
+    });
+
+    // 2. Credit note validation checks
+    await expect(
+      linkCreditNoteToObligation(runtimePool, scopeA1, {
+        creditNoteObligationId: oblExact.obligationId,
+        targetObligationId: oblNetTarget.obligationId,
+      }),
+    ).rejects.toThrow(/INVALID_CREDIT_NOTE_TYPE/);
+
+    await expect(
+      linkCreditNoteToObligation(runtimePool, scopeA1, {
+        creditNoteObligationId: cnPartial.obligationId,
+        targetObligationId: cnOverpay.obligationId,
+      }),
+    ).rejects.toThrow(/INVALID_TARGET_OBLIGATION_TYPE/);
+
+    await expect(
+      linkCreditNoteToObligation(runtimePool, scopeA1, {
+        creditNoteObligationId: cnPartial.obligationId,
+        targetObligationId: cnPartial.obligationId,
+      }),
+    ).rejects.toThrow(/INVALID_CREDIT_NOTE_LINK/);
+
+    await expect(
+      linkCreditNoteToObligation(runtimePool, scopeA1, {
+        creditNoteObligationId: crypto.randomUUID(),
+        targetObligationId: oblNetTarget.obligationId,
+      }),
+    ).rejects.toThrow(/OBLIGATION_NOT_FOUND/);
+
+    // 3. Link partial credit notes idempotently
+    const link1 = await linkCreditNoteToObligation(runtimePool, scopeA1, {
+      creditNoteObligationId: cnPartial.obligationId,
+      targetObligationId: oblNetTarget.obligationId,
+    });
+    expect(link1.alreadyLinked).toBe(false);
+    expect(link1.assessment.assessment.netPayableClp).toBe(700_000);
+    expect(link1.assessment.assessment.result).toBe('missing_evidence');
+    expect(link1.assessment.assessment.reasonCode).toBe('BANK_SNAPSHOT_MISSING');
+
+    // Re-linking same credit note must be idempotent (same linkId, 0 duplicates)
+    const link1Repeat = await linkCreditNoteToObligation(runtimePool, scopeA1, {
+      creditNoteObligationId: cnPartial.obligationId,
+      targetObligationId: oblNetTarget.obligationId,
+    });
+    expect(link1Repeat.alreadyLinked).toBe(true);
+    expect(link1Repeat.linkId).toBe(link1.linkId);
+
+    const linkOverpay = await linkCreditNoteToObligation(runtimePool, scopeA1, {
+      creditNoteObligationId: cnOverpay.obligationId,
+      targetObligationId: oblOverpayTarget.obligationId,
+    });
+    expect(linkOverpay.assessment.assessment.netPayableClp).toBe(1_500_000);
+
+    // Post-cession credit note triggers Ley 19.983 inoponibilidad guard immediately
+    const linkPostCession = await linkCreditNoteToObligation(runtimePool, scopeA1, {
+      creditNoteObligationId: cnPostCession.obligationId,
+      targetObligationId: oblCeded.obligationId,
+    });
+    expect(linkPostCession.assessment.assessment.result).toBe('exception');
+    expect(linkPostCession.assessment.assessment.reasonCode).toBe(
+      'CREDIT_NOTE_INOPONIBLE_POST_CESSION',
+    );
+    expect(linkPostCession.assessment.assessment.cleanValidUntil).toBeNull();
+
+    // 4. Partial bank_feed snapshot MUST NEVER produce clean (even for exact payment)
+    const now = new Date();
+    const validUntil = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+    const partialRes = await ingestBankStatementAndReconcile(runtimePool, scopeA1, {
+      status: 'partial',
+      effectiveAt: now,
+      validUntil,
+      payloadSha256: `bank-partial-${tenantA}`,
+      transactions: [
+        {
+          id: 'fit-exact-1001',
+          fitId: 'fit-exact-1001',
+          direction: 'outflow',
+          amountClp: 4_500_000,
+          postedAt: new Date('2026-11-04T15:00:00Z'),
+          counterpartyRut: '76086428-5',
+          description: 'Pago Factura Folio 1001',
+          referenceFolio: '1001',
+        },
+      ],
+    });
+    const exactAfterPartial = partialRes.assessments.find(
+      (a) => a.obligationId === oblExact.obligationId,
+    )!;
+    expect(exactAfterPartial.assessment.result).toBe('missing_evidence');
+    expect(exactAfterPartial.assessment.reasonCode).toBe('BANK_SNAPSHOT_INCOMPLETE');
+    expect(exactAfterPartial.assessment.cleanValidUntil).toBeNull();
+
+    // 5. Complete fresh bank_feed snapshot covering exact, net-CN, gross overpayment, and duplicate payment
+    const fullTxBatch = [
+      {
+        id: 'fit-exact-1001',
+        fitId: 'fit-exact-1001',
+        direction: 'outflow' as const,
+        amountClp: 4_500_000,
+        postedAt: new Date('2026-11-04T15:00:00Z'),
+        counterpartyRut: '76086428-5',
+        description: 'Pago Factura Folio 1001',
+        referenceFolio: '1001',
+      },
+      {
+        id: 'fit-net-1002',
+        fitId: 'fit-net-1002',
+        direction: 'outflow' as const,
+        amountClp: 700_000,
+        postedAt: new Date('2026-11-04T16:00:00Z'),
+        counterpartyRut: '76555444-3',
+        description: 'Pago Neto Factura Folio 1002',
+        referenceFolio: '1002',
+      },
+      {
+        id: 'fit-overpay-1003',
+        fitId: 'fit-overpay-1003',
+        direction: 'outflow' as const,
+        amountClp: 2_000_000,
+        postedAt: new Date('2026-11-04T17:00:00Z'),
+        counterpartyRut: '77234567-6',
+        description: 'Pago Bruto Factura Folio 1003',
+        referenceFolio: '1003',
+      },
+      {
+        id: 'fit-dup-1004-a',
+        fitId: 'fit-dup-1004-a',
+        direction: 'outflow' as const,
+        amountClp: 1_500_000,
+        postedAt: new Date('2026-11-04T18:00:00Z'),
+        counterpartyRut: '77890123-4',
+        description: 'Pago 1 Factura Folio 1004',
+        referenceFolio: '1004',
+      },
+      {
+        id: 'fit-dup-1004-b',
+        fitId: 'fit-dup-1004-b',
+        direction: 'outflow' as const,
+        amountClp: 1_500_000,
+        postedAt: new Date('2026-11-05T09:00:00Z'),
+        counterpartyRut: '77890123-4',
+        description: 'Pago 2 Factura Folio 1004',
+        referenceFolio: '1004',
+      },
+    ];
+
+    const completeRes = await ingestBankStatementAndReconcile(runtimePool, scopeA1, {
+      status: 'complete',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      payloadSha256: `bank-complete-${tenantA}`,
+      transactions: fullTxBatch,
+    });
+
+    // fit-exact-1001 was already persisted during partial snapshot -> deduplicated!
+    expect(completeRes.matchedCount).toBe(5);
+    expect(completeRes.deduplicatedEvidenceCount).toBe(1);
+    expect(completeRes.insertedEvidenceCount).toBe(4);
+
+    const byId = new Map(completeRes.assessments.map((a) => [a.obligationId, a.assessment]));
+    expect(byId.get(oblExact.obligationId)?.result).toBe('clean');
+    expect(byId.get(oblExact.obligationId)?.reasonCode).toBe('RECONCILED_EXACT');
+    expect(byId.get(oblExact.obligationId)?.cleanValidUntil).not.toBeNull();
+
+    expect(byId.get(oblNetTarget.obligationId)?.result).toBe('clean');
+    expect(byId.get(oblNetTarget.obligationId)?.reasonCode).toBe(
+      'RECONCILED_WITH_PARTIAL_CREDIT_NOTE',
+    );
+    expect(byId.get(oblNetTarget.obligationId)?.cleanValidUntil).not.toBeNull();
+
+    expect(byId.get(oblOverpayTarget.obligationId)?.result).toBe('exception');
+    expect(byId.get(oblOverpayTarget.obligationId)?.reasonCode).toBe(
+      'OVERPAYMENT_IGNORING_CREDIT_NOTE',
+    );
+    expect(byId.get(oblOverpayTarget.obligationId)?.cleanValidUntil).toBeNull();
+
+    expect(byId.get(oblDup.obligationId)?.result).toBe('exception');
+    expect(byId.get(oblDup.obligationId)?.reasonCode).toBe('DUPLICATE_PAYMENT_DETECTED');
+    expect(byId.get(oblDup.obligationId)?.cleanValidUntil).toBeNull();
+
+    expect(byId.get(oblCeded.obligationId)?.result).toBe('exception');
+    expect(byId.get(oblCeded.obligationId)?.reasonCode).toBe(
+      'CREDIT_NOTE_INOPONIBLE_POST_CESSION',
+    );
+
+    expect(byId.get(cnPartial.obligationId)?.result).toBe('not_applicable');
+
+    // 6. Re-uploading exact same batch is strictly idempotent (0 new evidence rows, exact stays clean!)
+    const reuploadRes = await ingestBankStatementAndReconcile(runtimePool, scopeA1, {
+      status: 'complete',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      payloadSha256: `bank-complete-${tenantA}`,
+      transactions: fullTxBatch,
+    });
+    expect(reuploadRes.insertedEvidenceCount).toBe(0);
+    expect(reuploadRes.deduplicatedEvidenceCount).toBe(5);
+    const reuploadExact = reuploadRes.assessments.find(
+      (a) => a.obligationId === oblExact.obligationId,
+    )!;
+    expect(reuploadExact.assessment.result).toBe('clean');
+
+    // 7. Read models: listReconciliationStatus & getObligationReconciliation
+    const allStatus = await listReconciliationStatus(runtimePool, scopeA1);
+    expect(allStatus.latestBankSnapshot?.status).toBe('complete');
+    expect(allStatus.items).toHaveLength(8);
+    // Exception-first ordering: first items must be exceptions
+    expect(allStatus.items[0]?.latestAssessment?.result).toBe('exception');
+
+    const exceptionsOnly = await listReconciliationStatus(runtimePool, scopeA1, {
+      results: ['exception'],
+    });
+    expect(exceptionsOnly.items.map((i) => i.folio).sort()).toEqual(['1003', '1004', '1005']);
+
+    const singleDup = await getObligationReconciliation(
+      runtimePool,
+      scopeA1,
+      oblDup.obligationId,
+    );
+    expect(singleDup).not.toBeNull();
+    expect(singleDup?.item.matchedPayments).toHaveLength(2);
+    expect(singleDup?.item.matchedPayments.every((p) => p.isDuplicateFlag)).toBe(true);
+
+    const singleNet = await getObligationReconciliation(
+      runtimePool,
+      scopeA1,
+      oblNetTarget.obligationId,
+    );
+    expect(singleNet?.item.creditNotesTotalClp).toBe(300_000);
+    expect(singleNet?.item.netPayableClp).toBe(700_000);
+    expect(singleNet?.item.linkedCreditNotes).toEqual([
+      { obligationId: cnPartial.obligationId, folio: '6102', amountClp: 300_000 },
+    ]);
+
+    // 8. Append-only immutability: app_runtime CANNOT UPDATE or DELETE ledger tables
+    await expect(
+      withTenantTx(runtimePool, scopeA1, (client) =>
+        client.query(`DELETE FROM obligation_links WHERE id = $1`, [link1.linkId]),
+      ),
+    ).rejects.toThrow(/permission denied/i);
+
+    await expect(
+      withTenantTx(runtimePool, scopeA1, (client) =>
+        client.query(`UPDATE evidence SET payload = '{}'::jsonb WHERE kind = 'bank_tx'`),
+      ),
+    ).rejects.toThrow(/permission denied/i);
+
+    // 9. FORCE RLS isolation: Entity A2 & Tenant B see 0 snapshots, 0 items, and cannot link Tenant A's rows
+    const statusA2 = await listReconciliationStatus(runtimePool, scopeA2);
+    expect(statusA2.latestBankSnapshot).toBeNull();
+    expect(statusA2.items).toEqual([]);
+    expect(
+      await getObligationReconciliation(runtimePool, scopeA2, oblExact.obligationId),
+    ).toBeNull();
+
+    const statusB1 = await listReconciliationStatus(runtimePool, scopeB1);
+    expect(statusB1.latestBankSnapshot).toBeNull();
+    expect(statusB1.items).toEqual([]);
+    await expect(
+      linkCreditNoteToObligation(runtimePool, scopeB1, {
+        creditNoteObligationId: cnPartial.obligationId,
+        targetObligationId: oblNetTarget.obligationId,
+      }),
+    ).rejects.toThrow(/OBLIGATION_NOT_FOUND/);
+  }, 20_000);
+});

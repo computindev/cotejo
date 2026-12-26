@@ -38,8 +38,10 @@ import {
   evaluateAndPersistCession,
   findObligationByKey,
   getObligationAuditPack,
+  ingestBankStatementAndReconcile,
   ingestObligation,
   listObligationsQueue,
+  listReconciliationStatus,
   listRuleVersions,
   recordCessionEvidence,
   recordDecision,
@@ -104,6 +106,7 @@ const RUT_PROV_PACIFICO = makeValidRut('77890123');
 const RUT_FACTORING_AUSTRAL = makeValidRut('96888777');
 
 const SNAPSHOT_HASH_LOGISTICA_COMPLETE = 'seed:sii_rpetc:andino_logistica:complete:v1';
+const SNAPSHOT_HASH_LOGISTICA_BANK_COMPLETE = 'seed:bank_feed:andino_logistica:complete:v1';
 const SNAPSHOT_HASH_INMOBILIARIA_PARTIAL = 'seed:sii_rpetc:andino_inmobiliaria:partial:v1';
 const APPROVE_IDEMPOTENCY_KEY = 'seed-approve-andino-logistica-4001-v1';
 
@@ -358,7 +361,11 @@ async function main() {
 
     // Ensure clean assessment + active CFO approval decision exist
     const cleanPack = await getObligationAuditPack(runtimePool, scopeLogistica, oblClean.id);
-    let latestCleanAssessment = cleanPack?.assessments[cleanPack.assessments.length - 1] ?? null;
+    const cleanCessionAssessments = (cleanPack?.assessments ?? []).filter(
+      (a) => a.controlKey === 'cl.sii.rpetc_cession',
+    );
+    let latestCleanAssessment =
+      cleanCessionAssessments[cleanCessionAssessments.length - 1] ?? null;
 
     if (!latestCleanAssessment || latestCleanAssessment.result !== 'clean') {
       const persisted = await evaluateAndPersistCession(
@@ -368,6 +375,7 @@ async function main() {
       );
       latestCleanAssessment = {
         id: persisted.id,
+        controlKey: persisted.assessment.controlKey,
         result: persisted.assessment.result,
         reasonCode: persisted.assessment.reasonCode,
         summary: persisted.assessment.summary,
@@ -434,7 +442,13 @@ async function main() {
     }
 
     const cededPack = await getObligationAuditPack(runtimePool, scopeLogistica, oblCeded.id);
-    if (!cededPack || cededPack.evidence.length === 0) {
+    const cededCessionEvidence = (cededPack?.evidence ?? []).filter(
+      (e) => e.kind === 'sii_rpetc_cession',
+    );
+    const cededCessionAssessments = (cededPack?.assessments ?? []).filter(
+      (a) => a.controlKey === 'cl.sii.rpetc_cession',
+    );
+    if (!cededPack || cededCessionEvidence.length === 0) {
       await recordCessionEvidence(runtimePool, scopeLogistica, {
         obligationId: oblCeded.id,
         sourceSnapshotId: completeSnapshotId,
@@ -444,7 +458,7 @@ async function main() {
       });
       await evaluateAndPersistCession(runtimePool, scopeLogistica, oblCeded.id);
       stats.created += 1;
-    } else if (cededPack.assessments.length === 0) {
+    } else if (cededCessionAssessments.length === 0) {
       await evaluateAndPersistCession(runtimePool, scopeLogistica, oblCeded.id);
       stats.created += 1;
     } else {
@@ -475,6 +489,118 @@ async function main() {
       });
       await evaluateAndPersistCession(runtimePool, scopeLogistica, ing.obligationId);
       oblCreditNote = { id: ing.obligationId };
+      stats.created += 1;
+    } else {
+      stats.reused += 1;
+    }
+
+    // 2e-bis. Dedicated non-ceded DTE 33 (Folio 4004, 5.000.000 CLP) for Control #2 duplicate payment demo
+    let oblDupPay = await findObligationByKey(
+      runtimePool,
+      scopeLogistica,
+      RUT_PROV_INDUSTRIAL,
+      'dte_33',
+      '4004',
+    );
+    if (!oblDupPay) {
+      const ing = await ingestObligation(runtimePool, scopeLogistica, {
+        issuerRut: RUT_PROV_INDUSTRIAL,
+        folio: '4004',
+        documentType: 'dte_33',
+        amountClp: 5_000_000,
+        issuedAt: new Date('2026-11-04T09:00:00Z'),
+        effectiveAt: new Date('2026-11-04T09:00:00Z'),
+        source: 'sii_rcv_csv',
+        rawHash: crypto
+          .createHash('sha256')
+          .update('seed:logistica:dte_33:4004')
+          .digest('hex'),
+      });
+      await evaluateAndPersistCession(runtimePool, scopeLogistica, ing.obligationId);
+      oblDupPay = { id: ing.obligationId };
+      stats.created += 1;
+    } else {
+      stats.reused += 1;
+    }
+
+    // 2e-ter. Control #2 complete fresh bank_feed snapshot + reconciliation demo for Andino Logistica SpA
+    // Shows: Folio 4001 -> RECONCILED_EXACT (clean), Folio 4004 -> DUPLICATE_PAYMENT_DETECTED (exception),
+    // Folio 4002 & 4003 -> PAYMENT_NOT_FOUND_IN_STATEMENT (exception), Folio 801 -> NON_PAYABLE_DOCUMENT_TYPE.
+    const hasFreshBankSnap = await withTenantTx(
+      runtimePool,
+      scopeLogistica,
+      async (client) => {
+        const res = await client.query<{ id: string }>(
+          `SELECT id
+             FROM source_snapshots
+            WHERE source = 'bank_feed'
+              AND status = 'complete'
+              AND payload_sha256 = $1
+              AND valid_until > clock_timestamp() + interval '1 hour'
+            ORDER BY recorded_at DESC
+            LIMIT 1`,
+          [SNAPSHOT_HASH_LOGISTICA_BANK_COMPLETE],
+        );
+        return Boolean(res.rows[0]);
+      },
+    );
+
+    if (!hasFreshBankSnap) {
+      const now = new Date();
+      const validUntil = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+      await ingestBankStatementAndReconcile(runtimePool, scopeLogistica, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil,
+        payloadSha256: SNAPSHOT_HASH_LOGISTICA_BANK_COMPLETE,
+        transactions: [
+          {
+            id: 'seed-btx-4001-exact',
+            fitId: 'seed-btx-4001-exact',
+            direction: 'outflow',
+            amountClp: 14_850_000,
+            postedAt: new Date('2026-11-06T14:30:00Z'),
+            counterpartyRut: RUT_PROV_INDUSTRIAL,
+            counterpartyName: 'Industrial Proveedor SpA',
+            description: `TEF Pago Factura Folio 4001 RUT ${RUT_PROV_INDUSTRIAL}`,
+            referenceFolio: '4001',
+            rawHash: crypto
+              .createHash('sha256')
+              .update('seed:bank_tx:logistica:4001:exact')
+              .digest('hex'),
+          },
+          {
+            id: 'seed-btx-4004-dup-1',
+            fitId: 'seed-btx-4004-dup-1',
+            direction: 'outflow',
+            amountClp: 5_000_000,
+            postedAt: new Date('2026-11-06T15:00:00Z'),
+            counterpartyRut: RUT_PROV_INDUSTRIAL,
+            counterpartyName: 'Industrial Proveedor SpA',
+            description: `TEF Pago Factura Folio 4004 RUT ${RUT_PROV_INDUSTRIAL}`,
+            referenceFolio: '4004',
+            rawHash: crypto
+              .createHash('sha256')
+              .update('seed:bank_tx:logistica:4004:dup-1')
+              .digest('hex'),
+          },
+          {
+            id: 'seed-btx-4004-dup-2',
+            fitId: 'seed-btx-4004-dup-2',
+            direction: 'outflow',
+            amountClp: 5_000_000,
+            postedAt: new Date('2026-11-07T11:15:00Z'),
+            counterpartyRut: RUT_PROV_INDUSTRIAL,
+            counterpartyName: 'Industrial Proveedor SpA',
+            description: `TEF Reenvio Pago Factura Folio 4004 RUT ${RUT_PROV_INDUSTRIAL}`,
+            referenceFolio: '4004',
+            rawHash: crypto
+              .createHash('sha256')
+              .update('seed:bank_tx:logistica:4004:dup-2')
+              .digest('hex'),
+          },
+        ],
+      });
       stats.created += 1;
     } else {
       stats.reused += 1;
@@ -595,6 +721,7 @@ async function main() {
     // 4. Read back live queues & policies under app_runtime (FORCE RLS)
     // -----------------------------------------------------------------------
     const logisticaQueue = await listObligationsQueue(runtimePool, scopeLogistica);
+    const logisticaRecon = await listReconciliationStatus(runtimePool, scopeLogistica);
     const logisticaPolicies = await listRuleVersions(runtimePool, scopeLogistica);
     const inmobiliariaQueue = await listObligationsQueue(runtimePool, scopeInmobiliaria);
 
@@ -624,6 +751,14 @@ async function main() {
     for (const pol of logisticaPolicies) {
       console.log(
         `      • policy ${pol.ruleKey} v${pol.version} mode=${pol.mode} action=${pol.definition.recommendedAction} matches=${pol.shadowMatches}`,
+      );
+    }
+    console.log(
+      `      • Control #2 bank_feed snapshot=${logisticaRecon.latestBankSnapshot?.status ?? 'none'} (${logisticaRecon.items.length} obligations reconciled):`,
+    );
+    for (const r of logisticaRecon.items) {
+      console.log(
+        `          - folio=${r.folio} net=${r.netPayableClp} matchedTx=${r.matchedPayments.length} recon=${r.latestAssessment?.result ?? 'none'} (${r.latestAssessment?.reasonCode ?? '-'})`,
       );
     }
 

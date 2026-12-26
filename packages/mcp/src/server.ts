@@ -5,7 +5,9 @@ import { normalizeRut } from '@cotejo/adapters';
 import {
   findObligationByKey,
   getObligationAuditPack,
+  getObligationReconciliation,
   listObligationsQueue,
+  listReconciliationStatus,
   listRuleVersions,
   type TenantScope,
 } from '@cotejo/db';
@@ -13,8 +15,10 @@ import { signDecisionDraftToken } from './draft-token.js';
 
 export const READ_ONLY_MCP_TOOLS = [
   'check_cession',
-  'get_exception_queue',
+  'check_reconciliation',
   'get_audit_pack',
+  'get_exception_queue',
+  'get_reconciliation_queue',
   'list_policies',
   'propose_decision_draft',
 ] as const;
@@ -115,7 +119,11 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
         };
       }
 
-      const latestAssessment = pack.assessments[pack.assessments.length - 1] ?? null;
+      const cessionAssessments = pack.assessments.filter(
+        (a) => a.controlKey === 'cl.sii.rpetc_cession',
+      );
+      const latestAssessment =
+        cessionAssessments[cessionAssessments.length - 1] ?? null;
       const latestDecision = pack.decisions[pack.decisions.length - 1] ?? null;
       const latestDecisionEvent = latestDecision
         ? latestDecision.events[latestDecision.events.length - 1] ?? null
@@ -268,7 +276,10 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
         };
       }
 
-      const latest = pack.assessments[pack.assessments.length - 1];
+      const cessionAssessments = pack.assessments.filter(
+        (a) => a.controlKey === 'cl.sii.rpetc_cession',
+      );
+      const latest = cessionAssessments[cessionAssessments.length - 1];
       if (!latest || latest.id !== args.expectedAssessmentId) {
         return {
           isError: true,
@@ -314,6 +325,98 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
                 binding: false,
                 reviewUrl,
                 expiresAt: new Date(nowMs + draftTtlMs).toISOString(),
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  server.tool(
+    'check_reconciliation',
+    'Check Control #2 deterministic bank statement reconciliation status for a single obligation (latest bank_feed snapshot coverage, linked credit notes, net payable CLP, matched bank outflows, and latest cl.bank.reconciliation assessment). Strictly read-only.',
+    {
+      obligationId: z.string().uuid(),
+    },
+    async (args) => {
+      const rec = await getObligationReconciliation(pool, scope, args.obligationId);
+      if (!rec) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                found: false,
+                result: 'missing_evidence',
+                reasonCode: 'OBLIGATION_NOT_FOUND_IN_SCOPE',
+              }),
+            },
+          ],
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                found: true,
+                latestBankSnapshot: rec.latestBankSnapshot,
+                obligation: {
+                  obligationId: rec.item.obligationId,
+                  issuerRut: rec.item.issuerRut,
+                  folio: rec.item.folio,
+                  documentType: rec.item.documentType,
+                  amountClp: rec.item.amountClp,
+                  issuedAt: rec.item.issuedAt,
+                },
+                creditNotesTotalClp: rec.item.creditNotesTotalClp,
+                netPayableClp: rec.item.netPayableClp,
+                linkedCreditNotes: rec.item.linkedCreditNotes,
+                matchedPayments: rec.item.matchedPayments,
+                latestAssessment: rec.item.latestAssessment,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  server.tool(
+    'get_reconciliation_queue',
+    'List Control #2 bank statement reconciliation status ordered exception-first (exceptions and missing_evidence by default, or all obligations when includeClean is true). Strictly read-only.',
+    {
+      includeClean: z.boolean().optional().default(false),
+      limit: z.number().int().min(1).max(200).optional().default(50),
+    },
+    async (args) => {
+      const results: Array<'clean' | 'exception' | 'missing_evidence' | 'not_applicable'> =
+        args.includeClean
+          ? ['exception', 'missing_evidence', 'clean', 'not_applicable']
+          : ['exception', 'missing_evidence'];
+
+      const status = await listReconciliationStatus(pool, scope, {
+        results,
+        limit: args.limit,
+      });
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                count: status.items.length,
+                exceptionFirst: !args.includeClean,
+                latestBankSnapshot: status.latestBankSnapshot,
+                items: status.items,
               },
               null,
               2,

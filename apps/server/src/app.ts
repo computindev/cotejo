@@ -4,20 +4,27 @@ import { z } from 'zod';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import {
   buildPaymentBatchCsv,
+  parseBankStatement,
+  parseBankStatementCsv,
+  parseBankStatementOfx,
   parseSiiRcvCsv,
   parseSiiRpetcCsv,
   parseSiiRpetcXml,
+  toBankTransactionInputs,
 } from '@cotejo/adapters';
-import { RuleDefinitionSchema, RuleModeSchema } from '@cotejo/core';
+import { ControlResultSchema, RuleDefinitionSchema, RuleModeSchema } from '@cotejo/core';
 import {
   createMcpApiKey,
   createRuleVersion,
   evaluateAndPersistCession,
   findObligationByKey,
   getObligationAuditPack,
+  ingestBankStatementAndReconcile,
   ingestObligation,
+  linkCreditNoteToObligation,
   listMcpApiKeys,
   listObligationsQueue,
+  listReconciliationStatus,
   listRuleVersions,
   MCP_ALLOWED_SCOPES,
   recordCessionEvidence,
@@ -84,6 +91,17 @@ const IngestRpetcBodySchema = z.object({
   content: z.string().min(1),
   status: z.enum(['complete', 'partial', 'failed']).default('complete'),
   validForHours: z.number().positive().max(168).default(24),
+});
+
+const IngestBankStatementBodySchema = z.object({
+  format: z.enum(['auto', 'csv', 'ofx']).default('auto'),
+  content: z.string().min(1),
+  status: z.enum(['complete', 'partial', 'failed']).default('complete'),
+  validForHours: z.number().positive().max(168).default(24),
+});
+
+const LinkCreditNoteBodySchema = z.object({
+  creditNoteObligationId: z.string().uuid(),
 });
 
 const RecordDecisionBodySchema = z.object({
@@ -458,6 +476,169 @@ export function createCotejoApp(options: CreateServerOptions) {
       warnings: parsed.warnings,
       reevaluated,
     });
+  });
+
+  app.get('/api/reconciliation', async (c) => {
+    const session = c.get('session');
+    const rawResults = c.req.query('results');
+    const results = rawResults
+      ? rawResults
+          .split(',')
+          .map((r) => r.trim())
+          .filter(Boolean)
+          .map((r) => ControlResultSchema.safeParse(r))
+          .filter((p) => p.success)
+          .map((p) => p.data)
+      : undefined;
+
+    const rawLimit = c.req.query('limit');
+    const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+    const limit =
+      parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? parsedLimit
+        : undefined;
+
+    const status = await listReconciliationStatus(pool, session.scope, {
+      ...(results && results.length > 0 ? { results } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+
+    return c.json({
+      count: status.items.length,
+      latestBankSnapshot: status.latestBankSnapshot,
+      items: status.items,
+    });
+  });
+
+  app.post('/api/ingest/bank-statement', async (c) => {
+    const session = c.get('session');
+    const body = IngestBankStatementBodySchema.safeParse(await c.req.json());
+    if (!body.success) {
+      return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+    }
+
+    let parsed;
+    try {
+      parsed =
+        body.data.format === 'csv'
+          ? parseBankStatementCsv(body.data.content)
+          : body.data.format === 'ofx'
+            ? parseBankStatementOfx(body.data.content)
+            : parseBankStatement(body.data.content);
+    } catch (err) {
+      return c.json(
+        {
+          error: 'INVALID_BANK_STATEMENT',
+          detail: err instanceof Error ? err.message : String(err),
+        },
+        400,
+      );
+    }
+
+    const now = new Date();
+    const validUntil = new Date(
+      now.getTime() + body.data.validForHours * 60 * 60 * 1000,
+    );
+
+    const txInputs = toBankTransactionInputs(parsed.transactions, {
+      sourceSnapshotId: 'pending',
+      recordedAt: now,
+    });
+    const rawHashById = new Map(parsed.transactions.map((tx) => [tx.id, tx.rawHash]));
+    const transactionsWithHashes = txInputs.map((tx) => {
+      const rawHash = rawHashById.get(tx.id);
+      return rawHash ? { ...tx, rawHash } : tx;
+    });
+
+    const reconciled = await ingestBankStatementAndReconcile(pool, session.scope, {
+      transactions: transactionsWithHashes,
+      status: body.data.status,
+      validUntil,
+      payloadSha256: parsed.payloadSha256,
+      effectiveAt: now,
+    });
+
+    return c.json({
+      snapshotId: reconciled.snapshotId,
+      detectedFormat: parsed.format,
+      status: reconciled.status,
+      validUntil: reconciled.validUntil.toISOString(),
+      payloadSha256: parsed.payloadSha256,
+      totalTransactions: reconciled.totalTransactions,
+      matchedCount: reconciled.matchedCount,
+      unmatchedTransactions: reconciled.unmatchedTransactions,
+      ambiguousTransactions: reconciled.ambiguousTransactions,
+      warnings: parsed.warnings,
+      reevaluated: reconciled.assessments.map((a) => ({
+        obligationId: a.obligationId,
+        folio: a.folio,
+        result: a.assessment.result,
+        reasonCode: a.assessment.reasonCode,
+        cleanValidUntil: a.assessment.cleanValidUntil
+          ? a.assessment.cleanValidUntil.toISOString()
+          : null,
+      })),
+    });
+  });
+
+  app.post('/api/obligations/:id/credit-notes', async (c) => {
+    const session = c.get('session');
+    const parsedTargetId = UuidParamSchema.safeParse(c.req.param('id'));
+    if (!parsedTargetId.success) {
+      return c.json({ error: 'INVALID_OBLIGATION_ID' }, 400);
+    }
+
+    const body = LinkCreditNoteBodySchema.safeParse(await c.req.json());
+    if (!body.success) {
+      return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+    }
+
+    try {
+      const linked = await linkCreditNoteToObligation(pool, session.scope, {
+        creditNoteObligationId: body.data.creditNoteObligationId,
+        targetObligationId: parsedTargetId.data,
+      });
+
+      return c.json(
+        {
+          linkId: linked.linkId,
+          alreadyLinked: linked.alreadyLinked,
+          targetObligationId: linked.targetObligationId,
+          creditNoteObligationId: linked.creditNoteObligationId,
+          assessment: {
+            id: linked.assessment.id,
+            controlKey: linked.assessment.assessment.controlKey,
+            result: linked.assessment.assessment.result,
+            reasonCode: linked.assessment.assessment.reasonCode,
+            summary: linked.assessment.assessment.summary,
+            cleanValidUntil: linked.assessment.assessment.cleanValidUntil,
+            grossAmountClp: linked.assessment.assessment.grossAmountClp,
+            creditNotesTotalClp: linked.assessment.assessment.creditNotesTotalClp,
+            netPayableClp: linked.assessment.assessment.netPayableClp,
+            totalPaidClp: linked.assessment.assessment.totalPaidClp,
+            remainingBalanceClp: linked.assessment.assessment.remainingBalanceClp,
+            recordedAt: linked.assessment.recordedAt,
+          },
+        },
+        201,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('OBLIGATION_NOT_FOUND:')) {
+        return c.json({ error: 'OBLIGATION_NOT_FOUND', detail: msg }, 404);
+      }
+      if (
+        msg.startsWith('INVALID_CREDIT_NOTE_TYPE:') ||
+        msg.startsWith('INVALID_TARGET_OBLIGATION_TYPE:') ||
+        msg.startsWith('INVALID_CREDIT_NOTE_LINK:')
+      ) {
+        return c.json(
+          { error: msg.split(':', 1)[0] ?? 'INVALID_CREDIT_NOTE_LINK', detail: msg },
+          400,
+        );
+      }
+      return c.json({ error: 'CREDIT_NOTE_LINK_FAILED', detail: msg }, 400);
+    }
   });
 
   app.get('/api/queue', async (c) => {

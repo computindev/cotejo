@@ -80,6 +80,7 @@ interface ObligationRow {
   amount_clp: string;
   issued_at: Date;
   effective_at: Date;
+  sii_received_at: Date | null;
   recorded_at: Date;
 }
 
@@ -177,7 +178,7 @@ async function loadClaimWindowContextInTx(client: pg.PoolClient, cutoff: Date) {
   );
 
   const oblRes = await client.query<ObligationRow>(
-    `SELECT id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at, recorded_at
+    `SELECT id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at, sii_received_at, recorded_at
        FROM obligations
       WHERE recorded_at <= $1
       ORDER BY id ASC`,
@@ -237,6 +238,9 @@ async function loadClaimWindowContextInTx(client: pg.PoolClient, cutoff: Date) {
     : null;
 
   const obligations = oblRes.rows.map(mapObligationRow);
+  const siiReceivedAtByObligation = new Map<string, Date | null>(
+    oblRes.rows.map((r) => [r.id, r.sii_received_at]),
+  );
 
   const cessions: CessionEvidence[] = cesRes.rows.map((e) => ({
     id: e.id,
@@ -260,6 +264,7 @@ async function loadClaimWindowContextInTx(client: pg.PoolClient, cutoff: Date) {
     rcvSnapshots,
     latestRcvSnapshot,
     obligations,
+    siiReceivedAtByObligation,
     cessions,
     creditNotes,
     validSnapshotIds,
@@ -320,7 +325,7 @@ export async function evaluateAndPersistClaimWindows(
       let notApplicableCount = 0;
 
       for (const obligation of ctx.obligations) {
-        const siiReceivedAt = obligation.effectiveAt ?? obligation.issuedAt;
+        const siiReceivedAt = ctx.siiReceivedAtByObligation.get(obligation.id) ?? null;
         const assessment = evaluateClaimWindowControl({
           obligation,
           asOfRecordedAt: now,
@@ -455,7 +460,7 @@ async function queryClaimWindowItemsInTx(
   }
 
   const items: ClaimWindowItem[] = targetObligations.map((obligation) => {
-    const siiReceivedAt = obligation.effectiveAt ?? obligation.issuedAt;
+    const siiReceivedAt = ctx.siiReceivedAtByObligation.get(obligation.id) ?? null;
     const evaluated = evaluateClaimWindowControl({
       obligation,
       asOfRecordedAt: now,

@@ -11,6 +11,7 @@ export const ParsedRcvObligationSchema = z.object({
   amountClp: z.number().int().nonnegative(),
   issuedAt: z.date(),
   effectiveAt: z.date(),
+  siiReceivedAt: z.date().nullable(),
   rawHash: z.string().min(1),
 });
 export type ParsedRcvObligation = z.infer<typeof ParsedRcvObligationSchema>;
@@ -116,14 +117,30 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
   const delimiter = headerLine.includes(';') ? ';' : ',';
   const headers = splitCsvLine(headerLine, delimiter).map(normalizeHeader);
 
-  const findCol = (aliases: string[]): number =>
-    headers.findIndex((h) => aliases.some((a) => h === a || h.includes(a)));
+  const findCol = (aliases: string[], excludeIdx: number[] = []): number => {
+    const exact = headers.findIndex(
+      (h, idx) => !excludeIdx.includes(idx) && aliases.some((a) => h === a),
+    );
+    if (exact >= 0) return exact;
+    return headers.findIndex(
+      (h, idx) => !excludeIdx.includes(idx) && aliases.some((a) => h.includes(a)),
+    );
+  };
 
   const colTipo = findCol(['tipo_doc', 'tipo_dte', 'tipo_documento']);
   const colRut = findCol(['rut_proveedor', 'rut_emisor', 'rut']);
   const colRazon = findCol(['razon_social', 'nombre_proveedor', 'emisor']);
   const colFolio = findCol(['folio']);
-  const colFecha = findCol(['fecha_docto', 'fecha_emision', 'fecha_documento', 'fecha']);
+  const colFechaRecepcion = findCol([
+    'fecha_recepcion',
+    'fecha_recepcion_sii',
+    'fecha_acuse',
+    'fecha_acuse_recibo',
+  ]);
+  const colFecha = findCol(
+    ['fecha_docto', 'fecha_emision', 'fecha_documento', 'fecha'],
+    colFechaRecepcion >= 0 ? [colFechaRecepcion] : [],
+  );
   const colMonto = findCol(['monto_total', 'total']);
 
   if (colTipo < 0 || colRut < 0 || colFolio < 0 || colFecha < 0 || colMonto < 0) {
@@ -143,6 +160,10 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
       const folio = (cells[colFolio] ?? '').trim();
       const documentType = mapSiiDocType(cells[colTipo] ?? '');
       const issuedAt = parseChileanDate(cells[colFecha] ?? '');
+      const rawReceiptDate =
+        colFechaRecepcion >= 0 ? (cells[colFechaRecepcion] ?? '').trim() : '';
+      const siiReceivedAt =
+        rawReceiptDate.length > 0 ? parseChileanDate(rawReceiptDate) : null;
       const amountClp = parseClpAmount(cells[colMonto] ?? '');
       const issuerName = colRazon >= 0 ? (cells[colRazon] ?? '').trim() : '';
       const rawHash = crypto.createHash('sha256').update(rawLine).digest('hex');
@@ -156,6 +177,7 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
           amountClp,
           issuedAt,
           effectiveAt: issuedAt,
+          siiReceivedAt,
           rawHash,
         }),
       );

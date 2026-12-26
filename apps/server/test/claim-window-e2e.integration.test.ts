@@ -118,12 +118,12 @@ describe('Cotejo Control #4 Ley 19.983 Claim Window E2E + MCP Integration (PG17 
     //    - Folio 67103 (dte_61 -> not_applicable NON_APPLICABLE_DOCUMENT_TYPE)
     //    - Folio 7104 (dte_34 -> not_applicable NON_APPLICABLE_DOCUMENT_TYPE)
     const rcvCsv = [
-      'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
-      `33;76.086.428-5;Logistica Austral SpA;7101;${dateFresh};4500000`,
-      `33;77.234.567-6;Servicios Cordillera SpA;7102;${dateUrgent};3250000`,
-      `33;76.555.444-3;Maestranza Central Ltda;7103;${dateOld};18000000`,
-      `61;76.555.444-3;Maestranza Central Ltda;67103;${dateCn};1500000`,
-      `34;76.086.428-5;Logistica Austral SpA;7104;${dateFresh};900000`,
+      'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Recepcion;Monto Total',
+      `33;76.086.428-5;Logistica Austral SpA;7101;${dateFresh};${dateFresh};4500000`,
+      `33;77.234.567-6;Servicios Cordillera SpA;7102;${dateUrgent};${dateUrgent};3250000`,
+      `33;76.555.444-3;Maestranza Central Ltda;7103;${dateOld};${dateOld};18000000`,
+      `61;76.555.444-3;Maestranza Central Ltda;67103;${dateCn};${dateCn};1500000`,
+      `34;76.086.428-5;Logistica Austral SpA;7104;${dateFresh};${dateFresh};900000`,
     ].join('\n');
 
     const rcvRes = await app.request('/api/ingest/rcv', {

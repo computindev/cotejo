@@ -19,6 +19,9 @@ export interface RecordSnapshotInput {
   effectiveAt: Date;
   validUntil: Date;
   payloadSha256: string;
+  windowStart?: Date | null;
+  windowEnd?: Date | null;
+  accountKey?: string | null;
 }
 
 export interface RecordObligationInput {
@@ -29,6 +32,7 @@ export interface RecordObligationInput {
   amountClp: number;
   issuedAt: Date;
   effectiveAt: Date;
+  siiReceivedAt?: Date | null;
   source: string;
   rawHash: string;
 }
@@ -40,6 +44,36 @@ export interface RecordCessionEvidenceInput {
   cessionaireRut: string;
   cessionaireName: string;
   effectiveAt: Date;
+}
+
+export interface RecordRpetcCessionItem {
+  issuerRut: string;
+  documentType: DocumentType;
+  folio: string;
+  cessionaireRut: string;
+  cessionaireName: string;
+  effectiveAt: Date;
+}
+
+export interface RecordRpetcBatchAtomicInput {
+  snapshotId?: string;
+  status: SourceCoverageStatus;
+  effectiveAt: Date;
+  validUntil: Date;
+  payloadSha256: string;
+  windowStart?: Date | null;
+  windowEnd?: Date | null;
+  accountKey?: string | null;
+  cessions: readonly RecordRpetcCessionItem[];
+}
+
+export interface RecordRpetcBatchAtomicResult {
+  snapshotId: string;
+  recordedAt: Date;
+  matchedCount: number;
+  unmatchedCount: number;
+  matchedObligationIds: string[];
+  unmatchedCessionIds: string[];
 }
 
 export interface RecordDecisionInput {
@@ -99,8 +133,8 @@ export async function recordSourceSnapshot(
       const recordedAt = await dbNow(client);
       await client.query(
         `INSERT INTO source_snapshots
-          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
         [
           scope.tenantId,
           scope.legalEntityId,
@@ -111,6 +145,9 @@ export async function recordSourceSnapshot(
           recordedAt,
           input.validUntil,
           input.payloadSha256,
+          input.windowStart ?? null,
+          input.windowEnd ?? null,
+          input.accountKey ?? null,
         ],
       );
       return { id, recordedAt };
@@ -123,7 +160,13 @@ export async function ingestObligation(
   pool: pg.Pool,
   scope: TenantScope,
   input: RecordObligationInput,
-): Promise<{ obligationId: string; ingestionId: string; isDuplicate: boolean; recordedAt: Date }> {
+): Promise<{
+  obligationId: string;
+  ingestionId: string;
+  isDuplicate: boolean;
+  recordedAt: Date;
+  linkedUnmatchedCessionCount: number;
+}> {
   return withTenantTx(
     pool,
     scope,
@@ -145,8 +188,8 @@ export async function ingestObligation(
         obligationId = input.id ?? crypto.randomUUID();
         await client.query(
           `INSERT INTO obligations
-            (tenant_id, legal_entity_id, id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at, recorded_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+            (tenant_id, legal_entity_id, id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at, sii_received_at, recorded_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
           [
             scope.tenantId,
             scope.legalEntityId,
@@ -157,6 +200,7 @@ export async function ingestObligation(
             input.amountClp,
             input.issuedAt,
             input.effectiveAt,
+            input.siiReceivedAt ?? null,
             recordedAt,
           ],
         );
@@ -179,10 +223,224 @@ export async function ingestObligation(
         ],
       );
 
-      return { obligationId, ingestionId, isDuplicate, recordedAt };
+      // Link any previously-ingested unmatched RPETC cessions for (issuer_rut, document_type, folio)
+      // atomically inside this serialized transaction so a late-arriving RCV obligation can NEVER
+      // evaluate as false `clean`.
+      const unmatchedRes = await client.query<{
+        id: string;
+        source_snapshot_id: string;
+        cessionaire_rut: string;
+        cessionaire_name: string;
+        effective_at: Date;
+      }>(
+        `SELECT id, source_snapshot_id, cessionaire_rut, cessionaire_name, effective_at
+           FROM unmatched_cessions
+          WHERE issuer_rut = $1
+            AND document_type = $2
+            AND folio = $3
+          ORDER BY recorded_at ASC, id ASC`,
+        [input.issuerRut, input.documentType, input.folio],
+      );
+
+      let linkedUnmatchedCessionCount = 0;
+      for (const uc of unmatchedRes.rows) {
+        const alreadyLinked = await client.query<{ id: string }>(
+          `SELECT id
+             FROM evidence
+            WHERE obligation_id = $1
+              AND source_snapshot_id = $2
+              AND kind = 'sii_rpetc_cession'
+              AND payload->>'cessionaireRut' = $3
+              AND payload->>'cessionaireName' = $4
+            LIMIT 1`,
+          [
+            obligationId,
+            uc.source_snapshot_id,
+            uc.cessionaire_rut,
+            uc.cessionaire_name,
+          ],
+        );
+        if (alreadyLinked.rows[0]) continue;
+
+        await client.query(
+          `INSERT INTO evidence
+            (tenant_id, legal_entity_id, id, obligation_id, source_snapshot_id, kind, payload, effective_at, recorded_at)
+           VALUES ($1, $2, $3, $4, $5, 'sii_rpetc_cession', $6::jsonb, $7, $8)`,
+          [
+            scope.tenantId,
+            scope.legalEntityId,
+            crypto.randomUUID(),
+            obligationId,
+            uc.source_snapshot_id,
+            JSON.stringify({
+              cessionaireRut: uc.cessionaire_rut,
+              cessionaireName: uc.cessionaire_name,
+              linkedFromUnmatchedCessionId: uc.id,
+            }),
+            uc.effective_at,
+            recordedAt,
+          ],
+        );
+        linkedUnmatchedCessionCount += 1;
+      }
+
+      return {
+        obligationId,
+        ingestionId,
+        isDuplicate,
+        recordedAt,
+        linkedUnmatchedCessionCount,
+      };
     },
     { serializeEntityWrites: true },
   );
+}
+
+/**
+ * Atomically records an `sii_rpetc` snapshot together with all matched `evidence`
+ * rows and all unmatched `unmatched_cessions` rows inside ONE serialized per-entity
+ * transaction (preventing race windows and dropped out-of-order cessions).
+ */
+export async function recordRpetcBatchAtomic(
+  pool: pg.Pool,
+  scope: TenantScope,
+  input: RecordRpetcBatchAtomicInput,
+): Promise<RecordRpetcBatchAtomicResult> {
+  return withTenantTx(
+    pool,
+    scope,
+    async (client) => {
+      const snapshotId = input.snapshotId ?? crypto.randomUUID();
+      const recordedAt = await dbNow(client);
+
+      await client.query(
+        `INSERT INTO source_snapshots
+          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key)
+         VALUES ($1, $2, $3, 'sii_rpetc', $4, $5, $6, $7, $8, $9, $10, $11)`,
+        [
+          scope.tenantId,
+          scope.legalEntityId,
+          snapshotId,
+          input.status,
+          input.effectiveAt,
+          recordedAt,
+          input.validUntil,
+          input.payloadSha256,
+          input.windowStart ?? null,
+          input.windowEnd ?? null,
+          input.accountKey ?? null,
+        ],
+      );
+
+      const matchedObligationIds: string[] = [];
+      const unmatchedCessionIds: string[] = [];
+
+      for (const ces of input.cessions) {
+        const found = await client.query<{ id: string }>(
+          `SELECT id FROM obligations
+            WHERE issuer_rut = $1 AND document_type = $2 AND folio = $3
+            LIMIT 1`,
+          [ces.issuerRut, ces.documentType, ces.folio],
+        );
+
+        if (found.rows[0]) {
+          const obligationId = found.rows[0].id;
+          await client.query(
+            `INSERT INTO evidence
+              (tenant_id, legal_entity_id, id, obligation_id, source_snapshot_id, kind, payload, effective_at, recorded_at)
+             VALUES ($1, $2, $3, $4, $5, 'sii_rpetc_cession', $6::jsonb, $7, $8)`,
+            [
+              scope.tenantId,
+              scope.legalEntityId,
+              crypto.randomUUID(),
+              obligationId,
+              snapshotId,
+              JSON.stringify({
+                cessionaireRut: ces.cessionaireRut,
+                cessionaireName: ces.cessionaireName,
+              }),
+              ces.effectiveAt,
+              recordedAt,
+            ],
+          );
+          matchedObligationIds.push(obligationId);
+        } else {
+          const unmatchedId = crypto.randomUUID();
+          await client.query(
+            `INSERT INTO unmatched_cessions
+              (tenant_id, legal_entity_id, id, source_snapshot_id, issuer_rut, document_type, folio, cessionaire_rut, cessionaire_name, effective_at, recorded_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+            [
+              scope.tenantId,
+              scope.legalEntityId,
+              unmatchedId,
+              snapshotId,
+              ces.issuerRut,
+              ces.documentType,
+              ces.folio,
+              ces.cessionaireRut,
+              ces.cessionaireName,
+              ces.effectiveAt,
+              recordedAt,
+            ],
+          );
+          unmatchedCessionIds.push(unmatchedId);
+        }
+      }
+
+      return {
+        snapshotId,
+        recordedAt,
+        matchedCount: matchedObligationIds.length,
+        unmatchedCount: unmatchedCessionIds.length,
+        matchedObligationIds,
+        unmatchedCessionIds,
+      };
+    },
+    { serializeEntityWrites: true },
+  );
+}
+
+/**
+ * Keyset-paginated listing of EVERY obligation ID in the active tenant/legal-entity scope.
+ * Removes the 500-row cap on batch re-evaluation after RPETC ingestion.
+ */
+export async function listAllEntityObligationIds(
+  pool: pg.Pool,
+  scope: TenantScope,
+  options: { pageSize?: number } = {},
+): Promise<string[]> {
+  const pageSize = Math.min(Math.max(options.pageSize ?? 500, 1), 2000);
+  const ids: string[] = [];
+  let lastId: string | null = null;
+
+  while (true) {
+    const batch = await withTenantTx(pool, scope, async (client) => {
+      const res = lastId
+        ? await client.query<{ id: string }>(
+            `SELECT id FROM obligations
+              WHERE id > $1::uuid
+              ORDER BY id ASC
+              LIMIT $2`,
+            [lastId, pageSize],
+          )
+        : await client.query<{ id: string }>(
+            `SELECT id FROM obligations
+              ORDER BY id ASC
+              LIMIT $1`,
+            [pageSize],
+          );
+      return res.rows.map((r) => r.id);
+    });
+
+    ids.push(...batch);
+    if (batch.length < pageSize) {
+      break;
+    }
+    lastId = batch[batch.length - 1]!;
+  }
+
+  return ids;
 }
 
 export async function recordCessionEvidence(
@@ -600,10 +858,12 @@ export async function listObligationsQueue(
   scope: TenantScope,
   options: {
     results?: Array<'clean' | 'exception' | 'missing_evidence' | 'not_applicable'>;
+    obligationIds?: string[];
     limit?: number;
   } = {},
 ): Promise<QueueObligationItem[]> {
   return withTenantTx(pool, scope, async (client) => {
+    const hasIdFilter = Boolean(options.obligationIds && options.obligationIds.length > 0);
     const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
     const res = await client.query<{
       obligation_id: string;
@@ -682,6 +942,7 @@ export async function listObligationsQueue(
        LEFT JOIN ing_stats i ON i.obligation_id = o.id
        LEFT JOIN latest_assessment la ON la.obligation_id = o.id
        LEFT JOIN latest_decision_event ld ON ld.obligation_id = o.id
+       ${hasIdFilter ? 'WHERE o.id = ANY($2::uuid[])' : ''}
        ORDER BY
          CASE la.result
            WHEN 'exception' THEN 1
@@ -692,7 +953,7 @@ export async function listObligationsQueue(
          END,
          o.recorded_at DESC
        LIMIT $1`,
-      [limit],
+      hasIdFilter ? [limit, options.obligationIds] : [limit],
     );
 
     const mapped: QueueObligationItem[] = res.rows.map((r) => ({

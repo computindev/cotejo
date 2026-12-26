@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import type pg from 'pg';
 import { z } from 'zod';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
@@ -20,11 +20,11 @@ import {
   evaluateAndPersistCession,
   evaluateAndPersistClaimWindows,
   evaluateAndPersistDuplicates,
-  findObligationByKey,
   getObligationAuditPack,
   ingestBankStatementAndReconcile,
   ingestObligation,
   linkCreditNoteToObligation,
+  listAllEntityObligationIds,
   listClaimWindowStatus,
   listDuplicateStatus,
   listMcpApiKeys,
@@ -32,8 +32,8 @@ import {
   listReconciliationStatus,
   listRuleVersions,
   MCP_ALLOWED_SCOPES,
-  recordCessionEvidence,
   recordDecision,
+  recordRpetcBatchAtomic,
   recordShadowOutcome,
   recordSourceSnapshot,
   revokeMcpApiKey,
@@ -59,7 +59,39 @@ import { jsonCsrfGuard } from './csrf.js';
 export interface SessionContext {
   actorId: string;
   userId?: string;
+  role?: string;
   scope: TenantScope;
+}
+
+export const FINANCIAL_MUTATION_ROLES = [
+  'owner',
+  'admin',
+  'cfo',
+  'controller',
+  'approver',
+] as const;
+
+export const API_KEY_ADMIN_ROLES = ['owner', 'admin', 'cfo'] as const;
+
+export function requireRoles(
+  allowedRoles: readonly string[],
+): MiddlewareHandler<{ Variables: { session: SessionContext } }> {
+  const allowed = new Set(allowedRoles);
+  return async (c, next) => {
+    const session = c.get('session');
+    const currentRole = session?.role ?? 'unknown';
+    if (!allowed.has(currentRole)) {
+      return c.json(
+        {
+          error: 'FORBIDDEN_ROLE',
+          requiredRoles: [...allowedRoles],
+          currentRole,
+        },
+        403,
+      );
+    }
+    await next();
+  };
 }
 
 export interface CreateServerOptions {
@@ -226,7 +258,10 @@ export function createCotejoApp(options: CreateServerOptions) {
       if (!session) {
         return c.json({ error: 'UNAUTHENTICATED' }, 401);
       }
-      c.set('session', session);
+      c.set('session', {
+        ...session,
+        role: session.role ?? 'owner',
+      });
       await next();
       return;
     }
@@ -242,6 +277,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     c.set('session', {
       actorId: resolved.user.email,
       userId: resolved.user.id,
+      role: resolved.activeMembership.role,
       scope: {
         tenantId: resolved.activeMembership.tenantId,
         legalEntityId: resolved.activeMembership.legalEntityId,
@@ -304,7 +340,7 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json({ count: apiKeys.length, apiKeys });
     });
 
-    app.post('/api/auth/api-keys', async (c) => {
+    app.post('/api/auth/api-keys', requireRoles(API_KEY_ADMIN_ROLES), async (c) => {
       const session = c.get('session');
       if (!session.userId) {
         return c.json({ error: 'UNAUTHENTICATED' }, 401);
@@ -332,7 +368,7 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json(created, 201);
     });
 
-    app.post('/api/auth/api-keys/:id/revoke', async (c) => {
+    app.post('/api/auth/api-keys/:id/revoke', requireRoles(API_KEY_ADMIN_ROLES), async (c) => {
       const session = c.get('session');
       const parsedId = UuidParamSchema.safeParse(c.req.param('id'));
       if (!parsedId.success) {
@@ -367,7 +403,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     });
   }
 
-  app.post('/api/ingest/rcv', async (c) => {
+  app.post('/api/ingest/rcv', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const body = IngestRcvBodySchema.safeParse(await c.req.json());
     if (!body.success) {
@@ -391,6 +427,7 @@ export function createCotejoApp(options: CreateServerOptions) {
         amountClp: row.amountClp,
         issuedAt: row.issuedAt,
         effectiveAt: row.effectiveAt,
+        siiReceivedAt: row.siiReceivedAt,
         source: body.data.source,
         rawHash: row.rawHash,
       });
@@ -412,9 +449,11 @@ export function createCotejoApp(options: CreateServerOptions) {
 
     const rcvNow = new Date();
     const rcvValidUntil = new Date(rcvNow.getTime() + 24 * 60 * 60 * 1000);
+    const rcvSnapshotStatus: 'complete' | 'partial' =
+      parsed.warnings.length > 0 ? 'partial' : 'complete';
     await recordSourceSnapshot(pool, session.scope, {
       source: 'sii_rcv',
-      status: 'complete',
+      status: rcvSnapshotStatus,
       effectiveAt: rcvNow,
       validUntil: rcvValidUntil,
       payloadSha256: parsed.payloadSha256,
@@ -424,13 +463,14 @@ export function createCotejoApp(options: CreateServerOptions) {
 
     return c.json({
       ingestedCount: results.length,
+      snapshotStatus: rcvSnapshotStatus,
       warnings: parsed.warnings,
       payloadSha256: parsed.payloadSha256,
       results,
     });
   });
 
-  app.post('/api/ingest/rpetc', async (c) => {
+  app.post('/api/ingest/rpetc', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const body = IngestRpetcBodySchema.safeParse(await c.req.json());
     if (!body.success) {
@@ -442,63 +482,55 @@ export function createCotejoApp(options: CreateServerOptions) {
         ? parseSiiRpetcXml(body.data.content)
         : parseSiiRpetcCsv(body.data.content);
 
+    const effectiveStatus: 'complete' | 'partial' | 'failed' =
+      body.data.status === 'complete' && parsed.warnings.length > 0
+        ? 'partial'
+        : body.data.status;
+
     const now = new Date();
     const validUntil = new Date(
       now.getTime() + body.data.validForHours * 60 * 60 * 1000,
     );
 
-    const snap = await recordSourceSnapshot(pool, session.scope, {
-      source: 'sii_rpetc',
-      status: body.data.status,
+    const batch = await recordRpetcBatchAtomic(pool, session.scope, {
+      status: effectiveStatus,
       effectiveAt: now,
       validUntil,
       payloadSha256: parsed.payloadSha256,
+      cessions: parsed.cessions.map((ces) => ({
+        issuerRut: ces.issuerRut,
+        documentType: ces.documentType,
+        folio: ces.folio,
+        cessionaireRut: ces.cessionaireRut,
+        cessionaireName: ces.cessionaireName,
+        effectiveAt: ces.effectiveAt,
+      })),
     });
 
-    let matchedCessions = 0;
-    for (const ces of parsed.cessions) {
-      const found = await findObligationByKey(
-        pool,
-        session.scope,
-        ces.issuerRut,
-        ces.documentType,
-        ces.folio,
-      );
-      if (found) {
-        matchedCessions += 1;
-        await recordCessionEvidence(pool, session.scope, {
-          obligationId: found.id,
-          sourceSnapshotId: snap.id,
-          cessionaireRut: ces.cessionaireRut,
-          cessionaireName: ces.cessionaireName,
-          effectiveAt: ces.effectiveAt,
-        });
-      }
-    }
-
-    // Re-evaluate all obligations in entity scope so clean_valid_until and late cessions update
-    const queue = await listObligationsQueue(pool, session.scope, { limit: 500 });
+    // Re-evaluate ALL obligations in entity scope via keyset pagination (no 500-row cap)
+    const allObligationIds = await listAllEntityObligationIds(pool, session.scope);
     const reevaluated: Array<{
       obligationId: string;
       result: string;
       supersededDecisionIds: string[];
     }> = [];
 
-    for (const item of queue) {
-      const ass = await evaluateAndPersistCession(pool, session.scope, item.obligationId);
+    for (const obligationId of allObligationIds) {
+      const ass = await evaluateAndPersistCession(pool, session.scope, obligationId);
       reevaluated.push({
-        obligationId: item.obligationId,
+        obligationId,
         result: ass.assessment.result,
         supersededDecisionIds: ass.supersededDecisionIds,
       });
     }
 
     return c.json({
-      snapshotId: snap.id,
-      status: body.data.status,
+      snapshotId: batch.snapshotId,
+      status: effectiveStatus,
       validUntil: validUntil.toISOString(),
       parsedCessions: parsed.cessions.length,
-      matchedCessions,
+      matchedCessions: batch.matchedCount,
+      unmatchedCessions: batch.unmatchedCount,
       warnings: parsed.warnings,
       reevaluated,
     });
@@ -581,7 +613,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     });
   });
 
-  app.post('/api/duplicates/scan', async (c) => {
+  app.post('/api/duplicates/scan', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     let rawBody: unknown = {};
     const rawText = await c.req.text();
@@ -653,7 +685,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     });
   });
 
-  app.post('/api/claim-window/scan', async (c) => {
+  app.post('/api/claim-window/scan', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     let rawBody: unknown = {};
     const rawText = await c.req.text();
@@ -694,7 +726,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     });
   });
 
-  app.post('/api/ingest/bank-statement', async (c) => {
+  app.post('/api/ingest/bank-statement', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const body = IngestBankStatementBodySchema.safeParse(await c.req.json());
     if (!body.success) {
@@ -765,7 +797,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     });
   });
 
-  app.post('/api/obligations/:id/credit-notes', async (c) => {
+  app.post('/api/obligations/:id/credit-notes', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const parsedTargetId = UuidParamSchema.safeParse(c.req.param('id'));
     if (!parsedTargetId.success) {
@@ -944,7 +976,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
   });
 
-  app.post('/api/decisions', async (c) => {
+  app.post('/api/decisions', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const body = RecordDecisionBodySchema.safeParse(await c.req.json());
     if (!body.success) {
@@ -973,14 +1005,17 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
   });
 
-  app.post('/api/export/payment-batch', async (c) => {
+  app.post('/api/export/payment-batch', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const body = ExportBatchBodySchema.safeParse(await c.req.json());
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
 
-    const queue = await listObligationsQueue(pool, session.scope, { limit: 500 });
+    const queue = await listObligationsQueue(pool, session.scope, {
+      obligationIds: body.data.obligationIds,
+      limit: 500,
+    });
     const byId = new Map(queue.map((q) => [q.obligationId, q]));
 
     const candidates = body.data.obligationIds.map((id) => {
@@ -1052,7 +1087,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     return c.json({ count: policies.length, policies });
   });
 
-  app.post('/api/policies', async (c) => {
+  app.post('/api/policies', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const body = CreatePolicyBodySchema.safeParse(await c.req.json());
     if (!body.success) {
@@ -1075,7 +1110,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
   });
 
-  app.post('/api/policies/:ruleKey/shadow-outcome', async (c) => {
+  app.post('/api/policies/:ruleKey/shadow-outcome', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const ruleKey = c.req.param('ruleKey');
     const body = RecordShadowOutcomeBodySchema.safeParse(await c.req.json());
@@ -1109,7 +1144,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
   });
 
-  app.post('/api/policies/:ruleKey/transition', async (c) => {
+  app.post('/api/policies/:ruleKey/transition', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const ruleKey = c.req.param('ruleKey');
     const body = TransitionPolicyBodySchema.safeParse(await c.req.json());

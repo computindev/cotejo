@@ -65,6 +65,10 @@ const AUTH_SCHEMA_SQL_PATH = path.resolve(
   __dirname,
   '../packages/db/sql/002_auth_sessions.sql',
 );
+const SYNC_COVERAGE_SQL_PATH = path.resolve(
+  __dirname,
+  '../packages/db/sql/003_sync_coverage.sql',
+);
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -123,10 +127,12 @@ async function main() {
 
   try {
     // -----------------------------------------------------------------------
-    // 0. Ensure 002_auth_sessions.sql schema & auth_runtime role exist (idempotent)
+    // 0. Ensure 002_auth_sessions.sql & 003_sync_coverage.sql exist (idempotent)
     // -----------------------------------------------------------------------
     const authSchemaSql = await fs.promises.readFile(AUTH_SCHEMA_SQL_PATH, 'utf8');
     await adminPool.query(authSchemaSql);
+    const syncCoverageSql = await fs.promises.readFile(SYNC_COVERAGE_SQL_PATH, 'utf8');
+    await adminPool.query(syncCoverageSql);
 
     authPool = createPool(AUTH_RUNTIME_URL);
     await assertRuntimeRole(runtimePool, 'app_runtime');
@@ -260,6 +266,7 @@ async function main() {
         amountClp: 6_450_000,
         issuedAt: new Date('2026-11-04T14:00:00Z'),
         effectiveAt: new Date('2026-11-04T14:00:00Z'),
+        siiReceivedAt: new Date('2026-11-04T14:30:00Z'),
         source: 'sii_rcv_csv',
         rawHash: crypto
           .createHash('sha256')
@@ -325,6 +332,7 @@ async function main() {
         amountClp: 14_850_000,
         issuedAt: new Date('2026-11-01T12:00:00Z'),
         effectiveAt: new Date('2026-11-01T12:00:00Z'),
+        siiReceivedAt: new Date('2026-11-01T12:30:00Z'),
         source: 'sii_rcv_csv',
         rawHash: crypto
           .createHash('sha256')
@@ -435,6 +443,7 @@ async function main() {
         amountClp: 22_900_000,
         issuedAt: new Date('2026-11-02T10:30:00Z'),
         effectiveAt: new Date('2026-11-02T10:30:00Z'),
+        siiReceivedAt: new Date('2026-11-02T11:00:00Z'),
         source: 'sii_rcv_csv',
         rawHash: crypto
           .createHash('sha256')
@@ -487,6 +496,7 @@ async function main() {
         amountClp: 1_900_000,
         issuedAt: new Date('2026-11-03T18:00:00Z'),
         effectiveAt: new Date('2026-11-03T18:00:00Z'),
+        siiReceivedAt: new Date('2026-11-03T18:15:00Z'),
         source: 'sii_rcv_csv',
         rawHash: crypto
           .createHash('sha256')
@@ -516,6 +526,7 @@ async function main() {
         amountClp: 5_000_000,
         issuedAt: new Date('2026-11-04T09:00:00Z'),
         effectiveAt: new Date('2026-11-04T09:00:00Z'),
+        siiReceivedAt: new Date('2026-11-04T09:30:00Z'),
         source: 'sii_rcv_csv',
         rawHash: crypto
           .createHash('sha256')
@@ -629,6 +640,7 @@ async function main() {
         amountClp: 3_250_000,
         issuedAt: new Date('2026-11-05T10:00:00Z'),
         effectiveAt: new Date('2026-11-05T10:00:00Z'),
+        siiReceivedAt: new Date('2026-11-05T10:30:00Z'),
         source: 'sii_rcv_csv',
         rawHash: crypto
           .createHash('sha256')
@@ -657,6 +669,7 @@ async function main() {
         amountClp: 3_250_000,
         issuedAt: new Date('2026-11-07T10:00:00Z'),
         effectiveAt: new Date('2026-11-07T10:00:00Z'),
+        siiReceivedAt: new Date('2026-11-07T10:30:00Z'),
         source: 'sii_rcv_csv',
         rawHash: crypto
           .createHash('sha256')
@@ -762,6 +775,18 @@ async function main() {
       stats.reused += 1;
     }
 
+    // Idempotently backfill sii_received_at for pre-003 seeded demo rows (admin bootstrap only;
+    // runtime `app_runtime` stays strictly append-only).
+    const backfillRes = await adminPool.query<{ id: string }>(
+      `UPDATE obligations
+          SET sii_received_at = issued_at + interval '30 minutes'
+        WHERE tenant_id = $1
+          AND sii_received_at IS NULL
+        RETURNING id`,
+      [DEMO_TENANT_ID],
+    );
+    const backfilledSiiReceivedCount = backfillRes.rowCount ?? 0;
+
     const hasAllClaimWindowAssessments = await withTenantTx(
       runtimePool,
       scopeLogistica,
@@ -780,7 +805,12 @@ async function main() {
       },
     );
 
-    if (!hasFreshRcvSnap || !isCn801LinkedTo4002 || !hasAllClaimWindowAssessments) {
+    if (
+      !hasFreshRcvSnap ||
+      !isCn801LinkedTo4002 ||
+      !hasAllClaimWindowAssessments ||
+      backfilledSiiReceivedCount > 0
+    ) {
       await evaluateAndPersistClaimWindows(runtimePool, scopeLogistica);
       stats.created += 1;
     } else {
@@ -885,6 +915,7 @@ async function main() {
         amountClp: 35_200_000,
         issuedAt: new Date('2026-11-05T11:00:00Z'),
         effectiveAt: new Date('2026-11-05T11:00:00Z'),
+        siiReceivedAt: new Date('2026-11-05T11:30:00Z'),
         source: 'sii_rcv_csv',
         rawHash: crypto
           .createHash('sha256')

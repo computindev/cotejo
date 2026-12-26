@@ -358,7 +358,7 @@ describe('Better-auth Local PG17 Sessions, Multi-RUT Switching & Scoped MCP API 
       userId: signUpJson.user.id,
       tenantId: tenantA,
       legalEntityId: entityA2,
-      role: 'controller',
+      role: 'admin',
     });
 
     // 6. GET /api/session returns authenticated user, default activeScope=Entity A1, and 2 memberships

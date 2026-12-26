@@ -4,6 +4,7 @@ import {
   AuditPackSchema,
   CreatedMcpApiKeySchema,
   DraftVerifyResponseSchema,
+  DuplicatesResponseSchema,
   IngestBankStatementResponseSchema,
   IngestRcvResponseSchema,
   IngestRpetcResponseSchema,
@@ -17,14 +18,17 @@ import {
   QueueResponseSchema,
   REDACTED_MCP_KEY_PLACEHOLDER,
   ReconciliationResponseSchema,
+  ScanDuplicatesResponseSchema,
   SessionResponseSchema,
   buildMcpClientSnippet,
   classifyBlockedReason,
   createMcpApiKey,
   createPolicy,
+  describeDuplicateReason,
   describePolicyReason,
   describeReconciliationReason,
   exportPaymentBatch,
+  fetchDuplicates,
   fetchMcpApiKeys,
   fetchObligationAudit,
   fetchPolicies,
@@ -33,17 +37,21 @@ import {
   getMcpApiKeyStatus,
   ingestBankStatement,
   isBankSnapshotFresh,
+  isRcvSnapshotFresh,
   isUnauthenticatedError,
   linkCreditNote,
   matchPoliciesForItem,
   normalizeRutClient,
   recordPolicyShadowOutcome,
   revokeMcpApiKey,
+  scanDuplicates,
   signInWithEmail,
   signOut,
+  summarizeDuplicateItems,
   summarizeReconciliationItems,
   switchActiveEntity,
   transitionPolicyMode,
+  type DuplicateItem,
   type PolicyRule,
   type QueueItem,
   type ReconciliationItem,
@@ -1399,6 +1407,417 @@ describe('Scoped /mcp API Keys Schemas, Client & buildMcpClientSnippet', () => {
       expect.objectContaining({
         method: 'POST',
         credentials: 'include',
+      }),
+    );
+  });
+});
+
+function makeDuplicateItem(overrides: Partial<DuplicateItem> = {}): DuplicateItem {
+  return {
+    obligationId: '11111111-1111-4111-8111-111111111115',
+    issuerRut: '77234567-4',
+    folio: '4005',
+    documentType: 'dte_33',
+    amountClp: 3_250_000,
+    issuedAt: '2026-11-10T12:00:00.000Z',
+    ingestionCount: 1,
+    matchedPeerObligationIds: ['11111111-1111-4111-8111-111111111118'],
+    minDayDelta: 2,
+    annulledPeerObligationIds: [],
+    latestAssessment: {
+      id: 'ass-dup-4005',
+      result: 'exception',
+      reasonCode: 'ECONOMIC_DUPLICATE_CANDIDATE',
+      summary: 'Economic duplicate candidate within 7d window (min delta: 2d).',
+      cleanValidUntil: null,
+      recordedAt: '2026-12-26T15:00:00.000Z',
+    },
+    ...overrides,
+  };
+}
+
+describe('Control #3 Duplicates Schemas, Helpers & Client', () => {
+  it('validates DuplicatesResponseSchema and ScanDuplicatesResponseSchema and rejects invalid enums', () => {
+    const responsePayload = {
+      count: 3,
+      windowDays: 7,
+      latestRcvSnapshot: {
+        id: 'snap-rcv-1',
+        status: 'complete',
+        effectiveAt: '2026-12-26T12:00:00.000Z',
+        validUntil: '2026-12-27T12:00:00.000Z',
+        recordedAt: '2026-12-26T12:00:05.000Z',
+      },
+      items: [
+        makeDuplicateItem(),
+        makeDuplicateItem({
+          obligationId: '22222222-2222-4222-8222-222222222201',
+          folio: '4001',
+          ingestionCount: 2,
+          matchedPeerObligationIds: [],
+          minDayDelta: null,
+          latestAssessment: {
+            id: 'ass-dup-4001',
+            result: 'clean',
+            reasonCode: 'IDEMPOTENT_REINGESTION_CLEAN',
+            summary: 'Idempotent re-ingestion with identical amount under complete RCV snapshot.',
+            cleanValidUntil: '2026-12-27T12:00:00.000Z',
+            recordedAt: '2026-12-26T15:00:00.000Z',
+          },
+        }),
+        makeDuplicateItem({
+          obligationId: '33333333-3333-4333-8333-333333333301',
+          folio: '4010',
+          matchedPeerObligationIds: [],
+          minDayDelta: null,
+          annulledPeerObligationIds: ['33333333-3333-4333-8333-333333333300'],
+          latestAssessment: {
+            id: 'ass-dup-4010',
+            result: 'clean',
+            reasonCode: 'REINVOICED_AFTER_CREDIT_NOTE_ANNULMENT',
+            summary: 'Earlier invoice was fully annulled by DTE 61 prior to re-invoicing.',
+            cleanValidUntil: '2026-12-27T12:00:00.000Z',
+            recordedAt: '2026-12-26T15:00:00.000Z',
+          },
+        }),
+      ],
+    };
+
+    const parsed = DuplicatesResponseSchema.parse(responsePayload);
+    expect(parsed.count).toBe(3);
+    expect(parsed.windowDays).toBe(7);
+    expect(parsed.latestRcvSnapshot?.status).toBe('complete');
+    expect(parsed.items[0]?.minDayDelta).toBe(2);
+    expect(parsed.items[1]?.ingestionCount).toBe(2);
+    expect(parsed.items[2]?.annulledPeerObligationIds).toHaveLength(1);
+
+    const nullSnapshot = DuplicatesResponseSchema.parse({
+      count: 0,
+      windowDays: 14,
+      latestRcvSnapshot: null,
+      items: [],
+    });
+    expect(nullSnapshot.latestRcvSnapshot).toBeNull();
+
+    expect(
+      DuplicatesResponseSchema.safeParse({
+        ...responsePayload,
+        latestRcvSnapshot: {
+          ...responsePayload.latestRcvSnapshot,
+          status: 'corrupted',
+        },
+      }).success,
+    ).toBe(false);
+
+    const scanPayload = {
+      scannedCount: 4,
+      windowDays: 14,
+      exceptionCount: 2,
+      cleanCount: 1,
+      missingEvidenceCount: 0,
+      notApplicableCount: 1,
+      results: [
+        {
+          obligationId: 'obl-4005',
+          folio: '4005',
+          result: 'exception',
+          reasonCode: 'ECONOMIC_DUPLICATE_CANDIDATE',
+          cleanValidUntil: null,
+        },
+        {
+          obligationId: 'obl-4001',
+          folio: '4001',
+          result: 'clean',
+          reasonCode: 'IDEMPOTENT_REINGESTION_CLEAN',
+          cleanValidUntil: '2026-12-27T12:00:00.000Z',
+        },
+      ],
+    };
+    const parsedScan = ScanDuplicatesResponseSchema.parse(scanPayload);
+    expect(parsedScan.scannedCount).toBe(4);
+    expect(parsedScan.exceptionCount).toBe(2);
+    expect(parsedScan.results[1]?.cleanValidUntil).toBe('2026-12-27T12:00:00.000Z');
+
+    expect(
+      ScanDuplicatesResponseSchema.safeParse({
+        ...scanPayload,
+        results: [
+          {
+            obligationId: 'obl-bad',
+            folio: '999',
+            result: 'suspect',
+            reasonCode: 'ECONOMIC_DUPLICATE_CANDIDATE',
+            cleanValidUntil: null,
+          },
+        ],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('formats all 9 Control #3 Spanish reason labels and evaluates RCV snapshot freshness', () => {
+    expect(describeDuplicateReason('ECONOMIC_DUPLICATE_CANDIDATE').label).toContain(
+      'duplicado económico',
+    );
+    expect(describeDuplicateReason('DOCUMENTARY_AMOUNT_MISMATCH').label).toContain(
+      'Conflicto documental',
+    );
+    expect(describeDuplicateReason('IDEMPOTENT_REINGESTION_CLEAN').label).toContain(
+      'Re-ingesta idempotente',
+    );
+    expect(describeDuplicateReason('REINVOICED_AFTER_CREDIT_NOTE_ANNULMENT').label).toContain(
+      'DTE 61',
+    );
+    expect(describeDuplicateReason('NO_DUPLICATE_DETECTED').label).toContain('Sin duplicados');
+    expect(describeDuplicateReason('RCV_SNAPSHOT_MISSING').label).toContain('nunca falso clean');
+    expect(describeDuplicateReason('RCV_SNAPSHOT_INCOMPLETE').label).toContain('incompleto');
+    expect(describeDuplicateReason('RCV_SNAPSHOT_EXPIRED').label).toContain('expirado');
+    expect(describeDuplicateReason('NON_INVOICE_DOCUMENT_TYPE').label).toContain('DTE 61');
+    expect(describeDuplicateReason('NO_ASSESSMENT').label).toContain('Sin evaluación Control #3');
+
+    const nowMs = Date.parse('2026-12-26T15:00:00.000Z');
+    expect(isRcvSnapshotFresh(null, nowMs).coverageOk).toBe(false);
+    expect(
+      isRcvSnapshotFresh(
+        {
+          id: 'rcv-partial',
+          status: 'partial',
+          effectiveAt: '2026-12-26T12:00:00.000Z',
+          validUntil: '2026-12-27T12:00:00.000Z',
+          recordedAt: '2026-12-26T12:00:00.000Z',
+        },
+        nowMs,
+      ).coverageOk,
+    ).toBe(false);
+    expect(
+      isRcvSnapshotFresh(
+        {
+          id: 'rcv-expired',
+          status: 'complete',
+          effectiveAt: '2026-12-25T12:00:00.000Z',
+          validUntil: '2026-12-26T14:00:00.000Z',
+          recordedAt: '2026-12-25T12:00:00.000Z',
+        },
+        nowMs,
+      ),
+    ).toMatchObject({ coverageOk: false, expired: true });
+    expect(
+      isRcvSnapshotFresh(
+        {
+          id: 'rcv-fresh',
+          status: 'complete',
+          effectiveAt: '2026-12-26T12:00:00.000Z',
+          validUntil: '2026-12-27T12:00:00.000Z',
+          recordedAt: '2026-12-26T12:00:00.000Z',
+        },
+        nowMs,
+      ),
+    ).toMatchObject({ coverageOk: true, expired: false });
+  });
+
+  it('summarizes Control #3 KPI categories accurately across all verdict & reason types', () => {
+    const summary = summarizeDuplicateItems([
+      makeDuplicateItem(),
+      makeDuplicateItem({
+        obligationId: 'obl-conflict',
+        folio: '4006',
+        ingestionCount: 2,
+        matchedPeerObligationIds: [],
+        minDayDelta: null,
+        latestAssessment: {
+          id: 'ass-conflict',
+          result: 'exception',
+          reasonCode: 'DOCUMENTARY_AMOUNT_MISMATCH',
+          summary: 'Conflicting amounts for same folio.',
+          cleanValidUntil: null,
+          recordedAt: '2026-12-26T15:00:00.000Z',
+        },
+      }),
+      makeDuplicateItem({
+        obligationId: 'obl-idem',
+        folio: '4001',
+        ingestionCount: 3,
+        matchedPeerObligationIds: [],
+        minDayDelta: null,
+        latestAssessment: {
+          id: 'ass-idem',
+          result: 'clean',
+          reasonCode: 'IDEMPOTENT_REINGESTION_CLEAN',
+          summary: 'Idempotent re-ingestion.',
+          cleanValidUntil: '2026-12-27T12:00:00.000Z',
+          recordedAt: '2026-12-26T15:00:00.000Z',
+        },
+      }),
+      makeDuplicateItem({
+        obligationId: 'obl-annulled',
+        folio: '4010',
+        ingestionCount: 1,
+        matchedPeerObligationIds: [],
+        minDayDelta: null,
+        annulledPeerObligationIds: ['obl-4009'],
+        latestAssessment: {
+          id: 'ass-annulled',
+          result: 'clean',
+          reasonCode: 'REINVOICED_AFTER_CREDIT_NOTE_ANNULMENT',
+          summary: 'Re-invoiced after DTE 61 annulment.',
+          cleanValidUntil: '2026-12-27T12:00:00.000Z',
+          recordedAt: '2026-12-26T15:00:00.000Z',
+        },
+      }),
+      makeDuplicateItem({
+        obligationId: 'obl-missing',
+        folio: '4011',
+        matchedPeerObligationIds: [],
+        minDayDelta: null,
+        latestAssessment: {
+          id: 'ass-missing',
+          result: 'missing_evidence',
+          reasonCode: 'RCV_SNAPSHOT_MISSING',
+          summary: 'No RCV snapshot.',
+          cleanValidUntil: null,
+          recordedAt: '2026-12-26T15:00:00.000Z',
+        },
+      }),
+      makeDuplicateItem({
+        obligationId: 'obl-unassessed',
+        folio: '4012',
+        matchedPeerObligationIds: [],
+        minDayDelta: null,
+        latestAssessment: null,
+      }),
+      makeDuplicateItem({
+        obligationId: 'obl-nc',
+        folio: '801',
+        documentType: 'dte_61',
+        matchedPeerObligationIds: [],
+        minDayDelta: null,
+        latestAssessment: {
+          id: 'ass-nc',
+          result: 'not_applicable',
+          reasonCode: 'NON_INVOICE_DOCUMENT_TYPE',
+          summary: 'Credit note.',
+          cleanValidUntil: null,
+          recordedAt: '2026-12-26T15:00:00.000Z',
+        },
+      }),
+    ]);
+
+    expect(summary).toEqual({
+      economicDuplicates: 1,
+      documentaryConflicts: 1,
+      idempotentReingestions: 1,
+      creditNoteExemptions: 1,
+      missingEvidence: 2,
+      clean: 2,
+      exceptions: 2,
+      notApplicable: 1,
+    });
+  });
+
+  it('calls GET /api/duplicates with filter/windowDays and POST /api/duplicates/scan', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 1,
+            windowDays: 7,
+            latestRcvSnapshot: null,
+            items: [makeDuplicateItem()],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 1,
+            windowDays: 14,
+            latestRcvSnapshot: null,
+            items: [makeDuplicateItem()],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            windowDays: 7,
+            latestRcvSnapshot: null,
+            items: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            windowDays: 30,
+            latestRcvSnapshot: null,
+            items: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            scannedCount: 5,
+            windowDays: 14,
+            exceptionCount: 2,
+            cleanCount: 2,
+            missingEvidenceCount: 0,
+            notApplicableCount: 1,
+            results: [
+              {
+                obligationId: 'obl-4005',
+                folio: '4005',
+                result: 'exception',
+                reasonCode: 'ECONOMIC_DUPLICATE_CANDIDATE',
+                cleanValidUntil: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await fetchDuplicates('exceptions');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      '/api/duplicates?results=exception,missing_evidence',
+      { credentials: 'include' },
+    );
+
+    await fetchDuplicates('exceptions', 14);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/duplicates?results=exception,missing_evidence&windowDays=14',
+      { credentials: 'include' },
+    );
+
+    await fetchDuplicates('all');
+    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/duplicates', {
+      credentials: 'include',
+    });
+
+    await fetchDuplicates('all', 30);
+    expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/duplicates?windowDays=30', {
+      credentials: 'include',
+    });
+
+    const scanned = await scanDuplicates(14);
+    expect(scanned.scannedCount).toBe(5);
+    expect(scanned.exceptionCount).toBe(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      5,
+      '/api/duplicates/scan',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        body: JSON.stringify({ windowDays: 14 }),
       }),
     );
   });

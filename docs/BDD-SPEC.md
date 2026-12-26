@@ -84,3 +84,58 @@
 - **Given** una decisión humana sobre una excepción de `cl.rpetc_cession` (`is_regulatory_protected = true`)
 - **When** se intenta promover esa decisión como regla recurrente en `rule_versions`
 - **Then** el motor rechaza la promoción con `PROTECTED_REGULATORY_CONTROL`
+
+---
+
+## Feature 6: Control #2 — Conciliación Bancaria (Cartola CSV/OFX), Pago Duplicado y Notas de Crédito Parciales
+
+### Scenario 6.1: Ningún `clean` sin `source_snapshot` de `bank_feed` completo y fresco
+- **Given** una obligación pagable (DTE 33) con un egreso bancario conciliado por el monto exacto
+- **And** NO existe un `source_snapshot` de `bank_feed` completo y vigente (`status = 'complete'`, `valid_until >= evaluatedAt`, antigüedad `<= 24h`)
+- **When** el control `cl.bank.reconciliation` evalúa la obligación
+- **Then** el resultado DEBE ser `missing_evidence` (`BANK_SNAPSHOT_MISSING`, `BANK_SNAPSHOT_INCOMPLETE` o `BANK_SNAPSHOT_EXPIRED`) y `clean_valid_until` DEBE ser `null` (JAMÁS `clean`)
+
+### Scenario 6.2: Conciliación exacta con cartola completa y fresca produce `clean` con caducidad
+- **Given** una obligación DTE 33 por `4.500.000 CLP` sin notas de crédito ni cesiones conflictivas
+- **And** existe un `source_snapshot` de `bank_feed` completo y vigente en `t1`
+- **And** existe exactamente 1 egreso bancario no reversado por `4.500.000 CLP` vinculado a la obligación
+- **When** el control `cl.bank.reconciliation` evalúa la obligación en `t1`
+- **Then** el resultado DEBE ser `clean` (`RECONCILED_EXACT`)
+- **And** `clean_valid_until` DEBE quedar fijado en `min(snapshot.valid_until, t1 + ttl)`
+
+### Scenario 6.3: Pago duplicado levanta `exception` (`DUPLICATE_PAYMENT_DETECTED`)
+- **Given** una obligación DTE 33 por `1.500.000 CLP`
+- **When** existen 2 o más egresos bancarios no reversados que liquidan la misma obligación, O dos egresos distintos con idéntico `(counterpartyRut, amountClp)` dentro de la ventana configurable (por defecto 7 días)
+- **Then** el control `cl.bank.reconciliation` DEBE devolver `exception` (`DUPLICATE_PAYMENT_DETECTED`) con `clean_valid_until = null` (JAMÁS `clean`)
+- **And** `duplicateTransactionIds` DEBE listar los identificadores de ambos egresos
+
+### Scenario 6.4: Nota de Crédito parcial (`dte_61`) reduce `netPayable` y detecta sobrepago bruto
+- **Given** una obligación DTE 33 por `1.000.000 CLP` con una Nota de Crédito (`dte_61`) vinculada por `300.000 CLP` (previa a cualquier cesión)
+- **Then** el monto neto a pagar (`netPayableClp`) DEBE calcularse determinísticamente como `700.000 CLP`
+- **When** ingresa un único egreso bancario por `700.000 CLP` con snapshot `bank_feed` completo y fresco
+- **Then** el control DEBE devolver `clean` (`RECONCILED_WITH_PARTIAL_CREDIT_NOTE`) con `clean_valid_until != null`
+- **When** en cambio ingresa un egreso bancario por el bruto `1.000.000 CLP` ignorando la Nota de Crédito
+- **Then** el control DEBE devolver `exception` (`OVERPAYMENT_IGNORING_CREDIT_NOTE`) con `remainingBalanceClp = -300.000`
+
+### Scenario 6.5: Guardia de inoponibilidad de Nota de Crédito post-cesión (Ley 19.983)
+- **Given** una factura DTE 33 cedida en RPETC (Ley 19.983) en `t0`
+- **And** una Nota de Crédito (`dte_61`) vinculada que llega o surte efecto en `t1 >= t0` (post-cesión)
+- **When** el control `cl.bank.reconciliation` evalúa la obligación
+- **Then** el resultado DEBE ser `exception` (`CREDIT_NOTE_INOPONIBLE_POST_CESSION`) en lugar de netear silenciosamente el monto a pagar
+
+### Scenario 6.6: Subpago, factura impaga en cartola completa, NC excedente y documento no pagable
+- **Given** un snapshot `bank_feed` completo y fresco
+- **When** el egreso bancario es menor que `netPayable` (`0 < totalPaid < netPayable`)
+- **Then** el control DEBE devolver `exception` (`UNDERPAYMENT_OR_PARTIAL_PAYMENT`) informando `remainingBalanceClp`
+- **When** no existe ningún egreso bancario para una obligación con `netPayable > 0`
+- **Then** el control DEBE devolver `exception` (`PAYMENT_NOT_FOUND_IN_STATEMENT`)
+- **When** la suma de Notas de Crédito excede el monto bruto de la obligación
+- **Then** el control DEBE devolver `exception` (`CREDIT_NOTE_EXCEEDS_OBLIGATION`)
+- **When** se evalúa una Nota de Crédito independiente (`dte_61`) como obligación
+- **Then** el control DEBE devolver `not_applicable` (`NON_PAYABLE_DOCUMENT_TYPE`)
+
+### Scenario 6.7: Emparejamiento determinista en lote (`matchBankTransactionsToObligations`) sin adivinar ambigüedades
+- **Given** un conjunto de obligaciones pagables y egresos bancarios importados desde CSV/OFX
+- **When** `matchBankTransactionsToObligations` vincula egresos por (1) folio explícito + RUT normalizado y (2) monto neto exacto + RUT normalizado dentro de ventana de fechas
+- **Then** los candidatos únicos se vinculan determinísticamente sin depender del orden de entrada
+- **And** cuando múltiples obligaciones coinciden con el mismo `(RUT, folio)` o `(RUT, monto neto)` en ventana, el motor DEBE reportar la transacción en `ambiguous` en lugar de adivinar

@@ -215,7 +215,7 @@ export async function resolveMcpAuth(
   auth: CotejoAuth,
   authPool: pg.Pool,
   req: Request,
-): Promise<{ actorId: string; userId?: string; scope: TenantScope } | null> {
+): Promise<{ actorId: string; userId?: string; role?: string; scope: TenantScope } | null> {
   const authHeader = req.headers.get('authorization');
   if (authHeader !== null) {
     const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
@@ -229,6 +229,7 @@ export async function resolveMcpAuth(
     return {
       actorId: `mcp-key:${verified.keyId}`,
       userId: verified.createdByUserId,
+      role: 'viewer',
       scope: {
         tenantId: verified.tenantId,
         legalEntityId: verified.legalEntityId,
@@ -244,6 +245,7 @@ export async function resolveMcpAuth(
   return {
     actorId: human.user.email,
     userId: human.user.id,
+    role: human.activeMembership.role,
     scope: {
       tenantId: human.activeMembership.tenantId,
       legalEntityId: human.activeMembership.legalEntityId,

@@ -99,6 +99,10 @@ async function detectBaselineState(client, filename) {
       ],
       roles: ['auth_runtime'],
     },
+    '003_sync_coverage.sql': {
+      tables: ['public.unmatched_cessions', 'public.sync_runs'],
+      roles: [],
+    },
   };
 
   const spec = sentinels[filename];

@@ -36,9 +36,34 @@ describe('SII RCV CSV parser', () => {
       folio: '1042',
       documentType: 'dte_33',
       amountClp: 4_500_000,
+      siiReceivedAt: null,
     });
     expect(res.rows[1]?.documentType).toBe('dte_61');
     expect(res.payloadSha256).toHaveLength(64);
+  });
+
+  it('parses optional Fecha Recepcion / Fecha Acuse into siiReceivedAt without fabricating missing values', () => {
+    const csv = [
+      'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Recepcion;Monto Total',
+      '33;76.086.428-5;Servicios Logistica Sur SpA;1042;02/11/2026;03/11/2026 09:30:00;4500000',
+      '33;76.086.428-5;Servicios Logistica Sur SpA;1043;02/11/2026;;1200000',
+    ].join('\n');
+
+    const res = parseSiiRcvCsv(csv);
+    expect(res.warnings).toEqual([]);
+    expect(res.rows).toHaveLength(2);
+    expect(res.rows[0]?.issuedAt).toEqual(new Date('2026-11-02T12:00:00Z'));
+    expect(res.rows[0]?.siiReceivedAt).toEqual(new Date('2026-11-03T09:30:00Z'));
+    expect(res.rows[1]?.siiReceivedAt).toBeNull();
+
+    const csvAcuse = [
+      'Tipo Doc;RUT Proveedor;Folio;Fecha Acuse;Fecha Docto;Monto Total',
+      '33;76.086.428-5;1044;04/11/2026;02/11/2026;3000000',
+    ].join('\n');
+    const resAcuse = parseSiiRcvCsv(csvAcuse);
+    expect(resAcuse.warnings).toEqual([]);
+    expect(resAcuse.rows[0]?.issuedAt).toEqual(new Date('2026-11-02T12:00:00Z'));
+    expect(resAcuse.rows[0]?.siiReceivedAt).toEqual(new Date('2026-11-04T12:00:00Z'));
   });
 });
 

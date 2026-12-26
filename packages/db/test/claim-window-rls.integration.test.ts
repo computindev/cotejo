@@ -72,7 +72,7 @@ describe('PostgreSQL 17 Control #4 Ley 19.983 8-Day SII Claim Window & FORCE RLS
     const sevenDaysAgo = new Date(nowMs - 7 * MS_PER_DAY); // ~1 day remaining -> urgent (<= 2d)
     const fifteenDaysAgo = new Date(nowMs - 15 * MS_PER_DAY); // > 8 days -> irrevocably accepted
 
-    // 1. Seed obligations in Entity A1 under app_runtime
+    // 1. Seed obligations in Entity A1 under app_runtime (with explicit SII receipt timestamps)
     // 1a. Fresh DTE 33 (~6 days remaining)
     const oblFresh = await ingestObligation(runtimePool, scopeA1, {
       issuerRut: '76086428-5',
@@ -81,6 +81,7 @@ describe('PostgreSQL 17 Control #4 Ley 19.983 8-Day SII Claim Window & FORCE RLS
       amountClp: 4_500_000,
       issuedAt: twoDaysAgo,
       effectiveAt: twoDaysAgo,
+      siiReceivedAt: twoDaysAgo,
       source: 'sii_rcv_csv',
       rawHash: `cw-5001-${tenantA}`,
     });
@@ -93,6 +94,7 @@ describe('PostgreSQL 17 Control #4 Ley 19.983 8-Day SII Claim Window & FORCE RLS
       amountClp: 3_100_000,
       issuedAt: sevenDaysAgo,
       effectiveAt: sevenDaysAgo,
+      siiReceivedAt: sevenDaysAgo,
       source: 'sii_rcv_csv',
       rawHash: `cw-5002-${tenantA}`,
     });
@@ -105,6 +107,7 @@ describe('PostgreSQL 17 Control #4 Ley 19.983 8-Day SII Claim Window & FORCE RLS
       amountClp: 12_000_000,
       issuedAt: fifteenDaysAgo,
       effectiveAt: fifteenDaysAgo,
+      siiReceivedAt: fifteenDaysAgo,
       source: 'sii_rcv_csv',
       rawHash: `cw-5003-${tenantA}`,
     });
@@ -116,6 +119,7 @@ describe('PostgreSQL 17 Control #4 Ley 19.983 8-Day SII Claim Window & FORCE RLS
       amountClp: 2_000_000,
       issuedAt: new Date(nowMs - 12 * MS_PER_DAY),
       effectiveAt: new Date(nowMs - 12 * MS_PER_DAY),
+      siiReceivedAt: new Date(nowMs - 12 * MS_PER_DAY),
       source: 'sii_rcv_csv',
       rawHash: `cw-6503-${tenantA}`,
     });
@@ -128,6 +132,7 @@ describe('PostgreSQL 17 Control #4 Ley 19.983 8-Day SII Claim Window & FORCE RLS
       amountClp: 7_250_000,
       issuedAt: fifteenDaysAgo,
       effectiveAt: fifteenDaysAgo,
+      siiReceivedAt: fifteenDaysAgo,
       source: 'sii_rcv_csv',
       rawHash: `cw-5004-${tenantA}`,
     });
@@ -140,6 +145,7 @@ describe('PostgreSQL 17 Control #4 Ley 19.983 8-Day SII Claim Window & FORCE RLS
       amountClp: 980_000,
       issuedAt: twoDaysAgo,
       effectiveAt: twoDaysAgo,
+      siiReceivedAt: twoDaysAgo,
       source: 'sii_rcv_csv',
       rawHash: `cw-3401-${tenantA}`,
     });
@@ -402,5 +408,55 @@ describe('PostgreSQL 17 Control #4 Ley 19.983 8-Day SII Claim Window & FORCE RLS
     const scanB1 = await evaluateAndPersistClaimWindows(runtimePool, scopeB1);
     expect(scanB1.scannedCount).toBe(0);
     expect(scanB1.latestRcvSnapshot).toBeNull();
+  }, 20_000);
+
+  it('honestly returns missing_evidence (SII_RECEIPT_TIMESTAMP_MISSING) when siiReceivedAt is omitted — NEVER fabricates from issuedAt', async () => {
+    const scopeA2 = { tenantId: tenantA, legalEntityId: entityA2 };
+    const nowMs = Date.now();
+    const fifteenDaysAgo = new Date(nowMs - 15 * MS_PER_DAY);
+
+    const oblNoReceipt = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '76086428-5',
+      folio: '9901',
+      documentType: 'dte_33',
+      amountClp: 8_000_000,
+      issuedAt: fifteenDaysAgo,
+      effectiveAt: fifteenDaysAgo,
+      source: 'sii_rcv_csv',
+      rawHash: `cw-no-receipt-${tenantA}`,
+    });
+
+    await recordSourceSnapshot(runtimePool, scopeA2, {
+      source: 'sii_rcv',
+      status: 'complete',
+      effectiveAt: new Date(nowMs),
+      validUntil: new Date(nowMs + 24 * 60 * 60 * 1000),
+      payloadSha256: `rcv-complete-a2-${tenantA}`,
+    });
+
+    const scan = await evaluateAndPersistClaimWindows(runtimePool, scopeA2);
+    expect(scan.cleanCount).toBe(0);
+    expect(scan.missingEvidenceCount).toBe(1);
+
+    const ass = scan.assessments.find((a) => a.obligationId === oblNoReceipt.obligationId)!;
+    expect(ass.assessment).toMatchObject({
+      result: 'missing_evidence',
+      reasonCode: 'SII_RECEIPT_TIMESTAMP_MISSING',
+      cleanValidUntil: null,
+      siiReceivedAt: null,
+      claimDeadlineAt: null,
+    });
+
+    const detail = await getObligationClaimWindowStatus(
+      runtimePool,
+      scopeA2,
+      oblNoReceipt.obligationId,
+    );
+    expect(detail?.item.siiReceivedAt).toBeNull();
+    expect(detail?.item.latestAssessment).toMatchObject({
+      result: 'missing_evidence',
+      reasonCode: 'SII_RECEIPT_TIMESTAMP_MISSING',
+      cleanValidUntil: null,
+    });
   }, 20_000);
 });

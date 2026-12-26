@@ -1,8 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { CLI_VERSION, EXIT_CODES, runCli, type FetchLike } from './index.js';
+import { CLI_VERSION, EXIT_CODES, canonicalizeJson, runCli, type FetchLike } from './index.js';
 
 interface CapturedRun {
   code: number;
@@ -811,6 +812,205 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
     expect(JSON.parse(netErrRes.stderr)).toMatchObject({
       ok: false,
       code: 'NETWORK_ERROR',
+    });
+  });
+
+  it('downloads signed audit bundles (stdout + --out) and verifies them 100% offline (valid hash/HMAC -> 0, tampered/wrong secret -> 2, parse/file error -> 1)', async () => {
+    const signingSecret = 'cli-test-signing-secret-32-chars!!';
+    const obligationId = '77777777-7777-4777-8777-777777777777';
+    const tenantId = '11111111-1111-4111-8111-111111111111';
+    const legalEntityId = '22222222-2222-4222-8222-222222222222';
+    const asOfRecordedAt = '2026-11-05T15:30:00.000Z';
+
+    const payload = {
+      schemaVersion: 'cotejo.audit_bundle.v1' as const,
+      exportedAt: '2026-11-05T15:31:00.000Z',
+      asOfRecordedAt,
+      tenantId,
+      legalEntityId,
+      issuerLabel: 'cotejo-server',
+      obligation: {
+        id: obligationId,
+        issuerRut: '76086428-5',
+        folio: '5050',
+        documentType: 'dte_33' as const,
+        amountClp: 8900000,
+        issuedAt: '2026-11-01T00:00:00.000Z',
+        recordedAt: '2026-11-01T10:00:00.000Z',
+      },
+      ingestions: [
+        {
+          id: '33333333-3333-4333-8333-333333333333',
+          source: 'sii_rcv_csv',
+          rawHash: 'abc123',
+          isDuplicate: false,
+          recordedAt: '2026-11-01T10:00:00.000Z',
+        },
+      ],
+      linkedCreditNotes: [],
+      assessments: [
+        {
+          id: '44444444-4444-4444-8444-444444444444',
+          controlKey: 'cl.sii.rpetc_cession',
+          result: 'clean',
+          reasonCode: 'RPETC_NO_CESSION_CLEAN',
+          summary: 'Clean RPETC snapshot verified',
+          cleanValidUntil: '2026-11-06T15:30:00.000Z',
+          recordedAt: '2026-11-05T15:00:00.000Z',
+        },
+      ],
+      evidence: [],
+      decisions: [],
+    };
+
+    const payloadSha256 = crypto
+      .createHash('sha256')
+      .update(canonicalizeJson(payload), 'utf8')
+      .digest('hex');
+    const signature = crypto
+      .createHmac('sha256', signingSecret)
+      .update(`${payloadSha256}:${tenantId}:${legalEntityId}:${asOfRecordedAt}`, 'utf8')
+      .digest('hex');
+    const keyFingerprint = crypto
+      .createHash('sha256')
+      .update(signingSecret, 'utf8')
+      .digest('hex')
+      .slice(0, 16);
+
+    const signedBundle = {
+      payload,
+      integrity: {
+        algorithm: 'HMAC-SHA256' as const,
+        payloadSha256,
+        signature,
+        keyFingerprint,
+      },
+    };
+
+    const { fetchImpl, requests } = createMockFetch(() =>
+      jsonResponse(signedBundle, 200, {
+        'content-disposition': 'attachment; filename="cotejo-audit-5050.json"',
+        'x-cotejo-bundle-sha256': payloadSha256,
+        'x-cotejo-bundle-signature': signature,
+      }),
+    );
+
+    // 1. audit-bundle to stdout (raw signed bundle JSON)
+    const stdoutRes = await execCli(
+      ['audit-bundle', obligationId, '--as-of', asOfRecordedAt],
+      { fetchImpl },
+    );
+    expect(stdoutRes.code).toBe(EXIT_CODES.OK);
+    expect(stdoutRes.stderr).toBe('');
+    expect(requests[0]?.url).toBe(
+      `http://127.0.0.1:4100/api/obligations/${obligationId}/audit-bundle?asOf=${encodeURIComponent(asOfRecordedAt)}`,
+    );
+    expect(JSON.parse(stdoutRes.stdout)).toEqual(signedBundle);
+
+    // 2. audit-bundle with --out <filepath> writes bundle file and returns structured status JSON
+    const outPath = path.join(tmpDir, 'cotejo-audit-5050.json');
+    const outRes = await execCli(['audit-bundle', obligationId, '--out', outPath], { fetchImpl });
+    expect(outRes.code).toBe(EXIT_CODES.OK);
+    expect(JSON.parse(outRes.stdout)).toEqual({
+      ok: true,
+      command: 'audit-bundle',
+      savedTo: outPath,
+      obligationId,
+      folio: '5050',
+      payloadSha256,
+      signature,
+    });
+    const writtenContent = await fs.readFile(outPath, 'utf8');
+    expect(JSON.parse(writtenContent)).toEqual(signedBundle);
+
+    // 3. Offline verify-bundle without secret verifies canonical SHA-256 -> exit 0
+    const verifyHashOnly = await execCli(['verify-bundle', outPath]);
+    expect(verifyHashOnly.code).toBe(EXIT_CODES.OK);
+    expect(verifyHashOnly.stderr).toBe('');
+    expect(JSON.parse(verifyHashOnly.stdout)).toMatchObject({
+      ok: true,
+      command: 'verify-bundle',
+      valid: true,
+      reason: 'OK_HASH_ONLY',
+      hmacVerified: false,
+      payloadSha256,
+      computedSha256: payloadSha256,
+      obligationId,
+      folio: '5050',
+    });
+
+    // 4. Offline verify-bundle with --secret verifies SHA-256 + HMAC-SHA256 -> exit 0
+    const verifyWithFlag = await execCli(['verify-bundle', outPath, '--secret', signingSecret]);
+    expect(verifyWithFlag.code).toBe(EXIT_CODES.OK);
+    expect(JSON.parse(verifyWithFlag.stdout)).toMatchObject({
+      ok: true,
+      command: 'verify-bundle',
+      valid: true,
+      reason: 'OK',
+      hmacVerified: true,
+      computedSha256: payloadSha256,
+      keyFingerprint,
+    });
+
+    // 5. Offline verify-bundle with COTEJO_SIGNING_SECRET env var -> exit 0
+    const verifyWithEnv = await execCli(['verify-bundle', outPath, '--pretty'], {
+      env: { COTEJO_SIGNING_SECRET: signingSecret },
+    });
+    expect(verifyWithEnv.code).toBe(EXIT_CODES.OK);
+    expect(verifyWithEnv.stdout).toContain('Audit Bundle Verification VALID [OK]');
+    expect(verifyWithEnv.stdout).toContain('HMAC Verified: yes');
+
+    // 6. 1-byte tampered bundle JSON -> exit 2 (PAYLOAD_HASH_MISMATCH)
+    const tamperedPath = path.join(tmpDir, 'tampered-audit-5050.json');
+    const tampered = structuredClone(signedBundle);
+    tampered.payload.obligation.amountClp = 8900001;
+    await fs.writeFile(tamperedPath, JSON.stringify(tampered, null, 2), 'utf8');
+
+    const verifyTampered = await execCli(['verify-bundle', tamperedPath, '--secret', signingSecret]);
+    expect(verifyTampered.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(JSON.parse(verifyTampered.stdout)).toMatchObject({
+      ok: false,
+      command: 'verify-bundle',
+      valid: false,
+      reason: 'PAYLOAD_HASH_MISMATCH',
+      hmacVerified: false,
+    });
+
+    // 7. Wrong HMAC secret -> exit 2 (SIGNATURE_MISMATCH)
+    const verifyWrongSecret = await execCli([
+      'verify-bundle',
+      outPath,
+      '--secret',
+      'completely-wrong-secret',
+    ]);
+    expect(verifyWrongSecret.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(JSON.parse(verifyWrongSecret.stdout)).toMatchObject({
+      ok: false,
+      command: 'verify-bundle',
+      valid: false,
+      reason: 'SIGNATURE_MISMATCH',
+      hmacVerified: false,
+      computedSha256: payloadSha256,
+    });
+
+    // 8. Missing file & invalid JSON -> exit 1
+    const missingBundle = await execCli([
+      'verify-bundle',
+      path.join(tmpDir, 'non-existent-bundle.json'),
+    ]);
+    expect(missingBundle.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(missingBundle.stderr)).toMatchObject({
+      ok: false,
+      code: 'FILE_READ_ERROR',
+    });
+
+    const invalidJsonPath = path.join(tmpDir, 'broken-bundle.json');
+    await fs.writeFile(invalidJsonPath, '{not-valid-json', 'utf8');
+    const brokenBundle = await execCli(['verify-bundle', invalidJsonPath]);
+    expect(brokenBundle.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(brokenBundle.stderr)).toMatchObject({
+      ok: false,
+      code: 'PARSE_ERROR',
     });
   });
 });

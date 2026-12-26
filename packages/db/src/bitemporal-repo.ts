@@ -749,6 +749,7 @@ export interface ObligationAuditPack {
   asOfRecordedAt: Date;
   assessments: Array<{
     id: string;
+    controlKey: string;
     result: string;
     reasonCode: string;
     summary: string;
@@ -807,13 +808,14 @@ export async function getObligationAuditPack(
 
     const assRes = await client.query<{
       id: string;
+      control_key: string;
       result: string;
       reason_code: string;
       summary: string;
       clean_valid_until: Date | null;
       recorded_at: Date;
     }>(
-      `SELECT id, result, reason_code, summary, clean_valid_until, recorded_at
+      `SELECT id, control_key, result, reason_code, summary, clean_valid_until, recorded_at
          FROM assessments
         WHERE obligation_id = $1 AND recorded_at <= $2
         ORDER BY recorded_at ASC`,
@@ -904,6 +906,7 @@ export async function getObligationAuditPack(
       asOfRecordedAt: cutoff,
       assessments: assRes.rows.map((a) => ({
         id: a.id,
+        controlKey: a.control_key,
         result: a.result,
         reasonCode: a.reason_code,
         summary: a.summary,

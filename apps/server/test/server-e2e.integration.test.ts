@@ -204,9 +204,11 @@ describe('Cotejo Server + MCP Streamable HTTP End-to-End Integration (Postgres 1
     };
     expect(mcpListJson.result.tools.map((t) => t.name).sort()).toEqual([
       'check_cession',
+      'check_claim_window',
       'check_duplicates',
       'check_reconciliation',
       'get_audit_pack',
+      'get_claim_window_queue',
       'get_duplicate_queue',
       'get_exception_queue',
       'get_reconciliation_queue',

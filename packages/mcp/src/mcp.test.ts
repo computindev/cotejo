@@ -23,16 +23,18 @@ describe('@cotejo/mcp AX-First security invariants', () => {
   it('exposes ONLY read-only + draft-proposal tools (zero binding write tools)', () => {
     expect([...READ_ONLY_MCP_TOOLS]).toEqual([
       'check_cession',
+      'check_claim_window',
       'check_duplicates',
       'check_reconciliation',
       'get_audit_pack',
+      'get_claim_window_queue',
       'get_duplicate_queue',
       'get_exception_queue',
       'get_reconciliation_queue',
       'list_policies',
       'propose_decision_draft',
     ]);
-    expect(READ_ONLY_MCP_TOOLS).toHaveLength(9);
+    expect(READ_ONLY_MCP_TOOLS).toHaveLength(11);
     for (const tool of READ_ONLY_MCP_TOOLS) {
       expect(tool).not.toMatch(/approve|execute|mutate|pay|delete/i);
     }

@@ -36,11 +36,14 @@ import {
   createPool,
   createRuleVersion,
   evaluateAndPersistCession,
+  evaluateAndPersistClaimWindows,
   evaluateAndPersistDuplicates,
   findObligationByKey,
   getObligationAuditPack,
   ingestBankStatementAndReconcile,
   ingestObligation,
+  linkCreditNoteToObligation,
+  listClaimWindowStatus,
   listDuplicateStatus,
   listObligationsQueue,
   listReconciliationStatus,
@@ -726,6 +729,64 @@ async function main() {
       stats.reused += 1;
     }
 
+    // 2e-quinquies. Control #4 Ley 19.983 Art. 3 & 9 (8-Day SII Claim Window + Post-Cession CN Inoponibilidad):
+    // Link Credit Note Folio 801 (dte_61) to ceded Folio 4002 (dte_33, issued 2026-11-02, irrevocably accepted)
+    // idempotently and run evaluateAndPersistClaimWindows so Andino Logistica SpA showcases:
+    //   - Folio 4002 -> exception (CREDIT_NOTE_INOPONIBLE_LEY_19983)
+    //   - Folios 4001, 4003, 4004, 4005, 4008 -> clean (IRREVOCABLY_ACCEPTED_NO_CONFLICT)
+    //   - Folio 801 -> not_applicable (NON_APPLICABLE_DOCUMENT_TYPE)
+    const isCn801LinkedTo4002 = await withTenantTx(
+      runtimePool,
+      scopeLogistica,
+      async (client) => {
+        const res = await client.query<{ id: string }>(
+          `SELECT id
+             FROM obligation_links
+            WHERE from_obligation_id = $1
+              AND to_obligation_id = $2
+              AND link_type = 'credit_note'
+            LIMIT 1`,
+          [oblCreditNote.id, oblCeded.id],
+        );
+        return Boolean(res.rows[0]);
+      },
+    );
+
+    if (!isCn801LinkedTo4002) {
+      await linkCreditNoteToObligation(runtimePool, scopeLogistica, {
+        creditNoteObligationId: oblCreditNote.id,
+        targetObligationId: oblCeded.id,
+      });
+      stats.created += 1;
+    } else {
+      stats.reused += 1;
+    }
+
+    const hasAllClaimWindowAssessments = await withTenantTx(
+      runtimePool,
+      scopeLogistica,
+      async (client) => {
+        const res = await client.query<{ missing_cnt: string }>(
+          `SELECT count(*)::text AS missing_cnt
+             FROM obligations o
+            WHERE NOT EXISTS (
+              SELECT 1
+                FROM assessments a
+               WHERE a.obligation_id = o.id
+                 AND a.control_key = 'cl.sii_8day_claim_window'
+            )`,
+        );
+        return Number(res.rows[0]?.missing_cnt ?? '0') === 0;
+      },
+    );
+
+    if (!hasFreshRcvSnap || !isCn801LinkedTo4002 || !hasAllClaimWindowAssessments) {
+      await evaluateAndPersistClaimWindows(runtimePool, scopeLogistica);
+      stats.created += 1;
+    } else {
+      stats.reused += 1;
+    }
+
     // 2f. Demo Policy Rules for Andino Logistica SpA (1 propose + 1 shadow)
     const existingPolicies = await listRuleVersions(runtimePool, scopeLogistica);
     const policyByKey = new Map(existingPolicies.map((p) => [p.ruleKey, p]));
@@ -843,6 +904,7 @@ async function main() {
     const logisticaQueue = await listObligationsQueue(runtimePool, scopeLogistica);
     const logisticaRecon = await listReconciliationStatus(runtimePool, scopeLogistica);
     const logisticaDuplicates = await listDuplicateStatus(runtimePool, scopeLogistica);
+    const logisticaClaimWindows = await listClaimWindowStatus(runtimePool, scopeLogistica);
     const logisticaPolicies = await listRuleVersions(runtimePool, scopeLogistica);
     const inmobiliariaQueue = await listObligationsQueue(runtimePool, scopeInmobiliaria);
 
@@ -888,6 +950,14 @@ async function main() {
     for (const d of logisticaDuplicates.items) {
       console.log(
         `          - folio=${d.folio} clp=${d.amountClp} ingestions=${d.ingestionCount} peers=${d.matchedPeerObligationIds.length} delta=${d.minDayDelta ?? '-'}d dup=${d.latestAssessment?.result ?? 'none'} (${d.latestAssessment?.reasonCode ?? '-'})`,
+      );
+    }
+    console.log(
+      `      • Control #4 Ley 19.983 claim window (sii_rcv snapshot=${logisticaClaimWindows.latestRcvSnapshot?.status ?? 'none'}, ${logisticaClaimWindows.items.length} obligations scanned):`,
+    );
+    for (const cw of logisticaClaimWindows.items) {
+      console.log(
+        `          - folio=${cw.folio} type=${cw.documentType} ceded=${cw.isCeded} cn=${cw.linkedCreditNoteCount} irrev=${cw.irrevocablyAccepted} rem=${cw.daysRemaining ?? '-'}d claimWindow=${cw.latestAssessment?.result ?? 'none'} (${cw.latestAssessment?.reasonCode ?? '-'})`,
       );
     }
 

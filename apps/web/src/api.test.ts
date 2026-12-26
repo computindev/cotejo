@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   AuditPackSchema,
+  ClaimWindowResponseSchema,
   CreatedMcpApiKeySchema,
   DraftVerifyResponseSchema,
   DuplicatesResponseSchema,
@@ -18,6 +19,7 @@ import {
   QueueResponseSchema,
   REDACTED_MCP_KEY_PLACEHOLDER,
   ReconciliationResponseSchema,
+  ScanClaimWindowResponseSchema,
   ScanDuplicatesResponseSchema,
   SessionResponseSchema,
   SignedAuditBundleSchema,
@@ -25,10 +27,12 @@ import {
   classifyBlockedReason,
   createMcpApiKey,
   createPolicy,
+  describeClaimWindowReason,
   describeDuplicateReason,
   describePolicyReason,
   describeReconciliationReason,
   exportPaymentBatch,
+  fetchClaimWindow,
   fetchDuplicates,
   fetchMcpApiKeys,
   fetchObligationAudit,
@@ -46,13 +50,16 @@ import {
   normalizeRutClient,
   recordPolicyShadowOutcome,
   revokeMcpApiKey,
+  scanClaimWindow,
   scanDuplicates,
   signInWithEmail,
   signOut,
+  summarizeClaimWindowItems,
   summarizeDuplicateItems,
   summarizeReconciliationItems,
   switchActiveEntity,
   transitionPolicyMode,
+  type ClaimWindowItem,
   type DuplicateItem,
   type PolicyRule,
   type QueueItem,
@@ -1957,5 +1964,397 @@ describe('SignedAuditBundleSchema & fetchSignedAuditBundle', () => {
       expect((err as ApiError).code).toBe('NOT_FOUND');
       return true;
     });
+  });
+});
+
+function makeClaimWindowItem(overrides: Partial<ClaimWindowItem> = {}): ClaimWindowItem {
+  return {
+    obligationId: '11111111-1111-4111-8111-111111114002',
+    issuerRut: '76555444-K',
+    folio: '4002',
+    documentType: 'dte_33',
+    amountClp: 22_900_000,
+    issuedAt: '2026-11-02T10:30:00.000Z',
+    siiReceivedAt: '2026-11-02T10:30:00.000Z',
+    claimDeadlineAt: '2026-11-10T10:30:00.000Z',
+    daysElapsed: 54,
+    daysRemaining: 0,
+    irrevocablyAccepted: true,
+    isCeded: true,
+    linkedCreditNoteCount: 1,
+    latestAssessment: {
+      id: 'ass-cw-4002',
+      result: 'exception',
+      reasonCode: 'CREDIT_NOTE_INOPONIBLE_LEY_19983',
+      summary:
+        'Invoice folio 4002 is irrevocably accepted and ceded in RPETC with linked DTE 61.',
+      cleanValidUntil: null,
+      recordedAt: '2026-12-26T18:00:00.000Z',
+    },
+    ...overrides,
+  };
+}
+
+describe('Control #4 Claim Window (Ley 19.983) Schemas, Helpers & Client', () => {
+  it('validates ClaimWindowResponseSchema and ScanClaimWindowResponseSchema and rejects invalid enums', () => {
+    const responsePayload = {
+      count: 3,
+      latestRcvSnapshot: {
+        id: 'snap-rcv-1',
+        status: 'complete',
+        effectiveAt: '2026-12-26T12:00:00.000Z',
+        validUntil: '2026-12-27T12:00:00.000Z',
+        recordedAt: '2026-12-26T12:00:05.000Z',
+      },
+      items: [
+        makeClaimWindowItem(),
+        makeClaimWindowItem({
+          obligationId: '22222222-2222-4222-8222-222222224001',
+          folio: '4001',
+          isCeded: false,
+          linkedCreditNoteCount: 0,
+          latestAssessment: {
+            id: 'ass-cw-4001',
+            result: 'clean',
+            reasonCode: 'IRREVOCABLY_ACCEPTED_NO_CONFLICT',
+            summary: 'Irrevocably accepted without post-cession credit note conflict.',
+            cleanValidUntil: '2026-12-27T12:00:00.000Z',
+            recordedAt: '2026-12-26T18:00:00.000Z',
+          },
+        }),
+        makeClaimWindowItem({
+          obligationId: '33333333-3333-4333-8333-333333330801',
+          folio: '801',
+          documentType: 'dte_61',
+          siiReceivedAt: null,
+          claimDeadlineAt: null,
+          daysElapsed: null,
+          daysRemaining: null,
+          irrevocablyAccepted: false,
+          isCeded: false,
+          linkedCreditNoteCount: 0,
+          latestAssessment: {
+            id: 'ass-cw-801',
+            result: 'not_applicable',
+            reasonCode: 'NON_APPLICABLE_DOCUMENT_TYPE',
+            summary: 'Document type dte_61 is not subject to Ley 19.983 8-day claim window.',
+            cleanValidUntil: null,
+            recordedAt: '2026-12-26T18:00:00.000Z',
+          },
+        }),
+      ],
+    };
+
+    const parsed = ClaimWindowResponseSchema.parse(responsePayload);
+    expect(parsed.count).toBe(3);
+    expect(parsed.latestRcvSnapshot?.status).toBe('complete');
+    expect(parsed.items[0]?.irrevocablyAccepted).toBe(true);
+    expect(parsed.items[0]?.isCeded).toBe(true);
+    expect(parsed.items[0]?.linkedCreditNoteCount).toBe(1);
+    expect(parsed.items[2]?.claimDeadlineAt).toBeNull();
+
+    const nullSnapshot = ClaimWindowResponseSchema.parse({
+      count: 0,
+      latestRcvSnapshot: null,
+      items: [],
+    });
+    expect(nullSnapshot.latestRcvSnapshot).toBeNull();
+
+    expect(
+      ClaimWindowResponseSchema.safeParse({
+        ...responsePayload,
+        items: [{ ...makeClaimWindowItem(), linkedCreditNoteCount: -1 }],
+      }).success,
+    ).toBe(false);
+
+    const scanPayload = {
+      scannedCount: 5,
+      exceptionCount: 2,
+      cleanCount: 2,
+      missingEvidenceCount: 0,
+      notApplicableCount: 1,
+      results: [
+        {
+          obligationId: 'obl-4002',
+          folio: '4002',
+          result: 'exception',
+          reasonCode: 'CREDIT_NOTE_INOPONIBLE_LEY_19983',
+          daysRemaining: 0,
+          irrevocablyAccepted: true,
+          cleanValidUntil: null,
+        },
+        {
+          obligationId: 'obl-4001',
+          folio: '4001',
+          result: 'clean',
+          reasonCode: 'IRREVOCABLY_ACCEPTED_NO_CONFLICT',
+          daysRemaining: 0,
+          irrevocablyAccepted: true,
+          cleanValidUntil: '2026-12-27T12:00:00.000Z',
+        },
+      ],
+    };
+
+    const parsedScan = ScanClaimWindowResponseSchema.parse(scanPayload);
+    expect(parsedScan.scannedCount).toBe(5);
+    expect(parsedScan.exceptionCount).toBe(2);
+    expect(parsedScan.results[0]?.reasonCode).toBe('CREDIT_NOTE_INOPONIBLE_LEY_19983');
+
+    expect(
+      ScanClaimWindowResponseSchema.safeParse({
+        ...scanPayload,
+        results: [
+          {
+            obligationId: 'obl-bad',
+            folio: '999',
+            result: 'maybe_valid',
+            reasonCode: 'UNKNOWN',
+            cleanValidUntil: null,
+          },
+        ],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('formats all Control #4 Spanish reason labels from evaluate-claim-window.ts', () => {
+    expect(describeClaimWindowReason('CREDIT_NOTE_INOPONIBLE_LEY_19983').label).toContain(
+      'Ley 19.983',
+    );
+    expect(describeClaimWindowReason('CLAIM_WINDOW_EXPIRING_URGENT').label).toContain('urgente');
+    expect(describeClaimWindowReason('IRREVOCABLY_ACCEPTED_NO_CONFLICT').label).toContain(
+      'irrevocablemente',
+    );
+    expect(describeClaimWindowReason('WITHIN_8_DAY_CLAIM_WINDOW').label).toContain('8 días');
+    expect(describeClaimWindowReason('CLAIMED_WITHIN_8_DAYS').label).toContain('Reclamada');
+    expect(describeClaimWindowReason('NON_APPLICABLE_DOCUMENT_TYPE').label).toContain('DTE 61/34');
+    expect(describeClaimWindowReason('RCV_SNAPSHOT_MISSING').label).toContain('nunca falso clean');
+    expect(describeClaimWindowReason('RCV_SNAPSHOT_INCOMPLETE').label).toContain('incompleto');
+    expect(describeClaimWindowReason('RCV_SNAPSHOT_EXPIRED').label).toContain('expirado');
+    expect(describeClaimWindowReason('SII_RECEIPT_TIMESTAMP_MISSING').label).toContain(
+      'recepción SII',
+    );
+    expect(describeClaimWindowReason('NO_ASSESSMENT').label).toContain('Sin evaluación Control #4');
+  });
+
+  it('summarizes Control #4 KPI categories cleanly without double-counting inoponible conflicts', () => {
+    const summary = summarizeClaimWindowItems([
+      makeClaimWindowItem(),
+      makeClaimWindowItem({
+        obligationId: 'obl-urgent',
+        folio: '4010',
+        daysElapsed: 6.5,
+        daysRemaining: 1.5,
+        irrevocablyAccepted: false,
+        isCeded: false,
+        linkedCreditNoteCount: 0,
+        latestAssessment: {
+          id: 'ass-urgent',
+          result: 'exception',
+          reasonCode: 'CLAIM_WINDOW_EXPIRING_URGENT',
+          summary: 'Expires in 1.5 days.',
+          cleanValidUntil: null,
+          recordedAt: '2026-12-26T18:00:00.000Z',
+        },
+      }),
+      makeClaimWindowItem({
+        obligationId: 'obl-irrev-clean',
+        folio: '4001',
+        irrevocablyAccepted: true,
+        isCeded: false,
+        linkedCreditNoteCount: 0,
+        latestAssessment: {
+          id: 'ass-irrev',
+          result: 'clean',
+          reasonCode: 'IRREVOCABLY_ACCEPTED_NO_CONFLICT',
+          summary: 'Irrevocably accepted with no conflict.',
+          cleanValidUntil: '2026-12-27T12:00:00.000Z',
+          recordedAt: '2026-12-26T18:00:00.000Z',
+        },
+      }),
+      makeClaimWindowItem({
+        obligationId: 'obl-within',
+        folio: '4011',
+        daysElapsed: 2,
+        daysRemaining: 6,
+        irrevocablyAccepted: false,
+        isCeded: false,
+        linkedCreditNoteCount: 0,
+        latestAssessment: {
+          id: 'ass-within',
+          result: 'clean',
+          reasonCode: 'WITHIN_8_DAY_CLAIM_WINDOW',
+          summary: 'Within 8-day window.',
+          cleanValidUntil: '2026-12-27T12:00:00.000Z',
+          recordedAt: '2026-12-26T18:00:00.000Z',
+        },
+      }),
+      makeClaimWindowItem({
+        obligationId: 'obl-claimed',
+        folio: '4012',
+        daysElapsed: 3,
+        daysRemaining: 5,
+        irrevocablyAccepted: false,
+        isCeded: false,
+        linkedCreditNoteCount: 0,
+        latestAssessment: {
+          id: 'ass-claimed',
+          result: 'clean',
+          reasonCode: 'CLAIMED_WITHIN_8_DAYS',
+          summary: 'Claimed in SII within 8 days.',
+          cleanValidUntil: '2026-12-27T12:00:00.000Z',
+          recordedAt: '2026-12-26T18:00:00.000Z',
+        },
+      }),
+      makeClaimWindowItem({
+        obligationId: 'obl-nc',
+        folio: '801',
+        documentType: 'dte_61',
+        irrevocablyAccepted: false,
+        isCeded: false,
+        linkedCreditNoteCount: 0,
+        latestAssessment: {
+          id: 'ass-nc',
+          result: 'not_applicable',
+          reasonCode: 'NON_APPLICABLE_DOCUMENT_TYPE',
+          summary: 'Not applicable.',
+          cleanValidUntil: null,
+          recordedAt: '2026-12-26T18:00:00.000Z',
+        },
+      }),
+      makeClaimWindowItem({
+        obligationId: 'obl-missing',
+        folio: '4013',
+        irrevocablyAccepted: false,
+        isCeded: false,
+        linkedCreditNoteCount: 0,
+        latestAssessment: {
+          id: 'ass-missing',
+          result: 'missing_evidence',
+          reasonCode: 'RCV_SNAPSHOT_MISSING',
+          summary: 'Missing RCV snapshot.',
+          cleanValidUntil: null,
+          recordedAt: '2026-12-26T18:00:00.000Z',
+        },
+      }),
+      makeClaimWindowItem({
+        obligationId: 'obl-null',
+        folio: '4014',
+        irrevocablyAccepted: false,
+        isCeded: false,
+        linkedCreditNoteCount: 0,
+        latestAssessment: null,
+      }),
+    ]);
+
+    expect(summary).toEqual({
+      inoponibleCreditNotes: 1,
+      expiringUrgent: 1,
+      irrevocablyAccepted: 1,
+      withinWindow: 2,
+      claimedInWindow: 1,
+      notApplicable: 1,
+      missingEvidence: 2,
+      clean: 3,
+      exceptions: 2,
+    });
+  });
+
+  it('calls GET /api/claim-window and POST /api/claim-window/scan with exact query and body', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 1,
+            latestRcvSnapshot: null,
+            items: [makeClaimWindowItem()],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 0,
+            latestRcvSnapshot: null,
+            items: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            scannedCount: 7,
+            exceptionCount: 1,
+            cleanCount: 5,
+            missingEvidenceCount: 0,
+            notApplicableCount: 1,
+            results: [
+              {
+                obligationId: 'obl-4002',
+                folio: '4002',
+                result: 'exception',
+                reasonCode: 'CREDIT_NOTE_INOPONIBLE_LEY_19983',
+                daysRemaining: 0,
+                irrevocablyAccepted: true,
+                cleanValidUntil: null,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            scannedCount: 7,
+            exceptionCount: 1,
+            cleanCount: 5,
+            missingEvidenceCount: 0,
+            notApplicableCount: 1,
+            results: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const exceptions = await fetchClaimWindow('exceptions');
+    expect(exceptions.count).toBe(1);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      '/api/claim-window?results=exception,missing_evidence',
+      { credentials: 'include' },
+    );
+
+    await fetchClaimWindow('all');
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/claim-window', {
+      credentials: 'include',
+    });
+
+    const scanned = await scanClaimWindow(3);
+    expect(scanned.scannedCount).toBe(7);
+    expect(scanned.exceptionCount).toBe(1);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      '/api/claim-window/scan',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        body: JSON.stringify({ urgentThresholdDays: 3 }),
+      }),
+    );
+
+    await scanClaimWindow();
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      4,
+      '/api/claim-window/scan',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        body: JSON.stringify({}),
+      }),
+    );
   });
 });

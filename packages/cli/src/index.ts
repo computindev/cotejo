@@ -87,6 +87,14 @@ const DuplicatesResponseSchema = z
   })
   .passthrough();
 
+const ClaimWindowResponseSchema = z
+  .object({
+    count: z.number().int().nonnegative().optional(),
+    latestRcvSnapshot: z.record(z.unknown()).nullable().optional(),
+    items: z.array(ControlQueueItemSchema),
+  })
+  .passthrough();
+
 const PoliciesResponseSchema = z
   .object({
     count: z.number().int().nonnegative().optional(),
@@ -459,6 +467,7 @@ const ALLOWED_COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
   queue: new Set(['all', 'limit']),
   reconciliation: new Set(['all', 'limit']),
   duplicates: new Set(['all', 'window-days', 'limit']),
+  'claim-window': new Set(['all', 'limit']),
   audit: new Set(['as-of']),
   'audit-bundle': new Set(['as-of', 'out']),
   'verify-bundle': new Set(['secret']),
@@ -480,6 +489,7 @@ export function renderHelpText(): string {
     '  queue [--all] [--limit N]                       Inspect Control #1 cession queue (exit 2 on exceptions)',
     '  reconciliation [--all] [--limit N]              Inspect Control #2 bank reconciliation (exit 2 on exceptions)',
     '  duplicates [--all] [--window-days N]            Inspect Control #3 duplicate queue (exit 2 on exceptions)',
+    '  claim-window [--all] [--limit N]                Inspect Control #4 8-day SII claim window (exit 2 on exceptions)',
     '  audit <obligationId> [--as-of ISO]              Fetch bitemporal obligation audit pack',
     '  audit-bundle <id> [--as-of ISO] [--out <path>]  Download signed tamper-evident bitemporal audit bundle',
     '  verify-bundle <path> [--secret <secret>]        100% offline SHA-256 + HMAC-SHA256 audit bundle verification',
@@ -885,13 +895,20 @@ function renderPrettyOutput(payload: Record<string, unknown>): string {
     return `OK  ${service} v${version} (${url})`;
   }
 
-  if (command === 'queue' || command === 'reconciliation' || command === 'duplicates') {
+  if (
+    command === 'queue' ||
+    command === 'reconciliation' ||
+    command === 'duplicates' ||
+    command === 'claim-window'
+  ) {
     const title =
       command === 'queue'
         ? 'Cotejo Cession Queue'
         : command === 'reconciliation'
           ? 'Cotejo Bank Reconciliation'
-          : 'Cotejo Duplicate Obligations';
+          : command === 'duplicates'
+            ? 'Cotejo Duplicate Obligations'
+            : 'Cotejo 8-Day SII Claim Window (Ley 19.983)';
     const filter = String(payload['filter'] ?? 'exceptions');
     const count = Number(payload['count'] ?? 0);
     const exCount = Number(payload['exceptionCount'] ?? 0);
@@ -903,6 +920,40 @@ function renderPrettyOutput(payload: Record<string, unknown>): string {
     const header = `${title} [${filter}] — ${count} item(s) (${exCount} exception, ${missCount} missing_evidence)`;
     if (items.length === 0) {
       return `${header}\nNo matching items.`;
+    }
+
+    if (command === 'claim-window') {
+      const rows = items.map((item) => {
+        const assessment = (item['latestAssessment'] ?? null) as Record<string, unknown> | null;
+        const irrevocable = Boolean(item['irrevocablyAccepted']);
+        const daysRem = item['daysRemaining'];
+        const countdown = irrevocable
+          ? 'IRREVOCABLE'
+          : typeof daysRem === 'number'
+            ? `${daysRem}d`
+            : '-';
+        const flags: string[] = [];
+        if (item['isCeded'] === true) flags.push('CEDED');
+        if (typeof item['linkedCreditNoteCount'] === 'number' && item['linkedCreditNoteCount'] > 0) {
+          flags.push(`NC:${item['linkedCreditNoteCount']}`);
+        }
+        return [
+          String(item['obligationId'] ?? '').slice(0, 12),
+          String(item['issuerRut'] ?? '-'),
+          String(item['documentType'] ?? '-'),
+          String(item['folio'] ?? '-'),
+          formatClp(typeof item['amountClp'] === 'number' ? item['amountClp'] : undefined),
+          countdown,
+          flags.length > 0 ? flags.join(',') : '-',
+          String(assessment?.['result'] ?? 'missing_evidence'),
+          String(assessment?.['reasonCode'] ?? 'NO_ASSESSMENT'),
+        ];
+      });
+
+      return `${header}\n\n${formatTable(
+        ['OBLIGATION', 'ISSUER RUT', 'DOC', 'FOLIO', 'AMOUNT CLP', 'WINDOW', 'LEY 19.983', 'VERDICT', 'REASON'],
+        rows,
+      )}`;
     }
 
     const rows = items.map((item) => {
@@ -1323,6 +1374,36 @@ export async function runCli(
             : windowDays !== undefined
               ? { windowDays }
               : {}),
+          count: data.data.count ?? data.data.items.length,
+          ...verdicts,
+          latestRcvSnapshot: data.data.latestRcvSnapshot ?? null,
+          items: data.data.items,
+        },
+        pretty,
+      );
+      return verdicts.hasExceptions ? EXIT_CODES.EXCEPTIONS_FOUND : EXIT_CODES.OK;
+    }
+
+    if (command === 'claim-window') {
+      const showAll = parsed.flags.get('all') === true;
+      const limit = parseNonNegativeIntFlag(parsed.flags, 'limit', 1);
+      const raw = await client.getJson('/api/claim-window', {
+        results: showAll ? undefined : 'exception,missing_evidence',
+        limit,
+      });
+      const data = ClaimWindowResponseSchema.safeParse(raw);
+      if (!data.success) {
+        throw new CliError('INVALID_RESPONSE', 'Unexpected payload from GET /api/claim-window.', {
+          detail: raw,
+        });
+      }
+      const verdicts = countItemVerdicts(data.data.items);
+      writeSuccess(
+        stdout,
+        {
+          ok: true,
+          command: 'claim-window',
+          filter: showAll ? 'all' : 'exceptions',
           count: data.data.count ?? data.data.items.length,
           ...verdicts,
           latestRcvSnapshot: data.data.latestRcvSnapshot ?? null,

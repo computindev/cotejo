@@ -1,6 +1,12 @@
 import { z } from 'zod';
 
-export type AppView = 'inbox' | 'reconciliation' | 'duplicates' | 'policies' | 'keys';
+export type AppView =
+  | 'inbox'
+  | 'reconciliation'
+  | 'duplicates'
+  | 'claim-window'
+  | 'policies'
+  | 'keys';
 
 export const ControlResultSchema = z.enum([
   'clean',
@@ -1591,4 +1597,262 @@ export async function scanDuplicates(windowDays?: number): Promise<ScanDuplicate
     throw await parseApiError(res, 'Duplicate scan failed');
   }
   return ScanDuplicatesResponseSchema.parse(await res.json());
+}
+
+// ---------------------------------------------------------------------------
+// Control #4 — 8-Day SII Claim Window & Ley 19.983 Art. 3 & 9 (cl.sii_8day_claim_window)
+// ---------------------------------------------------------------------------
+
+export const ClaimWindowAssessmentSummarySchema = z.object({
+  id: z.string(),
+  result: ControlResultSchema,
+  reasonCode: z.string(),
+  summary: z.string(),
+  cleanValidUntil: z.string().nullable(),
+  recordedAt: z.string(),
+});
+export type ClaimWindowAssessmentSummary = z.infer<
+  typeof ClaimWindowAssessmentSummarySchema
+>;
+
+export const ClaimWindowItemSchema = z.object({
+  obligationId: z.string(),
+  issuerRut: z.string(),
+  folio: z.string(),
+  documentType: z.string(),
+  amountClp: z.number(),
+  issuedAt: z.string(),
+  siiReceivedAt: z.string().nullable(),
+  claimDeadlineAt: z.string().nullable(),
+  daysElapsed: z.number().nullable(),
+  daysRemaining: z.number().nullable(),
+  irrevocablyAccepted: z.boolean(),
+  isCeded: z.boolean(),
+  linkedCreditNoteCount: z.number().int().nonnegative(),
+  latestAssessment: ClaimWindowAssessmentSummarySchema.nullable(),
+});
+export type ClaimWindowItem = z.infer<typeof ClaimWindowItemSchema>;
+
+export const ClaimWindowResponseSchema = z.object({
+  count: z.number().int().nonnegative(),
+  latestRcvSnapshot: RcvSnapshotSummarySchema.nullable(),
+  items: z.array(ClaimWindowItemSchema),
+});
+export type ClaimWindowResponse = z.infer<typeof ClaimWindowResponseSchema>;
+
+export const ScanClaimWindowResultItemSchema = z.object({
+  obligationId: z.string(),
+  folio: z.string(),
+  result: ControlResultSchema,
+  reasonCode: z.string(),
+  daysRemaining: z.number().nullable().optional(),
+  irrevocablyAccepted: z.boolean().optional(),
+  cleanValidUntil: z.string().nullable(),
+});
+export type ScanClaimWindowResultItem = z.infer<typeof ScanClaimWindowResultItemSchema>;
+
+export const ScanClaimWindowResponseSchema = z
+  .object({
+    scannedCount: z.number().int().nonnegative(),
+    exceptionCount: z.number().int().nonnegative(),
+    cleanCount: z.number().int().nonnegative(),
+    missingEvidenceCount: z.number().int().nonnegative(),
+    notApplicableCount: z.number().int().nonnegative(),
+    results: z.array(ScanClaimWindowResultItemSchema),
+  })
+  .passthrough();
+export type ScanClaimWindowResponse = z.infer<typeof ScanClaimWindowResponseSchema>;
+
+export interface ClaimWindowReasonMeta {
+  code: string;
+  label: string;
+  detail: string;
+}
+
+export function describeClaimWindowReason(reasonCode: string): ClaimWindowReasonMeta {
+  switch (reasonCode) {
+    case 'CREDIT_NOTE_INOPONIBLE_LEY_19983':
+      return {
+        code: reasonCode,
+        label: 'Nota de Crédito inoponible (Ley 19.983 Art. 3 y 9)',
+        detail:
+          'La factura DTE 33 está aceptada irrevocablemente y cedida en RPETC con Nota de Crédito (DTE 61) vinculada; la NC puede ser inoponible al cesionario.',
+      };
+    case 'CLAIM_WINDOW_EXPIRING_URGENT':
+      return {
+        code: reasonCode,
+        label: 'Plazo de reclamo 8 días por vencer (urgente)',
+        detail:
+          'Restan pocos días corridos para reclamar el contenido o falta de entrega en SII antes de la aceptación irrevocable.',
+      };
+    case 'IRREVOCABLY_ACCEPTED_NO_CONFLICT':
+      return {
+        code: reasonCode,
+        label: 'Aceptada irrevocablemente (sin conflicto NC)',
+        detail:
+          'Transcurrieron más de 8 días desde recepción SII (o aceptación expresa) sin conflicto de Nota de Crédito post-cesión bajo RCV complete vigente.',
+      };
+    case 'WITHIN_8_DAY_CLAIM_WINDOW':
+      return {
+        code: reasonCode,
+        label: 'Dentro de plazo seguro de 8 días',
+        detail:
+          'La factura DTE 33 aún dispone de margen dentro del plazo legal de 8 días en SII bajo snapshot RCV complete vigente.',
+      };
+    case 'CLAIMED_WITHIN_8_DAYS':
+      return {
+        code: reasonCode,
+        label: 'Reclamada oportunamente en SII (≤ 8 días)',
+        detail:
+          'Se registró un reclamo SII válido (RCD/RFP/RFT) dentro de la ventana legal de 8 días corridos.',
+      };
+    case 'NON_APPLICABLE_DOCUMENT_TYPE':
+      return {
+        code: reasonCode,
+        label: 'Documento no sujeto a Ley 19.983 (DTE 61/34)',
+        detail:
+          'Solo las Facturas Electrónicas Afectas (DTE 33) están sujetas al plazo legal de 8 días en SII.',
+      };
+    case 'RCV_SNAPSHOT_MISSING':
+      return {
+        code: reasonCode,
+        label: 'Sin snapshot SII RCV (nunca falso clean)',
+        detail:
+          'No existe un snapshot sii_rcv registrado para respaldar cobertura completa de Control #4.',
+      };
+    case 'RCV_SNAPSHOT_INCOMPLETE':
+      return {
+        code: reasonCode,
+        label: 'Snapshot SII RCV incompleto',
+        detail:
+          'El último snapshot sii_rcv tiene estado partial o failed; nunca se degrada a clean.',
+      };
+    case 'RCV_SNAPSHOT_EXPIRED':
+      return {
+        code: reasonCode,
+        label: 'Snapshot SII RCV expirado (TTL vencido)',
+        detail:
+          'El último snapshot sii_rcv superó su ventana de validez; ingeste un RCV actualizado o re-evalúe.',
+      };
+    case 'SII_RECEIPT_TIMESTAMP_MISSING':
+      return {
+        code: reasonCode,
+        label: 'Sin fecha de recepción SII (RCV)',
+        detail:
+          'Falta la marca de tiempo de recepción SII (siiReceivedAt) para calcular el plazo legal de 8 días.',
+      };
+    default:
+      return {
+        code: reasonCode,
+        label: reasonCode === 'NO_ASSESSMENT' ? 'Sin evaluación Control #4' : reasonCode,
+        detail: 'Ejecute una evaluación de plazo 8 días o ingeste un snapshot SII RCV completo.',
+      };
+  }
+}
+
+export interface ClaimWindowItemsSummary {
+  inoponibleCreditNotes: number;
+  expiringUrgent: number;
+  irrevocablyAccepted: number;
+  withinWindow: number;
+  claimedInWindow: number;
+  notApplicable: number;
+  missingEvidence: number;
+  clean: number;
+  exceptions: number;
+}
+
+export function summarizeClaimWindowItems(
+  items: readonly ClaimWindowItem[],
+): ClaimWindowItemsSummary {
+  let inoponibleCreditNotes = 0;
+  let expiringUrgent = 0;
+  let irrevocablyAccepted = 0;
+  let withinWindow = 0;
+  let claimedInWindow = 0;
+  let notApplicable = 0;
+  let missingEvidence = 0;
+  let clean = 0;
+  let exceptions = 0;
+
+  for (const item of items) {
+    const result = item.latestAssessment?.result ?? 'missing_evidence';
+    const reasonCode = item.latestAssessment?.reasonCode ?? 'NO_ASSESSMENT';
+
+    if (result === 'exception') {
+      exceptions += 1;
+    } else if (result === 'clean') {
+      clean += 1;
+    } else if (result === 'not_applicable') {
+      notApplicable += 1;
+    } else {
+      missingEvidence += 1;
+    }
+
+    if (reasonCode === 'CREDIT_NOTE_INOPONIBLE_LEY_19983') {
+      inoponibleCreditNotes += 1;
+    }
+    if (reasonCode === 'CLAIM_WINDOW_EXPIRING_URGENT') {
+      expiringUrgent += 1;
+    }
+    if (
+      reasonCode === 'IRREVOCABLY_ACCEPTED_NO_CONFLICT' ||
+      (item.irrevocablyAccepted && result === 'clean')
+    ) {
+      irrevocablyAccepted += 1;
+    }
+    if (reasonCode === 'CLAIMED_WITHIN_8_DAYS') {
+      claimedInWindow += 1;
+    }
+    if (
+      reasonCode === 'WITHIN_8_DAY_CLAIM_WINDOW' ||
+      reasonCode === 'CLAIMED_WITHIN_8_DAYS'
+    ) {
+      withinWindow += 1;
+    }
+  }
+
+  return {
+    inoponibleCreditNotes,
+    expiringUrgent,
+    irrevocablyAccepted,
+    withinWindow,
+    claimedInWindow,
+    notApplicable,
+    missingEvidence,
+    clean,
+    exceptions,
+  };
+}
+
+export async function fetchClaimWindow(
+  filter: 'exceptions' | 'all',
+): Promise<ClaimWindowResponse> {
+  const qs = filter === 'exceptions' ? '?results=exception,missing_evidence' : '';
+  const res = await fetch(`/api/claim-window${qs}`, { credentials: 'include' });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Claim window fetch failed');
+  }
+  return ClaimWindowResponseSchema.parse(await res.json());
+}
+
+export async function scanClaimWindow(
+  urgentThresholdDays?: number,
+): Promise<ScanClaimWindowResponse> {
+  const payload =
+    urgentThresholdDays !== undefined &&
+    Number.isFinite(urgentThresholdDays) &&
+    urgentThresholdDays >= 0
+      ? { urgentThresholdDays: Math.floor(urgentThresholdDays) }
+      : {};
+  const res = await fetch('/api/claim-window/scan', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Claim window scan failed');
+  }
+  return ScanClaimWindowResponseSchema.parse(await res.json());
 }

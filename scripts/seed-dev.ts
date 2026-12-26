@@ -36,10 +36,12 @@ import {
   createPool,
   createRuleVersion,
   evaluateAndPersistCession,
+  evaluateAndPersistDuplicates,
   findObligationByKey,
   getObligationAuditPack,
   ingestBankStatementAndReconcile,
   ingestObligation,
+  listDuplicateStatus,
   listObligationsQueue,
   listReconciliationStatus,
   listRuleVersions,
@@ -106,6 +108,7 @@ const RUT_PROV_PACIFICO = makeValidRut('77890123');
 const RUT_FACTORING_AUSTRAL = makeValidRut('96888777');
 
 const SNAPSHOT_HASH_LOGISTICA_COMPLETE = 'seed:sii_rpetc:andino_logistica:complete:v1';
+const SNAPSHOT_HASH_LOGISTICA_RCV_COMPLETE = 'seed:sii_rcv:andino_logistica:complete:v1';
 const SNAPSHOT_HASH_LOGISTICA_BANK_COMPLETE = 'seed:bank_feed:andino_logistica:complete:v1';
 const SNAPSHOT_HASH_INMOBILIARIA_PARTIAL = 'seed:sii_rpetc:andino_inmobiliaria:partial:v1';
 const APPROVE_IDEMPOTENCY_KEY = 'seed-approve-andino-logistica-4001-v1';
@@ -606,6 +609,123 @@ async function main() {
       stats.reused += 1;
     }
 
+    // 2e-quater. Control #3 Economic Duplicate Pair (Folio 4005 & Folio 4008 from RUT_PROV_CORDILLERA
+    // for 3.250.000 CLP 2 days apart) + fresh complete sii_rcv snapshot + Control #3 scan (idempotent)
+    let oblEcoDupA = await findObligationByKey(
+      runtimePool,
+      scopeLogistica,
+      RUT_PROV_CORDILLERA,
+      'dte_33',
+      '4005',
+    );
+    if (!oblEcoDupA) {
+      const ing = await ingestObligation(runtimePool, scopeLogistica, {
+        issuerRut: RUT_PROV_CORDILLERA,
+        folio: '4005',
+        documentType: 'dte_33',
+        amountClp: 3_250_000,
+        issuedAt: new Date('2026-11-05T10:00:00Z'),
+        effectiveAt: new Date('2026-11-05T10:00:00Z'),
+        source: 'sii_rcv_csv',
+        rawHash: crypto
+          .createHash('sha256')
+          .update('seed:logistica:dte_33:4005')
+          .digest('hex'),
+      });
+      await evaluateAndPersistCession(runtimePool, scopeLogistica, ing.obligationId);
+      oblEcoDupA = { id: ing.obligationId };
+      stats.created += 1;
+    } else {
+      stats.reused += 1;
+    }
+
+    let oblEcoDupB = await findObligationByKey(
+      runtimePool,
+      scopeLogistica,
+      RUT_PROV_CORDILLERA,
+      'dte_33',
+      '4008',
+    );
+    if (!oblEcoDupB) {
+      const ing = await ingestObligation(runtimePool, scopeLogistica, {
+        issuerRut: RUT_PROV_CORDILLERA,
+        folio: '4008',
+        documentType: 'dte_33',
+        amountClp: 3_250_000,
+        issuedAt: new Date('2026-11-07T10:00:00Z'),
+        effectiveAt: new Date('2026-11-07T10:00:00Z'),
+        source: 'sii_rcv_csv',
+        rawHash: crypto
+          .createHash('sha256')
+          .update('seed:logistica:dte_33:4008')
+          .digest('hex'),
+      });
+      await evaluateAndPersistCession(runtimePool, scopeLogistica, ing.obligationId);
+      oblEcoDupB = { id: ing.obligationId };
+      stats.created += 1;
+    } else {
+      stats.reused += 1;
+    }
+
+    const hasFreshRcvSnap = await withTenantTx(
+      runtimePool,
+      scopeLogistica,
+      async (client) => {
+        const res = await client.query<{ id: string }>(
+          `SELECT id
+             FROM source_snapshots
+            WHERE source = 'sii_rcv'
+              AND status = 'complete'
+              AND payload_sha256 = $1
+              AND valid_until > clock_timestamp() + interval '1 hour'
+            ORDER BY recorded_at DESC
+            LIMIT 1`,
+          [SNAPSHOT_HASH_LOGISTICA_RCV_COMPLETE],
+        );
+        return Boolean(res.rows[0]);
+      },
+    );
+
+    if (!hasFreshRcvSnap) {
+      const now = new Date();
+      const validUntil = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+      await recordSourceSnapshot(runtimePool, scopeLogistica, {
+        source: 'sii_rcv',
+        status: 'complete',
+        effectiveAt: now,
+        validUntil,
+        payloadSha256: SNAPSHOT_HASH_LOGISTICA_RCV_COMPLETE,
+      });
+      stats.created += 1;
+    } else {
+      stats.reused += 1;
+    }
+
+    const hasAllDuplicateAssessments = await withTenantTx(
+      runtimePool,
+      scopeLogistica,
+      async (client) => {
+        const res = await client.query<{ missing_cnt: string }>(
+          `SELECT count(*)::text AS missing_cnt
+             FROM obligations o
+            WHERE NOT EXISTS (
+              SELECT 1
+                FROM assessments a
+               WHERE a.obligation_id = o.id
+                 AND a.control_key = 'cl.duplicate_obligation'
+            )`,
+        );
+        return Number(res.rows[0]?.missing_cnt ?? '0') === 0;
+      },
+    );
+
+    if (!hasFreshRcvSnap || !hasAllDuplicateAssessments) {
+      await evaluateAndPersistDuplicates(runtimePool, scopeLogistica);
+      stats.created += 1;
+    } else {
+      stats.reused += 1;
+    }
+
     // 2f. Demo Policy Rules for Andino Logistica SpA (1 propose + 1 shadow)
     const existingPolicies = await listRuleVersions(runtimePool, scopeLogistica);
     const policyByKey = new Map(existingPolicies.map((p) => [p.ruleKey, p]));
@@ -722,6 +842,7 @@ async function main() {
     // -----------------------------------------------------------------------
     const logisticaQueue = await listObligationsQueue(runtimePool, scopeLogistica);
     const logisticaRecon = await listReconciliationStatus(runtimePool, scopeLogistica);
+    const logisticaDuplicates = await listDuplicateStatus(runtimePool, scopeLogistica);
     const logisticaPolicies = await listRuleVersions(runtimePool, scopeLogistica);
     const inmobiliariaQueue = await listObligationsQueue(runtimePool, scopeInmobiliaria);
 
@@ -759,6 +880,14 @@ async function main() {
     for (const r of logisticaRecon.items) {
       console.log(
         `          - folio=${r.folio} net=${r.netPayableClp} matchedTx=${r.matchedPayments.length} recon=${r.latestAssessment?.result ?? 'none'} (${r.latestAssessment?.reasonCode ?? '-'})`,
+      );
+    }
+    console.log(
+      `      • Control #3 sii_rcv snapshot=${logisticaDuplicates.latestRcvSnapshot?.status ?? 'none'} (window=${logisticaDuplicates.windowDays}d, ${logisticaDuplicates.items.length} obligations scanned):`,
+    );
+    for (const d of logisticaDuplicates.items) {
+      console.log(
+        `          - folio=${d.folio} clp=${d.amountClp} ingestions=${d.ingestionCount} peers=${d.matchedPeerObligationIds.length} delta=${d.minDayDelta ?? '-'}d dup=${d.latestAssessment?.result ?? 'none'} (${d.latestAssessment?.reasonCode ?? '-'})`,
       );
     }
 

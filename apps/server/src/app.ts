@@ -17,11 +17,13 @@ import {
   createMcpApiKey,
   createRuleVersion,
   evaluateAndPersistCession,
+  evaluateAndPersistDuplicates,
   findObligationByKey,
   getObligationAuditPack,
   ingestBankStatementAndReconcile,
   ingestObligation,
   linkCreditNoteToObligation,
+  listDuplicateStatus,
   listMcpApiKeys,
   listObligationsQueue,
   listReconciliationStatus,
@@ -102,6 +104,10 @@ const IngestBankStatementBodySchema = z.object({
 
 const LinkCreditNoteBodySchema = z.object({
   creditNoteObligationId: z.string().uuid(),
+});
+
+const ScanDuplicatesBodySchema = z.object({
+  windowDays: z.number().int().min(0).max(365).default(7),
 });
 
 const RecordDecisionBodySchema = z.object({
@@ -396,6 +402,17 @@ export function createCotejoApp(options: CreateServerOptions) {
       });
     }
 
+    const rcvNow = new Date();
+    const rcvValidUntil = new Date(rcvNow.getTime() + 24 * 60 * 60 * 1000);
+    await recordSourceSnapshot(pool, session.scope, {
+      source: 'sii_rcv',
+      status: 'complete',
+      effectiveAt: rcvNow,
+      validUntil: rcvValidUntil,
+      payloadSha256: parsed.payloadSha256,
+    });
+    await evaluateAndPersistDuplicates(pool, session.scope);
+
     return c.json({
       ingestedCount: results.length,
       warnings: parsed.warnings,
@@ -507,6 +524,91 @@ export function createCotejoApp(options: CreateServerOptions) {
       count: status.items.length,
       latestBankSnapshot: status.latestBankSnapshot,
       items: status.items,
+    });
+  });
+
+  app.get('/api/duplicates', async (c) => {
+    const session = c.get('session');
+    const rawResults = c.req.query('results');
+    const results = rawResults
+      ? rawResults
+          .split(',')
+          .map((r) => r.trim())
+          .filter(Boolean)
+          .map((r) => ControlResultSchema.safeParse(r))
+          .filter((p) => p.success)
+          .map((p) => p.data)
+      : undefined;
+
+    const rawWindowDays = c.req.query('windowDays');
+    const parsedWindowDays =
+      rawWindowDays !== undefined ? Number.parseInt(rawWindowDays, 10) : undefined;
+    const windowDays =
+      parsedWindowDays !== undefined &&
+      Number.isFinite(parsedWindowDays) &&
+      parsedWindowDays >= 0 &&
+      parsedWindowDays <= 365
+        ? parsedWindowDays
+        : undefined;
+
+    const rawLimit = c.req.query('limit');
+    const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+    const limit =
+      parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? parsedLimit
+        : undefined;
+
+    const status = await listDuplicateStatus(pool, session.scope, {
+      ...(results && results.length > 0 ? { results } : {}),
+      ...(windowDays !== undefined ? { windowDays } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+
+    return c.json({
+      count: status.items.length,
+      windowDays: status.windowDays,
+      latestRcvSnapshot: status.latestRcvSnapshot,
+      items: status.items,
+    });
+  });
+
+  app.post('/api/duplicates/scan', async (c) => {
+    const session = c.get('session');
+    let rawBody: unknown = {};
+    const rawText = await c.req.text();
+    if (rawText.trim().length > 0) {
+      try {
+        rawBody = JSON.parse(rawText);
+      } catch {
+        return c.json({ error: 'INVALID_JSON' }, 400);
+      }
+    }
+
+    const body = ScanDuplicatesBodySchema.safeParse(rawBody);
+    if (!body.success) {
+      return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+    }
+
+    const scan = await evaluateAndPersistDuplicates(pool, session.scope, {
+      windowDays: body.data.windowDays,
+    });
+
+    return c.json({
+      scannedCount: scan.scannedCount,
+      windowDays: scan.windowDays,
+      exceptionCount: scan.exceptionCount,
+      cleanCount: scan.cleanCount,
+      missingEvidenceCount: scan.missingEvidenceCount,
+      notApplicableCount: scan.notApplicableCount,
+      results: scan.assessments.map((a) => ({
+        obligationId: a.obligationId,
+        folio: a.folio,
+        result: a.assessment.result,
+        reasonCode: a.assessment.reasonCode,
+        cleanValidUntil: a.assessment.cleanValidUntil
+          ? a.assessment.cleanValidUntil.toISOString()
+          : null,
+      })),
     });
   });
 

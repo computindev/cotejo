@@ -356,7 +356,7 @@ VERSION:102
     expect(reconExc.count).toBe(2);
     expect(reconExc.items.map((i) => i.folio).sort()).toEqual(['8003', '8004']);
 
-    // 7. MCP Streamable HTTP: verify 7 read-only tools + check_reconciliation + get_reconciliation_queue
+    // 7. MCP Streamable HTTP: verify 9 read-only tools + check_reconciliation + get_reconciliation_queue
     const mcpListRes = await app.request('/mcp', {
       method: 'POST',
       headers: mcpHeaders,
@@ -368,8 +368,10 @@ VERSION:102
     };
     expect(mcpListJson.result.tools.map((t) => t.name).sort()).toEqual([
       'check_cession',
+      'check_duplicates',
       'check_reconciliation',
       'get_audit_pack',
+      'get_duplicate_queue',
       'get_exception_queue',
       'get_reconciliation_queue',
       'list_policies',

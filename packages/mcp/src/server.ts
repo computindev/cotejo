@@ -5,7 +5,9 @@ import { normalizeRut } from '@cotejo/adapters';
 import {
   findObligationByKey,
   getObligationAuditPack,
+  getObligationDuplicateStatus,
   getObligationReconciliation,
+  listDuplicateStatus,
   listObligationsQueue,
   listReconciliationStatus,
   listRuleVersions,
@@ -15,8 +17,10 @@ import { signDecisionDraftToken } from './draft-token.js';
 
 export const READ_ONLY_MCP_TOOLS = [
   'check_cession',
+  'check_duplicates',
   'check_reconciliation',
   'get_audit_pack',
+  'get_duplicate_queue',
   'get_exception_queue',
   'get_reconciliation_queue',
   'list_policies',
@@ -416,6 +420,105 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
                 count: status.items.length,
                 exceptionFirst: !args.includeClean,
                 latestBankSnapshot: status.latestBankSnapshot,
+                items: status.items,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  server.tool(
+    'check_duplicates',
+    'Check Control #3 deterministic documentary & economic duplicate detection status for a single obligation (latest sii_rcv snapshot coverage, ingestion count, matched peer obligation IDs, credit note annulment exemptions, and latest cl.duplicate_obligation assessment). Strictly read-only.',
+    {
+      obligationId: z.string().uuid(),
+      windowDays: z.number().int().min(0).max(365).optional().default(7),
+    },
+    async (args) => {
+      const dup = await getObligationDuplicateStatus(pool, scope, args.obligationId, {
+        windowDays: args.windowDays,
+      });
+      if (!dup) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                found: false,
+                result: 'missing_evidence',
+                reasonCode: 'OBLIGATION_NOT_FOUND_IN_SCOPE',
+              }),
+            },
+          ],
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                found: true,
+                windowDays: dup.windowDays,
+                latestRcvSnapshot: dup.latestRcvSnapshot,
+                obligation: {
+                  obligationId: dup.item.obligationId,
+                  issuerRut: dup.item.issuerRut,
+                  folio: dup.item.folio,
+                  documentType: dup.item.documentType,
+                  amountClp: dup.item.amountClp,
+                  issuedAt: dup.item.issuedAt,
+                },
+                ingestionCount: dup.item.ingestionCount,
+                matchedPeerObligationIds: dup.item.matchedPeerObligationIds,
+                minDayDelta: dup.item.minDayDelta,
+                annulledPeerObligationIds: dup.item.annulledPeerObligationIds,
+                latestAssessment: dup.item.latestAssessment,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  server.tool(
+    'get_duplicate_queue',
+    'List Control #3 documentary & economic duplicate detection queue ordered exception-first (exceptions and missing_evidence by default, or all obligations when includeClean is true). Strictly read-only.',
+    {
+      includeClean: z.boolean().optional().default(false),
+      windowDays: z.number().int().min(0).max(365).optional().default(7),
+      limit: z.number().int().min(1).max(200).optional().default(50),
+    },
+    async (args) => {
+      const results: Array<'clean' | 'exception' | 'missing_evidence' | 'not_applicable'> =
+        args.includeClean
+          ? ['exception', 'missing_evidence', 'clean', 'not_applicable']
+          : ['exception', 'missing_evidence'];
+
+      const status = await listDuplicateStatus(pool, scope, {
+        results,
+        windowDays: args.windowDays,
+        limit: args.limit,
+      });
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                count: status.items.length,
+                exceptionFirst: !args.includeClean,
+                windowDays: status.windowDays,
+                latestRcvSnapshot: status.latestRcvSnapshot,
                 items: status.items,
               },
               null,

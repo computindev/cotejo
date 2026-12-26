@@ -1,0 +1,321 @@
+#!/usr/bin/env node
+/**
+ * Cotejo Idempotent SQL Migration Runner (zero external dependencies beyond workspace `pg`).
+ * Works cleanly on Node 22+ (CI / Docker) and Node 24+ (local).
+ *
+ * Behavior:
+ * - Connects via DATABASE_ADMIN_URL (default: local dev PG17 on 127.0.0.1:5439).
+ * - Acquires a PostgreSQL session advisory lock to serialize concurrent runners.
+ * - Ensures `schema_migrations(filename, sha256, applied_at)` exists.
+ * - Scans `packages/db/sql/*.sql` in deterministic lexicographical order.
+ * - Skips migrations already recorded with a matching SHA-256 checksum.
+ * - Fails closed if a recorded migration's SHA-256 checksum has drifted.
+ * - Cleanly baselines migrations already applied by Docker `/docker-entrypoint-initdb.d`
+ *   before `schema_migrations` existed (e.g. `001_init_bitemporal_rls.sql` and
+ *   `002_auth_sessions.sql`), refusing partial/corrupt states.
+ * - Optionally rotates least-privilege role passwords (`app_runtime`, `auth_runtime`,
+ *   `dispatcher_role`) when `APP_RUNTIME_PASSWORD`, `AUTH_RUNTIME_PASSWORD`, or
+ *   `DISPATCHER_PASSWORD` are provided (used by `docker-compose.prod.yml`).
+ */
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+const SQL_DIR = path.join(REPO_ROOT, 'packages/db/sql');
+
+const DEFAULT_ADMIN_URL = 'postgres://postgres:postgres_dev_only@127.0.0.1:5439/cotejo_dev';
+const MIGRATION_LOCK_KEY = 'cotejo:schema_migrations:v1';
+
+/**
+ * Resolve `pg` directly from `@cotejo/db` (or `@cotejo/server` fallback) without
+ * requiring hoisted root dependencies or adding any npm package.
+ */
+function loadPg() {
+  const candidates = [
+    path.join(REPO_ROOT, 'packages/db/package.json'),
+    path.join(REPO_ROOT, 'apps/server/package.json'),
+  ];
+  for (const manifest of candidates) {
+    if (!fs.existsSync(manifest)) continue;
+    try {
+      const req = createRequire(manifest);
+      return req('pg');
+    } catch {
+      // Try next workspace manifest
+    }
+  }
+  throw new Error(
+    '[db:migrate] Could not resolve `pg` from packages/db or apps/server. Run `pnpm install` first.',
+  );
+}
+
+function sha256Hex(content) {
+  return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+function listSqlMigrations() {
+  if (!fs.existsSync(SQL_DIR)) {
+    throw new Error(`[db:migrate] SQL directory not found: ${SQL_DIR}`);
+  }
+  return fs
+    .readdirSync(SQL_DIR, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.sql'))
+    .map((entry) => entry.name)
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/**
+ * Detect whether a pre-existing database initialized via Docker entrypoint
+ * already has the full schema for a known initial migration.
+ * Returns:
+ *   'all'     -> all sentinel tables & roles exist (safe to baseline)
+ *   'none'    -> none exist (fresh database; execute SQL normally)
+ *   'partial' -> mixed state (fail closed rather than guessing)
+ */
+async function detectBaselineState(client, filename) {
+  const sentinels = {
+    '001_init_bitemporal_rls.sql': {
+      tables: [
+        'public.tenants',
+        'public.legal_entities',
+        'public.obligations',
+        'public.assessments',
+        'public.decisions',
+        'public.decision_events',
+      ],
+      roles: ['app_runtime', 'dispatcher_role'],
+    },
+    '002_auth_sessions.sql': {
+      tables: [
+        'public."user"',
+        'public."session"',
+        'public.tenant_memberships',
+        'public.mcp_api_keys',
+      ],
+      roles: ['auth_runtime'],
+    },
+  };
+
+  const spec = sentinels[filename];
+  if (!spec) {
+    return { status: 'none', present: [], missing: [] };
+  }
+
+  const presentTables = [];
+  const missingTables = [];
+
+  for (const table of spec.tables) {
+    const res = await client.query('SELECT to_regclass($1) IS NOT NULL AS exists', [table]);
+    if (res.rows[0]?.exists) {
+      presentTables.push(`table:${table}`);
+    } else {
+      missingTables.push(`table:${table}`);
+    }
+  }
+
+  // Roles in PostgreSQL are cluster-global, whereas tables are database-local.
+  // If zero tables from this migration exist in the target database, treat it as
+  // a fresh database (001/002 safely guard CREATE ROLE with IF NOT EXISTS).
+  if (presentTables.length === 0) {
+    return { status: 'none', present: [], missing: missingTables };
+  }
+
+  const presentRoles = [];
+  const missingRoles = [];
+  for (const role of spec.roles) {
+    const res = await client.query(
+      'SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1) AS exists',
+      [role],
+    );
+    if (res.rows[0]?.exists) {
+      presentRoles.push(`role:${role}`);
+    } else {
+      missingRoles.push(`role:${role}`);
+    }
+  }
+
+  const present = [...presentTables, ...presentRoles];
+  const missing = [...missingTables, ...missingRoles];
+
+  if (missing.length === 0) {
+    return { status: 'all', present, missing };
+  }
+  return { status: 'partial', present, missing };
+}
+
+/**
+ * Optionally rotate passwords for least-privilege runtime roles using PostgreSQL
+ * `format(..., %L)` + transaction-local `set_config` so passwords are never
+ * interpolated into SQL strings or printed to logs.
+ */
+async function syncRuntimeRolePasswords(client) {
+  const roleEnvMap = [
+    { role: 'app_runtime', envVar: 'APP_RUNTIME_PASSWORD' },
+    { role: 'auth_runtime', envVar: 'AUTH_RUNTIME_PASSWORD' },
+    { role: 'dispatcher_role', envVar: 'DISPATCHER_PASSWORD' },
+  ];
+
+  let synced = 0;
+  for (const { role, envVar } of roleEnvMap) {
+    const password = process.env[envVar];
+    if (!password || password.trim().length === 0) continue;
+
+    const existsRes = await client.query(
+      'SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1) AS exists',
+      [role],
+    );
+    if (!existsRes.rows[0]?.exists) {
+      throw new Error(
+        `[db:migrate] Cannot set password for missing PostgreSQL role "${role}" (from ${envVar}).`,
+      );
+    }
+
+    await client.query('BEGIN');
+    try {
+      await client.query("SELECT set_config('cotejo.migrate_role_pwd', $1, true)", [password]);
+      await client.query(`
+        DO $$
+        BEGIN
+          EXECUTE format(
+            'ALTER ROLE ${role} WITH PASSWORD %L',
+            current_setting('cotejo.migrate_role_pwd')
+          );
+        END
+        $$;
+      `);
+      await client.query('COMMIT');
+      synced += 1;
+      console.log(`[db:migrate] role password synced: ${role} (from ${envVar})`);
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    }
+  }
+  return synced;
+}
+
+async function main() {
+  const pg = loadPg();
+  const Client = pg.Client ?? pg.default?.Client;
+  const adminUrl = process.env.DATABASE_ADMIN_URL ?? DEFAULT_ADMIN_URL;
+  const files = listSqlMigrations();
+
+  if (files.length === 0) {
+    console.log(`[db:migrate] No SQL migrations found in ${SQL_DIR}.`);
+    return;
+  }
+
+  const client = new Client({ connectionString: adminUrl });
+  await client.connect();
+
+  let lockAcquired = false;
+  try {
+    await client.query('SELECT pg_advisory_lock(hashtext($1))', [MIGRATION_LOCK_KEY]);
+    lockAcquired = true;
+
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        filename text PRIMARY KEY,
+        sha256 text NOT NULL,
+        applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+      );
+    `);
+
+    const existingRes = await client.query(
+      'SELECT filename, sha256, applied_at FROM schema_migrations ORDER BY filename ASC',
+    );
+    const recorded = new Map(existingRes.rows.map((row) => [row.filename, row]));
+
+    let appliedCount = 0;
+    let baselinedCount = 0;
+    let skippedCount = 0;
+
+    for (const filename of files) {
+      const fullPath = path.join(SQL_DIR, filename);
+      const sql = fs.readFileSync(fullPath, 'utf8');
+      const digest = sha256Hex(sql);
+
+      const prior = recorded.get(filename);
+      if (prior) {
+        if (prior.sha256 !== digest) {
+          throw new Error(
+            `[db:migrate] CHECKSUM DRIFT DETECTED for "${filename}"!\n` +
+              `  recorded sha256: ${prior.sha256}\n` +
+              `  current  sha256: ${digest}\n` +
+              '  Refusing to continue (fail-closed). Never edit an already-applied migration; create a new numbered SQL file instead.',
+          );
+        }
+        skippedCount += 1;
+        console.log(`[db:migrate] skip     ${filename} (${digest.slice(0, 12)})`);
+        continue;
+      }
+
+      const baseline = await detectBaselineState(client, filename);
+      if (baseline.status === 'all') {
+        await client.query(
+          'INSERT INTO schema_migrations (filename, sha256) VALUES ($1, $2)',
+          [filename, digest],
+        );
+        baselinedCount += 1;
+        console.log(
+          `[db:migrate] baseline ${filename} (${digest.slice(0, 12)}) — already present from initdb`,
+        );
+        continue;
+      }
+
+      if (baseline.status === 'partial') {
+        throw new Error(
+          `[db:migrate] PARTIAL SCHEMA STATE DETECTED for "${filename}"!\n` +
+            `  present: ${baseline.present.join(', ')}\n` +
+            `  missing: ${baseline.missing.join(', ')}\n` +
+            '  Refusing to baseline or overwrite a partially initialized database.',
+        );
+      }
+
+      await client.query('BEGIN');
+      try {
+        await client.query(sql);
+        await client.query(
+          'INSERT INTO schema_migrations (filename, sha256) VALUES ($1, $2)',
+          [filename, digest],
+        );
+        await client.query('COMMIT');
+        appliedCount += 1;
+        console.log(`[db:migrate] applied  ${filename} (${digest.slice(0, 12)})`);
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw new Error(
+          `[db:migrate] Failed applying "${filename}": ${err instanceof Error ? err.message : String(err)}`,
+          { cause: err },
+        );
+      }
+    }
+
+    const rolesSynced = await syncRuntimeRolePasswords(client);
+
+    console.log(
+      `[db:migrate] OK — ${appliedCount} applied, ${baselinedCount} baselined, ${skippedCount} skipped` +
+        (rolesSynced > 0 ? `, ${rolesSynced} runtime role password(s) synced` : '') +
+        `.`,
+    );
+  } finally {
+    if (lockAcquired) {
+      try {
+        await client.query('SELECT pg_advisory_unlock(hashtext($1))', [MIGRATION_LOCK_KEY]);
+      } catch {
+        // Ignore unlock error during connection teardown
+      }
+    }
+    await client.end();
+  }
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

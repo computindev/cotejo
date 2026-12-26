@@ -1,38 +1,63 @@
 /**
- * Idempotent Development Demo Seeder for Cotejo (PostgreSQL 17 + FORCE RLS).
+ * Idempotent Development Demo Seeder for Cotejo (PostgreSQL 17 + FORCE RLS + Better-auth).
  *
  * Seeds:
+ * - Applies idempotent `002_auth_sessions.sql` schema if needed (local PG17 Better-auth + API keys)
  * - Tenant: "Grupo Andino Demo"
- * - Legal Entity 1: "Andino Logistica SpA" (primary DEV_ENTITY_ID)
+ * - Demo Better-auth user: `cfo@grupoandino.cl` / `CotejoDemo2026!`
+ *   - Memberships to BOTH `Andino Logistica SpA` (default active) and `Andino Inmobiliaria Ltda`
+ *   - Deterministic scoped read-only/draft `/mcp` API key:
+ *     `ctk_dev_andino_logistica_mcp_readonly_01` (SHA-256 hashed in PG17)
+ * - Legal Entity 1: "Andino Logistica SpA"
  *   - Folio 4003 (DTE 33): missing_evidence (ingested prior to RPETC snapshot, never false clean)
  *   - Complete fresh SII RPETC snapshot (valid 24h)
  *   - Folio 4001 (DTE 33): clean + active CFO `approve_for_payment` decision + duplicate ingestion occurrence
  *   - Folio 4002 (DTE 33): exception (`CESSION_DETECTED` to Factoring Austral S.A.)
  *   - Folio 801  (DTE 61): not_applicable (Credit Note, non-cedible under Ley 19.983)
+ *   - 2 Policy Rules:
+ *     1. `maestranza-ceded-dte33-redirect` (`propose` mode — matches Folio 4002 -> `redirect_to_cessionaire`)
+ *     2. `cordillera-missing-rpetc-hold` (`shadow` mode — matches Folio 4003 -> `hold_payment`)
  * - Legal Entity 2: "Andino Inmobiliaria Ltda" (multi-RUT isolation demo)
  *   - Partial SII RPETC snapshot
  *   - Folio 7001 (DTE 33): missing_evidence (`RPETC_SNAPSHOT_INCOMPLETE`)
  *
  * Safe to run repeatedly: uses fixed deterministic UUIDs + `ON CONFLICT DO NOTHING`
- * for tenant bootstrap, and inspects existing append-only ledger rows under `app_runtime`
+ * for tenant/auth bootstrap, and inspects existing append-only ledger rows under `app_runtime`
  * before inserting so re-runs produce zero duplicates and zero errors.
  */
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { computeRutDv, normalizeRut } from '../packages/adapters/src/index.js';
 import {
+  assertRuntimeRole,
   createPool,
+  createRuleVersion,
   evaluateAndPersistCession,
   findObligationByKey,
   getObligationAuditPack,
   ingestObligation,
   listObligationsQueue,
+  listRuleVersions,
   recordCessionEvidence,
   recordDecision,
+  recordShadowOutcome,
   recordSourceSnapshot,
+  transitionRuleMode,
+  upsertDeterministicMcpApiKey,
+  upsertTenantMembership,
   withTenantTx,
   type TenantScope,
 } from '../packages/db/src/index.js';
+import { createCotejoAuth } from '../apps/server/src/auth.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const AUTH_SCHEMA_SQL_PATH = path.resolve(
+  __dirname,
+  '../packages/db/sql/002_auth_sessions.sql',
+);
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -40,7 +65,13 @@ const ADMIN_URL =
 const RUNTIME_URL =
   process.env.DATABASE_URL ??
   'postgres://app_runtime:app_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
+const AUTH_RUNTIME_URL =
+  process.env.DATABASE_AUTH_URL ??
+  'postgres://auth_runtime:auth_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
 const SERVER_BASE_URL = process.env.COTEJO_SERVER_URL ?? 'http://127.0.0.1:4100';
+const BETTER_AUTH_SECRET =
+  process.env.BETTER_AUTH_SECRET ??
+  'cotejo-dev-better-auth-secret-change-in-prod-32bytes!';
 
 // Fixed deterministic IDs for repeatable local demos
 const DEMO_TENANT_ID = '11111111-1111-4111-8111-111111111111';
@@ -48,6 +79,17 @@ const ENTITY_LOGISTICA_ID = '22222222-2222-4222-8222-222222222221';
 const ENTITY_INMOBILIARIA_ID = '22222222-2222-4222-8222-222222222222';
 const TAX_ID_LOGISTICA = '33333333-3333-4333-8333-333333333321';
 const TAX_ID_INMOBILIARIA = '33333333-3333-4333-8333-333333333322';
+const MEMBERSHIP_LOGISTICA_ID = '44444444-4444-4444-8444-444444444421';
+const MEMBERSHIP_INMOBILIARIA_ID = '44444444-4444-4444-8444-444444444422';
+const DEV_MCP_KEY_ID = '55555555-5555-4555-8555-555555555521';
+
+const DEMO_USER_EMAIL = 'cfo@grupoandino.cl';
+const DEMO_USER_PASSWORD = 'CotejoDemo2026!';
+const DEMO_USER_NAME = 'CFO Grupo Andino';
+const DEV_MCP_API_KEY = 'ctk_dev_andino_logistica_mcp_readonly_01';
+
+const POLICY_PROPOSE_KEY = 'maestranza-ceded-dte33-redirect';
+const POLICY_SHADOW_KEY = 'cordillera-missing-rpetc-hold';
 
 function makeValidRut(bodyDigits: string): string {
   return normalizeRut(`${bodyDigits}-${computeRutDv(bodyDigits)}`);
@@ -68,8 +110,19 @@ const APPROVE_IDEMPOTENCY_KEY = 'seed-approve-andino-logistica-4001-v1';
 async function main() {
   const adminPool = createPool(ADMIN_URL);
   const runtimePool = createPool(RUNTIME_URL);
+  let authPool: ReturnType<typeof createPool> | null = null;
 
   try {
+    // -----------------------------------------------------------------------
+    // 0. Ensure 002_auth_sessions.sql schema & auth_runtime role exist (idempotent)
+    // -----------------------------------------------------------------------
+    const authSchemaSql = await fs.promises.readFile(AUTH_SCHEMA_SQL_PATH, 'utf8');
+    await adminPool.query(authSchemaSql);
+
+    authPool = createPool(AUTH_RUNTIME_URL);
+    await assertRuntimeRole(runtimePool, 'app_runtime');
+    await assertRuntimeRole(authPool, 'auth_runtime');
+
     // -----------------------------------------------------------------------
     // 1. Admin bootstrap: Tenant, Legal Entities, and Chilean RUT Tax IDs
     // -----------------------------------------------------------------------
@@ -116,6 +169,67 @@ async function main() {
     };
 
     const stats = { created: 0, reused: 0 };
+
+    // -----------------------------------------------------------------------
+    // 1b. Better-auth local PG17 user, Multi-RUT Memberships & Dev MCP API Key
+    // -----------------------------------------------------------------------
+    const auth = createCotejoAuth({
+      authPool,
+      secret: BETTER_AUTH_SECRET,
+      baseURL: SERVER_BASE_URL,
+      trustedOrigins: [SERVER_BASE_URL, 'http://localhost:5173', 'http://localhost:4100'],
+    });
+
+    const existingUserRes = await authPool.query<{ id: string }>(
+      `SELECT id FROM "user" WHERE lower(email) = lower($1) LIMIT 1`,
+      [DEMO_USER_EMAIL],
+    );
+
+    let demoUserId = existingUserRes.rows[0]?.id ?? null;
+    if (!demoUserId) {
+      const signedUp = await auth.api.signUpEmail({
+        body: {
+          email: DEMO_USER_EMAIL,
+          password: DEMO_USER_PASSWORD,
+          name: DEMO_USER_NAME,
+        },
+      });
+      demoUserId = signedUp.user.id;
+      stats.created += 1;
+    } else {
+      stats.reused += 1;
+    }
+
+    // Grant membership to Andino Logistica SpA FIRST so it is default activeScope
+    const memLogistica = await upsertTenantMembership(authPool, {
+      id: MEMBERSHIP_LOGISTICA_ID,
+      userId: demoUserId,
+      tenantId: DEMO_TENANT_ID,
+      legalEntityId: ENTITY_LOGISTICA_ID,
+      role: 'cfo',
+    });
+    stats[memLogistica.created ? 'created' : 'reused'] += 1;
+
+    const memInmobiliaria = await upsertTenantMembership(authPool, {
+      id: MEMBERSHIP_INMOBILIARIA_ID,
+      userId: demoUserId,
+      tenantId: DEMO_TENANT_ID,
+      legalEntityId: ENTITY_INMOBILIARIA_ID,
+      role: 'cfo',
+    });
+    stats[memInmobiliaria.created ? 'created' : 'reused'] += 1;
+
+    // Seed deterministic SHA-256 hashed MCP API key for Andino Logistica SpA
+    const seededKey = await upsertDeterministicMcpApiKey(authPool, {
+      id: DEV_MCP_KEY_ID,
+      rawKey: DEV_MCP_API_KEY,
+      label: 'Local Dev MCP Agent (Andino Logistica SpA)',
+      tenantId: DEMO_TENANT_ID,
+      legalEntityId: ENTITY_LOGISTICA_ID,
+      createdByUserId: demoUserId,
+      scopes: ['mcp:read', 'mcp:draft'],
+    });
+    stats[seededKey.created ? 'created' : 'reused'] += 1;
 
     // -----------------------------------------------------------------------
     // 2. Entity 1: Andino Logistica SpA
@@ -281,7 +395,7 @@ async function main() {
       await recordDecision(runtimePool, scopeLogistica, {
         obligationId: oblClean.id,
         expectedAssessmentId: latestCleanAssessment.id,
-        actorId: 'cfo@grupoandino.cl',
+        actorId: DEMO_USER_EMAIL,
         action: 'approve_for_payment',
         idempotencyKey: APPROVE_IDEMPOTENCY_KEY,
         rationale: 'Verified clean against complete SII RPETC snapshot; approved for payment batch.',
@@ -366,6 +480,55 @@ async function main() {
       stats.reused += 1;
     }
 
+    // 2f. Demo Policy Rules for Andino Logistica SpA (1 propose + 1 shadow)
+    const existingPolicies = await listRuleVersions(runtimePool, scopeLogistica);
+    const policyByKey = new Map(existingPolicies.map((p) => [p.ruleKey, p]));
+
+    if (!policyByKey.has(POLICY_PROPOSE_KEY)) {
+      await createRuleVersion(runtimePool, scopeLogistica, {
+        ruleKey: POLICY_PROPOSE_KEY,
+        actorId: DEMO_USER_EMAIL,
+        definition: {
+          matchIssuerRut: RUT_PROV_MAESTRANZA,
+          matchDocumentType: 'dte_33',
+          recommendedAction: 'redirect_to_cessionaire',
+          rationaleTemplate:
+            'Recurring factoring cession for Maestranza DTE 33; redirect payment to verified RPETC cessionaire.',
+        },
+      });
+      await recordShadowOutcome(runtimePool, scopeLogistica, {
+        ruleKey: POLICY_PROPOSE_KEY,
+        matched: true,
+        actorId: DEMO_USER_EMAIL,
+      });
+      await transitionRuleMode(runtimePool, scopeLogistica, {
+        ruleKey: POLICY_PROPOSE_KEY,
+        targetMode: 'propose',
+        actorId: DEMO_USER_EMAIL,
+      });
+      stats.created += 1;
+    } else {
+      stats.reused += 1;
+    }
+
+    if (!policyByKey.has(POLICY_SHADOW_KEY)) {
+      await createRuleVersion(runtimePool, scopeLogistica, {
+        ruleKey: POLICY_SHADOW_KEY,
+        actorId: DEMO_USER_EMAIL,
+        definition: {
+          matchIssuerRut: RUT_PROV_CORDILLERA,
+          matchDocumentType: 'dte_33',
+          maxAmountClp: 10_000_000,
+          recommendedAction: 'hold_payment',
+          rationaleTemplate:
+            'Hold Cordillera DTE 33 obligations <= 10M CLP while complete SII RPETC coverage is pending.',
+        },
+      });
+      stats.created += 1;
+    } else {
+      stats.reused += 1;
+    }
+
     // -----------------------------------------------------------------------
     // 3. Entity 2: Andino Inmobiliaria Ltda (Multi-RUT Isolation + Partial Snapshot)
     // -----------------------------------------------------------------------
@@ -429,18 +592,26 @@ async function main() {
     }
 
     // -----------------------------------------------------------------------
-    // 4. Read back live queues under app_runtime (FORCE RLS) & print summary
+    // 4. Read back live queues & policies under app_runtime (FORCE RLS)
     // -----------------------------------------------------------------------
     const logisticaQueue = await listObligationsQueue(runtimePool, scopeLogistica);
+    const logisticaPolicies = await listRuleVersions(runtimePool, scopeLogistica);
     const inmobiliariaQueue = await listObligationsQueue(runtimePool, scopeInmobiliaria);
 
     console.log('\n=== Cotejo Dev Seed Complete (Idempotent) ===');
     console.log(
       `Operations: ${stats.created} created, ${stats.reused} reused (zero duplicates)`,
     );
+    console.log('\nDemo Better-auth User (Local PG17):');
+    console.log(`  Email:    ${DEMO_USER_EMAIL}`);
+    console.log(`  Password: ${DEMO_USER_PASSWORD}`);
+    console.log(
+      `  Memberships: Andino Logistica SpA (${ENTITY_LOGISTICA_ID}), Andino Inmobiliaria Ltda (${ENTITY_INMOBILIARIA_ID})`,
+    );
+
     console.log('\nTenant: Grupo Andino Demo');
     console.log(
-      `  - Andino Logistica SpA     (${RUT_ANDINO_LOGISTICA}): ${ENTITY_LOGISTICA_ID} [${logisticaQueue.length} obligations]`,
+      `  - Andino Logistica SpA     (${RUT_ANDINO_LOGISTICA}): ${ENTITY_LOGISTICA_ID} [${logisticaQueue.length} obligations, ${logisticaPolicies.length} policies]`,
     );
     for (const item of logisticaQueue) {
       const dec = item.latestDecision
@@ -448,6 +619,11 @@ async function main() {
         : 'none';
       console.log(
         `      • ${item.documentType} folio=${item.folio} clp=${item.amountClp} result=${item.latestAssessment?.result ?? 'none'} (${item.latestAssessment?.reasonCode ?? '-'}) dup=${item.hasDuplicateIngestion} ingestions=${item.ingestionCount} decision=${dec}`,
+      );
+    }
+    for (const pol of logisticaPolicies) {
+      console.log(
+        `      • policy ${pol.ruleKey} v${pol.version} mode=${pol.mode} action=${pol.definition.recommendedAction} matches=${pol.shadowMatches}`,
       );
     }
 
@@ -460,25 +636,32 @@ async function main() {
       );
     }
 
-    console.log('\n# Export these in your shell before starting the server:');
-    console.log(`export DEV_TENANT_ID="${DEMO_TENANT_ID}"`);
-    console.log(`export DEV_ENTITY_ID="${ENTITY_LOGISTICA_ID}"`);
-    console.log(`# Secondary entity (Andino Inmobiliaria Ltda):`);
-    console.log(`# export DEV_ENTITY_ID="${ENTITY_INMOBILIARIA_ID}"`);
+    console.log('\n# 1) Sign in as CFO (saves Better-auth httpOnly cookie):');
+    console.log(
+      `curl -s -c /tmp/cotejo.cookies -X POST ${SERVER_BASE_URL}/api/auth/sign-in/email \\\n  -H "Content-Type: application/json" \\\n  -H "Origin: ${SERVER_BASE_URL}" \\\n  -d '{"email":"${DEMO_USER_EMAIL}","password":"${DEMO_USER_PASSWORD}"}' | jq`,
+    );
 
-    console.log('\n# Sample curl commands:');
-    console.log(`curl -s ${SERVER_BASE_URL}/api/health | jq`);
+    console.log('\n# 2) Inspect active session, exception queue & bitemporal audit pack:');
+    console.log(`curl -s -b /tmp/cotejo.cookies ${SERVER_BASE_URL}/api/session | jq`);
+    console.log(`curl -s -b /tmp/cotejo.cookies ${SERVER_BASE_URL}/api/queue | jq`);
     console.log(
-      `curl -s ${SERVER_BASE_URL}/api/queue \\\n  -H "x-cotejo-tenant-id: ${DEMO_TENANT_ID}" \\\n  -H "x-cotejo-entity-id: ${ENTITY_LOGISTICA_ID}" | jq`,
+      `curl -s -b /tmp/cotejo.cookies ${SERVER_BASE_URL}/api/obligations/${oblCeded.id}/audit | jq`,
     );
+
+    console.log('\n# 3) Switch active legal entity (multi-RUT BPO switching):');
     console.log(
-      `curl -s ${SERVER_BASE_URL}/api/obligations/${oblCeded.id}/audit \\\n  -H "x-cotejo-tenant-id: ${DEMO_TENANT_ID}" \\\n  -H "x-cotejo-entity-id: ${ENTITY_LOGISTICA_ID}" | jq`,
+      `curl -s -b /tmp/cotejo.cookies -c /tmp/cotejo.cookies -X POST ${SERVER_BASE_URL}/api/session/active-entity \\\n  -H "Content-Type: application/json" \\\n  -H "Origin: ${SERVER_BASE_URL}" \\\n  -d '{"tenantId":"${DEMO_TENANT_ID}","legalEntityId":"${ENTITY_INMOBILIARIA_ID}"}' | jq`,
     );
+
+    console.log('\n# 4) Call read-only + draft-proposal Streamable HTTP /mcp with scoped API key:');
     console.log(
-      `curl -s -X POST ${SERVER_BASE_URL}/mcp \\\n  -H "Content-Type: application/json" \\\n  -H "Accept: application/json, text/event-stream" \\\n  -H "x-cotejo-tenant-id: ${DEMO_TENANT_ID}" \\\n  -H "x-cotejo-entity-id: ${ENTITY_LOGISTICA_ID}" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | jq`,
+      `curl -s -X POST ${SERVER_BASE_URL}/mcp \\\n  -H "Content-Type: application/json" \\\n  -H "Accept: application/json, text/event-stream" \\\n  -H "Authorization: Bearer ${DEV_MCP_API_KEY}" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | jq`,
     );
     console.log('');
   } finally {
+    if (authPool) {
+      await authPool.end();
+    }
     await runtimePool.end();
     await adminPool.end();
   }

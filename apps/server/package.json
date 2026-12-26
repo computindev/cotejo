@@ -8,7 +8,7 @@
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --exclude test/**/*.integration.test.ts --passWithNoTests",
-    "test:integration": "vitest run test/server-e2e.integration.test.ts"
+    "test:integration": "vitest run test/server-e2e.integration.test.ts test/auth-sessions.integration.test.ts"
   },
   "dependencies": {
     "@cotejo/adapters": "workspace:*",
@@ -17,6 +17,7 @@
     "@cotejo/mcp": "workspace:*",
     "@hono/node-server": "^1.14.1",
     "@modelcontextprotocol/sdk": "^1.20.2",
+    "better-auth": "^1.7.32",
     "hono": "^4.7.7",
     "pg": "^8.14.1",
     "zod": "^3.25.0"

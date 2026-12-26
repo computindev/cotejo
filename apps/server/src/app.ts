@@ -10,28 +10,42 @@ import {
 } from '@cotejo/adapters';
 import { RuleDefinitionSchema, RuleModeSchema } from '@cotejo/core';
 import {
+  createMcpApiKey,
   createRuleVersion,
   evaluateAndPersistCession,
   findObligationByKey,
   getObligationAuditPack,
   ingestObligation,
+  listMcpApiKeys,
   listObligationsQueue,
   listRuleVersions,
+  MCP_ALLOWED_SCOPES,
   recordCessionEvidence,
   recordDecision,
   recordShadowOutcome,
   recordSourceSnapshot,
+  revokeMcpApiKey,
   transitionRuleMode,
+  verifyUserMembership,
   type TenantScope,
 } from '@cotejo/db';
 import {
   createCotejoMcpServer,
   verifyDecisionDraftToken,
 } from '@cotejo/mcp';
+import {
+  formatSessionApiResponse,
+  resolveHumanSession,
+  resolveMcpAuth,
+  serializeActiveEntityCookie,
+  serializeClearActiveEntityCookie,
+  type CotejoAuth,
+} from './auth.js';
 import { jsonCsrfGuard } from './csrf.js';
 
 export interface SessionContext {
   actorId: string;
+  userId?: string;
   scope: TenantScope;
 }
 
@@ -41,10 +55,23 @@ export interface CreateServerOptions {
   webBaseUrl: string;
   draftSigningSecret: string;
   /**
-   * Resolves authenticated human session (Better-auth adapter in production;
-   * injectable in tests for deterministic multi-tenant verification).
+   * Local PG17 Better-auth instance + least-privilege `auth_runtime` pool.
+   * When provided, mounts `/api/auth/*`, `/api/session`, `/api/session/active-entity`,
+   * `/api/auth/api-keys*`, and resolves real httpOnly cookie sessions for `/api/*`
+   * plus scoped `Bearer ctk_...` API keys for `/mcp`.
    */
-  resolveSession: (req: Request) => Promise<SessionContext | null>;
+  auth?: CotejoAuth;
+  authPool?: pg.Pool;
+  /**
+   * Injectable session resolver (used by tests for deterministic multi-tenant
+   * verification). When omitted, `auth` + `authPool` must be provided.
+   */
+  resolveSession?: (req: Request) => Promise<SessionContext | null>;
+  /**
+   * Optional custom resolver for `/mcp`. Defaults to `resolveMcpAuth` when
+   * `auth` + `authPool` are provided, otherwise falls back to `resolveSession`.
+   */
+  resolveMcpSession?: (req: Request) => Promise<SessionContext | null>;
 }
 
 const IngestRcvBodySchema = z.object({
@@ -94,31 +121,219 @@ const TransitionPolicyBodySchema = z.object({
   targetMode: RuleModeSchema,
 });
 
-export function createCotejoApp(options: CreateServerOptions) {
-  const { pool, allowedOrigins, webBaseUrl, draftSigningSecret, resolveSession } = options;
+const ActiveEntityBodySchema = z.object({
+  tenantId: z.string().uuid(),
+  legalEntityId: z.string().uuid(),
+});
 
+const CreateApiKeyBodySchema = z.object({
+  label: z.string().trim().min(2).max(120),
+  scopes: z
+    .array(z.enum(MCP_ALLOWED_SCOPES))
+    .min(1)
+    .default([...MCP_ALLOWED_SCOPES]),
+  expiresInDays: z.number().int().min(1).max(365).optional(),
+});
+
+const UuidParamSchema = z.string().uuid();
+
+export function createCotejoApp(options: CreateServerOptions) {
+  const {
+    pool,
+    allowedOrigins,
+    webBaseUrl,
+    draftSigningSecret,
+    auth,
+    authPool,
+    resolveSession,
+    resolveMcpSession,
+  } = options;
+
+  const hasBetterAuth = Boolean(auth && authPool);
+  if ((auth && !authPool) || (!auth && authPool)) {
+    throw new Error('Both auth and authPool must be provided together.');
+  }
+  if (!hasBetterAuth && !resolveSession) {
+    throw new Error(
+      'Either (auth + authPool) or resolveSession must be configured on createCotejoApp.',
+    );
+  }
+
+  const secureCookies = webBaseUrl.startsWith('https://');
   const app = new Hono<{ Variables: { session: SessionContext } }>();
 
   app.get('/api/health', (c) =>
     c.json({ ok: true, service: 'cotejo-server', version: '0.0.1' }),
   );
 
-  // Explicit CSRF protection on all mutating /api/* routes (including JSON)
+  // Explicit CSRF protection on all mutating /api/* routes (including JSON & Better-auth mutations)
   app.use('/api/*', jsonCsrfGuard(allowedOrigins));
 
-  // Authenticated session + tenant/entity scope resolution
+  // Authenticated session + tenant/entity scope resolution for domain /api/* routes
   app.use('/api/*', async (c, next) => {
-    if (c.req.path === '/api/health') {
+    const reqPath = c.req.path;
+    if (reqPath === '/api/health') {
       await next();
       return;
     }
-    const session = await resolveSession(c.req.raw);
-    if (!session) {
+
+    // Better-auth endpoints (/api/auth/* except /api/auth/api-keys*) and /api/session*
+    // perform their own authentication/membership handling.
+    if (
+      hasBetterAuth &&
+      (reqPath === '/api/session' ||
+        reqPath === '/api/session/active-entity' ||
+        (reqPath.startsWith('/api/auth/') && !reqPath.startsWith('/api/auth/api-keys')))
+    ) {
+      await next();
+      return;
+    }
+
+    if (resolveSession) {
+      const session = await resolveSession(c.req.raw);
+      if (!session) {
+        return c.json({ error: 'UNAUTHENTICATED' }, 401);
+      }
+      c.set('session', session);
+      await next();
+      return;
+    }
+
+    const resolved = await resolveHumanSession(auth!, authPool!, c.req.raw);
+    if (!resolved) {
       return c.json({ error: 'UNAUTHENTICATED' }, 401);
     }
-    c.set('session', session);
+    if (!resolved.activeMembership) {
+      return c.json({ error: 'NO_ACTIVE_ENTITY_MEMBERSHIP' }, 403);
+    }
+
+    c.set('session', {
+      actorId: resolved.user.email,
+      userId: resolved.user.id,
+      scope: {
+        tenantId: resolved.activeMembership.tenantId,
+        legalEntityId: resolved.activeMembership.legalEntityId,
+      },
+    });
     await next();
   });
+
+  // -------------------------------------------------------------------------
+  // Better-auth local PG17 sessions, multi-RUT switching & scoped MCP API keys
+  // -------------------------------------------------------------------------
+  if (auth && authPool) {
+    app.get('/api/session', async (c) => {
+      const resolved = await resolveHumanSession(auth, authPool, c.req.raw);
+      if (!resolved) {
+        return c.json({ error: 'UNAUTHENTICATED' }, 401);
+      }
+      return c.json(formatSessionApiResponse(resolved));
+    });
+
+    app.post('/api/session/active-entity', async (c) => {
+      const resolved = await resolveHumanSession(auth, authPool, c.req.raw);
+      if (!resolved) {
+        return c.json({ error: 'UNAUTHENTICATED' }, 401);
+      }
+
+      const body = ActiveEntityBodySchema.safeParse(await c.req.json());
+      if (!body.success) {
+        return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+      }
+
+      const verified = await verifyUserMembership(authPool, resolved.user.id, {
+        tenantId: body.data.tenantId,
+        legalEntityId: body.data.legalEntityId,
+      });
+      if (!verified) {
+        return c.json({ error: 'FORBIDDEN_ENTITY_SCOPE' }, 403);
+      }
+
+      c.header(
+        'Set-Cookie',
+        serializeActiveEntityCookie(
+          { tenantId: verified.tenantId, legalEntityId: verified.legalEntityId },
+          secureCookies,
+        ),
+      );
+
+      return c.json(
+        formatSessionApiResponse({
+          user: resolved.user,
+          memberships: resolved.memberships,
+          activeMembership: verified,
+        }),
+      );
+    });
+
+    app.get('/api/auth/api-keys', async (c) => {
+      const session = c.get('session');
+      const apiKeys = await listMcpApiKeys(authPool, session.scope);
+      return c.json({ count: apiKeys.length, apiKeys });
+    });
+
+    app.post('/api/auth/api-keys', async (c) => {
+      const session = c.get('session');
+      if (!session.userId) {
+        return c.json({ error: 'UNAUTHENTICATED' }, 401);
+      }
+
+      const body = CreateApiKeyBodySchema.safeParse(await c.req.json());
+      if (!body.success) {
+        return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+      }
+
+      const expiresAt =
+        body.data.expiresInDays !== undefined
+          ? new Date(Date.now() + body.data.expiresInDays * 24 * 60 * 60 * 1000)
+          : null;
+
+      const created = await createMcpApiKey(authPool, {
+        tenantId: session.scope.tenantId,
+        legalEntityId: session.scope.legalEntityId,
+        createdByUserId: session.userId,
+        label: body.data.label,
+        scopes: body.data.scopes,
+        expiresAt,
+      });
+
+      return c.json(created, 201);
+    });
+
+    app.post('/api/auth/api-keys/:id/revoke', async (c) => {
+      const session = c.get('session');
+      const parsedId = UuidParamSchema.safeParse(c.req.param('id'));
+      if (!parsedId.success) {
+        return c.json({ error: 'INVALID_API_KEY_ID' }, 400);
+      }
+
+      const revoked = await revokeMcpApiKey(authPool, session.scope, parsedId.data);
+      if (!revoked) {
+        return c.json({ error: 'API_KEY_NOT_FOUND' }, 404);
+      }
+
+      return c.json(revoked, 200);
+    });
+
+    app.all('/api/auth/*', async (c) => {
+      const response = await auth.handler(c.req.raw);
+
+      if (c.req.path === '/api/auth/sign-out') {
+        const headers = new Headers(response.headers);
+        headers.append(
+          'Set-Cookie',
+          serializeClearActiveEntityCookie(secureCookies),
+        );
+        return new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
+      }
+
+      return response;
+    });
+  }
 
   app.post('/api/ingest/rcv', async (c) => {
     const session = c.get('session');
@@ -503,7 +718,15 @@ export function createCotejoApp(options: CreateServerOptions) {
 
   // Read-only + draft-proposal Streamable HTTP MCP surface
   app.all('/mcp', async (c) => {
-    const session = await resolveSession(c.req.raw);
+    let session: SessionContext | null = null;
+    if (resolveMcpSession) {
+      session = await resolveMcpSession(c.req.raw);
+    } else if (hasBetterAuth) {
+      session = await resolveMcpAuth(auth!, authPool!, c.req.raw);
+    } else if (resolveSession) {
+      session = await resolveSession(c.req.raw);
+    }
+
     if (!session) {
       return c.json({ error: 'UNAUTHENTICATED' }, 401);
     }

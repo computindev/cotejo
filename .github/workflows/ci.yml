@@ -53,10 +53,12 @@ jobs:
       - name: Build Web UI
         run: pnpm build:web
 
-      - name: Apply PostgreSQL 17 Bitemporal & FORCE RLS Schema
+      - name: Apply PostgreSQL 17 Bitemporal, FORCE RLS & Auth Sessions Schema
         run: |
           PGPASSWORD=postgres_dev_only psql -h 127.0.0.1 -p 5439 -U postgres -d cotejo_dev \
             -v ON_ERROR_STOP=1 -f packages/db/sql/001_init_bitemporal_rls.sql
+          PGPASSWORD=postgres_dev_only psql -h 127.0.0.1 -p 5439 -U postgres -d cotejo_dev \
+            -v ON_ERROR_STOP=1 -f packages/db/sql/002_auth_sessions.sql
 
       - name: PostgreSQL 17 FORCE RLS & Bitemporal Anchor Test
         run: pnpm test:db

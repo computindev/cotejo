@@ -12,6 +12,7 @@ import {
   type McpApiKeySummary,
 } from './api';
 import { formatShortTimestamp } from './CoveragePill';
+import { VaultPanel } from './VaultPanel';
 
 export interface ApiKeysPanelProps {
   activeEntityName?: string | undefined;
@@ -483,6 +484,12 @@ export function ApiKeysPanel({
           </div>
         </section>
       )}
+
+      {/* Credential Vault (Kody Lock) Governance Section */}
+      <VaultPanel
+        activeEntityName={activeEntityName}
+        activeEntityRut={activeEntityRut}
+      />
     </div>
   );
 }

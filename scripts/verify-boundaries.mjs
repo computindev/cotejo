@@ -9,8 +9,10 @@
  *    - FORBID non-deterministic wall-clock calls: Date.now() and new Date() with empty args
  * 2. apps/web/src/**:
  *    - FORBID importing: effect, nuqs, pg, @cotejo/db, @cotejo/server, @cotejo/mcp
+ *    - FORBID importing vault/live egress subpaths: @cotejo/db/vault, @cotejo/adapters/live, @cotejo/adapters/broker, or any vault-repo path
  * 3. packages/mcp/src/** (excluding *.test.ts):
  *    - FORBID registering MCP tool names matching /approve|execute|mutate|pay|delete/i
+ *    - FORBID importing vault/live egress subpaths: @cotejo/db/vault, @cotejo/adapters/live, @cotejo/adapters/broker, or any vault-repo path
  * 4. Weak-test audit across all *.test.ts / *.test.tsx files:
  *    - FORBID .skip( and .only(
  *    - Flag any test file with zero expect( calls
@@ -172,6 +174,23 @@ function matchesForbiddenPackage(specifier, forbiddenList) {
   return null;
 }
 
+const VAULT_AND_LIVE_FORBIDDEN_IMPORTS = [
+  '@cotejo/db/vault',
+  '@cotejo/adapters/live',
+  '@cotejo/adapters/broker',
+];
+
+function matchesVaultOrLiveForbidden(specifier) {
+  const hit = matchesForbiddenPackage(specifier, VAULT_AND_LIVE_FORBIDDEN_IMPORTS);
+  if (hit) {
+    return hit;
+  }
+  if (/(?:^|\/)vault-repo(?:\.[a-z0-9]+)?$/i.test(specifier) || specifier.includes('vault-repo')) {
+    return 'vault-repo';
+  }
+  return null;
+}
+
 const violations = [];
 function report(filePath, line, rule, detail) {
   const rel = path.relative(REPO_ROOT, filePath);
@@ -244,6 +263,17 @@ for (const file of webFiles) {
   const noComments = stripComments(raw);
 
   for (const imp of extractImports(noComments)) {
+    const vaultHit = matchesVaultOrLiveForbidden(imp.specifier);
+    if (vaultHit) {
+      report(
+        file,
+        imp.line,
+        'WEB_FORBIDDEN_VAULT_OR_LIVE_IMPORT',
+        `apps/web cannot import '${imp.specifier}' (forbidden vault/live path: ${vaultHit})`,
+      );
+      continue;
+    }
+
     const hit = matchesForbiddenPackage(imp.specifier, WEB_FORBIDDEN_IMPORTS);
     if (hit) {
       report(
@@ -269,6 +299,18 @@ const discoveredMcpTools = [];
 for (const file of mcpFiles) {
   const raw = fs.readFileSync(file, 'utf8');
   const noComments = stripComments(raw);
+
+  for (const imp of extractImports(noComments)) {
+    const vaultHit = matchesVaultOrLiveForbidden(imp.specifier);
+    if (vaultHit) {
+      report(
+        file,
+        imp.line,
+        'MCP_FORBIDDEN_VAULT_OR_LIVE_IMPORT',
+        `packages/mcp cannot import '${imp.specifier}' (forbidden vault/live path: ${vaultHit}). MCP must NEVER touch credential decryption or live egress code.`,
+      );
+    }
+  }
 
   // Detect server.tool('name', ...) and server.registerTool('name', ...)
   for (const match of noComments.matchAll(/\.(?:tool|registerTool)\s*\(\s*(['"`])([^'"`\n]+)\1/g)) {

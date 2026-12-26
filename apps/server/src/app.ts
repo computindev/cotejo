@@ -55,6 +55,8 @@ import {
   type CotejoAuth,
 } from './auth.js';
 import { jsonCsrfGuard } from './csrf.js';
+import { httpTelemetryMiddleware, type TelemetrySink } from './telemetry.js';
+import { registerVaultRoutes, type VaultServicePort } from './vault-routes.js';
 
 export interface SessionContext {
   actorId: string;
@@ -117,6 +119,17 @@ export interface CreateServerOptions {
    * `auth` + `authPool` are provided, otherwise falls back to `resolveSession`.
    */
   resolveMcpSession?: (req: Request) => Promise<SessionContext | null>;
+  /**
+   * Optional zero-OTel redacted telemetry callback (`http.request`, `sync.run`,
+   * `credential.access`). Route templates only; sync throws & async rejections
+   * are isolated so telemetry never crashes requests.
+   */
+  onEvent?: TelemetrySink;
+  /**
+   * Optional decoupled Credential Vault port (`VaultServicePort`). When omitted,
+   * `/api/vault/*` routes fail closed with `503 VAULT_NOT_CONFIGURED`.
+   */
+  vault?: VaultServicePort;
 }
 
 const IngestRcvBodySchema = z.object({
@@ -211,6 +224,8 @@ export function createCotejoApp(options: CreateServerOptions) {
     authPool,
     resolveSession,
     resolveMcpSession,
+    onEvent,
+    vault,
   } = options;
 
   const hasBetterAuth = Boolean(auth && authPool);
@@ -226,8 +241,18 @@ export function createCotejoApp(options: CreateServerOptions) {
   const secureCookies = webBaseUrl.startsWith('https://');
   const app = new Hono<{ Variables: { session: SessionContext } }>();
 
+  // Zero-OTel redacted HTTP request telemetry middleware (route templates only)
+  if (onEvent) {
+    app.use('*', httpTelemetryMiddleware(onEvent));
+  }
+
   app.get('/api/health', (c) =>
-    c.json({ ok: true, service: 'cotejo-server', version: '0.0.1' }),
+    c.json({
+      ok: true,
+      service: 'cotejo-server',
+      version: '0.0.1',
+      vaultConfigured: Boolean(vault),
+    }),
   );
 
   // Explicit CSRF protection on all mutating /api/* routes (including JSON & Better-auth mutations)
@@ -1176,6 +1201,12 @@ export function createCotejoApp(options: CreateServerOptions) {
       }
       return c.json({ error: 'POLICY_TRANSITION_FAILED', detail: msg }, 400);
     }
+  });
+
+  // Credential Vault metadata & Kody Lock routes (fail-closed 503 if vault unconfigured)
+  registerVaultRoutes(app, {
+    ...(vault ? { vault } : {}),
+    requireRoles,
   });
 
   // Read-only + draft-proposal Streamable HTTP MCP surface

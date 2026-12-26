@@ -130,6 +130,7 @@ export function ExceptionInbox({
       void queryClient.invalidateQueries({ queryKey: ['claimWindow'] });
       void queryClient.invalidateQueries({ queryKey: ['policies'] });
       void queryClient.invalidateQueries({ queryKey: ['apiKeys'] });
+      void queryClient.invalidateQueries({ queryKey: ['vaultCredentials'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });

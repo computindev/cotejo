@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+export type AppView = 'inbox' | 'reconciliation' | 'policies' | 'keys';
+
 export const ControlResultSchema = z.enum([
   'clean',
   'exception',
@@ -739,4 +741,512 @@ export async function switchActiveEntity(
   const json: unknown = await res.json().catch(() => null);
   const parsed = SessionResponseSchema.safeParse(json);
   return parsed.success ? parsed.data : null;
+}
+
+// ---------------------------------------------------------------------------
+// Control #2 — Bank Statement Reconciliation & Partial Credit Notes
+// ---------------------------------------------------------------------------
+
+export const BankStatementFormatSchema = z.enum(['auto', 'csv', 'ofx']);
+export type BankStatementFormat = z.infer<typeof BankStatementFormatSchema>;
+
+export const BankSnapshotSummarySchema = z.object({
+  id: z.string(),
+  status: SnapshotStatusSchema,
+  effectiveAt: z.string(),
+  validUntil: z.string(),
+  recordedAt: z.string(),
+});
+export type BankSnapshotSummary = z.infer<typeof BankSnapshotSummarySchema>;
+
+export const LinkedCreditNoteSchema = z.object({
+  obligationId: z.string(),
+  folio: z.string(),
+  amountClp: z.number(),
+});
+export type LinkedCreditNote = z.infer<typeof LinkedCreditNoteSchema>;
+
+export const MatchedBankPaymentSchema = z.object({
+  evidenceId: z.string(),
+  txId: z.string(),
+  amountClp: z.number(),
+  bookedAt: z.string(),
+  counterpartyRut: z.string().nullable().optional().transform((v) => v ?? null),
+  reference: z.string().nullable().optional().transform((v) => v ?? null),
+  isDuplicateFlag: z.boolean().optional(),
+});
+export type MatchedBankPayment = z.infer<typeof MatchedBankPaymentSchema>;
+
+export const ReconciliationAssessmentSummarySchema = z.object({
+  id: z.string(),
+  result: ControlResultSchema,
+  reasonCode: z.string(),
+  summary: z.string(),
+  cleanValidUntil: z.string().nullable(),
+  recordedAt: z.string(),
+});
+export type ReconciliationAssessmentSummary = z.infer<
+  typeof ReconciliationAssessmentSummarySchema
+>;
+
+export const ReconciliationItemSchema = z.object({
+  obligationId: z.string(),
+  issuerRut: z.string(),
+  folio: z.string(),
+  documentType: z.string(),
+  amountClp: z.number(),
+  issuedAt: z.string(),
+  creditNotesTotalClp: z.number(),
+  netPayableClp: z.number(),
+  linkedCreditNotes: z.array(LinkedCreditNoteSchema),
+  matchedPayments: z.array(MatchedBankPaymentSchema),
+  latestAssessment: ReconciliationAssessmentSummarySchema.nullable(),
+});
+export type ReconciliationItem = z.infer<typeof ReconciliationItemSchema>;
+
+export const ReconciliationResponseSchema = z.object({
+  count: z.number().int().nonnegative(),
+  latestBankSnapshot: BankSnapshotSummarySchema.nullable(),
+  items: z.array(ReconciliationItemSchema),
+});
+export type ReconciliationResponse = z.infer<typeof ReconciliationResponseSchema>;
+
+export const IngestBankStatementReevaluatedItemSchema = z.object({
+  obligationId: z.string(),
+  folio: z.string().optional(),
+  result: ControlResultSchema,
+  reasonCode: z.string().optional(),
+  cleanValidUntil: z.string().nullable().optional(),
+});
+export type IngestBankStatementReevaluatedItem = z.infer<
+  typeof IngestBankStatementReevaluatedItemSchema
+>;
+
+export const IngestBankStatementUnmatchedSchema = z.union([
+  z.string(),
+  z
+    .object({
+      transactionId: z.string().optional(),
+      txId: z.string().optional(),
+      id: z.string().optional(),
+      amountClp: z.number().optional(),
+      description: z.string().optional(),
+    })
+    .passthrough(),
+]);
+
+export const IngestBankStatementAmbiguousSchema = z.union([
+  z.string(),
+  z
+    .object({
+      transactionId: z.string().optional(),
+      txId: z.string().optional(),
+      candidateObligationIds: z.array(z.string()).optional(),
+      reason: z.string().optional(),
+    })
+    .passthrough(),
+]);
+
+export const IngestBankStatementResponseSchema = z.object({
+  snapshotId: z.string(),
+  detectedFormat: z.enum(['csv', 'ofx']),
+  status: SnapshotStatusSchema,
+  validUntil: z.string(),
+  payloadSha256: z.string(),
+  totalTransactions: z.number().int().nonnegative(),
+  matchedCount: z.number().int().nonnegative(),
+  unmatchedTransactions: z.union([
+    z.array(IngestBankStatementUnmatchedSchema),
+    z.number().int().nonnegative(),
+  ]),
+  ambiguousTransactions: z.union([
+    z.array(IngestBankStatementAmbiguousSchema),
+    z.number().int().nonnegative(),
+  ]),
+  warnings: z.array(z.string()),
+  reevaluated: z.array(IngestBankStatementReevaluatedItemSchema),
+});
+export type IngestBankStatementResponse = z.infer<
+  typeof IngestBankStatementResponseSchema
+>;
+
+export const LinkCreditNoteResponseSchema = z.object({
+  linkId: z.string(),
+  targetObligationId: z.string(),
+  creditNoteObligationId: z.string(),
+  assessment: z
+    .object({
+      id: z.string().optional(),
+      result: ControlResultSchema.optional(),
+      reasonCode: z.string().optional(),
+      summary: z.string().optional(),
+      cleanValidUntil: z.string().nullable().optional(),
+      recordedAt: z.string().optional(),
+    })
+    .passthrough()
+    .optional(),
+});
+export type LinkCreditNoteResponse = z.infer<typeof LinkCreditNoteResponseSchema>;
+
+export interface ReconciliationReasonMeta {
+  code: string;
+  label: string;
+  detail: string;
+}
+
+export function describeReconciliationReason(reasonCode: string): ReconciliationReasonMeta {
+  switch (reasonCode) {
+    case 'DUPLICATE_PAYMENT_DETECTED':
+      return {
+        code: reasonCode,
+        label: 'Pago duplicado detectado',
+        detail:
+          'Se registraron dos o más egresos bancarios no reversados para la misma obligación o contraparte/monto.',
+      };
+    case 'OVERPAYMENT_IGNORING_CREDIT_NOTE':
+      return {
+        code: reasonCode,
+        label: 'Sobrepago ignorando Nota de Crédito',
+        detail:
+          'El pago bancario cubrió el monto bruto sin descontar las Notas de Crédito (DTE 61) vinculadas.',
+      };
+    case 'OVERPAYMENT_DETECTED':
+      return {
+        code: reasonCode,
+        label: 'Sobrepago detectado',
+        detail: 'El total pagado en cartola excede el monto neto a pagar de la obligación.',
+      };
+    case 'UNDERPAYMENT_OR_PARTIAL_PAYMENT':
+      return {
+        code: reasonCode,
+        label: 'Pago parcial / saldo pendiente',
+        detail:
+          'El total conciliado en cartola bancaria es menor al monto neto a pagar de la obligación.',
+      };
+    case 'PAYMENT_NOT_FOUND_IN_STATEMENT':
+      return {
+        code: reasonCode,
+        label: 'Pago no encontrado en cartola',
+        detail:
+          'Existe snapshot bancario completo vigente, pero ningún egreso concilió esta obligación.',
+      };
+    case 'CREDIT_NOTE_INOPONIBLE_POST_CESSION':
+      return {
+        code: reasonCode,
+        label: 'Nota de Crédito inoponible post-cesión (Ley 19.983)',
+        detail:
+          'La Nota de Crédito llegó después de la cesión RPETC; no puede rebajar silenciosamente una factura cedida.',
+      };
+    case 'CREDIT_NOTE_EXCEEDS_OBLIGATION':
+      return {
+        code: reasonCode,
+        label: 'Notas de Crédito exceden monto bruto',
+        detail: 'La suma de Notas de Crédito vinculadas supera el monto bruto de la factura.',
+      };
+    case 'BANK_SNAPSHOT_MISSING':
+      return {
+        code: reasonCode,
+        label: 'Sin cartola bancaria (nunca falso clean)',
+        detail: 'No existe un snapshot bank_feed registrado para evaluar conciliación.',
+      };
+    case 'BANK_SNAPSHOT_INCOMPLETE':
+      return {
+        code: reasonCode,
+        label: 'Cartola bancaria incompleta',
+        detail: 'El último snapshot bank_feed tiene estado partial o failed; no habilita clean.',
+      };
+    case 'BANK_SNAPSHOT_EXPIRED':
+      return {
+        code: reasonCode,
+        label: 'Cartola bancaria expirada (TTL vencido)',
+        detail: 'El último snapshot bank_feed superó su ventana de validez; ingeste nueva cartola.',
+      };
+    case 'RECONCILED_EXACT':
+      return {
+        code: reasonCode,
+        label: 'Conciliado exacto',
+        detail: 'Pago bancario coincide exactamente con la obligación bajo snapshot complete vigente.',
+      };
+    case 'RECONCILED_WITH_PARTIAL_CREDIT_NOTE':
+      return {
+        code: reasonCode,
+        label: 'Conciliado neto con Nota de Crédito',
+        detail:
+          'Pago bancario coincide exactamente con el neto (bruto menos DTE 61) bajo snapshot complete vigente.',
+      };
+    case 'NON_PAYABLE_DOCUMENT_TYPE':
+      return {
+        code: reasonCode,
+        label: 'Documento no pagable (DTE 61)',
+        detail: 'Las Notas de Crédito se vinculan como rebaja a una factura pagable.',
+      };
+    default:
+      return {
+        code: reasonCode,
+        label: reasonCode === 'NO_ASSESSMENT' ? 'Sin evaluación Control #2' : reasonCode,
+        detail: 'Ingeste una cartola bancaria completa para evaluar Control #2.',
+      };
+  }
+}
+
+export function isBankSnapshotFresh(
+  snapshot: BankSnapshotSummary | null,
+  nowMs = Date.now(),
+): {
+  coverageOk: boolean;
+  expired: boolean;
+  label: string;
+} {
+  if (!snapshot) {
+    return {
+      coverageOk: false,
+      expired: true,
+      label: 'Sin snapshot bank_feed',
+    };
+  }
+  const validUntilMs = Date.parse(snapshot.validUntil);
+  const expired = Number.isNaN(validUntilMs) || validUntilMs <= nowMs;
+  if (snapshot.status !== 'complete') {
+    return {
+      coverageOk: false,
+      expired,
+      label: `Snapshot ${snapshot.status.toUpperCase()} (sin cobertura complete)`,
+    };
+  }
+  if (expired) {
+    return {
+      coverageOk: false,
+      expired: true,
+      label: 'Snapshot COMPLETE expirado (TTL vencido)',
+    };
+  }
+  return {
+    coverageOk: true,
+    expired: false,
+    label: 'Cobertura COMPLETE vigente',
+  };
+}
+
+export function summarizeReconciliationItems(items: readonly ReconciliationItem[]): {
+  exceptions: number;
+  missing: number;
+  clean: number;
+  notApplicable: number;
+  totalNetPayableClp: number;
+  totalMatchedPaidClp: number;
+} {
+  let exceptions = 0;
+  let missing = 0;
+  let clean = 0;
+  let notApplicable = 0;
+  let totalNetPayableClp = 0;
+  let totalMatchedPaidClp = 0;
+
+  for (const item of items) {
+    const res = item.latestAssessment?.result ?? 'missing_evidence';
+    if (res === 'exception') exceptions += 1;
+    else if (res === 'clean') clean += 1;
+    else if (res === 'not_applicable') notApplicable += 1;
+    else missing += 1;
+
+    if (item.documentType.toLowerCase() !== 'dte_61') {
+      totalNetPayableClp += item.netPayableClp;
+    }
+    for (const p of item.matchedPayments) {
+      totalMatchedPaidClp += p.amountClp;
+    }
+  }
+
+  return {
+    exceptions,
+    missing,
+    clean,
+    notApplicable,
+    totalNetPayableClp,
+    totalMatchedPaidClp,
+  };
+}
+
+export async function fetchReconciliation(
+  filter: 'exceptions' | 'all',
+): Promise<ReconciliationResponse> {
+  const qs = filter === 'exceptions' ? '?results=exception,missing_evidence' : '';
+  const res = await fetch(`/api/reconciliation${qs}`, { credentials: 'include' });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Reconciliation fetch failed');
+  }
+  return ReconciliationResponseSchema.parse(await res.json());
+}
+
+export async function ingestBankStatement(input: {
+  format: BankStatementFormat;
+  content: string;
+  status: SnapshotStatus;
+  validForHours: number;
+}): Promise<IngestBankStatementResponse> {
+  const res = await fetch('/api/ingest/bank-statement', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Bank statement ingest failed');
+  }
+  return IngestBankStatementResponseSchema.parse(await res.json());
+}
+
+export async function linkCreditNote(input: {
+  targetObligationId: string;
+  creditNoteObligationId: string;
+}): Promise<LinkCreditNoteResponse> {
+  const res = await fetch(
+    `/api/obligations/${encodeURIComponent(input.targetObligationId)}/credit-notes`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        creditNoteObligationId: input.creditNoteObligationId,
+      }),
+    },
+  );
+  if (!res.ok) {
+    throw await parseApiError(res, 'Credit note link failed');
+  }
+  return LinkCreditNoteResponseSchema.parse(await res.json());
+}
+
+// ---------------------------------------------------------------------------
+// Scoped /mcp API Keys (Milestone 2 live endpoints in apps/server/src/app.ts)
+// ---------------------------------------------------------------------------
+
+export const McpApiKeyScopeSchema = z.enum(['mcp:read', 'mcp:draft']);
+export type McpApiKeyScope = z.infer<typeof McpApiKeyScopeSchema>;
+
+export const McpApiKeySummarySchema = z.object({
+  id: z.string(),
+  keyPrefix: z.string(),
+  label: z.string(),
+  tenantId: z.string(),
+  legalEntityId: z.string(),
+  createdByUserId: z.string(),
+  scopes: z.array(McpApiKeyScopeSchema),
+  expiresAt: z.string().nullable(),
+  revokedAt: z.string().nullable(),
+  createdAt: z.string(),
+});
+export type McpApiKeySummary = z.infer<typeof McpApiKeySummarySchema>;
+
+export const McpApiKeyListResponseSchema = z.object({
+  count: z.number().int().nonnegative(),
+  apiKeys: z.array(McpApiKeySummarySchema),
+});
+export type McpApiKeyListResponse = z.infer<typeof McpApiKeyListResponseSchema>;
+
+export const CreatedMcpApiKeySchema = McpApiKeySummarySchema.extend({
+  rawKey: z.string().min(8),
+});
+export type CreatedMcpApiKey = z.infer<typeof CreatedMcpApiKeySchema>;
+
+export type McpApiKeyLifecycleStatus = 'active' | 'revoked' | 'expired';
+
+export function getMcpApiKeyStatus(
+  key: Pick<McpApiKeySummary, 'revokedAt' | 'expiresAt'>,
+  nowMs = Date.now(),
+): McpApiKeyLifecycleStatus {
+  if (key.revokedAt !== null) {
+    return 'revoked';
+  }
+  if (key.expiresAt !== null) {
+    const expMs = Date.parse(key.expiresAt);
+    if (!Number.isNaN(expMs) && expMs <= nowMs) {
+      return 'expired';
+    }
+  }
+  return 'active';
+}
+
+export const REDACTED_MCP_KEY_PLACEHOLDER = 'ctk_REEMPLAZAR_CON_TU_CLAVE_MCP';
+
+/**
+ * Pure helper generating a ready-to-paste Streamable HTTP MCP client config snippet
+ * for Claude, Gemini, or Codex — explicitly labeled read-only + draft-proposal only.
+ */
+export function buildMcpClientSnippet(input: {
+  serverOrigin: string;
+  rawKeyOrPlaceholder: string;
+}): string {
+  const cleanedOrigin =
+    input.serverOrigin.trim().replace(/\/+$/, '') || 'http://127.0.0.1:4100';
+  const token = input.rawKeyOrPlaceholder.trim() || REDACTED_MCP_KEY_PLACEHOLDER;
+
+  const config = {
+    mcpServers: {
+      'cotejo-readonly': {
+        type: 'http',
+        url: `${cleanedOrigin}/mcp`,
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+        description:
+          'Cotejo Streamable HTTP MCP (read-only + draft-proposal only; cannot approve payments or mutate ledger rows)',
+      },
+    },
+  };
+
+  return JSON.stringify(config, null, 2);
+}
+
+export async function fetchMcpApiKeys(): Promise<McpApiKeySummary[]> {
+  const res = await fetch('/api/auth/api-keys', { credentials: 'include' });
+  if (!res.ok) {
+    throw await parseApiError(res, 'API keys fetch failed');
+  }
+  const parsed = McpApiKeyListResponseSchema.parse(await res.json());
+  return parsed.apiKeys;
+}
+
+export async function createMcpApiKey(input: {
+  label: string;
+  scopes?: McpApiKeyScope[];
+  expiresInDays?: number;
+}): Promise<CreatedMcpApiKey> {
+  const payload: {
+    label: string;
+    scopes?: McpApiKeyScope[];
+    expiresInDays?: number;
+  } = {
+    label: input.label.trim(),
+  };
+  if (input.scopes && input.scopes.length > 0) {
+    payload.scopes = input.scopes;
+  }
+  if (input.expiresInDays !== undefined) {
+    payload.expiresInDays = input.expiresInDays;
+  }
+
+  const res = await fetch('/api/auth/api-keys', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'API key creation failed');
+  }
+  return CreatedMcpApiKeySchema.parse(await res.json());
+}
+
+export async function revokeMcpApiKey(keyId: string): Promise<McpApiKeySummary> {
+  const res = await fetch(`/api/auth/api-keys/${encodeURIComponent(keyId)}/revoke`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'API key revoke failed');
+  }
+  return McpApiKeySummarySchema.parse(await res.json());
 }

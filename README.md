@@ -20,14 +20,16 @@ pnpm build:web && pnpm --filter @cotejo/server dev
    - Email: `cfo@grupoandino.cl`
    - Password: `CotejoDemo2026!`
 3. **Switch Legal Entities (Multi-RUT BPO Isolation):** use the header entity switcher to toggle between **`Andino Logistica SpA`** and **`Andino Inmobiliaria Ltda`** — every query runs under PostgreSQL 17 `FORCE ROW LEVEL SECURITY` (`app_runtime`, `NOSUPERUSER NOBYPASSRLS`).
-4. **Explore live controls & Policy Engine:**
-   - **Exception Inbox:** inspect ceded `Folio 4002` (`exception` → Factoring Austral S.A.), `Folio 4003` (`missing_evidence`), and `Folio 4001` (`clean` + active approval + duplicate ingestion badge). Press `J`/`K` to navigate and `Enter` to open the **Bitemporal Audit Drawer (`AS OF`)**.
+4. **Explore live controls, Reconciliation, Policy Engine & MCP Keys:**
+   - **Exception Inbox (`Bandeja`):** inspect ceded `Folio 4002` (`exception` → Factoring Austral S.A.), `Folio 4003` (`missing_evidence`), and `Folio 4001` (`clean` + active approval + duplicate ingestion badge). Press `J`/`K` to navigate and `Enter` to open the **Bitemporal Audit Drawer (`AS OF`)**.
    - **Fail-Closed Payment Export:** select an exception/missing row alongside `Folio 4001` and click **Exportar nómina bancaria** to observe `409 PAYMENT_BATCH_BLOCKED`.
-   - **Policy Engine (`shadow → propose → enforce`):** open the **Políticas** tab to create shadow rules, record `+ Match` / `+ Conflict` outcomes (including automatic `enforce → propose` demotion on conflict), test deterministic `409` lifecycle guards (`CANNOT_SKIP_PROPOSE_STAGE`, `INSUFFICIENT_SHADOW_EVIDENCE_FOR_PROPOSE`), and apply inline policy suggestions in `ExceptionInbox` with explicit human confirmation.
+   - **Control #2 Bank Reconciliation (`Conciliación`):** inspect `bank_feed` snapshot TTL coverage ("never false clean"), upload or paste Chilean CSV / OFX / QFX bank statements (or click **Cargar cartola demo (CSV)**), link partial `DTE 61` credit notes inline (`POST /api/obligations/:id/credit-notes`), and triage duplicate payments, overpayments ignoring credit notes, partial payments, and Ley 19.983 post-cession credit note blocks.
+   - **Policy Engine (`Políticas` — `shadow → propose → enforce`):** create shadow rules, record `+ Match` / `+ Conflict` outcomes (including automatic `enforce → propose` demotion on conflict), test deterministic `409` lifecycle guards (`CANNOT_SKIP_PROPOSE_STAGE`, `INSUFFICIENT_SHADOW_EVIDENCE_FOR_PROPOSE`), and apply inline policy suggestions in `ExceptionInbox` with explicit human confirmation.
+   - **Self-Service Scoped MCP Keys (`Claves MCP`):** issue revocable SHA-256-hashed `ctk_...` API keys (`mcp:read`, `mcp:draft`) scoped to the active legal entity, copy a ready-to-paste Streamable HTTP MCP JSON snippet for Claude / Gemini / Codex, and revoke keys in one click.
 
 ### Calling the Read-Only `/mcp` Surface with a Scoped API Key
 
-`pnpm dev:seed` provisions a SHA-256-hashed, entity-scoped read-only `/mcp` API key for `Andino Logistica SpA`:
+`pnpm dev:seed` provisions a SHA-256-hashed, entity-scoped read-only `/mcp` API key for `Andino Logistica SpA` (you can also issue and revoke additional keys from the **Claves MCP** tab):
 
 ```bash
 curl -s -X POST http://127.0.0.1:4100/mcp \
@@ -37,23 +39,24 @@ curl -s -X POST http://127.0.0.1:4100/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' | jq
 ```
 
-## Key Capabilities (Milestones 1 & 2)
+## Key Capabilities (Milestones 1, 2 & 3)
 
 - **Control #1 — SII DTE & RPETC Cession Gate:** RCV CSV + RPETC CSV/XML parsers, Modulo-11 RUT normalization, strict `clean_valid_until` TTL enforcement, automatic `superseded_by_recheck` on late cessions, and fail-closed payment batch CSV export.
-- **Control #2 — Bank Statement CSV/OFX Reconciliation & Partial Credit Notes:** Chilean bank CSV and OFX/QFX parsers (`packages/adapters/src/bank-statement-parser.ts`), deterministic obligation↔payment reconciliation (`packages/core/src/reconcile-payments.ts`), duplicate payment detection, partial credit note (`dte_61`) net-payable computation, and exhaustive formal verification (`packages/core/models/reconciliation.tla.ts`).
-- **Local Better-auth PG17 Sessions & Scoped `/mcp` API Keys:** `httpOnly` cookie sessions backed by PostgreSQL 17 (`GET /api/session`, `POST /api/session/active-entity`), explicit JSON CSRF protection (`jsonCsrfGuard`), and revocable SHA-256-hashed `/mcp` API keys (`Authorization: Bearer ctk_...`) scoped to `(tenantId, legalEntityId)` — read-only + draft-proposal only.
+- **Control #2 — Bank Statement CSV/OFX Reconciliation & Partial Credit Notes (End-to-End Live):** Chilean bank CSV and OFX/QFX parsers (`packages/adapters/src/bank-statement-parser.ts`), deterministic obligation↔payment reconciliation (`packages/core/src/reconcile-payments.ts`), formal verification (`packages/core/models/reconciliation.tla.ts`), live Hono endpoints (`GET /api/reconciliation`, `POST /api/ingest/bank-statement`, `POST /api/obligations/:id/credit-notes`), read-only MCP tools (`check_reconciliation`, `get_reconciliation_queue`), and Exception-First Reconciliation UI (`apps/web/src/ReconciliationPanel.tsx`).
+- **Control #3 — Economic Duplicate Detection (Formally Verified Core):** Pure deterministic duplicate-obligation & near-duplicate anomaly detection across ingestion sources, backed by exhaustive TLA+ model checking (`packages/core/models/economic_duplicate.tla.ts`).
+- **Local Better-auth PG17 Sessions & Self-Service Scoped `/mcp` API Keys:** `httpOnly` cookie sessions backed by PostgreSQL 17 (`GET /api/session`, `POST /api/session/active-entity`), explicit JSON CSRF protection (`jsonCsrfGuard`), revocable SHA-256-hashed `/mcp` API keys (`Authorization: Bearer ctk_...`) scoped to `(tenantId, legalEntityId)` — strictly read-only + draft-proposal only — managed live via `apps/web/src/ApiKeysPanel.tsx` (`/api/auth/api-keys*`).
 - **Cumulative Policy Engine (`shadow → propose → enforce`):** Append-only versioned rules (`packages/core/src/policy-engine.ts`, `packages/core/models/policy_lifecycle.tla.ts`), live Policy Management UI (`apps/web/src/PolicyPanel.tsx`), and inline suggestions in `ExceptionInbox` that never relax `cl.rpetc_cession` and always require authenticated human confirmation.
 
 ## Monorepo Architecture (4 + 2)
 
 | Package | Responsibility |
 |---|---|
-| `packages/core` (`@cotejo/core`) | Pure deterministic domain logic (cession, reconciliation, policy engine) + `tla-ts` formal TLA+ models + BDD/`fast-check` tests (zero I/O) |
+| `packages/core` (`@cotejo/core`) | Pure deterministic domain logic (cession, reconciliation, economic duplicates, policy engine) + `tla-ts` formal TLA+ models + BDD/`fast-check` tests (zero I/O) |
 | `packages/db` (`@cotejo/db`) | PostgreSQL 17 bitemporal append-only ledger + `FORCE ROW LEVEL SECURITY` (`app_runtime`) + least-privilege auth store (`auth_runtime`) |
 | `packages/adapters` (`@cotejo/adapters`) | Chilean RUT Modulo 11, SII RCV CSV, SII RPETC CSV/XML, Chilean Bank CSV & OFX/QFX parsers, fail-closed payment batch CSV exporter |
-| `packages/mcp` (`@cotejo/mcp`) | Strictly read-only + signed draft-proposal MCP server (`check_cession`, `get_exception_queue`, `get_audit_pack`, `propose_decision_draft`) |
+| `packages/mcp` (`@cotejo/mcp`) | Strictly read-only + signed draft-proposal MCP server (`check_cession`, `check_reconciliation`, `get_exception_queue`, `get_reconciliation_queue`, `get_audit_pack`, `list_policies`, `propose_decision_draft`) |
 | `apps/server` (`@cotejo/server`) | Single-origin Hono API + Better-auth local PG17 sessions + explicit JSON CSRF guard + scoped `/mcp` API keys & Streamable HTTP mount |
-| `apps/web` (`@cotejo/web`) | Exception-First Inbox & Policy Engine UI (React 19, TanStack Router w/ Zod `validateSearch`, TanStack Query, TanStack Table) |
+| `apps/web` (`@cotejo/web`) | Exception-First Inbox, Bank Reconciliation, Policy Engine & Scoped MCP API Keys UI (React 19, TanStack Router w/ Zod `validateSearch`, TanStack Query, TanStack Table) |
 
 ## Full Verification Suite
 

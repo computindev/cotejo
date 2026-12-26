@@ -14,7 +14,7 @@ import './styles.css';
 
 // Native TanStack Router Zod search-param validation (zero nuqs dependency)
 const InboxSearchSchema = z.object({
-  view: z.enum(['inbox', 'policies']).catch('inbox'),
+  view: z.enum(['inbox', 'reconciliation', 'policies', 'keys']).catch('inbox'),
   filter: z.enum(['exceptions', 'all']).catch('exceptions'),
   draft: z.string().optional(),
   audit: z.string().optional(),

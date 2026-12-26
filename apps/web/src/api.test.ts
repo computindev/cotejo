@@ -2,32 +2,51 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ApiError,
   AuditPackSchema,
+  CreatedMcpApiKeySchema,
   DraftVerifyResponseSchema,
+  IngestBankStatementResponseSchema,
   IngestRcvResponseSchema,
   IngestRpetcResponseSchema,
+  LinkCreditNoteResponseSchema,
+  McpApiKeyListResponseSchema,
+  McpApiKeySummarySchema,
   PaymentBatchBlockedSchema,
   PolicyListResponseSchema,
   PolicyRuleSchema,
   PolicyTransitionResponseSchema,
   QueueResponseSchema,
+  REDACTED_MCP_KEY_PLACEHOLDER,
+  ReconciliationResponseSchema,
   SessionResponseSchema,
+  buildMcpClientSnippet,
   classifyBlockedReason,
+  createMcpApiKey,
   createPolicy,
   describePolicyReason,
+  describeReconciliationReason,
   exportPaymentBatch,
+  fetchMcpApiKeys,
   fetchObligationAudit,
   fetchPolicies,
+  fetchReconciliation,
   fetchSession,
+  getMcpApiKeyStatus,
+  ingestBankStatement,
+  isBankSnapshotFresh,
   isUnauthenticatedError,
+  linkCreditNote,
   matchPoliciesForItem,
   normalizeRutClient,
   recordPolicyShadowOutcome,
+  revokeMcpApiKey,
   signInWithEmail,
   signOut,
+  summarizeReconciliationItems,
   switchActiveEntity,
   transitionPolicyMode,
   type PolicyRule,
   type QueueItem,
+  type ReconciliationItem,
 } from './api';
 
 afterEach(() => {
@@ -841,6 +860,546 @@ describe('Session & Multi-RUT Helpers', () => {
         expect((err as Error).message).toContain('Bad password');
         return true;
       },
+    );
+  });
+});
+
+function makeReconciliationItem(
+  overrides: Partial<ReconciliationItem> = {},
+): ReconciliationItem {
+  return {
+    obligationId: '11111111-1111-4111-8111-111111111111',
+    issuerRut: '76086428-5',
+    folio: '4001',
+    documentType: 'dte_33',
+    amountClp: 14_850_000,
+    issuedAt: '2026-11-01T12:00:00.000Z',
+    creditNotesTotalClp: 0,
+    netPayableClp: 14_850_000,
+    linkedCreditNotes: [],
+    matchedPayments: [
+      {
+        evidenceId: 'ev-bank-1',
+        txId: 'OP-4001',
+        amountClp: 14_850_000,
+        bookedAt: '2026-11-05T12:00:00.000Z',
+        counterpartyRut: '76086428-5',
+        reference: 'Pago Factura 4001',
+      },
+    ],
+    latestAssessment: {
+      id: 'ass-recon-1',
+      result: 'clean',
+      reasonCode: 'RECONCILED_EXACT',
+      summary: 'Reconciled exact payment 14850000 CLP against complete bank snapshot.',
+      cleanValidUntil: '2026-12-27T14:00:00.000Z',
+      recordedAt: '2026-12-26T14:00:00.000Z',
+    },
+    ...overrides,
+  };
+}
+
+describe('Control #2 Bank Reconciliation Schemas, Helpers & Client', () => {
+  it('validates ReconciliationResponseSchema with linked credit notes, matched payments, and nullable snapshot', () => {
+    const payload = {
+      count: 2,
+      latestBankSnapshot: {
+        id: 'snap-bank-1',
+        status: 'complete',
+        effectiveAt: '2026-12-26T12:00:00.000Z',
+        validUntil: '2026-12-27T12:00:00.000Z',
+        recordedAt: '2026-12-26T12:00:05.000Z',
+      },
+      items: [
+        makeReconciliationItem(),
+        makeReconciliationItem({
+          obligationId: '22222222-2222-4222-8222-222222222222',
+          issuerRut: '76555444-K',
+          folio: '4002',
+          amountClp: 22_900_000,
+          creditNotesTotalClp: 1_900_000,
+          netPayableClp: 21_000_000,
+          linkedCreditNotes: [
+            {
+              obligationId: '33333333-3333-4333-8333-333333333333',
+              folio: '801',
+              amountClp: 1_900_000,
+            },
+          ],
+          matchedPayments: [
+            {
+              evidenceId: 'ev-bank-2',
+              txId: 'OP-4002',
+              amountClp: 22_900_000,
+              bookedAt: '2026-11-06T12:00:00.000Z',
+              counterpartyRut: null,
+              reference: null,
+            },
+          ],
+          latestAssessment: {
+            id: 'ass-recon-2',
+            result: 'exception',
+            reasonCode: 'OVERPAYMENT_IGNORING_CREDIT_NOTE',
+            summary: 'Paid gross amount ignoring linked credit note 801.',
+            cleanValidUntil: null,
+            recordedAt: '2026-12-26T14:00:00.000Z',
+          },
+        }),
+      ],
+    };
+
+    const parsed = ReconciliationResponseSchema.parse(payload);
+    expect(parsed.count).toBe(2);
+    expect(parsed.latestBankSnapshot?.status).toBe('complete');
+    expect(parsed.items[1]?.linkedCreditNotes[0]?.folio).toBe('801');
+    expect(parsed.items[1]?.matchedPayments[0]?.counterpartyRut).toBeNull();
+
+    const emptyNullSnapshot = ReconciliationResponseSchema.parse({
+      count: 0,
+      latestBankSnapshot: null,
+      items: [],
+    });
+    expect(emptyNullSnapshot.latestBankSnapshot).toBeNull();
+
+    expect(
+      ReconciliationResponseSchema.safeParse({
+        count: 1,
+        latestBankSnapshot: {
+          id: 'snap-bad',
+          status: 'unknown_status',
+          effectiveAt: '2026-12-26T12:00:00.000Z',
+          validUntil: '2026-12-27T12:00:00.000Z',
+          recordedAt: '2026-12-26T12:00:00.000Z',
+        },
+        items: [],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('validates IngestBankStatementResponseSchema and LinkCreditNoteResponseSchema', () => {
+    const ingestPayload = {
+      snapshotId: 'snap-bank-2',
+      detectedFormat: 'ofx',
+      status: 'complete',
+      validUntil: '2026-12-27T14:00:00.000Z',
+      payloadSha256: 'deadbeef0123456789abcdef',
+      totalTransactions: 4,
+      matchedCount: 2,
+      unmatchedTransactions: ['FITID-UNMATCHED-1'],
+      ambiguousTransactions: [
+        {
+          transactionId: 'FITID-AMB-1',
+          candidateObligationIds: ['obl-1', 'obl-2'],
+          reason: 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
+        },
+      ],
+      warnings: ['Row 4: ignored zero amount'],
+      reevaluated: [
+        {
+          obligationId: 'obl-1',
+          folio: '4001',
+          result: 'clean',
+          reasonCode: 'RECONCILED_EXACT',
+          cleanValidUntil: '2026-12-27T14:00:00.000Z',
+        },
+      ],
+    };
+    const parsedIngest = IngestBankStatementResponseSchema.parse(ingestPayload);
+    expect(parsedIngest.detectedFormat).toBe('ofx');
+    expect(parsedIngest.matchedCount).toBe(2);
+    expect(Array.isArray(parsedIngest.ambiguousTransactions)).toBe(true);
+
+    const linkPayload = {
+      linkId: 'link-cn-1',
+      targetObligationId: 'obl-4002',
+      creditNoteObligationId: 'obl-801',
+      assessment: {
+        id: 'ass-recon-3',
+        result: 'exception',
+        reasonCode: 'CREDIT_NOTE_INOPONIBLE_POST_CESSION',
+        summary: 'NC arrived after RPETC cession.',
+        cleanValidUntil: null,
+        recordedAt: '2026-12-26T14:05:00.000Z',
+      },
+    };
+    const parsedLink = LinkCreditNoteResponseSchema.parse(linkPayload);
+    expect(parsedLink.linkId).toBe('link-cn-1');
+    expect(parsedLink.assessment?.reasonCode).toBe('CREDIT_NOTE_INOPONIBLE_POST_CESSION');
+
+    expect(
+      IngestBankStatementResponseSchema.safeParse({
+        ...ingestPayload,
+        detectedFormat: 'pdf',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('formats all Control #2 Spanish reason labels, snapshot freshness, and summary metrics', () => {
+    expect(describeReconciliationReason('DUPLICATE_PAYMENT_DETECTED').label).toContain(
+      'Pago duplicado',
+    );
+    expect(describeReconciliationReason('OVERPAYMENT_IGNORING_CREDIT_NOTE').label).toContain(
+      'Nota de Crédito',
+    );
+    expect(describeReconciliationReason('UNDERPAYMENT_OR_PARTIAL_PAYMENT').label).toContain(
+      'Pago parcial',
+    );
+    expect(describeReconciliationReason('PAYMENT_NOT_FOUND_IN_STATEMENT').label).toContain(
+      'no encontrado',
+    );
+    expect(describeReconciliationReason('CREDIT_NOTE_INOPONIBLE_POST_CESSION').label).toContain(
+      'Ley 19.983',
+    );
+    expect(describeReconciliationReason('BANK_SNAPSHOT_MISSING').label).toContain(
+      'nunca falso clean',
+    );
+    expect(describeReconciliationReason('RECONCILED_WITH_PARTIAL_CREDIT_NOTE').label).toContain(
+      'Conciliado neto',
+    );
+
+    const nowMs = Date.parse('2026-12-26T15:00:00.000Z');
+    expect(isBankSnapshotFresh(null, nowMs).coverageOk).toBe(false);
+    expect(
+      isBankSnapshotFresh(
+        {
+          id: 's1',
+          status: 'partial',
+          effectiveAt: '2026-12-26T12:00:00.000Z',
+          validUntil: '2026-12-27T12:00:00.000Z',
+          recordedAt: '2026-12-26T12:00:00.000Z',
+        },
+        nowMs,
+      ).coverageOk,
+    ).toBe(false);
+    expect(
+      isBankSnapshotFresh(
+        {
+          id: 's2',
+          status: 'complete',
+          effectiveAt: '2026-12-25T12:00:00.000Z',
+          validUntil: '2026-12-26T14:00:00.000Z',
+          recordedAt: '2026-12-25T12:00:00.000Z',
+        },
+        nowMs,
+      ),
+    ).toMatchObject({ coverageOk: false, expired: true });
+    expect(
+      isBankSnapshotFresh(
+        {
+          id: 's3',
+          status: 'complete',
+          effectiveAt: '2026-12-26T12:00:00.000Z',
+          validUntil: '2026-12-27T12:00:00.000Z',
+          recordedAt: '2026-12-26T12:00:00.000Z',
+        },
+        nowMs,
+      ),
+    ).toMatchObject({ coverageOk: true, expired: false });
+
+    const summary = summarizeReconciliationItems([
+      makeReconciliationItem(),
+      makeReconciliationItem({
+        obligationId: 'obl-dup',
+        folio: '4003',
+        amountClp: 6_450_000,
+        netPayableClp: 6_450_000,
+        matchedPayments: [
+          {
+            evidenceId: 'ev-1',
+            txId: 'OP-A',
+            amountClp: 6_450_000,
+            bookedAt: '2026-11-06T12:00:00.000Z',
+            counterpartyRut: '77234567-4',
+            reference: 'Pago 4003',
+          },
+          {
+            evidenceId: 'ev-2',
+            txId: 'OP-B',
+            amountClp: 6_450_000,
+            bookedAt: '2026-11-06T12:05:00.000Z',
+            counterpartyRut: '77234567-4',
+            reference: 'Pago 4003 dup',
+          },
+        ],
+        latestAssessment: {
+          id: 'ass-dup',
+          result: 'exception',
+          reasonCode: 'DUPLICATE_PAYMENT_DETECTED',
+          summary: 'Duplicate payment',
+          cleanValidUntil: null,
+          recordedAt: '2026-12-26T14:00:00.000Z',
+        },
+      }),
+      makeReconciliationItem({
+        obligationId: 'obl-cn',
+        folio: '801',
+        documentType: 'dte_61',
+        amountClp: 1_900_000,
+        netPayableClp: 0,
+        matchedPayments: [],
+        latestAssessment: {
+          id: 'ass-na',
+          result: 'not_applicable',
+          reasonCode: 'NON_PAYABLE_DOCUMENT_TYPE',
+          summary: 'DTE 61',
+          cleanValidUntil: null,
+          recordedAt: '2026-12-26T14:00:00.000Z',
+        },
+      }),
+    ]);
+
+    expect(summary.clean).toBe(1);
+    expect(summary.exceptions).toBe(1);
+    expect(summary.notApplicable).toBe(1);
+    expect(summary.missing).toBe(0);
+    expect(summary.totalNetPayableClp).toBe(14_850_000 + 6_450_000);
+    expect(summary.totalMatchedPaidClp).toBe(14_850_000 + 6_450_000 * 2);
+  });
+
+  it('calls GET /api/reconciliation, POST /api/ingest/bank-statement, and POST /api/obligations/:id/credit-notes', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 1,
+            latestBankSnapshot: null,
+            items: [makeReconciliationItem()],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            count: 1,
+            latestBankSnapshot: null,
+            items: [makeReconciliationItem()],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            snapshotId: 'snap-1',
+            detectedFormat: 'csv',
+            status: 'complete',
+            validUntil: '2026-12-27T14:00:00.000Z',
+            payloadSha256: 'abc123',
+            totalTransactions: 1,
+            matchedCount: 1,
+            unmatchedTransactions: [],
+            ambiguousTransactions: [],
+            warnings: [],
+            reevaluated: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            linkId: 'link-1',
+            targetObligationId: 'obl-4002',
+            creditNoteObligationId: 'obl-801',
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await fetchReconciliation('exceptions');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      '/api/reconciliation?results=exception,missing_evidence',
+      { credentials: 'include' },
+    );
+
+    await fetchReconciliation('all');
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/reconciliation', {
+      credentials: 'include',
+    });
+
+    const ingested = await ingestBankStatement({
+      format: 'auto',
+      content: 'Fecha;Cargo\n05/11/2026;14850000',
+      status: 'complete',
+      validForHours: 24,
+    });
+    expect(ingested.snapshotId).toBe('snap-1');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      '/api/ingest/bank-statement',
+      expect.objectContaining({ method: 'POST', credentials: 'include' }),
+    );
+
+    const linked = await linkCreditNote({
+      targetObligationId: 'obl-4002',
+      creditNoteObligationId: 'obl-801',
+    });
+    expect(linked.linkId).toBe('link-1');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      4,
+      '/api/obligations/obl-4002/credit-notes',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        body: JSON.stringify({ creditNoteObligationId: 'obl-801' }),
+      }),
+    );
+  });
+});
+
+describe('Scoped /mcp API Keys Schemas, Client & buildMcpClientSnippet', () => {
+  const sampleKey = {
+    id: '55555555-5555-4555-8555-555555555521',
+    keyPrefix: 'ctk_dev_andino_l',
+    label: 'Claude Desktop — Tesorería',
+    tenantId: '11111111-1111-4111-8111-111111111111',
+    legalEntityId: '22222222-2222-4222-8222-222222222221',
+    createdByUserId: 'usr-1',
+    scopes: ['mcp:read', 'mcp:draft'] as const,
+    expiresAt: '2027-03-26T00:00:00.000Z',
+    revokedAt: null,
+    createdAt: '2026-12-26T15:00:00.000Z',
+  };
+
+  it('validates API key schemas matching apps/server/src/app.ts and rejects write scopes', () => {
+    expect(McpApiKeySummarySchema.parse(sampleKey).keyPrefix).toBe('ctk_dev_andino_l');
+    expect(McpApiKeyListResponseSchema.parse({ count: 1, apiKeys: [sampleKey] }).count).toBe(1);
+
+    const created = CreatedMcpApiKeySchema.parse({
+      ...sampleKey,
+      rawKey: 'ctk_1234567890abcdef1234567890abcdef',
+    });
+    expect(created.rawKey).toMatch(/^ctk_/);
+
+    expect(
+      McpApiKeySummarySchema.safeParse({
+        ...sampleKey,
+        scopes: ['mcp:read', 'mcp:approve'],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('computes active, revoked, and expired lifecycle states accurately', () => {
+    const nowMs = Date.parse('2026-12-26T15:00:00.000Z');
+    expect(getMcpApiKeyStatus({ revokedAt: null, expiresAt: null }, nowMs)).toBe('active');
+    expect(
+      getMcpApiKeyStatus({ revokedAt: null, expiresAt: '2027-01-01T00:00:00.000Z' }, nowMs),
+    ).toBe('active');
+    expect(
+      getMcpApiKeyStatus({ revokedAt: null, expiresAt: '2026-12-01T00:00:00.000Z' }, nowMs),
+    ).toBe('expired');
+    expect(
+      getMcpApiKeyStatus(
+        { revokedAt: '2026-12-26T14:00:00.000Z', expiresAt: '2027-01-01T00:00:00.000Z' },
+        nowMs,
+      ),
+    ).toBe('revoked');
+  });
+
+  it('builds a clean read-only + draft-proposal JSON MCP client snippet', () => {
+    const snippet = buildMcpClientSnippet({
+      serverOrigin: 'http://127.0.0.1:4100/',
+      rawKeyOrPlaceholder: 'ctk_secret_sample_key_1234',
+    });
+    const parsed = JSON.parse(snippet) as {
+      mcpServers: {
+        'cotejo-readonly': {
+          type: string;
+          url: string;
+          headers: { Authorization: string };
+          description: string;
+        };
+      };
+    };
+
+    expect(parsed.mcpServers['cotejo-readonly'].url).toBe('http://127.0.0.1:4100/mcp');
+    expect(parsed.mcpServers['cotejo-readonly'].headers.Authorization).toBe(
+      'Bearer ctk_secret_sample_key_1234',
+    );
+    expect(parsed.mcpServers['cotejo-readonly'].description.toLowerCase()).toContain('read-only');
+    expect(parsed.mcpServers['cotejo-readonly'].description.toLowerCase()).toContain(
+      'draft-proposal',
+    );
+
+    const fallbackSnippet = buildMcpClientSnippet({
+      serverOrigin: '  ',
+      rawKeyOrPlaceholder: '',
+    });
+    expect(fallbackSnippet).toContain('http://127.0.0.1:4100/mcp');
+    expect(fallbackSnippet).toContain(`Bearer ${REDACTED_MCP_KEY_PLACEHOLDER}`);
+  });
+
+  it('fetches, creates, and revokes keys via /api/auth/api-keys*', async () => {
+    const createdResponse = {
+      ...sampleKey,
+      rawKey: 'ctk_newly_generated_key_value_0001',
+    };
+    const revokedResponse = {
+      ...sampleKey,
+      revokedAt: '2026-12-26T16:00:00.000Z',
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ count: 1, apiKeys: [sampleKey] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(createdResponse), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(revokedResponse), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const listed = await fetchMcpApiKeys();
+    expect(listed).toHaveLength(1);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/auth/api-keys', {
+      credentials: 'include',
+    });
+
+    const created = await createMcpApiKey({
+      label: 'Claude Desktop — Tesorería',
+      scopes: ['mcp:read', 'mcp:draft'],
+      expiresInDays: 90,
+    });
+    expect(created.rawKey).toBe('ctk_newly_generated_key_value_0001');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      '/api/auth/api-keys',
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+        body: JSON.stringify({
+          label: 'Claude Desktop — Tesorería',
+          scopes: ['mcp:read', 'mcp:draft'],
+          expiresInDays: 90,
+        }),
+      }),
+    );
+
+    const revoked = await revokeMcpApiKey(sampleKey.id);
+    expect(revoked.revokedAt).toBe('2026-12-26T16:00:00.000Z');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      3,
+      `/api/auth/api-keys/${sampleKey.id}/revoke`,
+      expect.objectContaining({
+        method: 'POST',
+        credentials: 'include',
+      }),
     );
   });
 });

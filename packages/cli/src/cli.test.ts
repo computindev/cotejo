@@ -1,0 +1,816 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { CLI_VERSION, EXIT_CODES, runCli, type FetchLike } from './index.js';
+
+interface CapturedRun {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+interface RecordedRequest {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: string | null;
+}
+
+function createMockFetch(
+  handler: (req: RecordedRequest) => Response | Promise<Response>,
+): { fetchImpl: FetchLike; requests: RecordedRequest[] } {
+  const requests: RecordedRequest[] = [];
+  const fetchImpl: FetchLike = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const headersObj: Record<string, string> = {};
+    const h = new Headers(init?.headers);
+    h.forEach((value, key) => {
+      headersObj[key.toLowerCase()] = value;
+    });
+    const body = typeof init?.body === 'string' ? init.body : null;
+    const rec: RecordedRequest = { url, method, headers: headersObj, body };
+    requests.push(rec);
+    return handler(rec);
+  };
+  return { fetchImpl, requests };
+}
+
+function jsonResponse(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json',
+      ...extraHeaders,
+    },
+  });
+}
+
+async function execCli(
+  argv: string[],
+  options: {
+    env?: Record<string, string | undefined>;
+    fetchImpl?: FetchLike;
+  } = {},
+): Promise<CapturedRun> {
+  let stdout = '';
+  let stderr = '';
+  const code = await runCli(argv, {
+    env: options.env ?? {},
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    stdout: (chunk) => {
+      stdout += chunk;
+    },
+    stderr: (chunk) => {
+      stderr += chunk;
+    },
+  });
+  return { code, stdout, stderr };
+}
+
+describe('@cotejo/cli — AX-First Robot CLI', () => {
+  let tmpDir: string;
+  let rcvCsvPath: string;
+  let rpetcCsvPath: string;
+  let rpetcXmlPath: string;
+  let bankCsvPath: string;
+  let bankOfxPath: string;
+  let garbagePath: string;
+
+  beforeAll(async () => {
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'cotejo-cli-test-'));
+
+    rcvCsvPath = path.join(tmpDir, 'sii-rcv.csv');
+    await fs.writeFile(
+      rcvCsvPath,
+      [
+        'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+        '33;76.086.428-5;Logistica Austral SpA;5050;01/11/2026;8.900.000',
+        '34;77.111.222-3;Servicios Cordillera Ltda;1024;02/11/2026;1.250.000',
+      ].join('\n'),
+      'utf8',
+    );
+
+    rpetcCsvPath = path.join(tmpDir, 'sii-rpetc.csv');
+    await fs.writeFile(
+      rpetcCsvPath,
+      [
+        'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion',
+        '76.086.428-5;33;5050;96.888.777-K;Factoring Sur S.A.;01/11/2026',
+      ].join('\n'),
+      'utf8',
+    );
+
+    rpetcXmlPath = path.join(tmpDir, 'sii-rpetc.xml');
+    await fs.writeFile(
+      rpetcXmlPath,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<AEC>
+  <Cesion>
+    <IdDTE>
+      <TipoDTE>33</TipoDTE>
+      <RUTEmisor>76.086.428-5</RUTEmisor>
+      <Folio>5050</Folio>
+    </IdDTE>
+    <Cesionario>
+      <RUT>96.888.777-K</RUT>
+      <RazonSocial>Factoring Sur S.A.</RazonSocial>
+    </Cesionario>
+    <FchCesion>2026-11-01</FchCesion>
+  </Cesion>
+</AEC>`,
+      'utf8',
+    );
+
+    bankCsvPath = path.join(tmpDir, 'cartola-banco.csv');
+    await fs.writeFile(
+      bankCsvPath,
+      [
+        'Banco de Chile - Cartola Historica',
+        'Fecha;Descripcion;Cargo;Abono;N Operacion',
+        '03/11/2026;TEF Logistica Austral RUT 76.086.428-5 Folio 5050;8.900.000;;OP-9001',
+        '04/11/2026;Abono Cliente Central;;12.000.000;OP-9002',
+      ].join('\n'),
+      'utf8',
+    );
+
+    bankOfxPath = path.join(tmpDir, 'cartola-banco.ofx');
+    await fs.writeFile(
+      bankOfxPath,
+      [
+        'OFXHEADER:100',
+        'DATA:OFXSGML',
+        '<OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKTRANLIST>',
+        '<STMTTRN>',
+        '<TRNTYPE>DEBIT',
+        '<DTPOSTED>20261103120000[-3:CLT]',
+        '<TRNAMT>-8900000',
+        '<FITID>FIT-5050-A',
+        '<NAME>Logistica Austral SpA',
+        '<MEMO>Pago factura 5050 RUT 76.086.428-5',
+        '</STMTTRN>',
+        '<STMTTRN>',
+        '<TRNTYPE>DEBIT',
+        '<DTPOSTED>20261103120000[-3:CLT]',
+        '<TRNAMT>-8900000',
+        '<FITID>FIT-5050-A',
+        '<NAME>Logistica Austral SpA',
+        '<MEMO>Duplicate FITID line',
+        '</STMTTRN>',
+        '</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>',
+      ].join('\n'),
+      'utf8',
+    );
+
+    garbagePath = path.join(tmpDir, 'unrecognized.txt');
+    await fs.writeFile(garbagePath, 'hello world not a financial export\n', 'utf8');
+  });
+
+  afterAll(async () => {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('prints help text with --help / -h and version with --version', async () => {
+    const helpRes = await execCli(['--help']);
+    expect(helpRes.code).toBe(EXIT_CODES.OK);
+    expect(helpRes.stderr).toBe('');
+    expect(helpRes.stdout).toContain('cotejo v0.0.1');
+    expect(helpRes.stdout).toContain('health');
+    expect(helpRes.stdout).toContain('queue');
+    expect(helpRes.stdout).toContain('reconciliation');
+    expect(helpRes.stdout).toContain('duplicates');
+    expect(helpRes.stdout).toContain('mcp-call');
+    expect(helpRes.stdout).toContain('check-file');
+
+    const shortHelp = await execCli(['-h']);
+    expect(shortHelp.code).toBe(EXIT_CODES.OK);
+    expect(shortHelp.stdout).toContain('Exit Codes:');
+
+    const versionRes = await execCli(['--version']);
+    expect(versionRes.code).toBe(EXIT_CODES.OK);
+    const parsedVersion = JSON.parse(versionRes.stdout) as { ok: boolean; version: string };
+    expect(parsedVersion).toEqual({
+      ok: true,
+      name: '@cotejo/cli',
+      version: CLI_VERSION,
+    });
+  });
+
+  it('executes health in compact JSON and --pretty mode using COTEJO_URL / --url', async () => {
+    const { fetchImpl, requests } = createMockFetch(() =>
+      jsonResponse({ ok: true, service: 'cotejo-server', version: '0.0.1' }),
+    );
+
+    const compact = await execCli(['health'], {
+      env: { COTEJO_URL: 'http://localhost:4199/' },
+      fetchImpl,
+    });
+    expect(compact.code).toBe(EXIT_CODES.OK);
+    expect(compact.stderr).toBe('');
+    expect(requests[0]?.url).toBe('http://localhost:4199/api/health');
+    expect(requests[0]?.method).toBe('GET');
+    expect(compact.stdout.trim().split('\n')).toHaveLength(1);
+    expect(JSON.parse(compact.stdout)).toMatchObject({
+      ok: true,
+      command: 'health',
+      service: 'cotejo-server',
+      version: '0.0.1',
+      url: 'http://localhost:4199',
+    });
+
+    const pretty = await execCli(['health', '--url', 'https://api.cotejo.cl', '--pretty'], {
+      fetchImpl,
+    });
+    expect(pretty.code).toBe(EXIT_CODES.OK);
+    expect(pretty.stdout).toContain('OK  cotejo-server v0.0.1 (https://api.cotejo.cl)');
+  });
+
+  it('returns exit 0 for clean queue and exit 2 when exception or missing_evidence items exist', async () => {
+    const cleanMock = createMockFetch(() =>
+      jsonResponse({
+        count: 1,
+        items: [
+          {
+            obligationId: '11111111-1111-4111-8111-111111111111',
+            issuerRut: '76086428-5',
+            documentType: 'dte_33',
+            folio: '1001',
+            amountClp: 500000,
+            latestAssessment: {
+              id: 'a-1',
+              result: 'clean',
+              reasonCode: 'RPETC_NO_CESSION_CLEAN',
+            },
+          },
+        ],
+      }),
+    );
+
+    const cleanRes = await execCli(['queue', '--all', '--cookie', 'better-auth.session_token=abc'], {
+      fetchImpl: cleanMock.fetchImpl,
+    });
+    expect(cleanRes.code).toBe(EXIT_CODES.OK);
+    expect(cleanMock.requests[0]?.url).toBe('http://127.0.0.1:4100/api/queue');
+    expect(cleanMock.requests[0]?.headers['cookie']).toBe('better-auth.session_token=abc');
+    const cleanBody = JSON.parse(cleanRes.stdout) as {
+      filter: string;
+      hasExceptions: boolean;
+      cleanCount: number;
+    };
+    expect(cleanBody.filter).toBe('all');
+    expect(cleanBody.hasExceptions).toBe(false);
+    expect(cleanBody.cleanCount).toBe(1);
+
+    const exceptionMock = createMockFetch(() =>
+      jsonResponse({
+        count: 2,
+        items: [
+          {
+            obligationId: '22222222-2222-4222-8222-222222222222',
+            issuerRut: '76086428-5',
+            documentType: 'dte_33',
+            folio: '5050',
+            amountClp: 8900000,
+            latestAssessment: {
+              id: 'a-2',
+              result: 'exception',
+              reasonCode: 'CESSION_DETECTED',
+            },
+          },
+          {
+            obligationId: '33333333-3333-4333-8333-333333333333',
+            issuerRut: '77111222-3',
+            documentType: 'dte_34',
+            folio: '1024',
+            amountClp: 1250000,
+            latestAssessment: {
+              id: 'a-3',
+              result: 'missing_evidence',
+              reasonCode: 'RPETC_SNAPSHOT_MISSING',
+            },
+          },
+        ],
+      }),
+    );
+
+    const excRes = await execCli(['queue'], {
+      env: { COTEJO_COOKIE: 'session=env-cookie' },
+      fetchImpl: exceptionMock.fetchImpl,
+    });
+    expect(excRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(exceptionMock.requests[0]?.url).toBe(
+      'http://127.0.0.1:4100/api/queue?results=exception%2Cmissing_evidence',
+    );
+    expect(exceptionMock.requests[0]?.headers['cookie']).toBe('session=env-cookie');
+    const excBody = JSON.parse(excRes.stdout) as {
+      exceptionCount: number;
+      missingEvidenceCount: number;
+      hasExceptions: boolean;
+    };
+    expect(excBody.exceptionCount).toBe(1);
+    expect(excBody.missingEvidenceCount).toBe(1);
+    expect(excBody.hasExceptions).toBe(true);
+
+    const prettyExc = await execCli(['queue', '--pretty'], {
+      fetchImpl: exceptionMock.fetchImpl,
+    });
+    expect(prettyExc.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(prettyExc.stdout).toContain('Cotejo Cession Queue [exceptions]');
+    expect(prettyExc.stdout).toContain('CESSION_DETECTED');
+    expect(prettyExc.stdout).toContain('RPETC_SNAPSHOT_MISSING');
+  });
+
+  it('inspects reconciliation and duplicates with --window-days and deterministic exit code 2', async () => {
+    const reconMock = createMockFetch(() =>
+      jsonResponse({
+        count: 1,
+        latestBankSnapshot: { id: 'snap-bank-1', status: 'complete' },
+        items: [
+          {
+            obligationId: '44444444-4444-4444-8444-444444444444',
+            issuerRut: '76086428-5',
+            documentType: 'dte_33',
+            folio: '4001',
+            amountClp: 2000000,
+            latestAssessment: {
+              id: 'rec-1',
+              result: 'exception',
+              reasonCode: 'DUPLICATE_PAYMENT_SUSPECTED',
+            },
+          },
+        ],
+      }),
+    );
+
+    const reconRes = await execCli(['reconciliation'], { fetchImpl: reconMock.fetchImpl });
+    expect(reconRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(reconMock.requests[0]?.url).toBe(
+      'http://127.0.0.1:4100/api/reconciliation?results=exception%2Cmissing_evidence',
+    );
+    expect(JSON.parse(reconRes.stdout)).toMatchObject({
+      ok: true,
+      command: 'reconciliation',
+      exceptionCount: 1,
+      latestBankSnapshot: { id: 'snap-bank-1', status: 'complete' },
+    });
+
+    const dupMock = createMockFetch(() =>
+      jsonResponse({
+        count: 1,
+        windowDays: 14,
+        latestRcvSnapshot: { id: 'snap-rcv-1', status: 'complete' },
+        items: [
+          {
+            obligationId: '55555555-5555-4555-8555-555555555555',
+            issuerRut: '76086428-5',
+            documentType: 'dte_33',
+            folio: '4008',
+            amountClp: 3250000,
+            latestAssessment: {
+              id: 'dup-1',
+              result: 'exception',
+              reasonCode: 'ECONOMIC_DUPLICATE_CANDIDATE',
+            },
+          },
+        ],
+      }),
+    );
+
+    const dupRes = await execCli(['duplicates', '--window-days', '14'], {
+      fetchImpl: dupMock.fetchImpl,
+    });
+    expect(dupRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(dupMock.requests[0]?.url).toBe(
+      'http://127.0.0.1:4100/api/duplicates?results=exception%2Cmissing_evidence&windowDays=14',
+    );
+    expect(JSON.parse(dupRes.stdout)).toMatchObject({
+      ok: true,
+      command: 'duplicates',
+      windowDays: 14,
+      exceptionCount: 1,
+      hasExceptions: true,
+    });
+
+    const dupCleanMock = createMockFetch(() =>
+      jsonResponse({ count: 0, windowDays: 7, latestRcvSnapshot: null, items: [] }),
+    );
+    const dupClean = await execCli(['duplicates', '--all'], { fetchImpl: dupCleanMock.fetchImpl });
+    expect(dupClean.code).toBe(EXIT_CODES.OK);
+    expect(dupCleanMock.requests[0]?.url).toBe('http://127.0.0.1:4100/api/duplicates');
+  });
+
+  it('fetches bitemporal audit pack with --as-of and lists policies with --include-archived', async () => {
+    const { fetchImpl, requests } = createMockFetch((req) => {
+      if (req.url.includes('/audit')) {
+        return jsonResponse({
+          obligation: { id: 'obl-123', folio: '5050', amountClp: 8900000 },
+          asOfRecordedAt: '2026-11-01T12:00:00Z',
+          assessments: [{ id: 'ass-1', result: 'clean' }],
+          decisions: [],
+        });
+      }
+      return jsonResponse({
+        count: 1,
+        policies: [
+          {
+            ruleKey: 'redirect-factoring',
+            version: 3,
+            mode: 'enforce',
+            shadowMatches: 5,
+            shadowConflicts: 0,
+            definition: { recommendedAction: 'redirect_to_cessionaire' },
+          },
+        ],
+      });
+    });
+
+    const auditRes = await execCli(['audit', 'obl-123', '--as-of', '2026-11-01T12:00:00Z'], {
+      fetchImpl,
+    });
+    expect(auditRes.code).toBe(EXIT_CODES.OK);
+    expect(requests[0]?.url).toBe(
+      'http://127.0.0.1:4100/api/obligations/obl-123/audit?asOf=2026-11-01T12%3A00%3A00Z',
+    );
+    expect(JSON.parse(auditRes.stdout)).toMatchObject({
+      ok: true,
+      command: 'audit',
+      obligation: { id: 'obl-123', folio: '5050' },
+    });
+
+    const polDefault = await execCli(['policies'], { fetchImpl });
+    expect(polDefault.code).toBe(EXIT_CODES.OK);
+    expect(requests[1]?.url).toBe('http://127.0.0.1:4100/api/policies?includeArchived=false');
+
+    const polArchived = await execCli(['policies', '--include-archived', '--pretty'], {
+      fetchImpl,
+    });
+    expect(polArchived.code).toBe(EXIT_CODES.OK);
+    expect(requests[2]?.url).toBe('http://127.0.0.1:4100/api/policies?includeArchived=true');
+    expect(polArchived.stdout).toContain('redirect-factoring');
+    expect(polArchived.stdout).toContain('enforce');
+  });
+
+  it('calls mcp-tools and mcp-call with Bearer ctk_... header and valid JSON-RPC 2.0 envelopes', async () => {
+    const { fetchImpl, requests } = createMockFetch((req) => {
+      const payload = JSON.parse(req.body ?? '{}') as {
+        method: string;
+        params?: { name?: string; arguments?: Record<string, unknown> };
+      };
+      if (payload.method === 'tools/list') {
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            tools: [
+              { name: 'check_cession', description: 'Check RPETC cession status' },
+              { name: 'get_exception_queue', description: 'List exceptions' },
+              { name: 'propose_decision_draft', description: 'Create signed review URL' },
+            ],
+          },
+        });
+      }
+      if (payload.method === 'tools/call') {
+        return jsonResponse({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  binding: false,
+                  reviewUrl: 'http://localhost:5173/?draft=signed-token',
+                  toolReceived: payload.params?.name,
+                  argsReceived: payload.params?.arguments,
+                }),
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({ error: 'UNKNOWN_METHOD' }, 400);
+    });
+
+    const toolsRes = await execCli(['mcp-tools', '--api-key', 'ctk_live_test_secret_123'], {
+      fetchImpl,
+    });
+    expect(toolsRes.code).toBe(EXIT_CODES.OK);
+    expect(requests[0]?.url).toBe('http://127.0.0.1:4100/mcp');
+    expect(requests[0]?.method).toBe('POST');
+    expect(requests[0]?.headers['authorization']).toBe('Bearer ctk_live_test_secret_123');
+    expect(requests[0]?.headers['accept']).toBe('application/json, text/event-stream');
+    expect(JSON.parse(requests[0]?.body ?? '{}')).toEqual({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+      params: {},
+    });
+    expect(JSON.parse(toolsRes.stdout)).toMatchObject({
+      ok: true,
+      command: 'mcp-tools',
+      count: 3,
+    });
+
+    const callRes = await execCli(
+      [
+        'mcp-call',
+        'propose_decision_draft',
+        '--args',
+        '{"obligationId":"obl-1","proposedAction":"hold_payment"}',
+      ],
+      {
+        env: { COTEJO_API_KEY: 'ctk_env_key_999' },
+        fetchImpl,
+      },
+    );
+    expect(callRes.code).toBe(EXIT_CODES.OK);
+    expect(requests[1]?.headers['authorization']).toBe('Bearer ctk_env_key_999');
+    expect(JSON.parse(requests[1]?.body ?? '{}')).toEqual({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'propose_decision_draft',
+        arguments: {
+          obligationId: 'obl-1',
+          proposedAction: 'hold_payment',
+        },
+      },
+    });
+    expect(JSON.parse(callRes.stdout)).toMatchObject({
+      ok: true,
+      command: 'mcp-call',
+      tool: 'propose_decision_draft',
+      data: {
+        binding: false,
+        reviewUrl: 'http://localhost:5173/?draft=signed-token',
+      },
+    });
+
+    const prettyTools = await execCli(['mcp-tools', '--api-key', 'ctk_live_test_secret_123', '--pretty'], {
+      fetchImpl,
+    });
+    expect(prettyTools.code).toBe(EXIT_CODES.OK);
+    expect(prettyTools.stdout).toContain('propose_decision_draft');
+  });
+
+  it('runs 100% offline check-file on SII RCV CSV, RPETC CSV, RPETC XML, Bank CSV, and OFX fixtures', async () => {
+    // 1. SII RCV CSV (auto-detect)
+    const rcvRes = await execCli(['check-file', rcvCsvPath]);
+    expect(rcvRes.code).toBe(EXIT_CODES.OK);
+    expect(rcvRes.stderr).toBe('');
+    const rcvJson = JSON.parse(rcvRes.stdout) as {
+      ok: boolean;
+      kind: string;
+      rowCount: number;
+      payloadSha256: string;
+      warnings: string[];
+      sampleRows: Array<{ issuerRut: string; folio: string; amountClp: number }>;
+    };
+    expect(rcvJson.ok).toBe(true);
+    expect(rcvJson.kind).toBe('rcv');
+    expect(rcvJson.rowCount).toBe(2);
+    expect(rcvJson.payloadSha256).toHaveLength(64);
+    expect(rcvJson.warnings).toEqual([]);
+    expect(rcvJson.sampleRows[0]).toMatchObject({
+      issuerRut: '76086428-5',
+      folio: '5050',
+      amountClp: 8900000,
+    });
+
+    // 2. SII RPETC CSV (auto-detect)
+    const rpetcCsvRes = await execCli(['check-file', rpetcCsvPath]);
+    expect(rpetcCsvRes.code).toBe(EXIT_CODES.OK);
+    expect(JSON.parse(rpetcCsvRes.stdout)).toMatchObject({
+      ok: true,
+      kind: 'rpetc-csv',
+      rowCount: 1,
+    });
+
+    // 3. SII RPETC XML (auto-detect + --pretty)
+    const rpetcXmlRes = await execCli(['check-file', rpetcXmlPath, '--kind', 'rpetc-xml']);
+    expect(rpetcXmlRes.code).toBe(EXIT_CODES.OK);
+    const xmlJson = JSON.parse(rpetcXmlRes.stdout) as {
+      kind: string;
+      rowCount: number;
+      sampleRows: Array<{ cessionaireRut: string; cessionaireName: string; folio: string }>;
+    };
+    expect(xmlJson.kind).toBe('rpetc-xml');
+    expect(xmlJson.rowCount).toBe(1);
+    expect(xmlJson.sampleRows[0]).toMatchObject({
+      cessionaireRut: '96888777-K',
+      cessionaireName: 'Factoring Sur S.A.',
+      folio: '5050',
+    });
+
+    const xmlPretty = await execCli(['check-file', rpetcXmlPath, '--pretty']);
+    expect(xmlPretty.code).toBe(EXIT_CODES.OK);
+    expect(xmlPretty.stdout).toContain('Kind:     rpetc-xml');
+    expect(xmlPretty.stdout).toContain('Rows:     1');
+
+    // 4. Chilean Bank CSV (auto-detect with bank preamble line)
+    const bankCsvRes = await execCli(['check-file', bankCsvPath]);
+    expect(bankCsvRes.code).toBe(EXIT_CODES.OK);
+    const bankCsvJson = JSON.parse(bankCsvRes.stdout) as {
+      kind: string;
+      rowCount: number;
+      sampleRows: Array<{ direction: string; amountClp: number; counterpartyRut: string | null; referenceFolio: string | null }>;
+    };
+    expect(bankCsvJson.kind).toBe('bank-csv');
+    expect(bankCsvJson.rowCount).toBe(2);
+    expect(bankCsvJson.sampleRows[0]).toMatchObject({
+      direction: 'outflow',
+      amountClp: 8900000,
+      counterpartyRut: '76086428-5',
+      referenceFolio: '5050',
+    });
+
+    // 5. OFX Bank Statement (auto-detect + FITID deduplication)
+    const bankOfxRes = await execCli(['check-file', bankOfxPath, '--kind', 'bank']);
+    expect(bankOfxRes.code).toBe(EXIT_CODES.OK);
+    const ofxJson = JSON.parse(bankOfxRes.stdout) as {
+      kind: string;
+      rowCount: number;
+      deduplicatedFitIds: string[];
+      warnings: string[];
+    };
+    expect(ofxJson.kind).toBe('bank-ofx');
+    expect(ofxJson.rowCount).toBe(1);
+    expect(ofxJson.deduplicatedFitIds).toEqual(['FIT-5050-A']);
+    expect(ofxJson.warnings.length).toBeGreaterThan(0);
+  });
+
+  it('returns structured JSON error envelope with exit code 1 on unknown command, bad args, HTTP 401, and parse errors', async () => {
+    // Unknown command
+    const unknownCmd = await execCli(['approve-payment']);
+    expect(unknownCmd.code).toBe(EXIT_CODES.ERROR);
+    expect(unknownCmd.stdout).toBe('');
+    expect(JSON.parse(unknownCmd.stderr)).toMatchObject({
+      ok: false,
+      code: 'UNKNOWN_COMMAND',
+    });
+
+    // HTTP 401 UNAUTHENTICATED
+    const unauthMock = createMockFetch(() => jsonResponse({ error: 'UNAUTHENTICATED' }, 401));
+    const unauthRes = await execCli(['queue'], { fetchImpl: unauthMock.fetchImpl });
+    expect(unauthRes.code).toBe(EXIT_CODES.ERROR);
+    expect(unauthRes.stdout).toBe('');
+    expect(JSON.parse(unauthRes.stderr)).toEqual({
+      ok: false,
+      error: 'HTTP 401: UNAUTHENTICATED',
+      code: 'HTTP_ERROR',
+      status: 401,
+      detail: { error: 'UNAUTHENTICATED' },
+    });
+
+    // Invalid --args JSON for mcp-call
+    const badArgs = await execCli(['mcp-call', 'check_cession', '--args', '{not-json}']);
+    expect(badArgs.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(badArgs.stderr)).toMatchObject({
+      ok: false,
+      code: 'USAGE_ERROR',
+    });
+
+    // Invalid --as-of timestamp
+    const badAsOf = await execCli(['audit', 'obl-1', '--as-of', 'not-a-date']);
+    expect(badAsOf.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(badAsOf.stderr)).toMatchObject({
+      ok: false,
+      code: 'USAGE_ERROR',
+    });
+
+    // Unrecognized file for offline check-file
+    const badFile = await execCli(['check-file', garbagePath]);
+    expect(badFile.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(badFile.stderr)).toMatchObject({
+      ok: false,
+      code: 'PARSE_ERROR',
+    });
+
+    // Missing file for offline check-file
+    const missingFile = await execCli(['check-file', path.join(tmpDir, 'does-not-exist.csv')]);
+    expect(missingFile.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(missingFile.stderr)).toMatchObject({
+      ok: false,
+      code: 'FILE_READ_ERROR',
+    });
+
+    // Unknown flag & invalid --window-days
+    const badFlag = await execCli(['queue', '--mutate']);
+    expect(badFlag.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(badFlag.stderr)).toMatchObject({
+      ok: false,
+      code: 'USAGE_ERROR',
+    });
+
+    const badWindow = await execCli(['duplicates', '--window-days=abc']);
+    expect(badWindow.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(badWindow.stderr)).toMatchObject({
+      ok: false,
+      code: 'USAGE_ERROR',
+    });
+  });
+
+  it('handles fail-closed null assessments (exit 2), SSE /mcp payloads, MCP errors, and network errors', async () => {
+    // Null latestAssessment MUST be treated as missing_evidence (never false clean -> exit 2)
+    const nullAssMock = createMockFetch(() =>
+      jsonResponse({
+        count: 1,
+        items: [
+          {
+            obligationId: '66666666-6666-4666-8666-666666666666',
+            issuerRut: '76086428-5',
+            folio: '9999',
+            latestAssessment: null,
+          },
+        ],
+      }),
+    );
+    const nullAssRes = await execCli(['queue', '--all', '--url=http://127.0.0.1:4155'], {
+      fetchImpl: nullAssMock.fetchImpl,
+    });
+    expect(nullAssRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(nullAssMock.requests[0]?.url).toBe('http://127.0.0.1:4155/api/queue');
+    expect(JSON.parse(nullAssRes.stdout)).toMatchObject({
+      missingEvidenceCount: 1,
+      hasExceptions: true,
+    });
+
+    // Streamable HTTP SSE response on /mcp
+    const sseMock = createMockFetch(
+      () =>
+        new Response(
+          `event: message\ndata: ${JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { tools: [{ name: 'check_duplicates', description: 'Check Control #3' }] },
+          })}\n\n`,
+          {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream' },
+          },
+        ),
+    );
+    const sseRes = await execCli(['mcp-tools', '--api-key=ctk_sse_key'], {
+      fetchImpl: sseMock.fetchImpl,
+    });
+    expect(sseRes.code).toBe(EXIT_CODES.OK);
+    expect(JSON.parse(sseRes.stdout)).toMatchObject({
+      ok: true,
+      command: 'mcp-tools',
+      count: 1,
+      tools: [{ name: 'check_duplicates' }],
+    });
+
+    // MCP JSON-RPC error envelope
+    const rpcErrMock = createMockFetch(() =>
+      jsonResponse({
+        jsonrpc: '2.0',
+        id: 1,
+        error: { code: -32601, message: 'Method not found' },
+      }),
+    );
+    const rpcErrRes = await execCli(['mcp-call', 'unknown_tool'], {
+      fetchImpl: rpcErrMock.fetchImpl,
+    });
+    expect(rpcErrRes.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(rpcErrRes.stderr)).toMatchObject({
+      ok: false,
+      code: 'MCP_RPC_ERROR',
+      error: 'Method not found',
+    });
+
+    // MCP tool isError: true
+    const toolErrMock = createMockFetch(() =>
+      jsonResponse({
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          isError: true,
+          content: [{ type: 'text', text: 'Obligation not found in tenant scope' }],
+        },
+      }),
+    );
+    const toolErrRes = await execCli(['mcp-call', 'check_cession', '--args={"obligationId":"bad"}'], {
+      fetchImpl: toolErrMock.fetchImpl,
+    });
+    expect(toolErrRes.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(toolErrRes.stderr)).toMatchObject({
+      ok: false,
+      code: 'MCP_TOOL_ERROR',
+      error: 'Obligation not found in tenant scope',
+    });
+
+    // Network connection error
+    const netErrFetch: FetchLike = async () => {
+      throw new Error('ECONNREFUSED');
+    };
+    const netErrRes = await execCli(['health'], { fetchImpl: netErrFetch });
+    expect(netErrRes.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(netErrRes.stderr)).toMatchObject({
+      ok: false,
+      code: 'NETWORK_ERROR',
+    });
+  });
+});

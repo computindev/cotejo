@@ -16,14 +16,17 @@ import {
   submitHumanDecision,
   switchActiveEntity,
   verifyDraft,
+  type AppView,
   type DecisionAction,
   type MatchedPolicySuggestion,
   type QueueItem,
 } from './api';
+import { ApiKeysPanel } from './ApiKeysPanel';
 import { AuditDrawer } from './AuditDrawer';
 import { CoveragePill } from './CoveragePill';
 import { PaymentBatchBar } from './PaymentBatchBar';
 import { PolicyPanel } from './PolicyPanel';
+import { ReconciliationPanel } from './ReconciliationPanel';
 import { SignInPanel } from './SignInPanel';
 import { SiiIngestPanel } from './SiiIngestPanel';
 
@@ -45,12 +48,12 @@ interface PendingPolicyConfirmation {
 }
 
 export interface InboxProps {
-  view?: 'inbox' | 'policies';
+  view?: AppView;
   filter: 'exceptions' | 'all';
   draftToken?: string;
   initialAuditId?: string;
   initialAsOf?: string;
-  onChangeView?: (next: 'inbox' | 'policies') => void;
+  onChangeView?: (next: AppView) => void;
   onChangeFilter: (next: 'exceptions' | 'all') => void;
 }
 
@@ -120,7 +123,9 @@ export function ExceptionInbox({
       setSelectedIndex(0);
       void queryClient.invalidateQueries({ queryKey: ['session'] });
       void queryClient.invalidateQueries({ queryKey: ['queue'] });
+      void queryClient.invalidateQueries({ queryKey: ['reconciliation'] });
       void queryClient.invalidateQueries({ queryKey: ['policies'] });
+      void queryClient.invalidateQueries({ queryKey: ['apiKeys'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });
@@ -555,6 +560,13 @@ export function ExceptionInbox({
                   </button>
                   <button
                     type="button"
+                    className={`btn btn-seg ${view === 'reconciliation' ? 'active' : ''}`}
+                    onClick={() => onChangeView('reconciliation')}
+                  >
+                    Conciliación
+                  </button>
+                  <button
+                    type="button"
                     className={`btn btn-seg ${view === 'policies' ? 'active' : ''}`}
                     onClick={() => onChangeView('policies')}
                   >
@@ -562,6 +574,13 @@ export function ExceptionInbox({
                     {activePolicies.length > 0 && (
                       <span className="tab-count mono">{activePolicies.length}</span>
                     )}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn-seg ${view === 'keys' ? 'active' : ''}`}
+                    onClick={() => onChangeView('keys')}
+                  >
+                    Claves MCP
                   </button>
                 </nav>
               )}
@@ -611,8 +630,30 @@ export function ExceptionInbox({
 
       {needsSignIn ? (
         <SignInPanel onSignedIn={() => setSignedOutGate(false)} />
+      ) : view === 'reconciliation' ? (
+        <>
+          <ReconciliationPanel
+            {...(onChangeView ? { onBackToInbox: () => onChangeView('inbox') } : {})}
+            onInspectObligation={(id) => setAuditObligationId(id)}
+          />
+          {auditObligationId && (
+            <AuditDrawer
+              obligationId={auditObligationId}
+              {...(initialAsOf && auditObligationId === initialAuditId
+                ? { initialAsOf }
+                : {})}
+              onClose={() => setAuditObligationId(null)}
+            />
+          )}
+        </>
       ) : view === 'policies' ? (
         <PolicyPanel
+          {...(onChangeView ? { onBackToInbox: () => onChangeView('inbox') } : {})}
+        />
+      ) : view === 'keys' ? (
+        <ApiKeysPanel
+          activeEntityName={session?.activeScope.legalName}
+          activeEntityRut={session?.activeScope.rut}
           {...(onChangeView ? { onBackToInbox: () => onChangeView('inbox') } : {})}
         />
       ) : (

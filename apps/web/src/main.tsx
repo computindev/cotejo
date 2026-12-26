@@ -40,12 +40,16 @@ const indexRoute = createRoute({
         {...(search.draft ? { draftToken: search.draft } : {})}
         {...(search.audit ? { initialAuditId: search.audit } : {})}
         {...(search.asOf ? { initialAsOf: search.asOf } : {})}
-        onChangeView={(next) =>
-          void navigate({ search: (prev) => ({ ...prev, view: next }) })
-        }
-        onChangeFilter={(next) =>
-          void navigate({ search: (prev) => ({ ...prev, filter: next }) })
-        }
+        onChangeView={(next) => {
+          window.setTimeout(() => {
+            void navigate({ search: (prev) => ({ ...prev, view: next }) });
+          }, 0);
+        }}
+        onChangeFilter={(next) => {
+          window.setTimeout(() => {
+            void navigate({ search: (prev) => ({ ...prev, filter: next }) });
+          }, 0);
+        }}
       />
     );
   },

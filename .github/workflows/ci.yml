@@ -65,3 +65,12 @@ jobs:
 
       - name: End-to-End Server, CSRF & Streamable HTTP MCP Test
         run: pnpm test:e2e
+
+      - name: Seed Local Demo Data for Browser E2E
+        run: pnpm dev:seed
+
+      - name: Install Playwright Chromium Browser
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Real-Browser Playwright E2E Suite (Single-Origin Server)
+        run: pnpm test:browser

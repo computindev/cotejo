@@ -16,11 +16,13 @@
     "test:tla": "pnpm --filter @cotejo/core test:tla",
     "test:db": "pnpm --filter @cotejo/db test:integration",
     "test:e2e": "pnpm --filter @cotejo/server test:integration",
+    "test:browser": "playwright test",
     "build:web": "pnpm --filter @cotejo/web build",
     "db:up": "docker compose up -d postgres",
     "db:down": "docker compose down -v"
   },
   "devDependencies": {
+    "@playwright/test": "^1.66.1",
     "turbo": "^2.5.4",
     "typescript": "^5.8.3"
   }

@@ -1,6 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { fetchObligationAudit, type AuditPack } from './api';
+import { useMutation, useQuery } from '@tanstack/react-query';
+import {
+  fetchObligationAudit,
+  fetchSignedAuditBundle,
+  type AuditPack,
+  type SignedAuditBundle,
+} from './api';
 import { CoveragePill, formatShortTimestamp } from './CoveragePill';
 
 export interface AuditDrawerProps {
@@ -19,14 +24,44 @@ function summarizePackState(pack: AuditPack) {
   return { latestAssessment, latestDecision, latestDecisionEvent };
 }
 
+function sanitizeFolioForFilename(folio: string): string {
+  const cleaned = folio.trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+  return cleaned.length > 0 ? cleaned : 'obligation';
+}
+
+function triggerSignedBundleDownload(bundle: SignedAuditBundle, filename: string) {
+  const json = `${JSON.stringify(bundle, null, 2)}\n`;
+  const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(url);
+}
+
 export function AuditDrawer({ obligationId, initialAsOf = '', onClose }: AuditDrawerProps) {
   const [asOfInput, setAsOfInput] = useState(initialAsOf);
   const [appliedAsOf, setAppliedAsOf] = useState(initialAsOf.trim());
+  const [downloadedBundle, setDownloadedBundle] = useState<{
+    bundle: SignedAuditBundle;
+    filename: string;
+  } | null>(null);
+  const [copiedHash, setCopiedHash] = useState<'sha256' | 'key' | null>(null);
 
   useEffect(() => {
     setAsOfInput(initialAsOf);
     setAppliedAsOf(initialAsOf.trim());
+    setDownloadedBundle(null);
+    setCopiedHash(null);
   }, [obligationId, initialAsOf]);
+
+  useEffect(() => {
+    setDownloadedBundle(null);
+    setCopiedHash(null);
+  }, [appliedAsOf]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -50,6 +85,16 @@ export function AuditDrawer({ obligationId, initialAsOf = '', onClose }: AuditDr
     enabled: appliedAsOf.length > 0,
   });
 
+  const downloadBundleMutation = useMutation({
+    mutationFn: () => fetchSignedAuditBundle(obligationId, appliedAsOf || undefined),
+    onSuccess: (bundle) => {
+      const filename = `cotejo-audit-${sanitizeFolioForFilename(bundle.payload.obligation.folio)}.json`;
+      setDownloadedBundle({ bundle, filename });
+      setCopiedHash(null);
+      triggerSignedBundleDownload(bundle, filename);
+    },
+  });
+
   const activePack = appliedAsOf.length > 0 ? historicalQuery.data : currentQuery.data;
   const currentPack = currentQuery.data;
   const historicalPack = historicalQuery.data;
@@ -59,6 +104,20 @@ export function AuditDrawer({ obligationId, initialAsOf = '', onClose }: AuditDr
   const handleApplyAsOf = (e: React.FormEvent) => {
     e.preventDefault();
     setAppliedAsOf(asOfInput.trim());
+  };
+
+  const handleCopyIntegrity = async (value: string, target: 'sha256' | 'key') => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+        setCopiedHash(target);
+        window.setTimeout(() => {
+          setCopiedHash((curr) => (curr === target ? null : curr));
+        }, 2000);
+      }
+    } catch {
+      // Clipboard API may be unavailable in restricted contexts; user can copy from pill text.
+    }
   };
 
   return (
@@ -144,6 +203,99 @@ export function AuditDrawer({ obligationId, initialAsOf = '', onClose }: AuditDr
               </div>
             )}
           </form>
+
+          {/* Signed Tamper-Evident Audit Bundle Export */}
+          <section
+            className="audit-bundle-bar"
+            aria-label="Exportación de Audit Pack Firmado"
+          >
+            <div className="audit-bundle-head">
+              <div>
+                <span className="field-label">Evidencia Portátil Tamper-Evident (SHA-256 + HMAC)</span>
+                <div className="muted-text mono">
+                  Corte: {appliedAsOf ? `AS OF ${appliedAsOf}` : 'Estado actual (t2)'}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={downloadBundleMutation.isPending}
+                onClick={() => downloadBundleMutation.mutate()}
+              >
+                {downloadBundleMutation.isPending
+                  ? 'Firmando Audit Pack…'
+                  : 'Descargar Audit Pack Firmado (.json)'}
+              </button>
+            </div>
+
+            {downloadBundleMutation.isError && (
+              <p className="error-text" role="alert" style={{ margin: 0 }}>
+                Error descargando Audit Pack firmado:{' '}
+                {(downloadBundleMutation.error as Error).message}
+              </p>
+            )}
+
+            {downloadedBundle && (
+              <div
+                className="audit-bundle-integrity"
+                role="status"
+                aria-label="Integridad del Audit Pack firmado"
+              >
+                <div className="timeline-item-head">
+                  <span className="pill pill-clean mono">
+                    {downloadedBundle.bundle.integrity.algorithm} VERIFICADO
+                  </span>
+                  <span className="mono muted-text">{downloadedBundle.filename}</span>
+                </div>
+
+                <div className="audit-bundle-pills">
+                  <button
+                    type="button"
+                    className="hash-pill mono"
+                    title={`Copiar SHA-256 completo: ${downloadedBundle.bundle.integrity.payloadSha256}`}
+                    onClick={() =>
+                      void handleCopyIntegrity(
+                        downloadedBundle.bundle.integrity.payloadSha256,
+                        'sha256',
+                      )
+                    }
+                  >
+                    <span className="hash-pill-label">SHA-256</span>
+                    <span>
+                      {downloadedBundle.bundle.integrity.payloadSha256.slice(0, 16)}…
+                      {downloadedBundle.bundle.integrity.payloadSha256.slice(-8)}
+                    </span>
+                    {copiedHash === 'sha256' && (
+                      <span className="hash-pill-copied">Copiado ✓</span>
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="hash-pill mono"
+                    title={`Copiar HMAC Key Fingerprint: ${downloadedBundle.bundle.integrity.keyFingerprint}`}
+                    onClick={() =>
+                      void handleCopyIntegrity(
+                        downloadedBundle.bundle.integrity.keyFingerprint,
+                        'key',
+                      )
+                    }
+                  >
+                    <span className="hash-pill-label">HMAC Key</span>
+                    <span>{downloadedBundle.bundle.integrity.keyFingerprint}</span>
+                    {copiedHash === 'key' && (
+                      <span className="hash-pill-copied">Copiado ✓</span>
+                    )}
+                  </button>
+                </div>
+
+                <div className="muted-text mono">
+                  AS OF: {downloadedBundle.bundle.payload.asOfRecordedAt} · Schema:{' '}
+                  {downloadedBundle.bundle.payload.schemaVersion}
+                </div>
+              </div>
+            )}
+          </section>
 
           {currentQuery.isLoading && <p className="muted-text">Cargando paquete de auditoría…</p>}
           {currentQuery.isError && (

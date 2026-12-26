@@ -1803,3 +1803,63 @@ kbd {
 .hash-pill-copied {
   color: var(--success-text);
 }
+
+/* Control #4 — 8-Day SII Claim Window (Ley 19.983 Art. 3 & 9) Panel */
+.cw-view {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cw-kpi-strip {
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+}
+
+.cw-deadline-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.cw-risk-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.pill-cw-urgent {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  border-color: var(--danger-border);
+  text-transform: none;
+}
+
+.pill-cw-irrevocable {
+  background: var(--neutral-bg);
+  color: var(--neutral-text);
+  border-color: var(--neutral-border);
+  text-transform: none;
+}
+
+.pill-cw-safe {
+  background: var(--success-bg);
+  color: var(--success-text);
+  border-color: var(--success-border);
+  text-transform: none;
+}
+
+.pill-cw-ceded {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  border-color: var(--warning-border);
+  text-transform: none;
+}
+
+.pill-cw-cn {
+  background: var(--accent-soft);
+  color: #93c5fd;
+  border-color: rgba(59, 130, 246, 0.35);
+  text-transform: none;
+}

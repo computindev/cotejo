@@ -23,6 +23,7 @@ import {
 } from './api';
 import { ApiKeysPanel } from './ApiKeysPanel';
 import { AuditDrawer } from './AuditDrawer';
+import { ClaimWindowPanel } from './ClaimWindowPanel';
 import { CoveragePill } from './CoveragePill';
 import { DuplicatesPanel } from './DuplicatesPanel';
 import { PaymentBatchBar } from './PaymentBatchBar';
@@ -126,6 +127,7 @@ export function ExceptionInbox({
       void queryClient.invalidateQueries({ queryKey: ['queue'] });
       void queryClient.invalidateQueries({ queryKey: ['reconciliation'] });
       void queryClient.invalidateQueries({ queryKey: ['duplicates'] });
+      void queryClient.invalidateQueries({ queryKey: ['claimWindow'] });
       void queryClient.invalidateQueries({ queryKey: ['policies'] });
       void queryClient.invalidateQueries({ queryKey: ['apiKeys'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
@@ -576,6 +578,13 @@ export function ExceptionInbox({
                   </button>
                   <button
                     type="button"
+                    className={`btn btn-seg ${view === 'claim-window' ? 'active' : ''}`}
+                    onClick={() => onChangeView('claim-window')}
+                  >
+                    Plazo 8d
+                  </button>
+                  <button
+                    type="button"
                     className={`btn btn-seg ${view === 'policies' ? 'active' : ''}`}
                     onClick={() => onChangeView('policies')}
                   >
@@ -658,6 +667,22 @@ export function ExceptionInbox({
       ) : view === 'duplicates' ? (
         <>
           <DuplicatesPanel
+            {...(onChangeView ? { onBackToInbox: () => onChangeView('inbox') } : {})}
+            onInspectObligation={(id) => setAuditObligationId(id)}
+          />
+          {auditObligationId && (
+            <AuditDrawer
+              obligationId={auditObligationId}
+              {...(initialAsOf && auditObligationId === initialAuditId
+                ? { initialAsOf }
+                : {})}
+              onClose={() => setAuditObligationId(null)}
+            />
+          )}
+        </>
+      ) : view === 'claim-window' ? (
+        <>
+          <ClaimWindowPanel
             {...(onChangeView ? { onBackToInbox: () => onChangeView('inbox') } : {})}
             onInspectObligation={(id) => setAuditObligationId(id)}
           />

@@ -181,6 +181,7 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
     expect(helpRes.stdout).toContain('queue');
     expect(helpRes.stdout).toContain('reconciliation');
     expect(helpRes.stdout).toContain('duplicates');
+    expect(helpRes.stdout).toContain('claim-window');
     expect(helpRes.stdout).toContain('mcp-call');
     expect(helpRes.stdout).toContain('check-file');
 
@@ -399,6 +400,159 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
     const dupClean = await execCli(['duplicates', '--all'], { fetchImpl: dupCleanMock.fetchImpl });
     expect(dupClean.code).toBe(EXIT_CODES.OK);
     expect(dupCleanMock.requests[0]?.url).toBe('http://127.0.0.1:4100/api/duplicates');
+  });
+
+  it('inspects Control #4 claim-window with --all, --limit, --pretty, and deterministic exit codes (0 clean/NA, 2 exception/missing_evidence)', async () => {
+    const exceptionMock = createMockFetch(() =>
+      jsonResponse({
+        count: 2,
+        latestRcvSnapshot: { id: 'snap-rcv-1', status: 'complete' },
+        items: [
+          {
+            obligationId: '66666666-6666-4666-8666-666666664002',
+            issuerRut: '76555444-K',
+            documentType: 'dte_33',
+            folio: '4002',
+            amountClp: 22900000,
+            daysRemaining: 0,
+            irrevocablyAccepted: true,
+            isCeded: true,
+            linkedCreditNoteCount: 1,
+            latestAssessment: {
+              id: 'cw-1',
+              result: 'exception',
+              reasonCode: 'CREDIT_NOTE_INOPONIBLE_LEY_19983',
+            },
+          },
+          {
+            obligationId: '66666666-6666-4666-8666-666666664010',
+            issuerRut: '77111222-3',
+            documentType: 'dte_33',
+            folio: '4010',
+            amountClp: 1500000,
+            daysRemaining: 1,
+            irrevocablyAccepted: false,
+            isCeded: false,
+            linkedCreditNoteCount: 0,
+            latestAssessment: {
+              id: 'cw-2',
+              result: 'exception',
+              reasonCode: 'CLAIM_WINDOW_EXPIRING_URGENT',
+            },
+          },
+        ],
+      }),
+    );
+
+    const excRes = await execCli(['claim-window'], { fetchImpl: exceptionMock.fetchImpl });
+    expect(excRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(excRes.stderr).toBe('');
+    expect(exceptionMock.requests[0]?.url).toBe(
+      'http://127.0.0.1:4100/api/claim-window?results=exception%2Cmissing_evidence',
+    );
+    expect(excRes.stdout.trim().split('\n')).toHaveLength(1);
+    expect(JSON.parse(excRes.stdout)).toMatchObject({
+      ok: true,
+      command: 'claim-window',
+      filter: 'exceptions',
+      count: 2,
+      exceptionCount: 2,
+      missingEvidenceCount: 0,
+      hasExceptions: true,
+      latestRcvSnapshot: { id: 'snap-rcv-1', status: 'complete' },
+    });
+
+    const prettyRes = await execCli(['claim-window', '--pretty'], {
+      fetchImpl: exceptionMock.fetchImpl,
+    });
+    expect(prettyRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(prettyRes.stdout).toContain('Cotejo 8-Day SII Claim Window (Ley 19.983) [exceptions]');
+    expect(prettyRes.stdout).toContain('CREDIT_NOTE_INOPONIBLE_LEY_19983');
+    expect(prettyRes.stdout).toContain('CEDED,NC:1');
+    expect(prettyRes.stdout).toContain('IRREVOCABLE');
+    expect(prettyRes.stdout).toContain('1d');
+
+    const cleanAndNaMock = createMockFetch(() =>
+      jsonResponse({
+        count: 2,
+        latestRcvSnapshot: { id: 'snap-rcv-1', status: 'complete' },
+        items: [
+          {
+            obligationId: '66666666-6666-4666-8666-666666664001',
+            issuerRut: '76555444-K',
+            documentType: 'dte_33',
+            folio: '4001',
+            amountClp: 5000000,
+            daysRemaining: 0,
+            irrevocablyAccepted: true,
+            isCeded: false,
+            linkedCreditNoteCount: 0,
+            latestAssessment: {
+              id: 'cw-3',
+              result: 'clean',
+              reasonCode: 'IRREVOCABLY_ACCEPTED_NO_CONFLICT',
+            },
+          },
+          {
+            obligationId: '66666666-6666-4666-8666-666666660801',
+            issuerRut: '76555444-K',
+            documentType: 'dte_61',
+            folio: '801',
+            amountClp: 500000,
+            daysRemaining: null,
+            irrevocablyAccepted: false,
+            isCeded: false,
+            linkedCreditNoteCount: 0,
+            latestAssessment: {
+              id: 'cw-4',
+              result: 'not_applicable',
+              reasonCode: 'NON_APPLICABLE_DOCUMENT_TYPE',
+            },
+          },
+        ],
+      }),
+    );
+
+    const cleanRes = await execCli(['claim-window', '--all', '--limit', '25'], {
+      fetchImpl: cleanAndNaMock.fetchImpl,
+    });
+    expect(cleanRes.code).toBe(EXIT_CODES.OK);
+    expect(cleanAndNaMock.requests[0]?.url).toBe('http://127.0.0.1:4100/api/claim-window?limit=25');
+    expect(JSON.parse(cleanRes.stdout)).toMatchObject({
+      ok: true,
+      command: 'claim-window',
+      filter: 'all',
+      cleanCount: 1,
+      notApplicableCount: 1,
+      hasExceptions: false,
+    });
+
+    // Fail-closed: null latestAssessment must exit 2
+    const nullAssMock = createMockFetch(() =>
+      jsonResponse({
+        count: 1,
+        latestRcvSnapshot: null,
+        items: [
+          {
+            obligationId: '66666666-6666-4666-8666-666666669999',
+            issuerRut: '76555444-K',
+            folio: '9999',
+            latestAssessment: null,
+          },
+        ],
+      }),
+    );
+    const nullRes = await execCli(['claim-window', '--all'], { fetchImpl: nullAssMock.fetchImpl });
+    expect(nullRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(JSON.parse(nullRes.stdout)).toMatchObject({
+      missingEvidenceCount: 1,
+      hasExceptions: true,
+    });
+
+    // Invalid flag / invalid --limit -> exit 1
+    const badLimit = await execCli(['claim-window', '--limit', '0']);
+    expect(badLimit.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(badLimit.stderr)).toMatchObject({ ok: false, code: 'USAGE_ERROR' });
   });
 
   it('fetches bitemporal audit pack with --as-of and lists policies with --include-archived', async () => {

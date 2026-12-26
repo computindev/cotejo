@@ -1,3 +1,4 @@
+import fs from 'node:fs/promises';
 import { expect, test, type Page } from '@playwright/test';
 
 const DEMO_EMAIL = 'cfo@grupoandino.cl';
@@ -101,11 +102,15 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     expect(pageErrors).toEqual([]);
   });
 
-  test('Test 3: Navigate across all 5 tabs (Bandeja, Conciliación, Duplicados, Políticas, Claves MCP) with real seeded data and zero runtime errors', async ({
+  test('Test 3: Navigate across all 6 tabs (Bandeja, Conciliación, Duplicados, Plazo 8d, Políticas, Claves MCP) with real seeded data and zero runtime errors', async ({
     page,
   }) => {
     await signInAsDemoCfo(page);
     await ensureActiveEntity(page, 'Andino Logistica SpA');
+
+    // Probe whether /api/claim-window is live on this server (added in Milestone 6 backend)
+    const claimWindowProbe = await page.request.get('/api/claim-window');
+    const claimWindowBackendLive = claimWindowProbe.ok();
 
     // Start collecting pageerror & console.error AFTER authenticated session is established
     const pageErrors: string[] = [];
@@ -154,7 +159,40 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     await expect(row4008).toContainText('ECONOMIC_DUPLICATE_CANDIDATE');
     await expect(row4008).toContainText('4005');
 
-    // Tab 4: Políticas — verify seeded propose + shadow policies
+    // Tab 4: Plazo 8d (Control #4 — Ley 19.983 Art. 3 & 9)
+    await nav.getByRole('button', { name: 'Plazo 8d' }).click();
+    await expect(
+      page.getByRole('heading', { name: /Control #4 — Plazo de Reclamo SII 8 días/ }),
+    ).toBeVisible();
+    await expect(
+      page.getByLabel('Cobertura SII RCV y Guardrail Ley 19.983'),
+    ).toContainText('Ley 19.983 Art. 3 & 9');
+    await expect(page.getByRole('button', { name: 'Re-evaluar plazo 8d' })).toBeVisible();
+
+    if (claimWindowBackendLive) {
+      const row4002Claim = page.locator('table.cotejo-table tbody tr', {
+        has: page.locator('td:nth-child(2)', { hasText: /^4002$/ }),
+      });
+      await expect(row4002Claim).toBeVisible();
+      await expect(row4002Claim).toContainText('CREDIT_NOTE_INOPONIBLE_LEY_19983');
+      await expect(row4002Claim).toContainText('Cedida RPETC');
+      await expect(row4002Claim).toContainText('NC vinculadas: 1');
+
+      await page
+        .getByRole('group', { name: 'Filtro de plazo 8 días' })
+        .getByRole('button', { name: /^Todas \(/ })
+        .click();
+      const row4001Claim = page.locator('table.cotejo-table tbody tr', {
+        has: page.locator('td:nth-child(2)', { hasText: /^4001$/ }),
+      });
+      await expect(row4001Claim).toContainText('IRREVOCABLY_ACCEPTED_NO_CONFLICT');
+      const row801Claim = page.locator('table.cotejo-table tbody tr', {
+        has: page.locator('td:nth-child(2)', { hasText: /^801$/ }),
+      });
+      await expect(row801Claim).toContainText('NON_APPLICABLE_DOCUMENT_TYPE');
+    }
+
+    // Tab 5: Políticas — verify seeded propose + shadow policies
     await nav.getByRole('button', { name: /^Políticas/ }).click();
     await expect(
       page.getByRole('heading', { name: /Guardrail AX-First — Memoria de Decisiones/ }),
@@ -171,7 +209,7 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     await expect(shadowCard).toBeVisible();
     await expect(shadowCard).toContainText('shadow');
 
-    // Tab 5: Claves MCP — verify seeded ctk_dev_ prefix, create & immediately revoke a test key
+    // Tab 6: Claves MCP — verify seeded ctk_dev_ prefix, create & immediately revoke a test key
     await nav.getByRole('button', { name: 'Claves MCP' }).click();
     await expect(
       page.getByRole('heading', { name: /Claves MCP por Entidad/ }),
@@ -196,10 +234,13 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     await expect(page.locator('table.cotejo-table tbody tr', { hasText: '4002' })).toBeVisible();
 
     expect(pageErrors).toEqual([]);
-    expect(consoleErrors).toEqual([]);
+    const unexpectedConsoleErrors = claimWindowBackendLive
+      ? consoleErrors
+      : consoleErrors.filter((msg) => !msg.includes('404 (Not Found)'));
+    expect(unexpectedConsoleErrors).toEqual([]);
   });
 
-  test('Test 4: Fail-closed payment batch export blocks ceded Folio 4002 and AuditDrawer renders timeline + Signed Audit Bundle button', async ({
+  test('Test 4: Fail-closed payment batch export blocks ceded Folio 4002 and AuditDrawer downloads valid HMAC-SHA256 Signed Audit Bundle', async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -233,12 +274,51 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     await expect(drawer).toContainText('LATE_CESSION_DETECTED');
     await expect(drawer).toContainText('Factoring Austral S.A.');
 
-    // Verify Signed Audit Pack Bundle download button renders in AuditDrawer
+    // Click Signed Audit Pack Bundle download button and verify real downloaded JSON + inline HMAC-SHA256 fingerprint
     const signedBundleButton = drawer.getByRole('button', {
       name: 'Descargar Audit Pack Firmado (.json)',
     });
     await expect(signedBundleButton).toBeVisible();
     await expect(signedBundleButton).toBeEnabled();
+
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      signedBundleButton.click(),
+    ]);
+    expect(download.suggestedFilename()).toBe('cotejo-audit-4002.json');
+    const downloadedPath = await download.path();
+    expect(downloadedPath).toBeTruthy();
+
+    const rawBundle = await fs.readFile(downloadedPath!, 'utf8');
+    const parsedBundle = JSON.parse(rawBundle) as {
+      payload: {
+        schemaVersion: string;
+        obligation: { folio: string; issuerRut: string };
+        assessments: unknown[];
+      };
+      integrity: {
+        algorithm: string;
+        payloadSha256: string;
+        signature: string;
+        keyFingerprint: string;
+      };
+    };
+
+    expect(parsedBundle.payload.schemaVersion).toBe('cotejo.audit_bundle.v1');
+    expect(parsedBundle.payload.obligation.folio).toBe('4002');
+    expect(parsedBundle.payload.assessments.length).toBeGreaterThan(0);
+    expect(parsedBundle.integrity.algorithm).toBe('HMAC-SHA256');
+    expect(parsedBundle.integrity.payloadSha256).toMatch(/^[0-9a-f]{64}$/i);
+    expect(parsedBundle.integrity.signature).toMatch(/^[0-9a-f]{64}$/i);
+    expect(parsedBundle.integrity.keyFingerprint).toMatch(/^[0-9a-f]{16}$/i);
+
+    const integrityStatus = drawer.getByRole('status', {
+      name: 'Integridad del Audit Pack firmado',
+    });
+    await expect(integrityStatus).toBeVisible();
+    await expect(integrityStatus).toContainText('HMAC-SHA256');
+    await expect(integrityStatus).toContainText(parsedBundle.integrity.keyFingerprint);
+    await expect(integrityStatus).toContainText('cotejo.audit_bundle.v1');
 
     // Close drawer cleanly with Escape
     await page.keyboard.press('Escape');

@@ -139,3 +139,50 @@
 - **When** `matchBankTransactionsToObligations` vincula egresos por (1) folio explícito + RUT normalizado y (2) monto neto exacto + RUT normalizado dentro de ventana de fechas
 - **Then** los candidatos únicos se vinculan determinísticamente sin depender del orden de entrada
 - **And** cuando múltiples obligaciones coinciden con el mismo `(RUT, folio)` o `(RUT, monto neto)` en ventana, el motor DEBE reportar la transacción en `ambiguous` en lugar de adivinar
+
+---
+
+## Feature 7: Control #4 — Plazo Legal de Reclamo SII 8 Días (Ley 19.983 Art. 3 y 9)
+
+### Scenario 7.1: Ningún `clean` sin `source_snapshot` de `sii_rcv` completo y fresco ni fecha de recepción SII
+- **Given** una obligación DTE 33 recibida en el SII dentro de la ventana segura (`> 2` días restantes) o ya aceptada irrevocablemente sin conflicto
+- **And** NO existe un `source_snapshot` de `sii_rcv` completo y vigente (`status = 'complete'`, `valid_until >= evaluatedAt`, antigüedad `<= 24h`), O falta el timestamp `siiReceivedAt`
+- **When** el control `cl.sii_8day_claim_window` evalúa la obligación
+- **Then** el resultado DEBE ser `missing_evidence` (`RCV_SNAPSHOT_MISSING`, `RCV_SNAPSHOT_INCOMPLETE`, `RCV_SNAPSHOT_EXPIRED` o `SII_RECEIPT_TIMESTAMP_MISSING`) y `clean_valid_until` DEBE ser `null` (JAMÁS `clean`)
+
+### Scenario 7.2: Documentos no afectos (`dte_61`, `dte_34`, `dte_39`, `other`) siempre devuelven `not_applicable`
+- **Given** una obligación de tipo `dte_61` (Nota de Crédito), `dte_34` (Factura Exenta), `dte_39` (Boleta) u `other`
+- **When** el control `cl.sii_8day_claim_window` evalúa la obligación (incluso sin snapshots RCV)
+- **Then** el resultado DEBE ser `not_applicable` (`NON_APPLICABLE_DOCUMENT_TYPE`) sin contaminar `missing_evidence` ni `exception`
+
+### Scenario 7.3: Ventana segura dentro de los 8 días (`daysRemaining > 2`) devuelve `clean` acotado al vencimiento
+- **Given** una factura DTE 33 con `siiReceivedAt` hace 3 días (`daysRemaining = 5 > 2`) y un `source_snapshot` de `sii_rcv` completo y fresco
+- **When** el control `cl.sii_8day_claim_window` evalúa la obligación
+- **Then** el resultado DEBE ser `clean` (`WITHIN_8_DAY_CLAIM_WINDOW`)
+- **And** `clean_valid_until` DEBE quedar acotado a `min(snapshot.validUntil, snapshot.recordedAt + ttl, evaluatedAt + ttl, claimDeadlineAt)`
+
+### Scenario 7.4: Alerta urgente de vencimiento (`0 <= daysRemaining <= 2`) levanta `exception`
+- **Given** una factura DTE 33 con `0 <= daysRemaining <= 2` respecto de `siiReceivedAt + 8 días`
+- **And** no existe reclamo oportuno ni aceptación registrada en el SII
+- **When** el control `cl.sii_8day_claim_window` evalúa la obligación
+- **Then** el resultado DEBE ser `exception` (`CLAIM_WINDOW_EXPIRING_URGENT`) con `clean_valid_until = null` para que finanzas actúe antes de perder el derecho legal a reclamar
+
+### Scenario 7.5: Reclamo oportuno en el SII dentro de los 8 días devuelve `clean` (`CLAIMED_WITHIN_8_DAYS`)
+- **Given** una factura DTE 33 con `source_snapshot` de `sii_rcv` completo y fresco
+- **And** un evento de reclamo SII (`claim_content`, `claim_partial_delivery` o `claim_total_delivery`) con `effectiveAt <= siiReceivedAt + 8 días`
+- **When** el control `cl.sii_8day_claim_window` evalúa la obligación (incluso después de transcurridos los 8 días)
+- **Then** `irrevocablyAccepted` DEBE ser `false`, `claimedInWindow` DEBE ser `true` y el resultado DEBE ser `clean` (`CLAIMED_WITHIN_8_DAYS`) con `clean_valid_until != null`
+
+### Scenario 7.6: Aceptación irrevocable (> 8 días o aceptación expresa) sin conflicto devuelve `clean`
+- **Given** una factura DTE 33 con `evaluatedAt > siiReceivedAt + 8 días` sin reclamo oportuno (o con aceptación expresa `accept_content`/`accept_delivery`)
+- **And** NO existe la combinación de cesión RPETC vigente + Nota de Crédito (`dte_61`) vinculada
+- **And** existe un `source_snapshot` de `sii_rcv` completo y fresco
+- **When** el control `cl.sii_8day_claim_window` evalúa la obligación
+- **Then** `irrevocablyAccepted` DEBE ser `true` y el resultado DEBE ser `clean` (`IRREVOCABLY_ACCEPTED_NO_CONFLICT`) con `clean_valid_until != null`
+
+### Scenario 7.7: Inoponibilidad de Nota de Crédito tras aceptación irrevocable y cesión (Ley 19.983 Art. 3 y 9)
+- **Given** una factura DTE 33 irrevocablemente aceptada (por transcurso de > 8 días o aceptación expresa)
+- **And** una cesión registrada en RPETC (`sii_rpetc`) y una Nota de Crédito (`dte_61`) vinculada visibles al corte bitemporal `asOfRecordedAt`
+- **When** el control `cl.sii_8day_claim_window` evalúa la obligación
+- **Then** el resultado DEBE ser `exception` (`CREDIT_NOTE_INOPONIBLE_LEY_19983`) con `clean_valid_until = null` (JAMÁS `clean`)
+- **And** cualquier decisión previa activa `approve_for_payment` DEBE listarse en `invalidatesPriorDecisionIds`

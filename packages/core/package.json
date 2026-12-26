@@ -13,7 +13,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:tla": "tla models/bitemporal_coverage.tla.ts && tla models/policy_lifecycle.tla.ts && tla models/reconciliation.tla.ts && tla models/economic_duplicate.tla.ts"
+    "test:tla": "tla models/bitemporal_coverage.tla.ts && tla models/policy_lifecycle.tla.ts && tla models/reconciliation.tla.ts && tla models/economic_duplicate.tla.ts && tla models/claim_window.tla.ts"
   },
   "dependencies": {
     "zod": "^3.25.0"

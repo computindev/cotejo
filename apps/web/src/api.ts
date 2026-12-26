@@ -1856,3 +1856,221 @@ export async function scanClaimWindow(
   }
   return ScanClaimWindowResponseSchema.parse(await res.json());
 }
+
+// ---------------------------------------------------------------------------
+// Credential Vault (Kody Lock) — Metadata & Governance Only (Never Ciphertext)
+// ---------------------------------------------------------------------------
+
+export const ServerHealthResponseSchema = z
+  .object({
+    ok: z.boolean(),
+    service: z.string().optional(),
+    version: z.string().optional(),
+    vaultConfigured: z.boolean().optional(),
+  })
+  .passthrough();
+export type ServerHealthResponse = z.infer<typeof ServerHealthResponseSchema>;
+
+export const VaultLockEventKindSchema = z.enum([
+  'created',
+  'narrowed',
+  'widen_requested',
+  'widen_confirmed',
+  'revoked',
+]);
+export type VaultLockEventKind = z.infer<typeof VaultLockEventKindSchema>;
+
+export const VaultLockPolicySchema = z.object({
+  hosts: z.array(z.string().min(1).max(255)),
+  operations: z.array(z.string().min(1).max(128)),
+  expiresAt: z.string().datetime().nullable(),
+});
+export type VaultLockPolicy = z.infer<typeof VaultLockPolicySchema>;
+
+export const VaultLockStateSchema = z.object({
+  credentialId: z.string().uuid(),
+  seq: z.number().int().nonnegative(),
+  lastEventKind: VaultLockEventKindSchema,
+  policy: VaultLockPolicySchema,
+  revoked: z.boolean(),
+  pendingWidenSeq: z.number().int().positive().nullable().optional(),
+});
+export type VaultLockState = z.infer<typeof VaultLockStateSchema>;
+
+export const VaultCredentialStatusSchema = z.enum(['active', 'revoked']);
+export type VaultCredentialStatus = z.infer<typeof VaultCredentialStatusSchema>;
+
+export const VaultCredentialMetadataSchema = z.object({
+  id: z.string().uuid(),
+  provider: z.string().min(1).max(64),
+  label: z.string().min(1).max(160),
+  status: VaultCredentialStatusSchema,
+  createdBy: z.string().min(1).max(200),
+  createdAt: z.string().datetime(),
+  updatedAt: z.string().datetime(),
+  lock: VaultLockStateSchema,
+});
+export type VaultCredentialMetadata = z.infer<typeof VaultCredentialMetadataSchema>;
+
+export const VaultCredentialListResponseSchema = z.object({
+  count: z.number().int().nonnegative(),
+  credentials: z.array(VaultCredentialMetadataSchema),
+});
+export type VaultCredentialListResponse = z.infer<
+  typeof VaultCredentialListResponseSchema
+>;
+
+export type VaultCredentialsFetchResult =
+  | { configured: true; credentials: VaultCredentialMetadata[] }
+  | { configured: false; credentials: [] };
+
+export function parseCommaSeparatedList(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,\n]/)) {
+    const trimmed = part.trim();
+    if (trimmed.length > 0 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+export function describeVaultError(code: string): string {
+  switch (code) {
+    case 'VAULT_NOT_CONFIGURED':
+      return 'La Bóveda de Credenciales no está configurada en este servidor (modo fail-closed 503).';
+    case 'VAULT_STALE_WIDEN_CAS':
+      return 'Conflicto de secuencia (CAS): la credencial cambió (ej. estrechamiento intermedio o secuencia distinta) y la ampliación pendiente quedó invalidada.';
+    case 'VAULT_CREDENTIAL_REVOKED':
+      return 'La credencial fue revocada de forma terminal e irreversible; cree una nueva credencial si requiere rotar acceso.';
+    case 'VAULT_INVALID_NARROW_POLICY':
+      return 'Estrechamiento rechazado: la nueva política debe ser un subconjunto estricto de los hosts, operaciones y expiración vigentes.';
+    case 'VAULT_HOST_EXCEEDS_MANIFEST':
+      return 'Host rechazado: ningún host puede exceder el manifiesto de dominio fijado en código para el proveedor.';
+    case 'VAULT_NO_PENDING_WIDEN':
+      return 'No existe una solicitud de ampliación pendiente para confirmar.';
+    case 'FORBIDDEN_ROLE':
+      return 'Rol insuficiente: confirmar ampliaciones requiere owner/admin; crear/solicitar/revocar requiere owner/admin/cfo.';
+    default:
+      return code;
+  }
+}
+
+export async function fetchServerHealth(): Promise<ServerHealthResponse | null> {
+  const res = await fetch('/api/health', { credentials: 'include' });
+  if (!res.ok) return null;
+  const json: unknown = await res.json().catch(() => null);
+  const parsed = ServerHealthResponseSchema.safeParse(json);
+  return parsed.success ? parsed.data : null;
+}
+
+export async function fetchVaultCredentials(): Promise<VaultCredentialsFetchResult> {
+  const res = await fetch('/api/vault/credentials', { credentials: 'include' });
+  if (res.status === 503) {
+    const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+    if (!payload?.error || payload.error === 'VAULT_NOT_CONFIGURED') {
+      return { configured: false, credentials: [] };
+    }
+  }
+  if (!res.ok) {
+    throw await parseApiError(res, 'Vault credentials fetch failed');
+  }
+  const parsed = VaultCredentialListResponseSchema.parse(await res.json());
+  return { configured: true, credentials: parsed.credentials };
+}
+
+export async function createVaultCredential(input: {
+  provider: string;
+  label: string;
+  secretPayload: string | Record<string, string>;
+  policy: VaultLockPolicy;
+}): Promise<VaultCredentialMetadata> {
+  const res = await fetch('/api/vault/credentials', {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Vault credential creation failed');
+  }
+  return VaultCredentialMetadataSchema.parse(await res.json());
+}
+
+export async function narrowVaultCredential(
+  credentialId: string,
+  input: { policy: VaultLockPolicy; reason?: string },
+): Promise<VaultCredentialMetadata> {
+  const res = await fetch(
+    `/api/vault/credentials/${encodeURIComponent(credentialId)}/narrow`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    },
+  );
+  if (!res.ok) {
+    throw await parseApiError(res, 'Vault credential narrow failed');
+  }
+  return VaultCredentialMetadataSchema.parse(await res.json());
+}
+
+export async function requestVaultWiden(
+  credentialId: string,
+  input: { proposedPolicy: VaultLockPolicy; reason: string },
+): Promise<VaultCredentialMetadata> {
+  const res = await fetch(
+    `/api/vault/credentials/${encodeURIComponent(credentialId)}/widen-request`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    },
+  );
+  if (!res.ok) {
+    throw await parseApiError(res, 'Vault widen request failed');
+  }
+  return VaultCredentialMetadataSchema.parse(await res.json());
+}
+
+export async function confirmVaultWiden(
+  credentialId: string,
+  input: { baseSeq: number; reason?: string },
+): Promise<VaultCredentialMetadata> {
+  const res = await fetch(
+    `/api/vault/credentials/${encodeURIComponent(credentialId)}/widen-confirm`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    },
+  );
+  if (!res.ok) {
+    throw await parseApiError(res, 'Vault widen confirmation failed');
+  }
+  return VaultCredentialMetadataSchema.parse(await res.json());
+}
+
+export async function revokeVaultCredential(
+  credentialId: string,
+  reason: string,
+): Promise<VaultCredentialMetadata> {
+  const res = await fetch(
+    `/api/vault/credentials/${encodeURIComponent(credentialId)}/revoke`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ reason }),
+    },
+  );
+  if (!res.ok) {
+    throw await parseApiError(res, 'Vault credential revocation failed');
+  }
+  return VaultCredentialMetadataSchema.parse(await res.json());
+}

@@ -23,14 +23,19 @@ import {
   ScanDuplicatesResponseSchema,
   SessionResponseSchema,
   SignedAuditBundleSchema,
+  VaultCredentialListResponseSchema,
+  VaultCredentialMetadataSchema,
   buildMcpClientSnippet,
   classifyBlockedReason,
+  confirmVaultWiden,
   createMcpApiKey,
   createPolicy,
+  createVaultCredential,
   describeClaimWindowReason,
   describeDuplicateReason,
   describePolicyReason,
   describeReconciliationReason,
+  describeVaultError,
   exportPaymentBatch,
   fetchClaimWindow,
   fetchDuplicates,
@@ -38,8 +43,10 @@ import {
   fetchObligationAudit,
   fetchPolicies,
   fetchReconciliation,
+  fetchServerHealth,
   fetchSession,
   fetchSignedAuditBundle,
+  fetchVaultCredentials,
   getMcpApiKeyStatus,
   ingestBankStatement,
   isBankSnapshotFresh,
@@ -47,9 +54,13 @@ import {
   isUnauthenticatedError,
   linkCreditNote,
   matchPoliciesForItem,
+  narrowVaultCredential,
   normalizeRutClient,
+  parseCommaSeparatedList,
   recordPolicyShadowOutcome,
+  requestVaultWiden,
   revokeMcpApiKey,
+  revokeVaultCredential,
   scanClaimWindow,
   scanDuplicates,
   signInWithEmail,
@@ -2356,5 +2367,161 @@ describe('Control #4 Claim Window (Ley 19.983) Schemas, Helpers & Client', () =>
         body: JSON.stringify({}),
       }),
     );
+  });
+});
+
+describe('Credential Vault (Kody Lock) Schemas & API Client', () => {
+  const sampleCred = {
+    id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    provider: 'banco_chile',
+    label: 'Banco de Chile Prod',
+    status: 'active' as const,
+    createdBy: 'cfo@grupoandino.cl',
+    createdAt: '2026-12-26T18:00:00.000Z',
+    updatedAt: '2026-12-26T18:05:00.000Z',
+    lock: {
+      credentialId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      seq: 3,
+      lastEventKind: 'widen_requested' as const,
+      policy: {
+        hosts: ['api.bancochile.cl'],
+        operations: ['statements:read'],
+        expiresAt: '2027-01-01T00:00:00.000Z',
+      },
+      revoked: false,
+      pendingWidenSeq: 3,
+    },
+  };
+
+  it('validates VaultCredentialMetadataSchema and rejects invalid lock event kinds', () => {
+    expect(VaultCredentialMetadataSchema.parse(sampleCred).lock.seq).toBe(3);
+    expect(
+      VaultCredentialListResponseSchema.parse({ count: 1, credentials: [sampleCred] })
+        .credentials,
+    ).toHaveLength(1);
+    expect(
+      VaultCredentialMetadataSchema.safeParse({
+        ...sampleCred,
+        lock: { ...sampleCred.lock, lastEventKind: 'magic_unlock' },
+      }).success,
+    ).toBe(false);
+    expect(parseCommaSeparatedList('api.bancochile.cl, oauth.bancochile.cl, api.bancochile.cl')).toEqual([
+      'api.bancochile.cl',
+      'oauth.bancochile.cl',
+    ]);
+    expect(describeVaultError('VAULT_STALE_WIDEN_CAS')).toContain('CAS');
+    expect(describeVaultError('VAULT_NOT_CONFIGURED')).toContain('503');
+  });
+
+  it('gracefully handles 503 VAULT_NOT_CONFIGURED and fetches metadata when configured', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ok: true, vaultConfigured: false }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'VAULT_NOT_CONFIGURED' }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ count: 1, credentials: [sampleCred] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const health = await fetchServerHealth();
+    expect(health?.vaultConfigured).toBe(false);
+
+    const unconfigured = await fetchVaultCredentials();
+    expect(unconfigured).toEqual({ configured: false, credentials: [] });
+
+    const configured = await fetchVaultCredentials();
+    expect(configured.configured).toBe(true);
+    expect(configured.credentials).toHaveLength(1);
+    expect(configured.credentials[0]?.provider).toBe('banco_chile');
+  });
+
+  it('invokes create, narrow, widen-request, widen-confirm (CAS), and revoke endpoints', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(sampleCred), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ...sampleCred, lock: { ...sampleCred.lock, seq: 4 } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ...sampleCred,
+            lock: { ...sampleCred.lock, seq: 5, pendingWidenSeq: 5 },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'VAULT_STALE_WIDEN_CAS', detail: 'stale' }), {
+          status: 409,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ...sampleCred,
+            status: 'revoked',
+            lock: { ...sampleCred.lock, seq: 6, lastEventKind: 'revoked', revoked: true },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const created = await createVaultCredential({
+      provider: 'banco_chile',
+      label: 'Banco de Chile Prod',
+      secretPayload: 'pem-body',
+      policy: sampleCred.lock.policy,
+    });
+    expect(created.id).toBe(sampleCred.id);
+
+    const narrowed = await narrowVaultCredential(sampleCred.id, {
+      policy: sampleCred.lock.policy,
+      reason: 'Narrow scope',
+    });
+    expect(narrowed.lock.seq).toBe(4);
+
+    const reqWiden = await requestVaultWiden(sampleCred.id, {
+      proposedPolicy: sampleCred.lock.policy,
+      reason: 'Add OAuth host',
+    });
+    expect(reqWiden.lock.pendingWidenSeq).toBe(5);
+
+    await expect(
+      confirmVaultWiden(sampleCred.id, { baseSeq: 3 }),
+    ).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(ApiError);
+      const apiErr = err as ApiError;
+      expect(apiErr.status).toBe(409);
+      expect(apiErr.code).toBe('VAULT_STALE_WIDEN_CAS');
+      return true;
+    });
+
+    const revoked = await revokeVaultCredential(sampleCred.id, 'Rotate cert');
+    expect(revoked.status).toBe('revoked');
+    expect(revoked.lock.revoked).toBe(true);
   });
 });

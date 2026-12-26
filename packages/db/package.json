@@ -8,12 +8,16 @@
     ".": {
       "types": "./src/index.ts",
       "default": "./src/index.ts"
+    },
+    "./vault": {
+      "types": "./src/vault-repo.ts",
+      "default": "./src/vault-repo.ts"
     }
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run --exclude test/**/*.integration.test.ts --passWithNoTests",
-    "test:integration": "vitest run --testTimeout=30000 test/bitemporal-rls.integration.test.ts test/reconciliation-rls.integration.test.ts test/duplicate-rls.integration.test.ts test/claim-window-rls.integration.test.ts"
+    "test:integration": "vitest run --testTimeout=30000 test/bitemporal-rls.integration.test.ts test/reconciliation-rls.integration.test.ts test/duplicate-rls.integration.test.ts test/claim-window-rls.integration.test.ts test/vault-rls.integration.test.ts"
   },
   "dependencies": {
     "@cotejo/core": "workspace:*",

@@ -103,6 +103,15 @@ async function detectBaselineState(client, filename) {
       tables: ['public.unmatched_cessions', 'public.sync_runs'],
       roles: [],
     },
+    '004_credential_vault.sql': {
+      tables: [
+        'vault.credentials',
+        'vault.credential_secrets',
+        'vault.credential_lock_events',
+        'vault.credential_access_log',
+      ],
+      roles: ['vault_runtime'],
+    },
   };
 
   const spec = sentinels[filename];
@@ -162,6 +171,7 @@ async function syncRuntimeRolePasswords(client) {
     { role: 'app_runtime', envVar: 'APP_RUNTIME_PASSWORD' },
     { role: 'auth_runtime', envVar: 'AUTH_RUNTIME_PASSWORD' },
     { role: 'dispatcher_role', envVar: 'DISPATCHER_PASSWORD' },
+    { role: 'vault_runtime', envVar: 'VAULT_RUNTIME_PASSWORD' },
   ];
 
   let synced = 0;

@@ -5,8 +5,10 @@ import { normalizeRut } from '@cotejo/adapters';
 import {
   findObligationByKey,
   getObligationAuditPack,
+  getObligationClaimWindowStatus,
   getObligationDuplicateStatus,
   getObligationReconciliation,
+  listClaimWindowStatus,
   listDuplicateStatus,
   listObligationsQueue,
   listReconciliationStatus,
@@ -17,9 +19,11 @@ import { signDecisionDraftToken } from './draft-token.js';
 
 export const READ_ONLY_MCP_TOOLS = [
   'check_cession',
+  'check_claim_window',
   'check_duplicates',
   'check_reconciliation',
   'get_audit_pack',
+  'get_claim_window_queue',
   'get_duplicate_queue',
   'get_exception_queue',
   'get_reconciliation_queue',
@@ -518,6 +522,101 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
                 count: status.items.length,
                 exceptionFirst: !args.includeClean,
                 windowDays: status.windowDays,
+                latestRcvSnapshot: status.latestRcvSnapshot,
+                items: status.items,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  server.tool(
+    'check_claim_window',
+    'Check Control #4 Ley 19.983 Art. 3 & 9 8-day SII claim window, irrevocable acceptance deadline, RPETC cession status, linked DTE 61 credit note count, and deterministic verdict for a single obligation. Strictly read-only.',
+    {
+      obligationId: z.string().uuid(),
+    },
+    async (args) => {
+      const cw = await getObligationClaimWindowStatus(pool, scope, args.obligationId);
+      if (!cw) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                found: false,
+                result: 'missing_evidence',
+                reasonCode: 'OBLIGATION_NOT_FOUND_IN_SCOPE',
+              }),
+            },
+          ],
+        };
+      }
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                found: true,
+                latestRcvSnapshot: cw.latestRcvSnapshot,
+                obligation: {
+                  obligationId: cw.item.obligationId,
+                  issuerRut: cw.item.issuerRut,
+                  folio: cw.item.folio,
+                  documentType: cw.item.documentType,
+                  amountClp: cw.item.amountClp,
+                  issuedAt: cw.item.issuedAt,
+                },
+                siiReceivedAt: cw.item.siiReceivedAt,
+                claimDeadlineAt: cw.item.claimDeadlineAt,
+                daysElapsed: cw.item.daysElapsed,
+                daysRemaining: cw.item.daysRemaining,
+                irrevocablyAccepted: cw.item.irrevocablyAccepted,
+                isCeded: cw.item.isCeded,
+                linkedCreditNoteCount: cw.item.linkedCreditNoteCount,
+                latestAssessment: cw.item.latestAssessment,
+              },
+              null,
+              2,
+            ),
+          },
+        ],
+      };
+    },
+  );
+
+  server.tool(
+    'get_claim_window_queue',
+    'List Control #4 Ley 19.983 8-day SII claim window & post-cession credit note inoponibilidad queue ordered exception-first (exceptions and missing_evidence by default, or all obligations when includeClean is true). Strictly read-only.',
+    {
+      includeClean: z.boolean().optional().default(false),
+      limit: z.number().int().min(1).max(200).optional().default(50),
+    },
+    async (args) => {
+      const results: Array<'clean' | 'exception' | 'missing_evidence' | 'not_applicable'> =
+        args.includeClean
+          ? ['exception', 'missing_evidence', 'clean', 'not_applicable']
+          : ['exception', 'missing_evidence'];
+
+      const status = await listClaimWindowStatus(pool, scope, {
+        results,
+        limit: args.limit,
+      });
+
+      return {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify(
+              {
+                count: status.items.length,
+                exceptionFirst: !args.includeClean,
                 latestRcvSnapshot: status.latestRcvSnapshot,
                 items: status.items,
               },

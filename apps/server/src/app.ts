@@ -18,12 +18,14 @@ import {
   createMcpApiKey,
   createRuleVersion,
   evaluateAndPersistCession,
+  evaluateAndPersistClaimWindows,
   evaluateAndPersistDuplicates,
   findObligationByKey,
   getObligationAuditPack,
   ingestBankStatementAndReconcile,
   ingestObligation,
   linkCreditNoteToObligation,
+  listClaimWindowStatus,
   listDuplicateStatus,
   listMcpApiKeys,
   listObligationsQueue,
@@ -110,6 +112,10 @@ const LinkCreditNoteBodySchema = z.object({
 
 const ScanDuplicatesBodySchema = z.object({
   windowDays: z.number().int().min(0).max(365).default(7),
+});
+
+const ScanClaimWindowBodySchema = z.object({
+  urgentThresholdDays: z.number().int().min(0).max(30).default(2),
 });
 
 const RecordDecisionBodySchema = z.object({
@@ -414,6 +420,7 @@ export function createCotejoApp(options: CreateServerOptions) {
       payloadSha256: parsed.payloadSha256,
     });
     await evaluateAndPersistDuplicates(pool, session.scope);
+    await evaluateAndPersistClaimWindows(pool, session.scope);
 
     return c.json({
       ingestedCount: results.length,
@@ -607,6 +614,79 @@ export function createCotejoApp(options: CreateServerOptions) {
         folio: a.folio,
         result: a.assessment.result,
         reasonCode: a.assessment.reasonCode,
+        cleanValidUntil: a.assessment.cleanValidUntil
+          ? a.assessment.cleanValidUntil.toISOString()
+          : null,
+      })),
+    });
+  });
+
+  app.get('/api/claim-window', async (c) => {
+    const session = c.get('session');
+    const rawResults = c.req.query('results');
+    const results = rawResults
+      ? rawResults
+          .split(',')
+          .map((r) => r.trim())
+          .filter(Boolean)
+          .map((r) => ControlResultSchema.safeParse(r))
+          .filter((p) => p.success)
+          .map((p) => p.data)
+      : undefined;
+
+    const rawLimit = c.req.query('limit');
+    const parsedLimit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+    const limit =
+      parsedLimit !== undefined && Number.isFinite(parsedLimit) && parsedLimit > 0
+        ? parsedLimit
+        : undefined;
+
+    const status = await listClaimWindowStatus(pool, session.scope, {
+      ...(results && results.length > 0 ? { results } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    });
+
+    return c.json({
+      count: status.items.length,
+      latestRcvSnapshot: status.latestRcvSnapshot,
+      items: status.items,
+    });
+  });
+
+  app.post('/api/claim-window/scan', async (c) => {
+    const session = c.get('session');
+    let rawBody: unknown = {};
+    const rawText = await c.req.text();
+    if (rawText.trim().length > 0) {
+      try {
+        rawBody = JSON.parse(rawText);
+      } catch {
+        return c.json({ error: 'INVALID_JSON' }, 400);
+      }
+    }
+
+    const body = ScanClaimWindowBodySchema.safeParse(rawBody);
+    if (!body.success) {
+      return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+    }
+
+    const scan = await evaluateAndPersistClaimWindows(pool, session.scope, {
+      urgentThresholdDays: body.data.urgentThresholdDays,
+    });
+
+    return c.json({
+      scannedCount: scan.scannedCount,
+      exceptionCount: scan.exceptionCount,
+      cleanCount: scan.cleanCount,
+      missingEvidenceCount: scan.missingEvidenceCount,
+      notApplicableCount: scan.notApplicableCount,
+      results: scan.assessments.map((a) => ({
+        obligationId: a.obligationId,
+        folio: a.folio,
+        result: a.assessment.result,
+        reasonCode: a.assessment.reasonCode,
+        daysRemaining: a.assessment.daysRemaining,
+        irrevocablyAccepted: a.assessment.irrevocablyAccepted,
         cleanValidUntil: a.assessment.cleanValidUntil
           ? a.assessment.cleanValidUntil.toISOString()
           : null,

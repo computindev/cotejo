@@ -81,24 +81,35 @@ function PeriodList({ periods }: { periods: readonly RpetcPeriod[] }) {
       </p>
     );
   }
-  const hidden = periods.length - VISIBLE_PERIODS;
+  const rows = periods.map((p) => (
+    <li key={p.from}>
+      <span>
+        Del <strong>{formatDay(p.from)}</strong> al <strong>{formatDay(p.to)}</strong>
+        {p.invoiceCount > 0 ? ` · ${invoiceCount(p.invoiceCount)}` : ''}
+      </span>
+      <span>
+        <span aria-hidden="true">{p.covered ? '✓' : '○'}</span> {p.covered ? 'Listo' : 'Falta'}
+      </span>
+    </li>
+  ));
+  const older = periods.slice(VISIBLE_PERIODS);
+  const olderMissing = older.filter((p) => !p.covered).length;
   return (
     <>
       <ul className="plain-list compact-list" aria-label="Meses de cesiones que necesitas">
-        {periods.slice(0, VISIBLE_PERIODS).map((p) => (
-          <li key={p.from}>
-            <span>
-              Del <strong>{formatDay(p.from)}</strong> al <strong>{formatDay(p.to)}</strong>
-              {p.invoiceCount > 0 ? ` · ${invoiceCount(p.invoiceCount)}` : ''}
-            </span>
-            <span>
-              <span aria-hidden="true">{p.covered ? '✓' : '○'}</span>{' '}
-              {p.covered ? 'Listo' : 'Falta'}
-            </span>
-          </li>
-        ))}
+        {rows.slice(0, VISIBLE_PERIODS)}
       </ul>
-      {hidden > 0 && <p className="muted-text">Y {hidden} meses anteriores.</p>}
+      {older.length > 0 && (
+        <details>
+          <summary>
+            Meses anteriores: {older.length}
+            {olderMissing > 0 ? ` (${olderMissing} por subir)` : ''}
+          </summary>
+          <ul className="plain-list compact-list" aria-label="Meses anteriores de cesiones">
+            {rows.slice(VISIBLE_PERIODS)}
+          </ul>
+        </details>
+      )}
       <p className="muted-text">
         Una factura pasa a verde cuando están todos los meses desde su emisión hasta hoy. Empieza por
         el más reciente.

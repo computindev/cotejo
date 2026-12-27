@@ -71,6 +71,24 @@ describe('resolveRpetcCoverage', () => {
     expect(resolve('2026-12-02', [nov, dec, badUnknown])).toMatchObject({ covered: false });
   });
 
+  it('reaches the newest download, not just the last day of an older file', () => {
+    const now = new Date('2026-12-01T14:00:00Z');
+    const nov = file('2026-11-01', '2026-11-30', { effectiveAt: new Date('2026-11-30T18:00:00Z') });
+    const check = (...extra: SourceSnapshot[]) =>
+      resolveRpetcCoverage({ from: day('2026-11-10'), snapshots: [nov, ...extra], asOfRecordedAt: now });
+    const dec = (status: SourceSnapshot['status']) =>
+      file('2026-12-01', '2026-12-01', { status, effectiveAt: new Date('2026-12-01T13:00:00Z') });
+    expect(check()).toMatchObject({ covered: true });
+    expect(check(dec('complete'))).toMatchObject({ covered: true });
+    expect(check(dec('partial'))).toMatchObject({
+      covered: false, gap: 'RPETC_SNAPSHOT_INCOMPLETE', missingFrom: '2026-12-01',
+    });
+    const [december] = planRpetcPeriods({
+      issueDates: [day('2026-11-10')], snapshots: [nov, dec('partial')], evaluatedAt: now,
+    });
+    expect(december).toMatchObject({ from: '2026-12-01', covered: false });
+  });
+
   it('property: covered means every single day has its own complete, unexpired file', () => {
     const base = day('2026-11-20').getTime();
     const fileArb = fc.record({
@@ -98,7 +116,7 @@ describe('resolveRpetcCoverage', () => {
         expect(res.validUntil.getTime()).toBeGreaterThanOrEqual(NOW.getTime());
         const used = snapshots.filter((s) => res.snapshotIds.includes(s.id));
         expect(used.every((s) => s.status === 'complete' && s.windowStart && s.validUntil >= NOW)).toBe(true);
-        const lastDownload = Math.max(...used.map((s) => s.effectiveAt.getTime()));
+        const lastDownload = Math.max(...snapshots.map((s) => s.effectiveAt.getTime()));
         for (let d = base + issued * DAY; d + DAY <= lastDownload - 4 * HOUR; d += DAY) {
           expect(used.some((s) => s.windowStart!.getTime() <= d && d < s.windowEnd!.getTime())).toBe(true);
         }

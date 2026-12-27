@@ -228,6 +228,26 @@ test.describe('Milestone 10: normie-first UX', () => {
     expect(pageErrors).toEqual([]);
   });
 
+  test('an invoice older than a year still shows every month to request', async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    const company = await createCompany('E2E Compradora SpA');
+    const email = await createUser(browser, baseURL!, 'cfo', [company]);
+    await page.goto('/');
+    await signIn(page, email);
+    await page.getByRole('navigation').getByRole('button', { name: 'Cargar archivos' }).click();
+    const old = '33;76.086.428-5;Logistica Austral SpA;90;15/06/2025;15/06/2025;1000';
+    const purchases = await dropFile(page, csv('compras.csv', [RCV_HEADER, old]));
+    await loadFiles(page);
+    await expect(purchases.getByText('Archivo cargado')).toBeVisible();
+    await page.getByText(/^Meses anteriores: \d+ \(\d+ por subir\)$/).click();
+    await expect(page.getByRole('list', { name: 'Meses anteriores de cesiones' })).toContainText(
+      'Del 01-06-2025 al 30-06-2025 · 1 factura',
+    );
+  });
+
   test('wrong files are explained and never loaded', async ({ page, browser, baseURL }) => {
     const company = await createCompany('E2E Compradora SpA');
     const email = await createUser(browser, baseURL!, 'cfo', [company]);

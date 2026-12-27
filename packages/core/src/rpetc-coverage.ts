@@ -43,7 +43,7 @@ export type RpetcCoverage =
 export interface ResolveRpetcCoverageInput {
   /** First day that needs evidence: the invoice's issue date. */
   from: Date;
-  /** Last day needed. Omitted = up to the day the last file was downloaded. */
+  /** Last day needed. Omitted = the day of the newest download, whatever its status. */
   through?: Date;
   snapshots: readonly SourceSnapshot[];
   asOfRecordedAt: Date;
@@ -69,7 +69,6 @@ export function resolveRpetcCoverage(input: ResolveRpetcCoverageInput): RpetcCov
     maxSnapshotAgeMs = DEFAULT_MAX_SNAPSHOT_AGE_MS,
   } = input;
   const nowMs = evaluatedAt.getTime();
-  const throughMs = through ? utcDayMs(through) : null;
 
   const files = input.snapshots
     .filter((s) => s.source === 'sii_rpetc' && s.recordedAt.getTime() <= asOfRecordedAt.getTime())
@@ -98,6 +97,11 @@ export function resolveRpetcCoverage(input: ResolveRpetcCoverageInput): RpetcCov
           : Infinity,
       };
     });
+
+  // One fixed end for every file: a newer download always extends what must be proven.
+  const throughMs = through
+    ? utcDayMs(through)
+    : files.reduce((latest, f) => Math.max(latest, f.lastDayMs), -Infinity);
 
   const used = new Set<string>();
   let validUntilMs = Infinity;
@@ -131,7 +135,7 @@ export function resolveRpetcCoverage(input: ResolveRpetcCoverageInput): RpetcCov
     for (const newer of files.slice(0, files.indexOf(file))) {
       if (newer.startMs > cursorMs) nextMs = Math.min(nextMs, newer.startMs);
     }
-    if (nextMs > file.lastDayMs || (throughMs !== null && nextMs > throughMs)) {
+    if (nextMs > throughMs) {
       return { covered: true, validUntil: new Date(validUntilMs), snapshotIds: [...used] };
     }
     cursorMs = nextMs;

@@ -1611,3 +1611,766 @@ export async function getObligationAuditPack(
     };
   });
 }
+
+export interface IngestObligationsBatchItemInput {
+  id?: string;
+  issuerRut: string;
+  folio: string;
+  documentType: DocumentType;
+  amountClp: number;
+  issuedAt: Date;
+  effectiveAt: Date;
+  siiReceivedAt?: Date | null;
+  /** Optional per-item source override; falls back to batch-level `source`. */
+  source?: string;
+  rawHash: string;
+}
+
+export interface IngestObligationsBatchInput {
+  /** Default ingestion source for items that omit `source` (e.g., 'sii_rcv'). */
+  source?: string;
+  items: readonly IngestObligationsBatchItemInput[];
+}
+
+export interface IngestObligationBatchItemResult {
+  obligationId: string;
+  ingestionId: string;
+  issuerRut: string;
+  documentType: DocumentType;
+  folio: string;
+  canonicalFolio: string;
+  isDuplicate: boolean;
+  linkedUnmatchedCessionCount: number;
+  assessmentId: string;
+  assessmentResult: CessionAssessment['result'];
+  reasonCode: CessionAssessment['reasonCode'];
+  cleanValidUntil: Date | null;
+  supersededDecisionIds: string[];
+}
+
+export interface IngestObligationsBatchResult {
+  recordedAt: Date;
+  evaluatedAt: Date;
+  ingestedCount: number;
+  createdCount: number;
+  duplicateCount: number;
+  linkedUnmatchedCessionCount: number;
+  supersededDecisionCount: number;
+  results: IngestObligationBatchItemResult[];
+}
+
+function makeObligationNaturalKey(
+  issuerRut: string,
+  documentType: DocumentType,
+  canonicalFolio: string,
+): string {
+  return `${issuerRut}\0${documentType}\0${canonicalFolio}`;
+}
+
+/**
+ * O(1)-query bulk atomic obligation ingestion + Control #1 (RPETC cession) evaluation.
+ *
+ * Runs inside ONE serialized entity-locked transaction (`serializeEntityWrites: true`),
+ * reading `clock_timestamp()` AFTER acquiring `pg_advisory_xact_lock`:
+ * 1. Canonicalizes every folio via `canonicalizeFolio` and groups natural keys cleanly
+ *    while persisting EVERY incoming `obligation_ingestions` row (preserving `amount_clp`).
+ * 2. Bulk-inserts new `obligations` (`ON CONFLICT DO NOTHING` — zero UPDATE privilege needed)
+ *    and bulk-inserts all `obligation_ingestions` via `unnest(...)`.
+ * 3. Bulk-links any matching prior `unmatched_cessions` into `evidence` so late-arriving
+ *    obligations can NEVER evaluate as false `clean`.
+ * 4. Loads the latest `sii_rpetc` snapshot ONCE (`LIMIT 1`), plus cession evidence and prior
+ *    decisions (with their prior assessment result) in bulk (`= ANY($3::uuid[])`) — ZERO N+1 loops.
+ * 5. Evaluates Control #1 in-memory via `evaluateCessionControl` and bulk-inserts
+ *    `assessments`, `assessment_evidence`, and any `superseded_by_recheck` `decision_events`.
+ */
+export async function ingestObligationsBatchAtomic(
+  pool: pg.Pool,
+  scope: TenantScope,
+  input: IngestObligationsBatchInput,
+): Promise<IngestObligationsBatchResult> {
+  const normalizedItems = input.items.map((item, index) => {
+    const resolvedSource = item.source ?? input.source;
+    if (!resolvedSource || resolvedSource.trim().length === 0) {
+      throw new Error(
+        `INGEST_SOURCE_REQUIRED: item[${index}] must specify source or batch-level source`,
+      );
+    }
+    const canonicalFolio = canonicalizeFolio(item.folio);
+    const key = makeObligationNaturalKey(item.issuerRut, item.documentType, canonicalFolio);
+    return {
+      item,
+      resolvedSource,
+      canonicalFolio,
+      key,
+    };
+  });
+
+  return withTenantTx(
+    pool,
+    scope,
+    async (client) => {
+      const recordedAt = await dbNow(client);
+
+      if (normalizedItems.length === 0) {
+        return {
+          recordedAt,
+          evaluatedAt: recordedAt,
+          ingestedCount: 0,
+          createdCount: 0,
+          duplicateCount: 0,
+          linkedUnmatchedCessionCount: 0,
+          supersededDecisionCount: 0,
+          results: [],
+        };
+      }
+
+      // Collect unique natural keys in first-seen deterministic order
+      const uniqueKeysOrder: string[] = [];
+      const firstEntryByKey = new Map<string, (typeof normalizedItems)[number]>();
+      for (const entry of normalizedItems) {
+        if (!firstEntryByKey.has(entry.key)) {
+          firstEntryByKey.set(entry.key, entry);
+          uniqueKeysOrder.push(entry.key);
+        }
+      }
+
+      const lookupIssuerRuts = uniqueKeysOrder.map((k) => firstEntryByKey.get(k)!.item.issuerRut);
+      const lookupDocTypes = uniqueKeysOrder.map((k) => firstEntryByKey.get(k)!.item.documentType);
+      const lookupFolios = uniqueKeysOrder.map((k) => firstEntryByKey.get(k)!.canonicalFolio);
+
+      // 1. Bulk-load any pre-existing obligations for these natural keys
+      const existingRes = await client.query<{
+        id: string;
+        issuer_rut: string;
+        document_type: DocumentType;
+        folio: string;
+        amount_clp: string;
+        issued_at: Date;
+        effective_at: Date;
+        recorded_at: Date;
+      }>(
+        `SELECT
+            o.id,
+            o.issuer_rut,
+            o.document_type,
+            o.folio,
+            o.amount_clp,
+            o.issued_at,
+            o.effective_at,
+            o.recorded_at
+           FROM obligations o
+           JOIN unnest($3::text[], $4::text[], $5::text[]) AS k(issuer_rut, document_type, folio)
+             ON o.issuer_rut = k.issuer_rut
+            AND o.document_type = k.document_type
+            AND o.folio = k.folio
+          WHERE o.tenant_id = $1
+            AND o.legal_entity_id = $2`,
+        [scope.tenantId, scope.legalEntityId, lookupIssuerRuts, lookupDocTypes, lookupFolios],
+      );
+
+      const existingByKey = new Map<string, Obligation>();
+      for (const row of existingRes.rows) {
+        const key = makeObligationNaturalKey(row.issuer_rut, row.document_type, row.folio);
+        existingByKey.set(key, {
+          id: row.id,
+          issuerRut: row.issuer_rut,
+          folio: row.folio,
+          documentType: row.document_type,
+          amountClp: Number(row.amount_clp),
+          issuedAt: row.issued_at,
+          effectiveAt: row.effective_at,
+          recordedAt: row.recorded_at,
+        });
+      }
+
+      // 2. Bulk-insert new obligations (first occurrence per unseen natural key)
+      const obligationByKey = new Map<string, Obligation>(existingByKey);
+      const newObligationRows: Array<{
+        id: string;
+        issuerRut: string;
+        canonicalFolio: string;
+        documentType: DocumentType;
+        amountClp: number;
+        issuedAt: Date;
+        effectiveAt: Date;
+        siiReceivedAt: Date | null;
+      }> = [];
+
+      for (const key of uniqueKeysOrder) {
+        if (obligationByKey.has(key)) continue;
+        const first = firstEntryByKey.get(key)!;
+        const obligationId = first.item.id ?? crypto.randomUUID();
+        const obl: Obligation = {
+          id: obligationId,
+          issuerRut: first.item.issuerRut,
+          folio: first.canonicalFolio,
+          documentType: first.item.documentType,
+          amountClp: first.item.amountClp,
+          issuedAt: first.item.issuedAt,
+          effectiveAt: first.item.effectiveAt,
+          recordedAt,
+        };
+        obligationByKey.set(key, obl);
+        newObligationRows.push({
+          id: obligationId,
+          issuerRut: first.item.issuerRut,
+          canonicalFolio: first.canonicalFolio,
+          documentType: first.item.documentType,
+          amountClp: first.item.amountClp,
+          issuedAt: first.item.issuedAt,
+          effectiveAt: first.item.effectiveAt,
+          siiReceivedAt: first.item.siiReceivedAt ?? null,
+        });
+      }
+
+      if (newObligationRows.length > 0) {
+        await client.query(
+          `INSERT INTO obligations
+             (tenant_id, legal_entity_id, id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at, sii_received_at, recorded_at)
+           SELECT
+             $1::uuid,
+             $2::uuid,
+             u.id,
+             u.issuer_rut,
+             u.folio,
+             u.document_type,
+             u.amount_clp,
+             u.issued_at,
+             u.effective_at,
+             u.sii_received_at,
+             $3::timestamptz
+           FROM unnest(
+             $4::uuid[],
+             $5::text[],
+             $6::text[],
+             $7::text[],
+             $8::bigint[],
+             $9::timestamptz[],
+             $10::timestamptz[],
+             $11::timestamptz[]
+           ) AS u(
+             id,
+             issuer_rut,
+             folio,
+             document_type,
+             amount_clp,
+             issued_at,
+             effective_at,
+             sii_received_at
+           )
+           ON CONFLICT (tenant_id, legal_entity_id, issuer_rut, document_type, folio) DO NOTHING`,
+          [
+            scope.tenantId,
+            scope.legalEntityId,
+            recordedAt,
+            newObligationRows.map((r) => r.id),
+            newObligationRows.map((r) => r.issuerRut),
+            newObligationRows.map((r) => r.canonicalFolio),
+            newObligationRows.map((r) => r.documentType),
+            newObligationRows.map((r) => String(r.amountClp)),
+            newObligationRows.map((r) => r.issuedAt.toISOString()),
+            newObligationRows.map((r) => r.effectiveAt.toISOString()),
+            newObligationRows.map((r) => (r.siiReceivedAt ? r.siiReceivedAt.toISOString() : null)),
+          ],
+        );
+      }
+
+      // 3. Bulk-insert EVERY incoming obligation_ingestions row (preserving amount_clp)
+      const seenKeysInBatch = new Set<string>();
+      const ingestionRows = normalizedItems.map((entry) => {
+        const obl = obligationByKey.get(entry.key)!;
+        const isDuplicate = existingByKey.has(entry.key) || seenKeysInBatch.has(entry.key);
+        seenKeysInBatch.add(entry.key);
+        return {
+          ingestionId: crypto.randomUUID(),
+          obligationId: obl.id,
+          key: entry.key,
+          issuerRut: entry.item.issuerRut,
+          documentType: entry.item.documentType,
+          folio: entry.item.folio,
+          canonicalFolio: entry.canonicalFolio,
+          source: entry.resolvedSource,
+          rawHash: entry.item.rawHash,
+          isDuplicate,
+          amountClp: entry.item.amountClp,
+        };
+      });
+
+      await client.query(
+        `INSERT INTO obligation_ingestions
+           (tenant_id, legal_entity_id, id, obligation_id, source, raw_hash, is_duplicate, amount_clp, recorded_at)
+         SELECT
+           $1::uuid,
+           $2::uuid,
+           u.id,
+           u.obligation_id,
+           u.source,
+           u.raw_hash,
+           u.is_duplicate,
+           u.amount_clp,
+           $3::timestamptz
+         FROM unnest(
+           $4::uuid[],
+           $5::uuid[],
+           $6::text[],
+           $7::text[],
+           $8::boolean[],
+           $9::bigint[]
+         ) AS u(id, obligation_id, source, raw_hash, is_duplicate, amount_clp)`,
+        [
+          scope.tenantId,
+          scope.legalEntityId,
+          recordedAt,
+          ingestionRows.map((r) => r.ingestionId),
+          ingestionRows.map((r) => r.obligationId),
+          ingestionRows.map((r) => r.source),
+          ingestionRows.map((r) => r.rawHash),
+          ingestionRows.map((r) => r.isDuplicate),
+          ingestionRows.map((r) => String(r.amountClp)),
+        ],
+      );
+
+      const uniqueObligations = uniqueKeysOrder.map((k) => obligationByKey.get(k)!);
+      const uniqueObligationIds = uniqueObligations.map((o) => o.id);
+
+      // 4. Bulk-load existing cession evidence for all touched obligations
+      const existingEvRes = await client.query<{
+        id: string;
+        obligation_id: string;
+        source_snapshot_id: string;
+        payload: { cessionaireRut: string; cessionaireName: string };
+        effective_at: Date;
+        recorded_at: Date;
+      }>(
+        `SELECT id, obligation_id, source_snapshot_id, payload, effective_at, recorded_at
+           FROM evidence
+          WHERE tenant_id = $1
+            AND legal_entity_id = $2
+            AND obligation_id = ANY($3::uuid[])
+            AND kind = 'sii_rpetc_cession'
+          ORDER BY obligation_id ASC, recorded_at ASC`,
+        [scope.tenantId, scope.legalEntityId, uniqueObligationIds],
+      );
+
+      const cessionsByObligation = new Map<string, CessionEvidence[]>();
+      const existingEvidenceDedupKeys = new Set<string>();
+      for (const e of existingEvRes.rows) {
+        const ces: CessionEvidence = {
+          id: e.id,
+          obligationId: e.obligation_id,
+          sourceSnapshotId: e.source_snapshot_id,
+          cessionaireRut: e.payload.cessionaireRut,
+          cessionaireName: e.payload.cessionaireName,
+          effectiveAt: e.effective_at,
+          recordedAt: e.recorded_at,
+        };
+        const list = cessionsByObligation.get(e.obligation_id) ?? [];
+        list.push(ces);
+        cessionsByObligation.set(e.obligation_id, list);
+        existingEvidenceDedupKeys.add(
+          `${e.obligation_id}\0${e.source_snapshot_id}\0${e.payload.cessionaireRut}\0${e.payload.cessionaireName}`,
+        );
+      }
+
+      // 5. Bulk-link any previously-ingested unmatched RPETC cessions for these natural keys
+      const unmatchedRes = await client.query<{
+        id: string;
+        source_snapshot_id: string;
+        issuer_rut: string;
+        document_type: DocumentType;
+        folio: string;
+        cessionaire_rut: string;
+        cessionaire_name: string;
+        effective_at: Date;
+      }>(
+        `SELECT
+            uc.id,
+            uc.source_snapshot_id,
+            uc.issuer_rut,
+            uc.document_type,
+            uc.folio,
+            uc.cessionaire_rut,
+            uc.cessionaire_name,
+            uc.effective_at
+           FROM unmatched_cessions uc
+           JOIN unnest($3::text[], $4::text[], $5::text[]) AS k(issuer_rut, document_type, folio)
+             ON uc.issuer_rut = k.issuer_rut
+            AND uc.document_type = k.document_type
+            AND uc.folio = k.folio
+          WHERE uc.tenant_id = $1
+            AND uc.legal_entity_id = $2
+          ORDER BY uc.recorded_at ASC, uc.id ASC`,
+        [scope.tenantId, scope.legalEntityId, lookupIssuerRuts, lookupDocTypes, lookupFolios],
+      );
+
+      const newEvidenceRows: Array<{
+        id: string;
+        obligationId: string;
+        sourceSnapshotId: string;
+        payloadJson: string;
+        effectiveAt: Date;
+      }> = [];
+      const linkedCountByObligation = new Map<string, number>();
+
+      for (const uc of unmatchedRes.rows) {
+        const key = makeObligationNaturalKey(uc.issuer_rut, uc.document_type, uc.folio);
+        const obl = obligationByKey.get(key);
+        if (!obl) continue;
+
+        const dedupKey = `${obl.id}\0${uc.source_snapshot_id}\0${uc.cessionaire_rut}\0${uc.cessionaire_name}`;
+        if (existingEvidenceDedupKeys.has(dedupKey)) continue;
+        existingEvidenceDedupKeys.add(dedupKey);
+
+        const evId = crypto.randomUUID();
+        newEvidenceRows.push({
+          id: evId,
+          obligationId: obl.id,
+          sourceSnapshotId: uc.source_snapshot_id,
+          payloadJson: JSON.stringify({
+            cessionaireRut: uc.cessionaire_rut,
+            cessionaireName: uc.cessionaire_name,
+            linkedFromUnmatchedCessionId: uc.id,
+          }),
+          effectiveAt: uc.effective_at,
+        });
+
+        const list = cessionsByObligation.get(obl.id) ?? [];
+        list.push({
+          id: evId,
+          obligationId: obl.id,
+          sourceSnapshotId: uc.source_snapshot_id,
+          cessionaireRut: uc.cessionaire_rut,
+          cessionaireName: uc.cessionaire_name,
+          effectiveAt: uc.effective_at,
+          recordedAt,
+        });
+        cessionsByObligation.set(obl.id, list);
+        linkedCountByObligation.set(obl.id, (linkedCountByObligation.get(obl.id) ?? 0) + 1);
+      }
+
+      if (newEvidenceRows.length > 0) {
+        await client.query(
+          `INSERT INTO evidence
+             (tenant_id, legal_entity_id, id, obligation_id, source_snapshot_id, kind, payload, effective_at, recorded_at)
+           SELECT
+             $1::uuid,
+             $2::uuid,
+             u.id,
+             u.obligation_id,
+             u.source_snapshot_id,
+             'sii_rpetc_cession',
+             u.payload_text::jsonb,
+             u.effective_at,
+             $3::timestamptz
+           FROM unnest(
+             $4::uuid[],
+             $5::uuid[],
+             $6::uuid[],
+             $7::text[],
+             $8::timestamptz[]
+           ) AS u(id, obligation_id, source_snapshot_id, payload_text, effective_at)`,
+          [
+            scope.tenantId,
+            scope.legalEntityId,
+            recordedAt,
+            newEvidenceRows.map((r) => r.id),
+            newEvidenceRows.map((r) => r.obligationId),
+            newEvidenceRows.map((r) => r.sourceSnapshotId),
+            newEvidenceRows.map((r) => r.payloadJson),
+            newEvidenceRows.map((r) => r.effectiveAt.toISOString()),
+          ],
+        );
+      }
+
+      // 6. Read evaluation timestamp AFTER lock & ingestion inserts
+      const evaluatedAt = await dbNow(client);
+
+      // 7. Load latest sii_rpetc snapshot ONCE (LIMIT 1)
+      const snapRes = await client.query<{
+        id: string;
+        source: SourceSnapshot['source'];
+        status: SourceSnapshot['status'];
+        effective_at: Date;
+        recorded_at: Date;
+        valid_until: Date;
+      }>(
+        `SELECT id, source, status, effective_at, recorded_at, valid_until
+           FROM source_snapshots
+          WHERE tenant_id = $1
+            AND legal_entity_id = $2
+            AND source = 'sii_rpetc'
+            AND recorded_at <= $3
+          ORDER BY recorded_at DESC
+          LIMIT 1`,
+        [scope.tenantId, scope.legalEntityId, evaluatedAt],
+      );
+
+      const snapshots: SourceSnapshot[] = snapRes.rows.map((s) => ({
+        id: s.id,
+        source: s.source,
+        status: s.status,
+        effectiveAt: s.effective_at,
+        recordedAt: s.recorded_at,
+        validUntil: s.valid_until,
+      }));
+
+      // 8. Bulk-load prior decisions + their prior assessment results for all touched obligations
+      const priorDecRes = await client.query<{
+        id: string;
+        obligation_id: string;
+        assessment_id: string;
+        assessment_result: PriorDecision['assessmentResult'];
+        action: PriorDecision['action'];
+        status: PriorDecision['status'];
+        recorded_at: Date;
+      }>(
+        `SELECT DISTINCT ON (d.id)
+            d.id,
+            d.obligation_id,
+            d.assessment_id,
+            a.result AS assessment_result,
+            d.action,
+            de.status,
+            d.recorded_at
+           FROM decisions d
+           JOIN assessments a
+             ON a.tenant_id = d.tenant_id
+            AND a.legal_entity_id = d.legal_entity_id
+            AND a.id = d.assessment_id
+           JOIN decision_events de
+             ON de.tenant_id = d.tenant_id
+            AND de.legal_entity_id = d.legal_entity_id
+            AND de.decision_id = d.id
+          WHERE d.tenant_id = $1
+            AND d.legal_entity_id = $2
+            AND d.obligation_id = ANY($3::uuid[])
+            AND de.recorded_at <= $4
+          ORDER BY d.id, de.recorded_at DESC, de.id DESC`,
+        [scope.tenantId, scope.legalEntityId, uniqueObligationIds, evaluatedAt],
+      );
+
+      const priorDecisionsByObligation = new Map<string, PriorDecision[]>();
+      for (const d of priorDecRes.rows) {
+        const list = priorDecisionsByObligation.get(d.obligation_id) ?? [];
+        list.push({
+          id: d.id,
+          assessmentId: d.assessment_id,
+          assessmentResult: d.assessment_result,
+          action: d.action,
+          status: d.status,
+          recordedAt: d.recorded_at,
+        });
+        priorDecisionsByObligation.set(d.obligation_id, list);
+      }
+
+      // 9. Evaluate Control #1 in-memory for each unique obligation
+      const assessmentRows: Array<{
+        id: string;
+        obligationId: string;
+        assessment: CessionAssessment;
+      }> = [];
+      const assessmentEvidenceRows: Array<{
+        assessmentId: string;
+        sourceSnapshotId: string | null;
+        evidenceId: string | null;
+      }> = [];
+      const supersededEventRows: Array<{
+        id: string;
+        decisionId: string;
+        causedByAssessmentId: string;
+        reason: string;
+      }> = [];
+
+      const assessmentByObligationId = new Map<
+        string,
+        { id: string; assessment: CessionAssessment }
+      >();
+
+      for (const obl of uniqueObligations) {
+        const assessment = evaluateCessionControl({
+          obligation: obl,
+          asOfRecordedAt: evaluatedAt,
+          evaluatedAt,
+          snapshots,
+          cessions: cessionsByObligation.get(obl.id) ?? [],
+          priorDecisions: priorDecisionsByObligation.get(obl.id) ?? [],
+        });
+
+        const assessmentId = crypto.randomUUID();
+        assessmentByObligationId.set(obl.id, { id: assessmentId, assessment });
+        assessmentRows.push({
+          id: assessmentId,
+          obligationId: obl.id,
+          assessment,
+        });
+
+        for (const snapId of assessment.snapshotIds) {
+          assessmentEvidenceRows.push({
+            assessmentId,
+            sourceSnapshotId: snapId,
+            evidenceId: null,
+          });
+        }
+        for (const evId of assessment.evidenceIds) {
+          assessmentEvidenceRows.push({
+            assessmentId,
+            sourceSnapshotId: null,
+            evidenceId: evId,
+          });
+        }
+        for (const invalidatedDecisionId of assessment.invalidatesPriorDecisionIds) {
+          supersededEventRows.push({
+            id: crypto.randomUUID(),
+            decisionId: invalidatedDecisionId,
+            causedByAssessmentId: assessmentId,
+            reason: `Superseded by recheck (${assessment.reasonCode})`,
+          });
+        }
+      }
+
+      // 10. Bulk-insert assessments, assessment_evidence, and superseded_by_recheck decision_events
+      await client.query(
+        `INSERT INTO assessments
+           (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at, recorded_at)
+         SELECT
+           $1::uuid,
+           $2::uuid,
+           u.id,
+           u.obligation_id,
+           u.control_key,
+           u.result,
+           u.reason_code,
+           u.summary,
+           u.clean_valid_until,
+           $3::timestamptz,
+           $3::timestamptz
+         FROM unnest(
+           $4::uuid[],
+           $5::uuid[],
+           $6::text[],
+           $7::text[],
+           $8::text[],
+           $9::text[],
+           $10::timestamptz[]
+         ) AS u(
+           id,
+           obligation_id,
+           control_key,
+           result,
+           reason_code,
+           summary,
+           clean_valid_until
+         )`,
+        [
+          scope.tenantId,
+          scope.legalEntityId,
+          evaluatedAt,
+          assessmentRows.map((r) => r.id),
+          assessmentRows.map((r) => r.obligationId),
+          assessmentRows.map((r) => r.assessment.controlKey),
+          assessmentRows.map((r) => r.assessment.result),
+          assessmentRows.map((r) => r.assessment.reasonCode),
+          assessmentRows.map((r) => r.assessment.summary),
+          assessmentRows.map((r) =>
+            r.assessment.cleanValidUntil ? r.assessment.cleanValidUntil.toISOString() : null,
+          ),
+        ],
+      );
+
+      if (assessmentEvidenceRows.length > 0) {
+        await client.query(
+          `INSERT INTO assessment_evidence
+             (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
+           SELECT
+             $1::uuid,
+             $2::uuid,
+             u.assessment_id,
+             u.source_snapshot_id,
+             u.evidence_id
+           FROM unnest(
+             $3::uuid[],
+             $4::uuid[],
+             $5::uuid[]
+           ) AS u(assessment_id, source_snapshot_id, evidence_id)`,
+          [
+            scope.tenantId,
+            scope.legalEntityId,
+            assessmentEvidenceRows.map((r) => r.assessmentId),
+            assessmentEvidenceRows.map((r) => r.sourceSnapshotId),
+            assessmentEvidenceRows.map((r) => r.evidenceId),
+          ],
+        );
+      }
+
+      if (supersededEventRows.length > 0) {
+        await client.query(
+          `INSERT INTO decision_events
+             (tenant_id, legal_entity_id, id, decision_id, status, caused_by_assessment_id, reason, recorded_at)
+           SELECT
+             $1::uuid,
+             $2::uuid,
+             u.id,
+             u.decision_id,
+             'superseded_by_recheck',
+             u.caused_by_assessment_id,
+             u.reason,
+             $3::timestamptz
+           FROM unnest(
+             $4::uuid[],
+             $5::uuid[],
+             $6::uuid[],
+             $7::text[]
+           ) AS u(id, decision_id, caused_by_assessment_id, reason)`,
+          [
+            scope.tenantId,
+            scope.legalEntityId,
+            evaluatedAt,
+            supersededEventRows.map((r) => r.id),
+            supersededEventRows.map((r) => r.decisionId),
+            supersededEventRows.map((r) => r.causedByAssessmentId),
+            supersededEventRows.map((r) => r.reason),
+          ],
+        );
+      }
+
+      const reportedLinkedObligations = new Set<string>();
+      const results: IngestObligationBatchItemResult[] = ingestionRows.map((row) => {
+        const persisted = assessmentByObligationId.get(row.obligationId)!;
+        const firstForObligation = !reportedLinkedObligations.has(row.obligationId);
+        reportedLinkedObligations.add(row.obligationId);
+
+        return {
+          obligationId: row.obligationId,
+          ingestionId: row.ingestionId,
+          issuerRut: row.issuerRut,
+          documentType: row.documentType,
+          folio: row.folio,
+          canonicalFolio: row.canonicalFolio,
+          isDuplicate: row.isDuplicate,
+          linkedUnmatchedCessionCount: firstForObligation
+            ? (linkedCountByObligation.get(row.obligationId) ?? 0)
+            : 0,
+          assessmentId: persisted.id,
+          assessmentResult: persisted.assessment.result,
+          reasonCode: persisted.assessment.reasonCode,
+          cleanValidUntil: persisted.assessment.cleanValidUntil,
+          supersededDecisionIds: persisted.assessment.invalidatesPriorDecisionIds,
+        };
+      });
+
+      const duplicateCount = results.filter((r) => r.isDuplicate).length;
+
+      return {
+        recordedAt,
+        evaluatedAt,
+        ingestedCount: results.length,
+        createdCount: newObligationRows.length,
+        duplicateCount,
+        linkedUnmatchedCessionCount: newEvidenceRows.length,
+        supersededDecisionCount: supersededEventRows.length,
+        results,
+      };
+    },
+    { serializeEntityWrites: true },
+  );
+}

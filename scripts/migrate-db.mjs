@@ -126,6 +126,17 @@ async function detectBaselineState(client, filename) {
       indexes: ['public.idx_assessment_evidence_ass'],
       roles: [],
     },
+    '006_payment_batches.sql': {
+      tables: ['public.payment_batches', 'public.payment_batch_items'],
+      columns: [],
+      indexes: [
+        'public.idx_payment_batches_idempotency',
+        'public.idx_payment_batches_entity_recorded',
+        'public.idx_payment_batch_items_obl_recorded',
+        'public.idx_payment_batch_items_batch',
+      ],
+      roles: [],
+    },
   };
 
   const spec = sentinels[filename];

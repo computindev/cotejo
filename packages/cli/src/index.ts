@@ -1151,7 +1151,7 @@ export async function runCli(
       }
 
       const summary = serializeCheckFile(filePath, content, kindParsed.data, sampleLimit);
-      writeSuccess(stdout, summary as unknown as Record<string, unknown>, pretty);
+      writeSuccess(stdout, { ...summary }, pretty);
       return EXIT_CODES.OK;
     }
 

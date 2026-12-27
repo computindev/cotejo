@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Hono, type MiddlewareHandler } from 'hono';
 import type pg from 'pg';
 import { z } from 'zod';
@@ -26,19 +27,23 @@ import {
   evaluateAndPersistCession,
   evaluateAndPersistClaimWindows,
   evaluateAndPersistDuplicates,
+  findAlreadyExportedObligations,
+  findPaymentBatchByIdempotencyKey,
   getObligationAuditPack,
   ingestBankStatementAndReconcile,
-  ingestObligation,
+  ingestObligationsBatchAtomic,
   linkCreditNoteToObligation,
   listAllEntityObligationIds,
   listClaimWindowStatus,
   listDuplicateStatus,
   listMcpApiKeys,
   listObligationsQueue,
+  listPaymentBatches,
   listReconciliationStatus,
   listRuleVersions,
   MCP_ALLOWED_SCOPES,
   recordDecision,
+  recordPaymentBatch,
   recordRpetcBatchAtomic,
   recordShadowOutcome,
   recordSourceSnapshot,
@@ -48,6 +53,7 @@ import {
   verifyUserMembership,
   withTenantTx,
   type McpApiKeyScope,
+  type PaymentBatchItemInput,
   type TenantScope,
 } from '@cotejo/db';
 import {
@@ -211,6 +217,9 @@ const RecordDecisionBodySchema = z.object({
 
 const ExportBatchBodySchema = z.object({
   obligationIds: z.array(z.string().uuid()).min(1).max(500),
+  idempotencyKey: z.string().trim().min(1).max(128).optional(),
+  allowReexport: z.boolean().default(false),
+  bankFormat: z.string().trim().min(1).max(64).default('cl_standard_csv_v1'),
 });
 
 const CreatePolicyBodySchema = z.object({
@@ -484,16 +493,10 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
 
     const parsed = parseSiiRcvCsv(body.data.csv);
-    const results: Array<{
-      obligationId: string;
-      folio: string;
-      isDuplicate: boolean;
-      assessmentResult: string;
-      assessmentId: string;
-    }> = [];
 
-    for (const row of parsed.rows) {
-      const ing = await ingestObligation(pool, session.scope, {
+    const batch = await ingestObligationsBatchAtomic(pool, session.scope, {
+      source: body.data.source,
+      items: parsed.rows.map((row) => ({
         issuerRut: row.issuerRut,
         folio: row.folio,
         documentType: row.documentType,
@@ -503,22 +506,16 @@ export function createCotejoApp(options: CreateServerOptions) {
         siiReceivedAt: row.siiReceivedAt,
         source: body.data.source,
         rawHash: row.rawHash,
-      });
+      })),
+    });
 
-      const assessed = await evaluateAndPersistCession(
-        pool,
-        session.scope,
-        ing.obligationId,
-      );
-
-      results.push({
-        obligationId: ing.obligationId,
-        folio: row.folio,
-        isDuplicate: ing.isDuplicate,
-        assessmentResult: assessed.assessment.result,
-        assessmentId: assessed.id,
-      });
-    }
+    const results = batch.results.map((item) => ({
+      obligationId: item.obligationId,
+      folio: item.folio,
+      isDuplicate: item.isDuplicate,
+      assessmentResult: item.assessmentResult,
+      assessmentId: item.assessmentId,
+    }));
 
     const rcvNow = new Date();
     const rcvValidUntil = new Date(rcvNow.getTime() + 24 * 60 * 60 * 1000);
@@ -1132,6 +1129,19 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
   });
 
+  app.get('/api/export/payment-batches', async (c) => {
+    const session = c.get('session');
+    const rawLimit = c.req.query('limit');
+    const parsedLimit = rawLimit !== undefined ? Number.parseInt(rawLimit, 10) : undefined;
+    const limit =
+      parsedLimit !== undefined && Number.isFinite(parsedLimit)
+        ? Math.min(Math.max(parsedLimit, 1), 200)
+        : 50;
+
+    const batches = await listPaymentBatches(pool, session.scope, { limit });
+    return c.json({ count: batches.length, batches });
+  });
+
   app.post('/api/export/payment-batch', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const rawJson = await parseJsonBody(c);
@@ -1148,10 +1158,115 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json({ error: 'DUPLICATE_OBLIGATION_IDS' }, 400);
     }
 
-    const exportCheck = await withTenantTx(
+    const sortedRequestedIds = [...body.data.obligationIds].sort();
+    const exportedByEmail = session.actorId;
+    const exportedByUserId = session.userId ?? session.actorId;
+
+    const exportOutcome = await withTenantTx(
       pool,
       session.scope,
       async (client) => {
+        // 1. Idempotency check FIRST inside the serialized entity-locked transaction
+        if (body.data.idempotencyKey !== undefined) {
+          const existing = await findPaymentBatchByIdempotencyKey(
+            client,
+            session.scope,
+            body.data.idempotencyKey,
+          );
+          if (existing) {
+            const existingSortedIds = existing.items.map((item) => item.obligationId).sort();
+            const sameObligations =
+              existingSortedIds.length === sortedRequestedIds.length &&
+              existingSortedIds.every((id, idx) => id === sortedRequestedIds[idx]);
+            const sameBankFormat = existing.bankFormat === body.data.bankFormat;
+
+            if (!sameObligations || !sameBankFormat) {
+              return {
+                kind: 'idempotency_conflict' as const,
+                batchId: existing.id,
+              };
+            }
+
+            // Reconstruct the exact CSV from immutable ledger rows recorded in this batch
+            const itemByOblId = new Map(existing.items.map((item) => [item.obligationId, item]));
+            const replayOblRes = await client.query<{
+              id: string;
+              issuer_rut: string;
+              document_type: DocumentType;
+              folio: string;
+            }>(
+              `SELECT id, issuer_rut, document_type, folio
+                 FROM obligations
+                WHERE id = ANY($1::uuid[])`,
+              [existingSortedIds],
+            );
+            const replayAssRes = await client.query<{
+              id: string;
+              result: ControlResult;
+              reason_code: string;
+              clean_valid_until: Date | null;
+            }>(
+              `SELECT id, result, reason_code, clean_valid_until
+                 FROM assessments
+                WHERE id = ANY($1::uuid[])`,
+              [existing.items.map((item) => item.assessmentId)],
+            );
+
+            const replayOblById = new Map(replayOblRes.rows.map((r) => [r.id, r]));
+            const replayAssById = new Map(replayAssRes.rows.map((r) => [r.id, r]));
+
+            const replayCandidates = body.data.obligationIds.map((id) => {
+              const recordedItem = itemByOblId.get(id)!;
+              const obl = replayOblById.get(id)!;
+              const ass = replayAssById.get(recordedItem.assessmentId)!;
+              return {
+                obligationId: obl.id,
+                issuerRut: obl.issuer_rut,
+                documentType: obl.document_type,
+                folio: obl.folio,
+                amountClp: recordedItem.netAmountClp,
+                latestAssessment: {
+                  id: ass.id,
+                  result: ass.result,
+                  reasonCode: ass.reason_code,
+                  cleanValidUntil: ass.clean_valid_until,
+                },
+                latestDecision: {
+                  id: recordedItem.decisionId,
+                  action: 'approve_for_payment',
+                  status: 'active',
+                },
+              };
+            });
+
+            // Use the earliest cleanValidUntil from the recorded assessments so replay
+            // reconstructs the originally validated batch deterministically even after TTL expiry.
+            const earliestValidUntilMs = replayCandidates.reduce(
+              (minMs, cand) =>
+                cand.latestAssessment.cleanValidUntil
+                  ? Math.min(minMs, cand.latestAssessment.cleanValidUntil.getTime())
+                  : minMs,
+              new Date(existing.recordedAt).getTime(),
+            );
+            const replayedExport = buildPaymentBatchCsv(
+              replayCandidates,
+              new Date(earliestValidUntilMs),
+            );
+            if (!replayedExport.ok) {
+              throw new Error(
+                `PAYMENT_BATCH_REPLAY_INTEGRITY_ERROR: failed to reconstruct recorded batch ${existing.id}`,
+              );
+            }
+
+            return {
+              kind: 'replayed' as const,
+              batch: existing,
+              csv: replayedExport.csv,
+            };
+          }
+        }
+
+        // 2. Existing fail-closed control checks (M8 + Hard Invariant #6)
         const nowRes = await client.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
         const exportedAt = nowRes.rows[0]!.ts;
 
@@ -1299,6 +1414,10 @@ export function createCotejoApp(options: CreateServerOptions) {
           folio: string;
           reason: string;
         }> = [];
+        const amountsByOblId = new Map<
+          string,
+          { grossAmountClp: number; creditNoteDeductionClp: number; netAmountClp: number }
+        >();
 
         const candidates = body.data.obligationIds.map((id) => {
           const obl = oblById.get(id);
@@ -1324,6 +1443,11 @@ export function createCotejoApp(options: CreateServerOptions) {
           const grossClp = Number(obl.amount_clp);
           const creditNotesClp = creditNotesByObl.get(id) ?? 0;
           const netPayableClp = Math.max(0, grossClp - creditNotesClp);
+          amountsByOblId.set(id, {
+            grossAmountClp: grossClp,
+            creditNoteDeductionClp: creditNotesClp,
+            netAmountClp: netPayableClp,
+          });
 
           if (netPayableClp <= 0) {
             extraBlockedItems.push({
@@ -1405,31 +1529,109 @@ export function createCotejoApp(options: CreateServerOptions) {
         });
 
         const exported = buildPaymentBatchCsv(candidates, exportedAt);
-        return { exported, extraBlockedItems };
+        if (!exported.ok || extraBlockedItems.length > 0) {
+          const blockedItems = [
+            ...(exported.ok ? [] : exported.blockedItems),
+            ...extraBlockedItems,
+          ];
+          return {
+            kind: 'blocked' as const,
+            blockedItems,
+          };
+        }
+
+        // 3. Fail-closed re-export protection (unless allowReexport: true is explicitly passed)
+        if (!body.data.allowReexport) {
+          const alreadyExported = await findAlreadyExportedObligations(
+            client,
+            session.scope,
+            body.data.obligationIds,
+          );
+          if (alreadyExported.length > 0) {
+            return {
+              kind: 'already_exported' as const,
+              alreadyExported,
+            };
+          }
+        }
+
+        // 4. Record immutable payment batch inside the SAME serialized transaction
+        const csvSha256 = createHash('sha256').update(exported.csv, 'utf8').digest('hex');
+        const batchItems: PaymentBatchItemInput[] = candidates.map((cand) => {
+          const amounts = amountsByOblId.get(cand.obligationId)!;
+          return {
+            obligationId: cand.obligationId,
+            decisionId: cand.latestDecision!.id,
+            assessmentId: cand.latestAssessment!.id,
+            grossAmountClp: amounts.grossAmountClp,
+            creditNoteDeductionClp: amounts.creditNoteDeductionClp,
+            netAmountClp: amounts.netAmountClp,
+          };
+        });
+
+        const batch = await recordPaymentBatch(client, session.scope, {
+          idempotencyKey: body.data.idempotencyKey ?? null,
+          bankFormat: body.data.bankFormat,
+          rowCount: exported.exportedCount,
+          totalAmountClp: exported.totalAmountClp,
+          csvSha256,
+          exportedByUserId,
+          exportedByEmail,
+          items: batchItems,
+        });
+
+        return {
+          kind: 'exported' as const,
+          batch,
+          csv: exported.csv,
+        };
       },
       { serializeEntityWrites: true },
     );
 
-    if (!exportCheck.exported.ok || exportCheck.extraBlockedItems.length > 0) {
-      const blockedItems = [
-        ...(exportCheck.exported.ok ? [] : exportCheck.exported.blockedItems),
-        ...exportCheck.extraBlockedItems,
-      ];
+    if (exportOutcome.kind === 'idempotency_conflict') {
       return c.json(
         {
-          error: 'PAYMENT_BATCH_BLOCKED',
-          blockedItems,
+          error: 'IDEMPOTENCY_CONFLICT',
+          message:
+            'Idempotency key was already used with a different set of obligations or bank format.',
+          batchId: exportOutcome.batchId,
         },
         409,
       );
     }
 
-    return new Response(exportCheck.exported.csv, {
+    if (exportOutcome.kind === 'already_exported') {
+      return c.json(
+        {
+          error: 'ALREADY_EXPORTED_OBLIGATIONS',
+          message:
+            'One or more obligations have already been exported in a prior payment batch. Pass allowReexport: true to explicitly record a new payment batch.',
+          alreadyExported: exportOutcome.alreadyExported,
+        },
+        409,
+      );
+    }
+
+    if (exportOutcome.kind === 'blocked') {
+      return c.json(
+        {
+          error: 'PAYMENT_BATCH_BLOCKED',
+          blockedItems: exportOutcome.blockedItems,
+        },
+        409,
+      );
+    }
+
+    return new Response(exportOutcome.csv, {
       status: 200,
       headers: {
         'content-type': 'text/csv; charset=utf-8',
-        'x-cotejo-exported-count': String(exportCheck.exported.exportedCount),
-        'x-cotejo-total-clp': String(exportCheck.exported.totalAmountClp),
+        'x-cotejo-exported-count': String(exportOutcome.batch.rowCount),
+        'x-cotejo-total-clp': String(exportOutcome.batch.totalAmountClp),
+        'x-cotejo-batch-id': exportOutcome.batch.id,
+        'x-cotejo-batch-sha256': exportOutcome.batch.csvSha256,
+        'x-cotejo-batch-replayed': exportOutcome.kind === 'replayed' ? 'true' : 'false',
       },
     });
   });

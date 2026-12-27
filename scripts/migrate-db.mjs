@@ -137,6 +137,15 @@ async function detectBaselineState(client, filename) {
       ],
       roles: [],
     },
+    '007_m10_normie_ux.sql': {
+      tables: [],
+      columns: [
+        { schema: 'public', table: 'obligation_ingestions', column: 'issuer_name' },
+        { schema: 'public', table: 'source_snapshots', column: 'recorded_by' },
+      ],
+      indexes: ['public.idx_ingestions_obl_issuer_name'],
+      roles: [],
+    },
   };
 
   const spec = sentinels[filename];

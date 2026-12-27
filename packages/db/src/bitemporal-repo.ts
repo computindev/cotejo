@@ -22,6 +22,8 @@ export interface RecordSnapshotInput {
   windowStart?: Date | null;
   windowEnd?: Date | null;
   accountKey?: string | null;
+  /** M10: optional provenance (user email, `cli`, connector id) persisted to `source_snapshots.recorded_by`. */
+  recordedBy?: string | null;
 }
 
 export interface RecordObligationInput {
@@ -35,6 +37,8 @@ export interface RecordObligationInput {
   siiReceivedAt?: Date | null;
   source: string;
   rawHash: string;
+  /** M10: optional supplier "Razón Social" persisted to `obligation_ingestions.issuer_name`. */
+  issuerName?: string | null;
 }
 
 export interface RecordCessionEvidenceInput {
@@ -64,6 +68,8 @@ export interface RecordRpetcBatchAtomicInput {
   windowStart?: Date | null;
   windowEnd?: Date | null;
   accountKey?: string | null;
+  /** M10: optional provenance persisted to `source_snapshots.recorded_by`. */
+  recordedBy?: string | null;
   cessions: readonly RecordRpetcCessionItem[];
 }
 
@@ -134,6 +140,26 @@ async function dbNow(client: pg.PoolClient): Promise<Date> {
   return res.rows[0]!.ts;
 }
 
+/**
+ * Normalizes optional free-text provenance/display fields (M10 `issuer_name`, `recorded_by`):
+ * strips control characters, collapses whitespace, clamps length; empty -> NULL.
+ */
+export function normalizeOptionalText(
+  raw: string | null | undefined,
+  maxLength: number,
+): string | null {
+  if (raw === null || raw === undefined) return null;
+  const cleaned = String(raw)
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length === 0) return null;
+  return Array.from(cleaned).slice(0, maxLength).join('');
+}
+
+export const ISSUER_NAME_MAX_LENGTH = 300;
+export const RECORDED_BY_MAX_LENGTH = 320;
+
 export async function recordSourceSnapshot(
   pool: pg.Pool,
   scope: TenantScope,
@@ -147,8 +173,8 @@ export async function recordSourceSnapshot(
       const recordedAt = await dbNow(client);
       await client.query(
         `INSERT INTO source_snapshots
-          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key, recorded_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
         [
           scope.tenantId,
           scope.legalEntityId,
@@ -162,6 +188,7 @@ export async function recordSourceSnapshot(
           input.windowStart ?? null,
           input.windowEnd ?? null,
           input.accountKey ?? null,
+          normalizeOptionalText(input.recordedBy, RECORDED_BY_MAX_LENGTH),
         ],
       );
       return { id, recordedAt };
@@ -224,8 +251,8 @@ export async function ingestObligation(
       const ingestionId = crypto.randomUUID();
       await client.query(
         `INSERT INTO obligation_ingestions
-          (tenant_id, legal_entity_id, id, obligation_id, source, raw_hash, is_duplicate, amount_clp, recorded_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+          (tenant_id, legal_entity_id, id, obligation_id, source, raw_hash, is_duplicate, amount_clp, recorded_at, issuer_name)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [
           scope.tenantId,
           scope.legalEntityId,
@@ -236,6 +263,7 @@ export async function ingestObligation(
           isDuplicate,
           input.amountClp,
           recordedAt,
+          normalizeOptionalText(input.issuerName, ISSUER_NAME_MAX_LENGTH),
         ],
       );
 
@@ -331,8 +359,8 @@ export async function recordRpetcBatchAtomic(
 
       await client.query(
         `INSERT INTO source_snapshots
-          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key)
-         VALUES ($1, $2, $3, 'sii_rpetc', $4, $5, $6, $7, $8, $9, $10, $11)`,
+          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key, recorded_by)
+         VALUES ($1, $2, $3, 'sii_rpetc', $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
         [
           scope.tenantId,
           scope.legalEntityId,
@@ -345,6 +373,7 @@ export async function recordRpetcBatchAtomic(
           input.windowStart ?? null,
           input.windowEnd ?? null,
           input.accountKey ?? null,
+          normalizeOptionalText(input.recordedBy, RECORDED_BY_MAX_LENGTH),
         ],
       );
 
@@ -1624,6 +1653,8 @@ export interface IngestObligationsBatchItemInput {
   /** Optional per-item source override; falls back to batch-level `source`. */
   source?: string;
   rawHash: string;
+  /** M10: optional supplier "Razón Social" persisted to `obligation_ingestions.issuer_name`. */
+  issuerName?: string | null;
 }
 
 export interface IngestObligationsBatchInput {
@@ -1893,12 +1924,13 @@ export async function ingestObligationsBatchAtomic(
           rawHash: entry.item.rawHash,
           isDuplicate,
           amountClp: entry.item.amountClp,
+          issuerName: normalizeOptionalText(entry.item.issuerName, ISSUER_NAME_MAX_LENGTH),
         };
       });
 
       await client.query(
         `INSERT INTO obligation_ingestions
-           (tenant_id, legal_entity_id, id, obligation_id, source, raw_hash, is_duplicate, amount_clp, recorded_at)
+           (tenant_id, legal_entity_id, id, obligation_id, source, raw_hash, is_duplicate, amount_clp, recorded_at, issuer_name)
          SELECT
            $1::uuid,
            $2::uuid,
@@ -1908,15 +1940,17 @@ export async function ingestObligationsBatchAtomic(
            u.raw_hash,
            u.is_duplicate,
            u.amount_clp,
-           $3::timestamptz
+           $3::timestamptz,
+           u.issuer_name
          FROM unnest(
            $4::uuid[],
            $5::uuid[],
            $6::text[],
            $7::text[],
            $8::boolean[],
-           $9::bigint[]
-         ) AS u(id, obligation_id, source, raw_hash, is_duplicate, amount_clp)`,
+           $9::bigint[],
+           $10::text[]
+         ) AS u(id, obligation_id, source, raw_hash, is_duplicate, amount_clp, issuer_name)`,
         [
           scope.tenantId,
           scope.legalEntityId,
@@ -1927,6 +1961,7 @@ export async function ingestObligationsBatchAtomic(
           ingestionRows.map((r) => r.rawHash),
           ingestionRows.map((r) => r.isDuplicate),
           ingestionRows.map((r) => String(r.amountClp)),
+          ingestionRows.map((r) => r.issuerName),
         ],
       );
 

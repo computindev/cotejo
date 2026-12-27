@@ -1,0 +1,478 @@
+import type pg from 'pg';
+import {
+  evaluatePaymentReadiness,
+  summarizeReadiness,
+  toReadinessSummaryItem,
+  type ControlResult,
+  type DocumentType,
+  type PaymentReadinessFacts,
+  type PaymentReadinessResult,
+  type ReadinessControlFact,
+  type ReadinessDecisionFact,
+  type ReadinessLight,
+  type ReadinessSummary,
+  type SourceCoverageStatus,
+} from '@cotejo/core';
+import { withTenantTx, type TenantScope } from './client.js';
+
+/**
+ * M10 Semáforo read model. Loads every fact needed by the pure
+ * `evaluatePaymentReadiness` engine in ONE consistent snapshot and evaluates the WHOLE
+ * entity (counts and net CLP totals are computed before pagination, D5).
+ */
+
+export const READINESS_CONTROL_KEYS = {
+  cession: 'cl.sii.rpetc_cession',
+  reconciliation: 'cl.bank.reconciliation',
+  duplicate: 'cl.duplicate_obligation',
+  claimWindow: 'cl.sii_8day_claim_window',
+} as const;
+
+export type CoverageSource = 'sii_rcv' | 'sii_rpetc' | 'bank_feed';
+
+export const COVERAGE_SOURCES: readonly CoverageSource[] = ['sii_rcv', 'sii_rpetc', 'bank_feed'];
+
+export interface SourceCoverageSnapshot {
+  snapshotId: string;
+  status: SourceCoverageStatus;
+  effectiveAt: Date;
+  recordedAt: Date;
+  validUntil: Date;
+  recordedBy: string | null;
+  /** `status === 'complete' && validUntil > evaluatedAt`. */
+  fresh: boolean;
+}
+
+/** Latest snapshot per source (null when never ingested). */
+export type SourceCoverageSummary = Record<CoverageSource, SourceCoverageSnapshot | null>;
+
+export interface LoadedReadinessItem {
+  obligationId: string;
+  issuerRut: string;
+  issuerName: string | null;
+  folio: string;
+  documentType: DocumentType;
+  grossAmountClp: number;
+  issuedAt: Date;
+  siiReceivedAt: Date | null;
+  facts: PaymentReadinessFacts;
+}
+
+export interface LoadedReadinessFacts {
+  evaluatedAt: Date;
+  coverage: SourceCoverageSummary;
+  items: LoadedReadinessItem[];
+}
+
+export interface SemaforoItem {
+  obligationId: string;
+  issuerRut: string;
+  issuerName: string | null;
+  folio: string;
+  documentType: DocumentType;
+  issuedAt: Date;
+  grossAmountClp: number;
+  creditNoteDeductionClp: number;
+  /** Latest Control #1 assessment id (needed to record/propose decisions). */
+  cessionAssessmentId: string | null;
+  cessionReasonCode: string | null;
+  latestDecisionId: string | null;
+  latestDecisionAction: ReadinessDecisionFact['action'] | null;
+  latestDecisionStatus: ReadinessDecisionFact['status'] | null;
+  latestBatchId: string | null;
+  latestBatchRecordedAt: Date | null;
+  readiness: PaymentReadinessResult;
+}
+
+export interface SemaforoResponse {
+  evaluatedAt: Date;
+  coverage: SourceCoverageSummary;
+  /** Whole-entity summary computed BEFORE filtering/pagination. */
+  summary: ReadinessSummary;
+  filter: { light: ReadinessLight | null; limit: number; offset: number };
+  /** Number of items matching `filter.light` (before offset/limit). */
+  totalFiltered: number;
+  items: SemaforoItem[];
+}
+
+export interface LoadReadinessOptions {
+  obligationIds?: readonly string[];
+}
+
+export interface LoadSemaforoOptions {
+  light?: ReadinessLight;
+  limit?: number;
+  offset?: number;
+}
+
+export const SEMAFORO_DEFAULT_LIMIT = 100;
+export const SEMAFORO_MAX_LIMIT = 500;
+
+const LIGHT_SORT_RANK: Record<ReadinessLight, number> = {
+  rojo: 0,
+  amarillo: 1,
+  verde: 2,
+  gris: 3,
+};
+
+interface ObligationRow {
+  id: string;
+  issuer_rut: string;
+  folio: string;
+  document_type: DocumentType;
+  amount_clp: string;
+  issued_at: Date;
+  sii_received_at: Date | null;
+  issuer_name: string | null;
+}
+
+interface AssessmentRow {
+  id: string;
+  obligation_id: string;
+  control_key: string;
+  result: ControlResult;
+  reason_code: string;
+  clean_valid_until: Date | null;
+  recorded_at: Date;
+}
+
+function toControlFact(row: AssessmentRow | undefined): ReadinessControlFact | null {
+  if (!row) return null;
+  return {
+    assessmentId: row.id,
+    result: row.result,
+    reasonCode: row.reason_code,
+    cleanValidUntil: row.clean_valid_until,
+    recordedAt: row.recorded_at,
+  };
+}
+
+function toSafeInt(raw: string | number | null | undefined): number {
+  if (raw === null || raw === undefined) return 0;
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+/**
+ * Loads all readiness facts for the active scope inside the CALLER's transaction.
+ * `evaluatedAt` is read from PostgreSQL `clock_timestamp()` (never the app clock).
+ *
+ * - latest snapshot per source (`sii_rcv`, `sii_rpetc`, `bank_feed`)
+ * - all obligations (or `options.obligationIds`) + latest non-null `issuer_name`
+ * - latest C1–C4 assessments
+ * - DISTINCT linked `dte_61` credit-note deductions
+ * - confirmed matched `bank_tx` OUTFLOW sum (direct from evidence, never the C2 verdict)
+ * - cession evidence count + "unassessed" flag (evidence at/after latest C1, or C1 clean/missing)
+ * - latest decision (+ its latest status event)
+ * - latest `payment_batch_items` export per obligation
+ */
+export async function loadReadinessFactsInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  options: LoadReadinessOptions = {},
+): Promise<LoadedReadinessFacts> {
+  const tsRes = await client.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
+  const evaluatedAt = tsRes.rows[0]!.ts;
+
+  const snapRes = await client.query<{
+    id: string;
+    source: CoverageSource;
+    status: SourceCoverageStatus;
+    effective_at: Date;
+    recorded_at: Date;
+    valid_until: Date;
+    recorded_by: string | null;
+  }>(
+    `SELECT DISTINCT ON (source)
+        id, source, status, effective_at, recorded_at, valid_until, recorded_by
+       FROM source_snapshots
+      WHERE tenant_id = $1
+        AND legal_entity_id = $2
+        AND source = ANY($3::text[])
+      ORDER BY source, recorded_at DESC, id DESC`,
+    [scope.tenantId, scope.legalEntityId, COVERAGE_SOURCES],
+  );
+  const coverage: SourceCoverageSummary = { sii_rcv: null, sii_rpetc: null, bank_feed: null };
+  for (const row of snapRes.rows) {
+    coverage[row.source] = {
+      snapshotId: row.id,
+      status: row.status,
+      effectiveAt: row.effective_at,
+      recordedAt: row.recorded_at,
+      validUntil: row.valid_until,
+      recordedBy: row.recorded_by,
+      fresh: row.status === 'complete' && row.valid_until.getTime() > evaluatedAt.getTime(),
+    };
+  }
+
+  const filterIds =
+    options.obligationIds !== undefined ? Array.from(new Set(options.obligationIds)) : null;
+  if (filterIds !== null && filterIds.length === 0) {
+    return { evaluatedAt, coverage, items: [] };
+  }
+
+  const oblRes = await client.query<ObligationRow>(
+    `SELECT
+        o.id,
+        o.issuer_rut,
+        o.folio,
+        o.document_type,
+        o.amount_clp,
+        o.issued_at,
+        o.sii_received_at,
+        name_lookup.issuer_name
+       FROM obligations o
+       LEFT JOIN LATERAL (
+         SELECT oi.issuer_name
+           FROM obligation_ingestions oi
+          WHERE oi.tenant_id = o.tenant_id
+            AND oi.legal_entity_id = o.legal_entity_id
+            AND oi.obligation_id = o.id
+            AND oi.issuer_name IS NOT NULL
+          ORDER BY oi.recorded_at DESC, oi.id DESC
+          LIMIT 1
+       ) AS name_lookup ON true
+      WHERE o.tenant_id = $1
+        AND o.legal_entity_id = $2
+        AND ($3::uuid[] IS NULL OR o.id = ANY($3::uuid[]))
+      ORDER BY o.issued_at DESC, o.folio ASC, o.id ASC`,
+    [scope.tenantId, scope.legalEntityId, filterIds],
+  );
+  if (oblRes.rows.length === 0) {
+    return { evaluatedAt, coverage, items: [] };
+  }
+  const ids = oblRes.rows.map((r) => r.id);
+  const params = [scope.tenantId, scope.legalEntityId, ids];
+
+  const [assRes, cnRes, bankRes, cesRes, decRes, batchRes] = await Promise.all([
+    client.query<AssessmentRow>(
+      `SELECT DISTINCT ON (obligation_id, control_key)
+          id, obligation_id, control_key, result, reason_code, clean_valid_until, recorded_at
+         FROM assessments
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND obligation_id = ANY($3::uuid[])
+          AND control_key = ANY($4::text[])
+        ORDER BY obligation_id, control_key, recorded_at DESC, id DESC`,
+      [...params, Object.values(READINESS_CONTROL_KEYS)],
+    ),
+    client.query<{ obligation_id: string; total_clp: string }>(
+      `SELECT d.to_obligation_id AS obligation_id, sum(d.amount_clp)::text AS total_clp
+         FROM (
+           SELECT DISTINCT ol.to_obligation_id, cn.id, cn.amount_clp
+             FROM obligation_links ol
+             JOIN obligations cn
+               ON cn.tenant_id = ol.tenant_id
+              AND cn.legal_entity_id = ol.legal_entity_id
+              AND cn.id = ol.from_obligation_id
+            WHERE ol.tenant_id = $1
+              AND ol.legal_entity_id = $2
+              AND ol.link_type = 'credit_note'
+              AND cn.document_type = 'dte_61'
+              AND ol.to_obligation_id = ANY($3::uuid[])
+         ) d
+        GROUP BY d.to_obligation_id`,
+      params,
+    ),
+    client.query<{ obligation_id: string; total_clp: string }>(
+      `SELECT obligation_id, sum((payload->>'amountClp')::numeric)::text AS total_clp
+         FROM evidence
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND obligation_id = ANY($3::uuid[])
+          AND kind = 'bank_tx'
+          AND COALESCE(payload->>'direction', 'outflow') = 'outflow'
+          AND COALESCE(payload->>'reversed', 'false') <> 'true'
+          AND (payload->>'amountClp') ~ '^[0-9]+$'
+        GROUP BY obligation_id`,
+      params,
+    ),
+    client.query<{ obligation_id: string; evidence_count: string; latest_recorded_at: Date }>(
+      `SELECT obligation_id, count(*)::text AS evidence_count, max(recorded_at) AS latest_recorded_at
+         FROM evidence
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND obligation_id = ANY($3::uuid[])
+          AND kind = 'sii_rpetc_cession'
+        GROUP BY obligation_id`,
+      params,
+    ),
+    client.query<{
+      id: string;
+      obligation_id: string;
+      action: ReadinessDecisionFact['action'];
+      status: ReadinessDecisionFact['status'];
+      decision_recorded_at: Date;
+    }>(
+      `SELECT DISTINCT ON (d.obligation_id)
+          d.id,
+          d.obligation_id,
+          d.action,
+          de.status,
+          d.recorded_at AS decision_recorded_at
+         FROM decisions d
+         JOIN decision_events de
+           ON de.tenant_id = d.tenant_id
+          AND de.legal_entity_id = d.legal_entity_id
+          AND de.decision_id = d.id
+        WHERE d.tenant_id = $1
+          AND d.legal_entity_id = $2
+          AND d.obligation_id = ANY($3::uuid[])
+        ORDER BY d.obligation_id, d.recorded_at DESC, d.id DESC, de.recorded_at DESC, de.id DESC`,
+      params,
+    ),
+    client.query<{ obligation_id: string; batch_id: string; recorded_at: Date }>(
+      `SELECT DISTINCT ON (obligation_id) obligation_id, batch_id, recorded_at
+         FROM payment_batch_items
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND obligation_id = ANY($3::uuid[])
+        ORDER BY obligation_id, recorded_at DESC, id DESC`,
+      params,
+    ),
+  ]);
+
+  const assByKey = new Map<string, AssessmentRow>();
+  for (const row of assRes.rows) assByKey.set(`${row.obligation_id}|${row.control_key}`, row);
+  const cnById = new Map(cnRes.rows.map((r) => [r.obligation_id, toSafeInt(r.total_clp)]));
+  const bankById = new Map(bankRes.rows.map((r) => [r.obligation_id, toSafeInt(r.total_clp)]));
+  const cesById = new Map(cesRes.rows.map((r) => [r.obligation_id, r]));
+  const decById = new Map(decRes.rows.map((r) => [r.obligation_id, r]));
+  const batchById = new Map(batchRes.rows.map((r) => [r.obligation_id, r]));
+
+  const items: LoadedReadinessItem[] = oblRes.rows.map((row) => {
+    const cession = toControlFact(assByKey.get(`${row.id}|${READINESS_CONTROL_KEYS.cession}`));
+    const ces = cesById.get(row.id);
+    const cessionCount = ces ? toSafeInt(ces.evidence_count) : 0;
+    const hasUnassessedCessionEvidence =
+      cessionCount > 0 &&
+      (cession === null ||
+        cession.result === 'clean' ||
+        ces!.latest_recorded_at.getTime() >= cession.recordedAt.getTime());
+    const dec = decById.get(row.id);
+    const batch = batchById.get(row.id);
+    const facts: PaymentReadinessFacts = {
+      obligationId: row.id,
+      documentType: row.document_type,
+      grossAmountClp: toSafeInt(row.amount_clp),
+      creditNoteDeductionClp: cnById.get(row.id) ?? 0,
+      cession,
+      reconciliation: toControlFact(
+        assByKey.get(`${row.id}|${READINESS_CONTROL_KEYS.reconciliation}`),
+      ),
+      duplicate: toControlFact(assByKey.get(`${row.id}|${READINESS_CONTROL_KEYS.duplicate}`)),
+      claimWindow: toControlFact(assByKey.get(`${row.id}|${READINESS_CONTROL_KEYS.claimWindow}`)),
+      confirmedCessionEvidenceCount: cessionCount,
+      hasUnassessedCessionEvidence,
+      matchedBankOutflowClp: bankById.get(row.id) ?? 0,
+      latestDecision: dec
+        ? {
+            id: dec.id,
+            action: dec.action,
+            status: dec.status,
+            recordedAt: dec.decision_recorded_at,
+          }
+        : null,
+      latestBatchRecordedAt: batch?.recorded_at ?? null,
+      latestBatchId: batch?.batch_id ?? null,
+    };
+    return {
+      obligationId: row.id,
+      issuerRut: row.issuer_rut,
+      issuerName: row.issuer_name,
+      folio: row.folio,
+      documentType: row.document_type,
+      grossAmountClp: toSafeInt(row.amount_clp),
+      issuedAt: row.issued_at,
+      siiReceivedAt: row.sii_received_at,
+      facts,
+    };
+  });
+
+  return { evaluatedAt, coverage, items };
+}
+
+/** Evaluates loaded facts into Semáforo items (pure; no I/O). */
+export function evaluateLoadedReadiness(loaded: LoadedReadinessFacts): SemaforoItem[] {
+  return loaded.items.map((item) => {
+    const readiness = evaluatePaymentReadiness(item.facts, loaded.evaluatedAt);
+    return {
+      obligationId: item.obligationId,
+      issuerRut: item.issuerRut,
+      issuerName: item.issuerName,
+      folio: item.folio,
+      documentType: item.documentType,
+      issuedAt: item.issuedAt,
+      grossAmountClp: item.grossAmountClp,
+      creditNoteDeductionClp: item.facts.creditNoteDeductionClp,
+      cessionAssessmentId: item.facts.cession?.assessmentId ?? null,
+      cessionReasonCode: item.facts.cession?.reasonCode ?? null,
+      latestDecisionId: item.facts.latestDecision?.id ?? null,
+      latestDecisionAction: item.facts.latestDecision?.action ?? null,
+      latestDecisionStatus: item.facts.latestDecision?.status ?? null,
+      latestBatchId: item.facts.latestBatchId ?? null,
+      latestBatchRecordedAt: item.facts.latestBatchRecordedAt,
+      readiness,
+    };
+  });
+}
+
+/** Deterministic Semáforo ordering: rojo → amarillo → verde → gris, then issuedAt DESC, folio. */
+export function sortSemaforoItems(items: readonly SemaforoItem[]): SemaforoItem[] {
+  return [...items].sort((a, b) => {
+    const l = LIGHT_SORT_RANK[a.readiness.light] - LIGHT_SORT_RANK[b.readiness.light];
+    if (l !== 0) return l;
+    const r = a.readiness.rule - b.readiness.rule;
+    if (r !== 0) return r;
+    const t = b.issuedAt.getTime() - a.issuedAt.getTime();
+    if (t !== 0) return t;
+    if (a.folio !== b.folio) return a.folio < b.folio ? -1 : 1;
+    return a.obligationId < b.obligationId ? -1 : a.obligationId > b.obligationId ? 1 : 0;
+  });
+}
+
+function clampInt(raw: number | undefined, fallback: number, min: number, max: number): number {
+  if (raw === undefined || !Number.isFinite(raw)) return fallback;
+  return Math.min(Math.max(Math.trunc(raw), min), max);
+}
+
+/**
+ * Whole-entity Semáforo in ONE `REPEATABLE READ READ ONLY` snapshot: loads facts, evaluates
+ * every obligation with `evaluatePaymentReadiness(..., evaluatedAt)`, summarizes ALL items,
+ * then filters by `light` and slices by `offset`/`limit`.
+ */
+export async function loadSemaforo(
+  pool: pg.Pool,
+  scope: TenantScope,
+  options: LoadSemaforoOptions = {},
+): Promise<SemaforoResponse> {
+  const limit = clampInt(options.limit, SEMAFORO_DEFAULT_LIMIT, 1, SEMAFORO_MAX_LIMIT);
+  const offset = clampInt(options.offset, 0, 0, Number.MAX_SAFE_INTEGER);
+  const light = options.light ?? null;
+
+  const loaded = await withTenantTx(pool, scope, (client) => loadReadinessFactsInTx(client, scope), {
+    isolationLevel: 'REPEATABLE READ',
+    readOnly: true,
+  });
+
+  const all = sortSemaforoItems(evaluateLoadedReadiness(loaded));
+  const summary = summarizeReadiness(
+    all.map((item) =>
+      toReadinessSummaryItem(item.readiness, {
+        folio: item.folio,
+        issuerRut: item.issuerRut,
+        issuerName: item.issuerName,
+      }),
+    ),
+  );
+  const filtered = light ? all.filter((item) => item.readiness.light === light) : all;
+
+  return {
+    evaluatedAt: loaded.evaluatedAt,
+    coverage: loaded.coverage,
+    summary,
+    filter: { light, limit, offset },
+    totalFiltered: filtered.length,
+    items: filtered.slice(offset, offset + limit),
+  };
+}

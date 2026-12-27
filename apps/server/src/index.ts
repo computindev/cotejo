@@ -6,37 +6,17 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import { assertRuntimeRole, createPool } from '@cotejo/db';
 import { createCotejoApp } from './app.js';
 import { createCotejoAuth } from './auth.js';
+import { createPgVaultServicePort } from './pg-vault-port.js';
+import { resolveServerRuntimeConfig } from './runtime-config.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIST_DIR = path.resolve(__dirname, '../../web/dist');
 const WEB_INDEX_HTML = path.join(WEB_DIST_DIR, 'index.html');
 
-const PORT = Number(process.env.PORT ?? 4100);
-const DATABASE_URL =
-  process.env.DATABASE_URL ??
-  'postgres://app_runtime:app_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
-const DATABASE_AUTH_URL =
-  process.env.DATABASE_AUTH_URL ??
-  'postgres://auth_runtime:auth_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
-const WEB_BASE_URL = process.env.WEB_BASE_URL ?? 'http://localhost:5173';
-const BETTER_AUTH_URL = process.env.BETTER_AUTH_URL ?? `http://127.0.0.1:${PORT}`;
-const BETTER_AUTH_SECRET =
-  process.env.BETTER_AUTH_SECRET ??
-  'cotejo-dev-better-auth-secret-change-in-prod-32bytes!';
-const DRAFT_SIGNING_SECRET =
-  process.env.DRAFT_SIGNING_SECRET ?? 'cotejo-dev-draft-secret-change-in-prod!';
+const config = resolveServerRuntimeConfig(process.env);
 
-const allowedOrigins = Array.from(
-  new Set([
-    WEB_BASE_URL.replace(/\/$/, ''),
-    BETTER_AUTH_URL.replace(/\/$/, ''),
-    `http://localhost:${PORT}`,
-    `http://127.0.0.1:${PORT}`,
-  ]),
-);
-
-const pool = createPool(DATABASE_URL);
-const authPool = createPool(DATABASE_AUTH_URL);
+const pool = createPool(config.databaseUrl);
+const authPool = createPool(config.databaseAuthUrl);
 
 // Verify least-privilege non-superuser DB roles at startup
 await assertRuntimeRole(pool, 'app_runtime');
@@ -44,23 +24,37 @@ await assertRuntimeRole(authPool, 'auth_runtime');
 
 const auth = createCotejoAuth({
   authPool,
-  secret: BETTER_AUTH_SECRET,
-  baseURL: BETTER_AUTH_URL,
-  trustedOrigins: allowedOrigins,
+  secret: config.betterAuthSecret,
+  baseURL: config.betterAuthUrl,
+  trustedOrigins: config.allowedOrigins,
 });
+
+const vault = config.vaultPublicKeyPem
+  ? createPgVaultServicePort({
+      authPool,
+      publicKeyPem: config.vaultPublicKeyPem,
+      kekId: config.vaultKekId,
+    })
+  : undefined;
 
 const app = createCotejoApp({
   pool,
   auth,
   authPool,
-  allowedOrigins,
-  webBaseUrl: WEB_BASE_URL,
-  draftSigningSecret: DRAFT_SIGNING_SECRET,
+  allowedOrigins: config.allowedOrigins,
+  webBaseUrl: config.webBaseUrl,
+  draftSigningSecret: config.draftSigningSecret,
+  onEvent: (event) => {
+    // Strictly redacted PII-free JSON telemetry (zero OTel dependencies)
+    process.stdout.write(`${JSON.stringify(event)}\n`);
+  },
+  ...(vault ? { vault } : {}),
 });
 
-// Single-origin SPA serving when apps/web/dist has been built
+// Single-origin SPA serving when apps/web/dist has been built (index.html cached once at startup)
 const hasWebDist = fs.existsSync(WEB_INDEX_HTML);
-if (hasWebDist) {
+const cachedIndexHtml = hasWebDist ? fs.readFileSync(WEB_INDEX_HTML, 'utf8') : null;
+if (hasWebDist && cachedIndexHtml !== null) {
   const staticHandler = serveStatic({ root: WEB_DIST_DIR });
 
   app.get('*', async (c, next) => {
@@ -82,15 +76,41 @@ if (hasWebDist) {
       return c.res;
     }
 
-    const indexHtml = await fs.promises.readFile(WEB_INDEX_HTML, 'utf8');
-    return c.html(indexHtml);
+    return c.html(cachedIndexHtml);
   });
 }
 
-serve({ fetch: app.fetch, port: PORT }, (info) => {
+const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
   console.log(`Cotejo API + MCP server listening on http://127.0.0.1:${info.port}`);
   console.log('Auth: Better-auth local PG17 sessions (auth_runtime) + scoped MCP API keys');
+  if (vault) {
+    console.log('Credential Vault: PostgreSQL 17 public-key envelope adapter enabled');
+  }
   if (hasWebDist) {
     console.log(`Single-origin Web UI enabled (serving ${WEB_DIST_DIR})`);
   }
 });
+
+let shuttingDown = false;
+function gracefulShutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`Received ${signal}; draining HTTP server and PostgreSQL pools...`);
+
+  const forceTimer = setTimeout(() => {
+    void Promise.allSettled([pool.end(), authPool.end()]).finally(() => {
+      process.exit(1);
+    });
+  }, 10_000);
+  forceTimer.unref();
+
+  server.close(() => {
+    clearTimeout(forceTimer);
+    void Promise.allSettled([pool.end(), authPool.end()]).finally(() => {
+      process.exit(0);
+    });
+  });
+}
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

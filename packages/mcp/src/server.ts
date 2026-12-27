@@ -17,6 +17,25 @@ import {
 } from '@cotejo/db';
 import { signDecisionDraftToken } from './draft-token.js';
 
+export type McpScope = 'mcp:read' | 'mcp:draft';
+
+export const DEFAULT_MCP_SCOPES: readonly McpScope[] = ['mcp:read', 'mcp:draft'];
+
+export const MCP_READ_TOOLS = [
+  'check_cession',
+  'check_claim_window',
+  'check_duplicates',
+  'check_reconciliation',
+  'get_audit_pack',
+  'get_claim_window_queue',
+  'get_duplicate_queue',
+  'get_exception_queue',
+  'get_reconciliation_queue',
+  'list_policies',
+] as const;
+
+export const MCP_DRAFT_TOOLS = ['propose_decision_draft'] as const;
+
 export const READ_ONLY_MCP_TOOLS = [
   'check_cession',
   'check_claim_window',
@@ -37,6 +56,13 @@ export interface CreateCotejoMcpOptions {
   webBaseUrl: string;
   draftSigningSecret: string;
   draftTtlMs?: number;
+  /**
+   * Authorized MCP scopes for this connection.
+   * Defaults to `['mcp:read', 'mcp:draft']` when omitted (e.g. authenticated human sessions).
+   * - `mcp:read` registers the 10 read-only inspection & queue tools.
+   * - `mcp:draft` registers `propose_decision_draft`.
+   */
+  scopes?: readonly McpScope[];
 }
 
 /**
@@ -44,8 +70,9 @@ export interface CreateCotejoMcpOptions {
  *
  * AX-First Hard Invariant:
  * - Zero binding write tools exist on MCP.
- * - Agents may inspect coverage truth, exception queues, and bitemporal audit packs,
- *   and may propose a signed decision draft URL requiring authenticated human approval.
+ * - Agents may inspect coverage truth, exception queues, and bitemporal audit packs
+ *   when granted `mcp:read`, and may propose a signed decision draft URL requiring
+ *   authenticated human approval when granted `mcp:draft`.
  * - Every DB read executes inside `withTenantTx` under `app_runtime` (FORCE RLS).
  */
 export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServer {
@@ -55,13 +82,19 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
     webBaseUrl,
     draftSigningSecret,
     draftTtlMs = 15 * 60 * 1000,
+    scopes = DEFAULT_MCP_SCOPES,
   } = options;
+
+  const scopeSet = new Set<McpScope>(scopes);
+  const canRead = scopeSet.has('mcp:read');
+  const canDraft = scopeSet.has('mcp:draft');
 
   const server = new McpServer({
     name: 'cotejo-mcp',
     version: '0.0.1',
   });
 
+  if (canRead) {
   server.tool(
     'check_cession',
     'Check deterministic bitemporal RPETC cession coverage for a Chilean DTE by obligationId or (issuerRut, documentType, folio). Never returns false clean without fresh complete evidence.',
@@ -259,6 +292,9 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
     },
   );
 
+  }
+
+  if (canDraft) {
   server.tool(
     'propose_decision_draft',
     'Prepare a non-binding decision draft and return a signed human review URL. Does NOT mutate the ledger or authorize payments.',
@@ -342,7 +378,9 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       };
     },
   );
+  }
 
+  if (canRead) {
   server.tool(
     'check_reconciliation',
     'Check Control #2 deterministic bank statement reconciliation status for a single obligation (latest bank_feed snapshot coverage, linked credit notes, net payable CLP, matched bank outflows, and latest cl.bank.reconciliation assessment). Strictly read-only.',
@@ -628,6 +666,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       };
     },
   );
+  }
 
   return server;
 }

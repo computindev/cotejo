@@ -12,7 +12,13 @@ import {
   parseSiiRpetcXml,
   toBankTransactionInputs,
 } from '@cotejo/adapters';
-import { ControlResultSchema, RuleDefinitionSchema, RuleModeSchema } from '@cotejo/core';
+import {
+  ControlResultSchema,
+  RuleDefinitionSchema,
+  RuleModeSchema,
+  type ControlResult,
+  type DocumentType,
+} from '@cotejo/core';
 import {
   buildSignedAuditBundle,
   createMcpApiKey,
@@ -40,6 +46,8 @@ import {
   transitionRuleMode,
   verifySignedAuditBundle,
   verifyUserMembership,
+  withTenantTx,
+  type McpApiKeyScope,
   type TenantScope,
 } from '@cotejo/db';
 import {
@@ -62,6 +70,7 @@ export interface SessionContext {
   actorId: string;
   userId?: string;
   role?: string;
+  scopes?: Array<'mcp:read' | 'mcp:draft'>;
   scope: TenantScope;
 }
 
@@ -70,10 +79,33 @@ export const FINANCIAL_MUTATION_ROLES = [
   'admin',
   'cfo',
   'controller',
-  'approver',
 ] as const;
 
 export const API_KEY_ADMIN_ROLES = ['owner', 'admin', 'cfo'] as const;
+
+async function parseJsonBody(
+  c: { req: { json: () => Promise<unknown> } },
+): Promise<{ ok: true; data: unknown } | { ok: false }> {
+  try {
+    return { ok: true, data: await c.req.json() };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function parseOptionalJsonBody(
+  c: { req: { text: () => Promise<string> } },
+): Promise<{ ok: true; data: unknown } | { ok: false }> {
+  const rawText = await c.req.text();
+  if (rawText.trim().length === 0) {
+    return { ok: true, data: {} };
+  }
+  try {
+    return { ok: true, data: JSON.parse(rawText) };
+  } catch {
+    return { ok: false };
+  }
+}
 
 export function requireRoles(
   allowedRoles: readonly string[],
@@ -295,6 +327,9 @@ export function createCotejoApp(options: CreateServerOptions) {
     if (!resolved) {
       return c.json({ error: 'UNAUTHENTICATED' }, 401);
     }
+    if (resolved.activeEntityError) {
+      return c.json({ error: resolved.activeEntityError }, 403);
+    }
     if (!resolved.activeMembership) {
       return c.json({ error: 'NO_ACTIVE_ENTITY_MEMBERSHIP' }, 403);
     }
@@ -303,6 +338,7 @@ export function createCotejoApp(options: CreateServerOptions) {
       actorId: resolved.user.email,
       userId: resolved.user.id,
       role: resolved.activeMembership.role,
+      scopes: ['mcp:read', 'mcp:draft'],
       scope: {
         tenantId: resolved.activeMembership.tenantId,
         legalEntityId: resolved.activeMembership.legalEntityId,
@@ -329,7 +365,11 @@ export function createCotejoApp(options: CreateServerOptions) {
         return c.json({ error: 'UNAUTHENTICATED' }, 401);
       }
 
-      const body = ActiveEntityBodySchema.safeParse(await c.req.json());
+      const rawJson = await parseJsonBody(c);
+      if (!rawJson.ok) {
+        return c.json({ error: 'INVALID_JSON' }, 400);
+      }
+      const body = ActiveEntityBodySchema.safeParse(rawJson.data);
       if (!body.success) {
         return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
       }
@@ -371,7 +411,11 @@ export function createCotejoApp(options: CreateServerOptions) {
         return c.json({ error: 'UNAUTHENTICATED' }, 401);
       }
 
-      const body = CreateApiKeyBodySchema.safeParse(await c.req.json());
+      const rawJson = await parseJsonBody(c);
+      if (!rawJson.ok) {
+        return c.json({ error: 'INVALID_JSON' }, 400);
+      }
+      const body = CreateApiKeyBodySchema.safeParse(rawJson.data);
       if (!body.success) {
         return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
       }
@@ -430,7 +474,11 @@ export function createCotejoApp(options: CreateServerOptions) {
 
   app.post('/api/ingest/rcv', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
-    const body = IngestRcvBodySchema.safeParse(await c.req.json());
+    const rawJson = await parseJsonBody(c);
+    if (!rawJson.ok) {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
+    const body = IngestRcvBodySchema.safeParse(rawJson.data);
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
@@ -497,7 +545,11 @@ export function createCotejoApp(options: CreateServerOptions) {
 
   app.post('/api/ingest/rpetc', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
-    const body = IngestRpetcBodySchema.safeParse(await c.req.json());
+    const rawJson = await parseJsonBody(c);
+    if (!rawJson.ok) {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
+    const body = IngestRpetcBodySchema.safeParse(rawJson.data);
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
@@ -640,17 +692,12 @@ export function createCotejoApp(options: CreateServerOptions) {
 
   app.post('/api/duplicates/scan', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
-    let rawBody: unknown = {};
-    const rawText = await c.req.text();
-    if (rawText.trim().length > 0) {
-      try {
-        rawBody = JSON.parse(rawText);
-      } catch {
-        return c.json({ error: 'INVALID_JSON' }, 400);
-      }
+    const rawJson = await parseOptionalJsonBody(c);
+    if (!rawJson.ok) {
+      return c.json({ error: 'INVALID_JSON' }, 400);
     }
 
-    const body = ScanDuplicatesBodySchema.safeParse(rawBody);
+    const body = ScanDuplicatesBodySchema.safeParse(rawJson.data);
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
@@ -712,17 +759,12 @@ export function createCotejoApp(options: CreateServerOptions) {
 
   app.post('/api/claim-window/scan', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
-    let rawBody: unknown = {};
-    const rawText = await c.req.text();
-    if (rawText.trim().length > 0) {
-      try {
-        rawBody = JSON.parse(rawText);
-      } catch {
-        return c.json({ error: 'INVALID_JSON' }, 400);
-      }
+    const rawJson = await parseOptionalJsonBody(c);
+    if (!rawJson.ok) {
+      return c.json({ error: 'INVALID_JSON' }, 400);
     }
 
-    const body = ScanClaimWindowBodySchema.safeParse(rawBody);
+    const body = ScanClaimWindowBodySchema.safeParse(rawJson.data);
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
@@ -753,7 +795,11 @@ export function createCotejoApp(options: CreateServerOptions) {
 
   app.post('/api/ingest/bank-statement', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
-    const body = IngestBankStatementBodySchema.safeParse(await c.req.json());
+    const rawJson = await parseJsonBody(c);
+    if (!rawJson.ok) {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
+    const body = IngestBankStatementBodySchema.safeParse(rawJson.data);
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
@@ -776,6 +822,16 @@ export function createCotejoApp(options: CreateServerOptions) {
       );
     }
 
+    const nonDedupWarnings = parsed.warnings.filter(
+      (w) => !/duplicate (?:bank operation ID|FITID) .+ deduplicated$/i.test(w),
+    );
+    const effectiveStatus: 'complete' | 'partial' | 'failed' =
+      body.data.status === 'complete' &&
+      (nonDedupWarnings.length > 0 ||
+        (parsed.transactions.length === 0 && parsed.warnings.length > 0))
+        ? 'partial'
+        : body.data.status;
+
     const now = new Date();
     const validUntil = new Date(
       now.getTime() + body.data.validForHours * 60 * 60 * 1000,
@@ -793,7 +849,7 @@ export function createCotejoApp(options: CreateServerOptions) {
 
     const reconciled = await ingestBankStatementAndReconcile(pool, session.scope, {
       transactions: transactionsWithHashes,
-      status: body.data.status,
+      status: effectiveStatus,
       validUntil,
       payloadSha256: parsed.payloadSha256,
       effectiveAt: now,
@@ -829,7 +885,11 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json({ error: 'INVALID_OBLIGATION_ID' }, 400);
     }
 
-    const body = LinkCreditNoteBodySchema.safeParse(await c.req.json());
+    const rawJson = await parseJsonBody(c);
+    if (!rawJson.ok) {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
+    const body = LinkCreditNoteBodySchema.safeParse(rawJson.data);
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
@@ -886,30 +946,44 @@ export function createCotejoApp(options: CreateServerOptions) {
     const session = c.get('session');
     const rawResults = c.req.query('results');
     const results = rawResults
-      ? (rawResults.split(',').filter(Boolean) as Array<
-          'clean' | 'exception' | 'missing_evidence' | 'not_applicable'
-        >)
+      ? rawResults
+          .split(',')
+          .map((r) => r.trim())
+          .filter(Boolean)
+          .map((r) => ControlResultSchema.safeParse(r))
+          .filter((p) => p.success)
+          .map((p) => p.data)
       : undefined;
 
-    const items = await listObligationsQueue(
-      pool,
-      session.scope,
-      results ? { results } : {},
-    );
+    const rawLimit = c.req.query('limit');
+    const parsedLimit = rawLimit !== undefined ? Number.parseInt(rawLimit, 10) : undefined;
+    const limit =
+      parsedLimit !== undefined && Number.isFinite(parsedLimit)
+        ? Math.min(Math.max(parsedLimit, 1), 500)
+        : 100;
+
+    const items = await listObligationsQueue(pool, session.scope, {
+      ...(results && results.length > 0 ? { results } : {}),
+      limit,
+    });
 
     return c.json({ count: items.length, items });
   });
 
   app.get('/api/obligations/:id/audit', async (c) => {
     const session = c.get('session');
-    const obligationId = c.req.param('id');
+    const parsedId = UuidParamSchema.safeParse(c.req.param('id'));
+    if (!parsedId.success) {
+      return c.json({ error: 'INVALID_OBLIGATION_ID' }, 400);
+    }
+
     const asOfRaw = c.req.query('asOf');
     const asOf = asOfRaw ? new Date(asOfRaw) : undefined;
     if (asOf && Number.isNaN(asOf.getTime())) {
       return c.json({ error: 'INVALID_AS_OF_TIMESTAMP' }, 400);
     }
 
-    const pack = await getObligationAuditPack(pool, session.scope, obligationId, asOf);
+    const pack = await getObligationAuditPack(pool, session.scope, parsedId.data, asOf);
     if (!pack) {
       return c.json({ error: 'NOT_FOUND' }, 404);
     }
@@ -951,12 +1025,11 @@ export function createCotejoApp(options: CreateServerOptions) {
   });
 
   app.post('/api/audit-bundles/verify', async (c) => {
-    let rawBody: unknown;
-    try {
-      rawBody = await c.req.json();
-    } catch {
+    const rawJson = await parseJsonBody(c);
+    if (!rawJson.ok) {
       return c.json({ error: 'INVALID_JSON' }, 400);
     }
+    const rawBody = rawJson.data;
 
     if (
       !rawBody ||
@@ -1003,7 +1076,11 @@ export function createCotejoApp(options: CreateServerOptions) {
 
   app.post('/api/decisions', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
-    const body = RecordDecisionBodySchema.safeParse(await c.req.json());
+    const rawJson = await parseJsonBody(c);
+    if (!rawJson.ok) {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
+    const body = RecordDecisionBodySchema.safeParse(rawJson.data);
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
@@ -1032,71 +1109,302 @@ export function createCotejoApp(options: CreateServerOptions) {
 
   app.post('/api/export/payment-batch', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
-    const body = ExportBatchBodySchema.safeParse(await c.req.json());
+    const rawJson = await parseJsonBody(c);
+    if (!rawJson.ok) {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
+    const body = ExportBatchBodySchema.safeParse(rawJson.data);
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
 
-    const queue = await listObligationsQueue(pool, session.scope, {
-      obligationIds: body.data.obligationIds,
-      limit: 500,
-    });
-    const byId = new Map(queue.map((q) => [q.obligationId, q]));
+    const uniqueIds = new Set(body.data.obligationIds);
+    if (uniqueIds.size !== body.data.obligationIds.length) {
+      return c.json({ error: 'DUPLICATE_OBLIGATION_IDS' }, 400);
+    }
 
-    const candidates = body.data.obligationIds.map((id) => {
-      const item = byId.get(id);
-      if (!item) {
-        return {
-          obligationId: id,
-          issuerRut: 'unknown',
-          documentType: 'other' as const,
-          folio: 'unknown',
-          amountClp: 0,
-          latestAssessment: null,
-          latestDecision: null,
-        };
-      }
-      return {
-        obligationId: item.obligationId,
-        issuerRut: item.issuerRut,
-        documentType: item.documentType,
-        folio: item.folio,
-        amountClp: item.amountClp,
-        latestAssessment: item.latestAssessment
-          ? {
-              id: item.latestAssessment.id,
-              result: item.latestAssessment.result,
-              reasonCode: item.latestAssessment.reasonCode,
-              cleanValidUntil: item.latestAssessment.cleanValidUntil,
-            }
-          : null,
-        latestDecision: item.latestDecision
-          ? {
-              id: item.latestDecision.id,
-              action: item.latestDecision.action,
-              status: item.latestDecision.status,
-            }
-          : null,
-      };
-    });
+    const exportCheck = await withTenantTx(
+      pool,
+      session.scope,
+      async (client) => {
+        const nowRes = await client.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
+        const exportedAt = nowRes.rows[0]!.ts;
 
-    const exported = buildPaymentBatchCsv(candidates, new Date());
-    if (!exported.ok) {
+        const oblRes = await client.query<{
+          id: string;
+          issuer_rut: string;
+          document_type: DocumentType;
+          folio: string;
+          amount_clp: string;
+        }>(
+          `SELECT id, issuer_rut, document_type, folio, amount_clp
+             FROM obligations
+            WHERE id = ANY($1::uuid[])`,
+          [body.data.obligationIds],
+        );
+
+        const cnRes = await client.query<{
+          obligation_id: string;
+          credit_notes_total_clp: string;
+        }>(
+          `WITH distinct_cn AS (
+             SELECT DISTINCT
+               ol.to_obligation_id AS obligation_id,
+               cn.id AS credit_note_id,
+               cn.amount_clp
+             FROM obligation_links ol
+             JOIN obligations cn
+               ON cn.tenant_id = ol.tenant_id
+              AND cn.legal_entity_id = ol.legal_entity_id
+              AND cn.id = ol.from_obligation_id
+             WHERE ol.link_type = 'credit_note'
+               AND cn.document_type = 'dte_61'
+               AND ol.to_obligation_id = ANY($1::uuid[])
+           )
+           SELECT obligation_id,
+                  COALESCE(SUM(amount_clp), 0)::text AS credit_notes_total_clp
+             FROM distinct_cn
+            GROUP BY obligation_id`,
+          [body.data.obligationIds],
+        );
+
+        const assessRes = await client.query<{
+          id: string;
+          obligation_id: string;
+          control_key: string;
+          result: ControlResult;
+          reason_code: string;
+          clean_valid_until: Date | null;
+          recorded_at: Date;
+        }>(
+          `SELECT DISTINCT ON (obligation_id, control_key)
+             id,
+             obligation_id,
+             control_key,
+             result,
+             reason_code,
+             clean_valid_until,
+             recorded_at
+           FROM assessments
+           WHERE obligation_id = ANY($1::uuid[])
+             AND control_key IN (
+               'cl.sii.rpetc_cession',
+               'cl.bank.reconciliation',
+               'cl.duplicate_obligation',
+               'cl.sii_8day_claim_window'
+             )
+           ORDER BY obligation_id, control_key, recorded_at DESC`,
+          [body.data.obligationIds],
+        );
+
+        const cessionEvRes = await client.query<{
+          obligation_id: string;
+          latest_cession_recorded_at: Date;
+        }>(
+          `SELECT obligation_id,
+                  MAX(recorded_at) AS latest_cession_recorded_at
+             FROM evidence
+            WHERE obligation_id = ANY($1::uuid[])
+              AND kind = 'sii_rpetc_cession'
+            GROUP BY obligation_id`,
+          [body.data.obligationIds],
+        );
+
+        const decRes = await client.query<{
+          id: string;
+          obligation_id: string;
+          action: string;
+          status: string;
+        }>(
+          `SELECT DISTINCT ON (d.obligation_id)
+             d.id,
+             d.obligation_id,
+             d.action,
+             de.status
+           FROM decisions d
+           JOIN decision_events de
+             ON de.tenant_id = d.tenant_id
+            AND de.legal_entity_id = d.legal_entity_id
+            AND de.decision_id = d.id
+           WHERE d.obligation_id = ANY($1::uuid[])
+           ORDER BY d.obligation_id, d.recorded_at DESC, de.recorded_at DESC`,
+          [body.data.obligationIds],
+        );
+
+        const oblById = new Map(oblRes.rows.map((r) => [r.id, r]));
+        const creditNotesByObl = new Map(
+          cnRes.rows.map((r) => [r.obligation_id, Number(r.credit_notes_total_clp)]),
+        );
+        const latestCessionEvByObl = new Map(
+          cessionEvRes.rows.map((r) => [r.obligation_id, r.latest_cession_recorded_at]),
+        );
+        const latestDecisionByObl = new Map(
+          decRes.rows.map((r) => [r.obligation_id, r]),
+        );
+        const assessByOblAndControl = new Map<
+          string,
+          Map<
+            string,
+            {
+              id: string;
+              result: ControlResult;
+              reasonCode: string;
+              cleanValidUntil: Date | null;
+              recordedAt: Date;
+            }
+          >
+        >();
+        for (const row of assessRes.rows) {
+          let byControl = assessByOblAndControl.get(row.obligation_id);
+          if (!byControl) {
+            byControl = new Map();
+            assessByOblAndControl.set(row.obligation_id, byControl);
+          }
+          byControl.set(row.control_key, {
+            id: row.id,
+            result: row.result,
+            reasonCode: row.reason_code,
+            cleanValidUntil: row.clean_valid_until,
+            recordedAt: row.recorded_at,
+          });
+        }
+
+        const extraBlockedItems: Array<{
+          obligationId: string;
+          folio: string;
+          reason: string;
+        }> = [];
+
+        const candidates = body.data.obligationIds.map((id) => {
+          const obl = oblById.get(id);
+          if (!obl) {
+            return {
+              obligationId: id,
+              issuerRut: 'unknown',
+              documentType: 'other' as const,
+              folio: 'unknown',
+              amountClp: 0,
+              latestAssessment: null,
+              latestDecision: null,
+            };
+          }
+
+          const controls = assessByOblAndControl.get(id);
+          const c1 = controls?.get('cl.sii.rpetc_cession') ?? null;
+          const c2 = controls?.get('cl.bank.reconciliation') ?? null;
+          const c3 = controls?.get('cl.duplicate_obligation') ?? null;
+          const c4 = controls?.get('cl.sii_8day_claim_window') ?? null;
+          const latestDec = latestDecisionByObl.get(id) ?? null;
+
+          const grossClp = Number(obl.amount_clp);
+          const creditNotesClp = creditNotesByObl.get(id) ?? 0;
+          const netPayableClp = Math.max(0, grossClp - creditNotesClp);
+
+          if (netPayableClp <= 0) {
+            extraBlockedItems.push({
+              obligationId: id,
+              folio: obl.folio,
+              reason: 'NET_PAYABLE_ZERO_OR_FULLY_CREDITED',
+            });
+          }
+
+          const latestCessionEvAt = latestCessionEvByObl.get(id);
+          if (latestCessionEvAt && c1 && c1.result === 'clean') {
+            extraBlockedItems.push({
+              obligationId: id,
+              folio: obl.folio,
+              reason: 'UNASSESSED_RPETC_CESSION_EVIDENCE',
+            });
+          }
+
+          if (
+            c3 &&
+            c3.result === 'exception' &&
+            (c3.reasonCode === 'ECONOMIC_DUPLICATE_CANDIDATE' ||
+              c3.reasonCode === 'DOCUMENTARY_AMOUNT_MISMATCH')
+          ) {
+            extraBlockedItems.push({
+              obligationId: id,
+              folio: obl.folio,
+              reason: `DUPLICATE_OBLIGATION_BLOCKED:${c3.reasonCode}`,
+            });
+          }
+
+          if (
+            c4 &&
+            c4.result === 'exception' &&
+            c4.reasonCode === 'CREDIT_NOTE_INOPONIBLE_LEY_19983'
+          ) {
+            extraBlockedItems.push({
+              obligationId: id,
+              folio: obl.folio,
+              reason: `CLAIM_WINDOW_BLOCKED:${c4.reasonCode}`,
+            });
+          }
+
+          if (
+            c2 &&
+            c2.result === 'exception' &&
+            (c2.reasonCode === 'DUPLICATE_PAYMENT_DETECTED' ||
+              c2.reasonCode === 'OVERPAYMENT_IGNORING_CREDIT_NOTE')
+          ) {
+            extraBlockedItems.push({
+              obligationId: id,
+              folio: obl.folio,
+              reason: `RECONCILIATION_BLOCKED:${c2.reasonCode}`,
+            });
+          }
+
+          return {
+            obligationId: obl.id,
+            issuerRut: obl.issuer_rut,
+            documentType: obl.document_type,
+            folio: obl.folio,
+            amountClp: netPayableClp,
+            latestAssessment: c1
+              ? {
+                  id: c1.id,
+                  result: c1.result,
+                  reasonCode: c1.reasonCode,
+                  cleanValidUntil: c1.cleanValidUntil,
+                }
+              : null,
+            latestDecision: latestDec
+              ? {
+                  id: latestDec.id,
+                  action: latestDec.action,
+                  status: latestDec.status,
+                }
+              : null,
+          };
+        });
+
+        const exported = buildPaymentBatchCsv(candidates, exportedAt);
+        return { exported, extraBlockedItems };
+      },
+      { serializeEntityWrites: true },
+    );
+
+    if (!exportCheck.exported.ok || exportCheck.extraBlockedItems.length > 0) {
+      const blockedItems = [
+        ...(exportCheck.exported.ok ? [] : exportCheck.exported.blockedItems),
+        ...exportCheck.extraBlockedItems,
+      ];
       return c.json(
         {
           error: 'PAYMENT_BATCH_BLOCKED',
-          blockedItems: exported.blockedItems,
+          blockedItems,
         },
         409,
       );
     }
 
-    return new Response(exported.csv, {
+    return new Response(exportCheck.exported.csv, {
       status: 200,
       headers: {
         'content-type': 'text/csv; charset=utf-8',
-        'x-cotejo-exported-count': String(exported.exportedCount),
-        'x-cotejo-total-clp': String(exported.totalAmountClp),
+        'x-cotejo-exported-count': String(exportCheck.exported.exportedCount),
+        'x-cotejo-total-clp': String(exportCheck.exported.totalAmountClp),
       },
     });
   });
@@ -1114,7 +1422,11 @@ export function createCotejoApp(options: CreateServerOptions) {
 
   app.post('/api/policies', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
-    const body = CreatePolicyBodySchema.safeParse(await c.req.json());
+    const rawJson = await parseJsonBody(c);
+    if (!rawJson.ok) {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
+    const body = CreatePolicyBodySchema.safeParse(rawJson.data);
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
@@ -1138,7 +1450,11 @@ export function createCotejoApp(options: CreateServerOptions) {
   app.post('/api/policies/:ruleKey/shadow-outcome', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const ruleKey = c.req.param('ruleKey');
-    const body = RecordShadowOutcomeBodySchema.safeParse(await c.req.json());
+    const rawJson = await parseJsonBody(c);
+    if (!rawJson.ok) {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
+    const body = RecordShadowOutcomeBodySchema.safeParse(rawJson.data);
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
@@ -1172,7 +1488,11 @@ export function createCotejoApp(options: CreateServerOptions) {
   app.post('/api/policies/:ruleKey/transition', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const ruleKey = c.req.param('ruleKey');
-    const body = TransitionPolicyBodySchema.safeParse(await c.req.json());
+    const rawJson = await parseJsonBody(c);
+    if (!rawJson.ok) {
+      return c.json({ error: 'INVALID_JSON' }, 400);
+    }
+    const body = TransitionPolicyBodySchema.safeParse(rawJson.data);
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
@@ -1224,11 +1544,14 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json({ error: 'UNAUTHENTICATED' }, 401);
     }
 
+    const mcpScopes: McpApiKeyScope[] = session.scopes ?? ['mcp:read', 'mcp:draft'];
+
     const mcpServer = createCotejoMcpServer({
       pool,
       scope: session.scope,
       webBaseUrl,
       draftSigningSecret,
+      scopes: mcpScopes,
     });
 
     const transport = new WebStandardStreamableHTTPServerTransport({

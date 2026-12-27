@@ -14,7 +14,6 @@ export const VAULT_NARROW_ROLES = [
   'admin',
   'cfo',
   'controller',
-  'approver',
 ] as const;
 export const VAULT_WIDEN_CONFIRM_ROLES = ['owner', 'admin'] as const;
 
@@ -217,7 +216,7 @@ function sanitizeCredentialMetadata(
   });
 }
 
-function classifyVaultError(err: unknown): {
+export function classifyVaultError(err: unknown): {
   status: 400 | 404 | 409;
   error: VaultPortErrorCode;
   detail: string;
@@ -227,19 +226,22 @@ function classifyVaultError(err: unknown): {
   }
 
   const msg = err instanceof Error ? err.message : String(err);
-  const knownCodes: VaultPortErrorCode[] = [
-    'VAULT_STALE_WIDEN_CAS',
-    'VAULT_CREDENTIAL_NOT_FOUND',
-    'VAULT_CREDENTIAL_REVOKED',
-    'VAULT_INVALID_NARROW_POLICY',
-    'VAULT_HOST_EXCEEDS_MANIFEST',
-    'VAULT_NO_PENDING_WIDEN',
-    'VAULT_CONFLICT',
-    'VAULT_INVALID_INPUT',
+  const errorPatterns: Array<[string, VaultPortErrorCode]> = [
+    ['VAULT_STALE_WIDEN_CAS', 'VAULT_STALE_WIDEN_CAS'],
+    ['VAULT_LOCK_STALE_WIDEN_CONFIRM', 'VAULT_STALE_WIDEN_CAS'],
+    ['VAULT_LOCK_STALE_BASE_SEQ', 'VAULT_STALE_WIDEN_CAS'],
+    ['VAULT_CREDENTIAL_NOT_FOUND', 'VAULT_CREDENTIAL_NOT_FOUND'],
+    ['VAULT_CREDENTIAL_REVOKED', 'VAULT_CREDENTIAL_REVOKED'],
+    ['VAULT_INVALID_NARROW_POLICY', 'VAULT_INVALID_NARROW_POLICY'],
+    ['VAULT_LOCK_NARROW_VIOLATION', 'VAULT_INVALID_NARROW_POLICY'],
+    ['VAULT_HOST_EXCEEDS_MANIFEST', 'VAULT_HOST_EXCEEDS_MANIFEST'],
+    ['VAULT_NO_PENDING_WIDEN', 'VAULT_NO_PENDING_WIDEN'],
+    ['VAULT_CONFLICT', 'VAULT_CONFLICT'],
+    ['VAULT_INVALID_INPUT', 'VAULT_INVALID_INPUT'],
   ];
 
-  for (const code of knownCodes) {
-    if (msg.includes(code)) {
+  for (const [pattern, code] of errorPatterns) {
+    if (msg.includes(pattern)) {
       return {
         status: mapVaultErrorCodeToStatus(code),
         error: code,

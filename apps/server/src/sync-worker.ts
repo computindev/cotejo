@@ -7,7 +7,7 @@ import {
   type ProviderReadiness,
   type SourceSnapshot,
 } from '@cotejo/core';
-import { withTenantTx, type TenantScope } from '@cotejo/db';
+import { assertRuntimeRole, withTenantTx, type TenantScope } from '@cotejo/db';
 import { emitTelemetryEvent, type TelemetrySink } from './telemetry.js';
 
 export type SyncSourceKind = SourceSnapshot['source'];
@@ -232,29 +232,59 @@ export async function runSyncDispatchCycle<TPayload = unknown>(
       };
     };
 
-    if (options.withTargetLock) {
-      const locked = await options.withTargetLock(target, executeTarget);
-      if (!locked.acquired || !locked.value) {
-        skippedCount += 1;
-        outcomes.push({
-          tenantId: target.tenantId,
-          legalEntityId: target.legalEntityId,
-          provider: target.provider,
-          source: target.source,
-          readiness: 'fixture_only',
-          derived: { status: 'failed', reasonCode: 'TRANSPORT_ERROR' },
-          snapshotWritten: false,
-          skippedByLock: true,
-          durationMs: 0,
-        });
-        continue;
+    try {
+      if (options.withTargetLock) {
+        const locked = await options.withTargetLock(target, executeTarget);
+        if (!locked.acquired || !locked.value) {
+          skippedCount += 1;
+          outcomes.push({
+            tenantId: target.tenantId,
+            legalEntityId: target.legalEntityId,
+            provider: target.provider,
+            source: target.source,
+            readiness: 'fixture_only',
+            derived: { status: 'failed', reasonCode: 'TRANSPORT_ERROR' },
+            snapshotWritten: false,
+            skippedByLock: true,
+            durationMs: 0,
+          });
+          continue;
+        }
+        processedCount += 1;
+        outcomes.push(locked.value);
+      } else {
+        const outcome = await executeTarget();
+        processedCount += 1;
+        outcomes.push(outcome);
       }
+    } catch {
+      // Isolate per-target persistence/lock failures so 1 failing target NEVER aborts remaining targets.
+      const failedAt = clock();
+      const failedDerived: DerivedCoverage = {
+        status: 'failed',
+        reasonCode: 'TRANSPORT_ERROR',
+      };
+      emitTelemetryEvent(options.onEvent, {
+        v: 1,
+        at: failedAt.toISOString(),
+        durationMs: 0,
+        type: 'sync.run',
+        provider: target.provider,
+        coverage: failedDerived.status,
+        reasonCode: failedDerived.reasonCode,
+      });
       processedCount += 1;
-      outcomes.push(locked.value);
-    } else {
-      const outcome = await executeTarget();
-      processedCount += 1;
-      outcomes.push(outcome);
+      outcomes.push({
+        tenantId: target.tenantId,
+        legalEntityId: target.legalEntityId,
+        provider: target.provider,
+        source: target.source,
+        readiness: 'fixture_only',
+        derived: failedDerived,
+        snapshotWritten: false,
+        skippedByLock: false,
+        durationMs: 0,
+      });
     }
   }
 
@@ -267,39 +297,57 @@ export async function runSyncDispatchCycle<TPayload = unknown>(
 }
 
 /**
- * Persists an append-only row into `sync_runs` under `app_runtime` + FORCE RLS.
+ * Persists an append-only row into `sync_runs` under `app_runtime` + FORCE RLS,
+ * serialized per legal entity via `pg_advisory_xact_lock`.
  */
 export async function recordSyncRunToDb(
   pool: pg.Pool,
   input: RecordSyncRunInput,
 ): Promise<{ id: string }> {
   const id = crypto.randomUUID();
-  await withTenantTx(pool, input.scope, async (client) => {
-    await client.query(
-      `INSERT INTO sync_runs
-         (tenant_id, legal_entity_id, id, provider, source, readiness, status, coverage_proof, reason_code, started_at, completed_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11)`,
-      [
-        input.scope.tenantId,
-        input.scope.legalEntityId,
-        id,
-        input.provider,
-        input.source,
-        input.readiness,
-        input.derived.status,
-        JSON.stringify(input.proof),
-        input.derived.reasonCode,
-        input.startedAt,
-        input.completedAt,
-      ],
-    );
-  });
+  await withTenantTx(
+    pool,
+    input.scope,
+    async (client) => {
+      await client.query(
+        `INSERT INTO sync_runs
+           (tenant_id, legal_entity_id, id, provider, source, readiness, status, coverage_proof, reason_code, started_at, completed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11)`,
+        [
+          input.scope.tenantId,
+          input.scope.legalEntityId,
+          id,
+          input.provider,
+          input.source,
+          input.readiness,
+          input.derived.status,
+          JSON.stringify(input.proof),
+          input.derived.reasonCode,
+          input.startedAt,
+          input.completedAt,
+        ],
+      );
+    },
+    { serializeEntityWrites: true },
+  );
   return { id };
 }
 
+export interface VaultDiscoveryTarget {
+  tenantId: string;
+  legalEntityId: string;
+  id: string;
+  provider: string;
+}
+
 /**
- * Discovers stale `(tenant_id, legal_entity_id, source)` targets using the
- * least-privilege `dispatcher_role` pool (no financial payload access).
+ * Discovers stale or never-synced `(tenant_id, legal_entity_id, source)` targets
+ * using the least-privilege `dispatcher_role` pool (no financial payload access).
+ *
+ * - Only `status = 'complete'` snapshots satisfy freshness so 24h `failed`/`partial`
+ *   snapshots never block automatic retries.
+ * - Unions optional `vaultTargets` (e.g., from `listVaultCredentialsForDispatcher`)
+ *   so newly onboarded entities with vaulted credentials are discovered immediately.
  */
 export async function discoverStaleSnapshotsFromDb(
   dispatcherPool: pg.Pool,
@@ -308,8 +356,14 @@ export async function discoverStaleSnapshotsFromDb(
     source: SyncSourceKind;
     provider: string;
     leadTimeMinutes?: number;
+    vaultTargets?: readonly VaultDiscoveryTarget[];
+    verifyRole?: boolean;
   },
 ): Promise<SyncTarget[]> {
+  if (options.verifyRole !== false) {
+    await assertRuntimeRole(dispatcherPool, 'dispatcher_role');
+  }
+
   const leadMs = (options.leadTimeMinutes ?? 30) * 60 * 1000;
   const threshold = new Date(options.now.getTime() + leadMs);
 
@@ -318,20 +372,68 @@ export async function discoverStaleSnapshotsFromDb(
     legal_entity_id: string;
     max_valid_until: Date | null;
   }>(
-    `SELECT tenant_id, legal_entity_id, MAX(valid_until) AS max_valid_until
+    `SELECT tenant_id,
+            legal_entity_id,
+            MAX(valid_until) FILTER (WHERE status = 'complete') AS max_valid_until
        FROM source_snapshots
       WHERE source = $1
       GROUP BY tenant_id, legal_entity_id
-     HAVING MAX(valid_until) IS NULL OR MAX(valid_until) <= $2
       ORDER BY tenant_id, legal_entity_id`,
-    [options.source, threshold],
+    [options.source],
   );
 
-  return res.rows.map((row) => ({
-    tenantId: row.tenant_id,
-    legalEntityId: row.legal_entity_id,
-    provider: options.provider,
-    source: options.source,
-    lastSnapshotAt: row.max_valid_until,
-  }));
+  const freshCompleteKeys = new Set<string>();
+  const targetsByKey = new Map<string, SyncTarget>();
+
+  for (const row of res.rows) {
+    const key = `${row.tenant_id}:${row.legal_entity_id}`;
+    if (
+      row.max_valid_until !== null &&
+      row.max_valid_until.getTime() > threshold.getTime()
+    ) {
+      freshCompleteKeys.add(key);
+      continue;
+    }
+
+    targetsByKey.set(key, {
+      tenantId: row.tenant_id,
+      legalEntityId: row.legal_entity_id,
+      provider: options.provider,
+      source: options.source,
+      lastSnapshotAt: row.max_valid_until,
+    });
+  }
+
+  if (options.vaultTargets && options.vaultTargets.length > 0) {
+    for (const vt of options.vaultTargets) {
+      if (vt.provider !== options.provider) {
+        continue;
+      }
+      const key = `${vt.tenantId}:${vt.legalEntityId}`;
+      if (freshCompleteKeys.has(key)) {
+        continue;
+      }
+      const existing = targetsByKey.get(key);
+      if (existing) {
+        if (!existing.credentialId) {
+          existing.credentialId = vt.id;
+        }
+      } else {
+        targetsByKey.set(key, {
+          tenantId: vt.tenantId,
+          legalEntityId: vt.legalEntityId,
+          provider: options.provider,
+          source: options.source,
+          credentialId: vt.id,
+          lastSnapshotAt: null,
+        });
+      }
+    }
+  }
+
+  return Array.from(targetsByKey.values()).sort((a, b) =>
+    `${a.tenantId}:${a.legalEntityId}`.localeCompare(
+      `${b.tenantId}:${b.legalEntityId}`,
+    ),
+  );
 }

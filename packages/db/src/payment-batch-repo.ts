@@ -463,106 +463,110 @@ export async function getPaymentBatch(
   scope: TenantScope,
   batchId: string,
 ): Promise<PaymentBatchDetailRecord | null> {
+  return withTenantTx(pool, scope, (client) => getPaymentBatchInTx(client, scope, batchId), {
+    readOnly: true,
+  });
+}
+
+/** Same as `getPaymentBatch`, inside the caller's `withTenantTx` transaction. */
+export async function getPaymentBatchInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  batchId: string,
+): Promise<PaymentBatchDetailRecord | null> {
   if (!UUID_PATTERN.test(batchId.trim())) {
     return null;
   }
   const normalizedId = batchId.trim().toLowerCase();
 
-  return withTenantTx(
-    pool,
-    scope,
-    async (client) => {
-      const batchRes = await client.query<PaymentBatchRow>(
-        `SELECT
-            id,
-            idempotency_key,
-            bank_format,
-            row_count,
-            total_amount_clp,
-            csv_sha256,
-            exported_by_user_id,
-            exported_by_email,
-            recorded_at
-           FROM payment_batches
-          WHERE tenant_id = $1
-            AND legal_entity_id = $2
-            AND id = $3::uuid
-          LIMIT 1`,
-        [scope.tenantId, scope.legalEntityId, normalizedId],
-      );
-      const batchRow = batchRes.rows[0];
-      if (!batchRow) return null;
-
-      const itemsRes = await client.query<
-        PaymentBatchItemRow & {
-          issuer_rut: string;
-          issuer_name: string | null;
-          folio: string;
-          document_type: DocumentType;
-          assessment_result: string;
-          assessment_reason_code: string;
-          assessment_clean_valid_until: Date | null;
-        }
-      >(
-        `SELECT
-            pbi.id,
-            pbi.obligation_id,
-            pbi.decision_id,
-            pbi.assessment_id,
-            pbi.gross_amount_clp,
-            pbi.credit_note_deduction_clp,
-            pbi.net_amount_clp,
-            pbi.recorded_at,
-            o.issuer_rut,
-            o.folio,
-            o.document_type,
-            a.result AS assessment_result,
-            a.reason_code AS assessment_reason_code,
-            a.clean_valid_until AS assessment_clean_valid_until,
-            name_lookup.issuer_name
-           FROM payment_batch_items pbi
-           JOIN obligations o
-             ON o.tenant_id = pbi.tenant_id
-            AND o.legal_entity_id = pbi.legal_entity_id
-            AND o.id = pbi.obligation_id
-           JOIN assessments a
-             ON a.tenant_id = pbi.tenant_id
-            AND a.legal_entity_id = pbi.legal_entity_id
-            AND a.id = pbi.assessment_id
-           LEFT JOIN LATERAL (
-             SELECT oi.issuer_name
-               FROM obligation_ingestions oi
-              WHERE oi.tenant_id = pbi.tenant_id
-                AND oi.legal_entity_id = pbi.legal_entity_id
-                AND oi.obligation_id = pbi.obligation_id
-                AND oi.issuer_name IS NOT NULL
-                AND oi.recorded_at <= pbi.recorded_at
-              ORDER BY oi.recorded_at DESC, oi.id DESC
-              LIMIT 1
-           ) AS name_lookup ON true
-          WHERE pbi.tenant_id = $1
-            AND pbi.legal_entity_id = $2
-            AND pbi.batch_id = $3::uuid
-          ORDER BY pbi.obligation_id ASC, pbi.id ASC`,
-        [scope.tenantId, scope.legalEntityId, batchRow.id],
-      );
-
-      return {
-        ...mapBatchSummary(batchRow),
-        items: itemsRes.rows.map((row) => ({
-          ...mapBatchItem(row),
-          issuerRut: row.issuer_rut,
-          issuerName: row.issuer_name,
-          folio: row.folio,
-          documentType: row.document_type,
-          assessmentResult: row.assessment_result,
-          assessmentReasonCode: row.assessment_reason_code,
-          assessmentCleanValidUntil: row.assessment_clean_valid_until
-            ? row.assessment_clean_valid_until.toISOString()
-            : null,
-        })),
-      };
-    },
-    { readOnly: true },
+  const batchRes = await client.query<PaymentBatchRow>(
+    `SELECT
+        id,
+        idempotency_key,
+        bank_format,
+        row_count,
+        total_amount_clp,
+        csv_sha256,
+        exported_by_user_id,
+        exported_by_email,
+        recorded_at
+       FROM payment_batches
+      WHERE tenant_id = $1
+        AND legal_entity_id = $2
+        AND id = $3::uuid
+      LIMIT 1`,
+    [scope.tenantId, scope.legalEntityId, normalizedId],
   );
+  const batchRow = batchRes.rows[0];
+  if (!batchRow) return null;
+
+  const itemsRes = await client.query<
+    PaymentBatchItemRow & {
+      issuer_rut: string;
+      issuer_name: string | null;
+      folio: string;
+      document_type: DocumentType;
+      assessment_result: string;
+      assessment_reason_code: string;
+      assessment_clean_valid_until: Date | null;
+    }
+  >(
+    `SELECT
+        pbi.id,
+        pbi.obligation_id,
+        pbi.decision_id,
+        pbi.assessment_id,
+        pbi.gross_amount_clp,
+        pbi.credit_note_deduction_clp,
+        pbi.net_amount_clp,
+        pbi.recorded_at,
+        o.issuer_rut,
+        o.folio,
+        o.document_type,
+        a.result AS assessment_result,
+        a.reason_code AS assessment_reason_code,
+        a.clean_valid_until AS assessment_clean_valid_until,
+        name_lookup.issuer_name
+       FROM payment_batch_items pbi
+       JOIN obligations o
+         ON o.tenant_id = pbi.tenant_id
+        AND o.legal_entity_id = pbi.legal_entity_id
+        AND o.id = pbi.obligation_id
+       JOIN assessments a
+         ON a.tenant_id = pbi.tenant_id
+        AND a.legal_entity_id = pbi.legal_entity_id
+        AND a.id = pbi.assessment_id
+       LEFT JOIN LATERAL (
+         SELECT oi.issuer_name
+           FROM obligation_ingestions oi
+          WHERE oi.tenant_id = pbi.tenant_id
+            AND oi.legal_entity_id = pbi.legal_entity_id
+            AND oi.obligation_id = pbi.obligation_id
+            AND oi.issuer_name IS NOT NULL
+            AND oi.recorded_at <= pbi.recorded_at
+          ORDER BY oi.recorded_at DESC, oi.id DESC
+          LIMIT 1
+       ) AS name_lookup ON true
+      WHERE pbi.tenant_id = $1
+        AND pbi.legal_entity_id = $2
+        AND pbi.batch_id = $3::uuid
+      ORDER BY pbi.obligation_id ASC, pbi.id ASC`,
+    [scope.tenantId, scope.legalEntityId, batchRow.id],
+  );
+
+  return {
+    ...mapBatchSummary(batchRow),
+    items: itemsRes.rows.map((row) => ({
+      ...mapBatchItem(row),
+      issuerRut: row.issuer_rut,
+      issuerName: row.issuer_name,
+      folio: row.folio,
+      documentType: row.document_type,
+      assessmentResult: row.assessment_result,
+      assessmentReasonCode: row.assessment_reason_code,
+      assessmentCleanValidUntil: row.assessment_clean_valid_until
+        ? row.assessment_clean_valid_until.toISOString()
+        : null,
+    })),
+  };
 }

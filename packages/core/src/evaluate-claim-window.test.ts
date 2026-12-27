@@ -389,6 +389,24 @@ describe('Feature 7: Control #4 â€” 8-Day SII Claim Window (Scenarios 7.1, 7.3â€
     expect(resCappedByDeadline.result).toBe('clean');
     expect(resCappedByDeadline.reasonCode).toBe('WITHIN_8_DAY_CLAIM_WINDOW');
     expect(resCappedByDeadline.cleanValidUntil).toEqual(DEADLINE_AT);
+
+    // M8 Regression: cleanValidUntil MUST be capped at (claimDeadlineAt - urgentThresholdDays)
+    // so a clean verdict NEVER remains valid once the obligation enters the urgent window!
+    const day5Eval = addDays(RECEIVED_AT, 5); // 3 days remaining (safe > 2d urgent threshold)
+    const longSnapDay5 = makeCompleteRcvSnapshot(day5Eval, {
+      validUntil: addDays(day5Eval, 5),
+    });
+    const resCappedByUrgent = evaluateClaimWindowControl({
+      obligation: baseObligation,
+      asOfRecordedAt: day5Eval,
+      siiReceivedAt: RECEIVED_AT,
+      snapshots: [longSnapDay5],
+      urgentThresholdDays: 2,
+      maxSnapshotAgeMs: 5 * MS_PER_DAY,
+    });
+    expect(resCappedByUrgent.result).toBe('clean');
+    expect(resCappedByUrgent.reasonCode).toBe('WITHIN_8_DAY_CLAIM_WINDOW');
+    expect(resCappedByUrgent.cleanValidUntil).toEqual(addDays(RECEIVED_AT, 6));
   });
 
   it('Scenario 7.4: Urgent window (0 <= daysRemaining <= 2) raises CLAIM_WINDOW_EXPIRING_URGENT', () => {

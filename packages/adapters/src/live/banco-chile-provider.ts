@@ -277,6 +277,25 @@ function buildValidatedUtcDate(
   return dt;
 }
 
+const CHILE_CALENDAR_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'America/Santiago',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+function formatChileanCalendarDate(d: Date): string {
+  return CHILE_CALENDAR_DATE_FORMATTER.format(d);
+}
+
+function isDateOnlyTransactionString(raw: string): boolean {
+  const trimmed = raw.trim();
+  return (
+    /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ||
+    /^\d{2}[/-]\d{2}[/-]\d{4}$/.test(trimmed)
+  );
+}
+
 function formatIsoDate(d: Date): string {
   const y = String(d.getUTCFullYear()).padStart(4, '0');
   const m = String(d.getUTCMonth() + 1).padStart(2, '0');
@@ -529,6 +548,12 @@ export class BancoChileProvider implements PullAdapter<ParsedBankTransaction> {
     const expectedNormalizedAccount = normalizeAccountId(this.accountNumber);
     const fechaDesde = formatIsoDate(window.start);
     const fechaHasta = formatIsoDate(window.end);
+    const windowStartChileDay = windowValid
+      ? formatChileanCalendarDate(window.start)
+      : '';
+    const windowEndChileDay = windowValid
+      ? formatChileanCalendarDate(window.end)
+      : '';
 
     const rows: ParsedBankTransaction[] = [];
     const seenFitIds = new Set<string>();
@@ -820,15 +845,24 @@ export class BancoChileProvider implements PullAdapter<ParsedBankTransaction> {
           continue;
         }
 
-        if (
-          windowValid &&
-          (postedAt.getTime() < window.start.getTime() ||
-            postedAt.getTime() > window.end.getTime())
-        ) {
-          windowMatched = false;
-          warnings.push(
-            `BancoChile page ${page} row ${i + 1}: movement postedAt outside requested pull window`,
-          );
+        if (windowValid) {
+          if (isDateOnlyTransactionString(mov.fechaTransaccion)) {
+            const txDay = formatIsoDate(postedAt);
+            if (txDay < windowStartChileDay || txDay > windowEndChileDay) {
+              windowMatched = false;
+              warnings.push(
+                `BancoChile page ${page} row ${i + 1}: date-only movement (${txDay}) outside requested Chilean calendar window [${windowStartChileDay}..${windowEndChileDay}]`,
+              );
+            }
+          } else if (
+            postedAt.getTime() < window.start.getTime() ||
+            postedAt.getTime() > window.end.getTime()
+          ) {
+            windowMatched = false;
+            warnings.push(
+              `BancoChile page ${page} row ${i + 1}: movement postedAt outside requested pull window`,
+            );
+          }
         }
 
         const fitId = `bchile:${accountKey}:${mov.secuencial.trim()}`;

@@ -101,9 +101,56 @@ function buildSecretVariants(
   return variants;
 }
 
+const BASIC_AUTH_TOKEN_RE = /\bBasic\s+([A-Za-z0-9+/=_-]{4,})\b/g;
+
+function extractRawSecretStrings(
+  secrets: readonly (string | Buffer)[],
+): Array<{ secretIndex: number; rawStr: string }> {
+  const out: Array<{ secretIndex: number; rawStr: string }> = [];
+  for (let i = 0; i < secrets.length; i += 1) {
+    const rawInput = secrets[i];
+    if (rawInput === undefined) continue;
+    const rawStr = Buffer.isBuffer(rawInput)
+      ? rawInput.toString('utf8')
+      : rawInput;
+    if (rawStr.length > 0) {
+      out.push({ secretIndex: i, rawStr });
+    }
+  }
+  return out;
+}
+
+function findBasicAuthDisclosures(
+  text: string,
+  rawSecrets: readonly { secretIndex: number; rawStr: string }[],
+): Array<{ secretIndex: number; token: string }> {
+  const hits: Array<{ secretIndex: number; token: string }> = [];
+  if (rawSecrets.length === 0) return hits;
+
+  BASIC_AUTH_TOKEN_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = BASIC_AUTH_TOKEN_RE.exec(text)) !== null) {
+    const token = match[1]!;
+    let decoded: string;
+    try {
+      decoded = Buffer.from(token, 'base64').toString('utf8');
+    } catch {
+      continue;
+    }
+    if (!decoded) continue;
+    for (const { secretIndex, rawStr } of rawSecrets) {
+      if (rawStr.length >= 4 && decoded.includes(rawStr)) {
+        hits.push({ secretIndex, token });
+      }
+    }
+  }
+  return hits;
+}
+
 /**
- * Scans `text` for accidental disclosure of any secret in raw, base64, base64url,
- * URL-encoded, or JSON-escaped form. Returned matches NEVER contain secret material.
+ * Scans `text` for accidental disclosure of any secret in raw, base64 (including
+ * `Basic base64(user:secret)`), base64url, URL-encoded, or JSON-escaped form.
+ * Returned matches NEVER contain secret material.
  */
 export function credentialDisclosureCheck(
   text: string,
@@ -130,6 +177,18 @@ export function credentialDisclosureCheck(
     }
   }
 
+  const rawSecrets = extractRawSecretStrings(secrets);
+  for (const hit of findBasicAuthDisclosures(text, rawSecrets)) {
+    const key = `${hit.secretIndex}:base64`;
+    if (!reported.has(key)) {
+      reported.add(key);
+      matches.push({
+        secretIndex: hit.secretIndex,
+        encoding: 'base64',
+      });
+    }
+  }
+
   return {
     disclosed: matches.length > 0,
     matches,
@@ -137,8 +196,9 @@ export function credentialDisclosureCheck(
 }
 
 /**
- * Redacts all raw, base64, base64url, URL-encoded, and JSON-escaped occurrences of
- * `secrets` from `text` (longest variants first so overlapping encodings leave zero fragments).
+ * Redacts all raw, base64 (including `Basic base64(user:secret)`), base64url,
+ * URL-encoded, and JSON-escaped occurrences of `secrets` from `text`
+ * (longest variants first so overlapping encodings leave zero fragments).
  */
 export function redactSecrets(
   text: string,
@@ -149,8 +209,16 @@ export function redactSecrets(
     return text;
   }
 
+  const rawSecrets = extractRawSecretStrings(secrets);
+  const basicTokens = findBasicAuthDisclosures(text, rawSecrets).map(
+    (h) => h.token,
+  );
+
   const uniqueNeedles = [
-    ...new Set(buildSecretVariants(secrets).map((v) => v.needle)),
+    ...new Set([
+      ...buildSecretVariants(secrets).map((v) => v.needle),
+      ...basicTokens,
+    ]),
   ].sort((a, b) => b.length - a.length);
 
   let out = text;

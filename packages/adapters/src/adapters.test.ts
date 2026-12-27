@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildPaymentBatchCsv,
+  canonicalizeFolio,
   formatRut,
   isValidRut,
   normalizeRut,
@@ -65,6 +66,41 @@ describe('SII RCV CSV parser', () => {
     expect(resAcuse.rows[0]?.issuedAt).toEqual(new Date('2026-11-02T12:00:00Z'));
     expect(resAcuse.rows[0]?.siiReceivedAt).toEqual(new Date('2026-11-04T12:00:00Z'));
   });
+
+  it('canonicalizes leading-zero folios, enforces strict integer CLP amounts, rejects rollover dates, and warns on unknown document types', () => {
+    expect(canonicalizeFolio('004002')).toBe('4002');
+    expect(canonicalizeFolio('000')).toBe('0');
+    expect(canonicalizeFolio('  000010  ')).toBe('10');
+    expect(canonicalizeFolio('   ')).toBe('');
+
+    const csv = [
+      'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+      '33;76.086.428-5;Proveedor OK;004002;02/11/2026;1.500.000',
+      '33;76.086.428-5;Decimal Dot Bug;4003;02/11/2026;1500000.00',
+      '33;76.086.428-5;Decimal Comma Bug;4004;02/11/2026;1.234,50',
+      '33;76.086.428-5;Rollover Date Bug;4005;31/02/2026;500000',
+      '99;76.086.428-5;Unknown Type;000;03/11/2026;250000',
+    ].join('\n');
+
+    const res = parseSiiRcvCsv(csv);
+    expect(res.rows).toHaveLength(2);
+    expect(res.rows[0]).toMatchObject({
+      folio: '4002',
+      amountClp: 1_500_000,
+      documentType: 'dte_33',
+    });
+    expect(res.rows[1]).toMatchObject({
+      folio: '0',
+      amountClp: 250_000,
+      documentType: 'other',
+    });
+    // 3 skipped rows (decimal dot, decimal comma, invalid Feb 31) + 1 unknown doc type warning
+    expect(res.warnings).toHaveLength(4);
+    expect(res.warnings.some((w) => w.includes('1500000.00'))).toBe(true);
+    expect(res.warnings.some((w) => w.includes('1.234,50'))).toBe(true);
+    expect(res.warnings.some((w) => w.includes('31/02/2026'))).toBe(true);
+    expect(res.warnings.some((w) => w.includes('unknown SII document type'))).toBe(true);
+  });
 });
 
 describe('SII RPETC CSV & XML parsers', () => {
@@ -114,6 +150,58 @@ describe('SII RPETC CSV & XML parsers', () => {
       cessionaireRut: '96777888-9',
       cessionaireName: 'Factoring Pacifico S.A.',
     });
+  });
+
+  it('fails closed on empty/1-line/HTML RPETC CSV and unrecognized RPETC XML, handles quoted CSV cells, and canonicalizes leading-zero folios', () => {
+    // Empty CSV -> MALFORMED_RPETC_CSV warning
+    const emptyCsv = parseSiiRpetcCsv('   \n  ');
+    expect(emptyCsv.cessions).toEqual([]);
+    expect(emptyCsv.warnings[0]).toContain('MALFORMED_RPETC_CSV');
+
+    // 1-line garbage text -> MALFORMED_RPETC_CSV warning (never false clean!)
+    const badOneLine = parseSiiRpetcCsv('SII temporalmente no disponible');
+    expect(badOneLine.cessions).toEqual([]);
+    expect(badOneLine.warnings[0]).toContain('MALFORMED_RPETC_CSV');
+
+    // HTML error page -> MALFORMED_RPETC_CSV warning
+    const htmlCsv = parseSiiRpetcCsv('<!DOCTYPE html><html><body>Error 503</body></html>');
+    expect(htmlCsv.cessions).toEqual([]);
+    expect(htmlCsv.warnings[0]).toContain('MALFORMED_RPETC_CSV');
+
+    // Valid header-only 1-line RPETC CSV -> 0 cessions, 0 warnings
+    const validHeaderOnly = parseSiiRpetcCsv(
+      'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion',
+    );
+    expect(validHeaderOnly.cessions).toEqual([]);
+    expect(validHeaderOnly.warnings).toEqual([]);
+
+    // Quote-aware comma CSV with embedded comma in cessionaire name + leading-zero folio
+    const quotedCsv = [
+      'RUT Emisor,Tipo DTE,Folio,RUT Cesionario,Razon Social Cesionario,Fecha Cesion',
+      '76.086.428-5,33,004002,96.888.777-K,"Factoring Andes, SpA",02/11/2026 09:15:00',
+    ].join('\n');
+    const parsedQuoted = parseSiiRpetcCsv(quotedCsv);
+    expect(parsedQuoted.warnings).toEqual([]);
+    expect(parsedQuoted.cessions).toHaveLength(1);
+    expect(parsedQuoted.cessions[0]).toMatchObject({
+      folio: '4002',
+      cessionaireName: 'Factoring Andes, SpA',
+    });
+
+    // Unrecognized XML & HTML error page -> UNRECOGNIZED_RPETC_XML warning
+    const htmlXml = parseSiiRpetcXml('<html><body>Login required</body></html>');
+    expect(htmlXml.cessions).toEqual([]);
+    expect(htmlXml.warnings[0]).toContain('UNRECOGNIZED_RPETC_XML');
+
+    const bogusXml = parseSiiRpetcXml('<Error><Message>Unavailable</Message></Error>');
+    expect(bogusXml.cessions).toEqual([]);
+    expect(bogusXml.warnings[0]).toContain('UNRECOGNIZED_RPETC_XML');
+
+    // Valid XML with leading-zero folio canonicalized
+    const xmlLeadingZero = `<EnvioAEC><Cesion><IdDTE><TipoDTE>33</TipoDTE><RUTEmisor>76.086.428-5</RUTEmisor><Folio>004002</Folio></IdDTE><Cesionario><RUT>96.777.888-9</RUT><RazonSocial>Factoring Sur</RazonSocial></Cesionario><FchCesion>2026-11-02</FchCesion></Cesion></EnvioAEC>`;
+    const parsedXml = parseSiiRpetcXml(xmlLeadingZero);
+    expect(parsedXml.warnings).toEqual([]);
+    expect(parsedXml.cessions[0]?.folio).toBe('4002');
   });
 });
 
@@ -203,5 +291,50 @@ describe('Fail-closed Payment Batch CSV Exporter', () => {
     expect(out.blockedItems).toHaveLength(2);
     expect(out.blockedItems[0]?.reason).toContain('ASSESSMENT_NOT_CLEAN:exception');
     expect(out.blockedItems[1]?.reason).toBe('CLEAN_TTL_EXPIRED');
+  });
+
+  it('rejects duplicate obligationIds in batch and neutralizes CSV delimiter/newline/formula injection', () => {
+    const cleanCandidate = {
+      obligationId: 'obl-dup-1',
+      issuerRut: '76086428-5',
+      issuerName: '=CMD|\' /C calc\'!A0;extra\nforged',
+      documentType: 'dte_33' as const,
+      folio: '+1042;999\r\nFAKE',
+      amountClp: 1_500_000,
+      latestAssessment: {
+        id: 'ass-1',
+        result: 'clean' as const,
+        reasonCode: 'NO_CESSION_WITH_COMPLETE_SNAPSHOT',
+        cleanValidUntil: validUntil,
+      },
+      latestDecision: {
+        id: 'dec-1',
+        action: 'approve_for_payment',
+        status: 'active',
+      },
+    };
+
+    // Duplicate obligationId MUST fail-close the entire batch
+    const dupOut = buildPaymentBatchCsv([cleanCandidate, cleanCandidate], now);
+    expect(dupOut.ok).toBe(false);
+    expect(dupOut.csv).toBeNull();
+    expect(dupOut.blockedItems).toEqual([
+      expect.objectContaining({
+        obligationId: 'obl-dup-1',
+        reason: 'DUPLICATE_OBLIGATION_ID_IN_BATCH',
+      }),
+    ]);
+
+    // Single candidate escapes `;`, `\r`, `\n`, and prefixes formula triggers (`=`, `+`)
+    const safeOut = buildPaymentBatchCsv([cleanCandidate], now);
+    expect(safeOut.ok).toBe(true);
+    if (safeOut.ok) {
+      const dataLines = safeOut.csv.trim().split('\n');
+      expect(dataLines).toHaveLength(2); // header + 1 data row (no forged newline row!)
+      const cols = dataLines[1]!.split(';');
+      expect(cols).toHaveLength(8); // exact 8 columns (no injected semicolons!)
+      expect(cols[1]!.startsWith("'=CMD")).toBe(true);
+      expect(cols[3]!.startsWith("'+1042")).toBe(true);
+    }
   });
 });

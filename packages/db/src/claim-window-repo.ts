@@ -9,6 +9,7 @@ import {
   type CreditNoteAdjustment,
   type DocumentType,
   type Obligation,
+  type PriorDecision,
   type SourceSnapshot,
 } from '@cotejo/core';
 import { withTenantTx, type TenantScope } from './client.js';
@@ -125,6 +126,16 @@ interface LatestAssessmentRow {
   recorded_at: Date;
 }
 
+interface PriorDecisionRow {
+  id: string;
+  obligation_id: string;
+  assessment_id: string;
+  assessment_result: PriorDecision['assessmentResult'];
+  action: PriorDecision['action'];
+  status: PriorDecision['status'];
+  recorded_at: Date;
+}
+
 async function dbNow(client: pg.PoolClient): Promise<Date> {
   const res = await client.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
   return res.rows[0]!.ts;
@@ -218,6 +229,44 @@ async function loadClaimWindowContextInTx(client: pg.PoolClient, cutoff: Date) {
     [cutoff],
   );
 
+  const decRes = await client.query<PriorDecisionRow>(
+    `SELECT DISTINCT ON (d.id)
+        d.id,
+        d.obligation_id,
+        d.assessment_id,
+        a.result AS assessment_result,
+        d.action,
+        de.status,
+        d.recorded_at
+       FROM decisions d
+       JOIN assessments a
+         ON a.tenant_id = d.tenant_id
+        AND a.legal_entity_id = d.legal_entity_id
+        AND a.id = d.assessment_id
+       JOIN decision_events de
+         ON de.tenant_id = d.tenant_id
+        AND de.legal_entity_id = d.legal_entity_id
+        AND de.decision_id = d.id
+      WHERE d.recorded_at <= $1
+        AND de.recorded_at <= $1
+      ORDER BY d.id, de.recorded_at DESC`,
+    [cutoff],
+  );
+
+  const priorDecisionsByObligation = new Map<string, PriorDecision[]>();
+  for (const row of decRes.rows) {
+    const list = priorDecisionsByObligation.get(row.obligation_id) ?? [];
+    list.push({
+      id: row.id,
+      assessmentId: row.assessment_id,
+      assessmentResult: row.assessment_result,
+      action: row.action,
+      status: row.status,
+      recordedAt: row.recorded_at,
+    });
+    priorDecisionsByObligation.set(row.obligation_id, list);
+  }
+
   const rcvSnapshots: SourceSnapshot[] = snapRes.rows.map((s) => ({
     id: s.id,
     source: s.source,
@@ -267,18 +316,20 @@ async function loadClaimWindowContextInTx(client: pg.PoolClient, cutoff: Date) {
     siiReceivedAtByObligation,
     cessions,
     creditNotes,
+    priorDecisionsByObligation,
     validSnapshotIds,
     validEvidenceIds,
   };
 }
 
-function sortClaimWindowItems(items: ClaimWindowItem[]): ClaimWindowItem[] {
-  const rank = (result: ControlResult | null): number => {
+function sortClaimWindowItems(
+  items: Array<{ item: ClaimWindowItem; liveResult: ControlResult }>,
+): Array<{ item: ClaimWindowItem; liveResult: ControlResult }> {
+  const rank = (result: ControlResult): number => {
     switch (result) {
       case 'exception':
         return 1;
       case 'missing_evidence':
-      case null:
         return 2;
       case 'clean':
         return 3;
@@ -288,12 +339,11 @@ function sortClaimWindowItems(items: ClaimWindowItem[]): ClaimWindowItem[] {
   };
 
   return [...items].sort((a, b) => {
-    const rDiff =
-      rank(a.latestAssessment?.result ?? null) - rank(b.latestAssessment?.result ?? null);
+    const rDiff = rank(a.liveResult) - rank(b.liveResult);
     if (rDiff !== 0) return rDiff;
-    const tDiff = b.issuedAt.getTime() - a.issuedAt.getTime();
+    const tDiff = b.item.issuedAt.getTime() - a.item.issuedAt.getTime();
     if (tDiff !== 0) return tDiff;
-    return a.folio.localeCompare(b.folio);
+    return a.item.folio.localeCompare(b.item.folio);
   });
 }
 
@@ -334,6 +384,7 @@ export async function evaluateAndPersistClaimWindows(
           snapshots: ctx.rcvSnapshots,
           cessions: ctx.cessions,
           creditNotes: ctx.creditNotes,
+          priorDecisions: ctx.priorDecisionsByObligation.get(obligation.id) ?? [],
           urgentThresholdDays,
         });
 
@@ -375,6 +426,25 @@ export async function evaluateAndPersistClaimWindows(
              VALUES ($1, $2, $3, NULL, $4)`,
             [scope.tenantId, scope.legalEntityId, assessmentId, evId],
           );
+        }
+
+        if (assessment.result === 'exception') {
+          for (const invalidatedDecisionId of assessment.invalidatesPriorDecisionIds) {
+            await client.query(
+              `INSERT INTO decision_events
+                (tenant_id, legal_entity_id, id, decision_id, status, caused_by_assessment_id, reason, recorded_at)
+               VALUES ($1, $2, $3, $4, 'superseded_by_recheck', $5, $6, $7)`,
+              [
+                scope.tenantId,
+                scope.legalEntityId,
+                crypto.randomUUID(),
+                invalidatedDecisionId,
+                assessmentId,
+                `Superseded by claim-window recheck (${assessment.reasonCode})`,
+                now,
+              ],
+            );
+          }
         }
 
         switch (assessment.result) {
@@ -421,7 +491,10 @@ async function queryClaimWindowItemsInTx(
   client: pg.PoolClient,
   urgentThresholdDays: number,
   obligationIdFilter?: string,
-): Promise<ClaimWindowStatusList> {
+): Promise<{
+  latestRcvSnapshot: LatestRcvSnapshotSummary | null;
+  items: Array<{ item: ClaimWindowItem; liveResult: ControlResult }>;
+}> {
   const now = await dbNow(client);
   const ctx = await loadClaimWindowContextInTx(client, now);
 
@@ -459,7 +532,7 @@ async function queryClaimWindowItemsInTx(
     });
   }
 
-  const items: ClaimWindowItem[] = targetObligations.map((obligation) => {
+  const items = targetObligations.map((obligation) => {
     const siiReceivedAt = ctx.siiReceivedAtByObligation.get(obligation.id) ?? null;
     const evaluated = evaluateClaimWindowControl({
       obligation,
@@ -472,7 +545,7 @@ async function queryClaimWindowItemsInTx(
       urgentThresholdDays,
     });
 
-    return {
+    const item: ClaimWindowItem = {
       obligationId: obligation.id,
       issuerRut: obligation.issuerRut,
       folio: obligation.folio,
@@ -488,6 +561,8 @@ async function queryClaimWindowItemsInTx(
       linkedCreditNoteCount: evaluated.linkedCreditNoteIds.length,
       latestAssessment: assByObligation.get(obligation.id) ?? null,
     };
+
+    return { item, liveResult: evaluated.result };
   });
 
   return {
@@ -498,7 +573,9 @@ async function queryClaimWindowItemsInTx(
 
 /**
  * Lists Control #4 (`cl.sii_8day_claim_window`) status for obligations in the current
- * tenant/legal-entity scope, ordered exception-first.
+ * tenant/legal-entity scope, ordered exception-first and filtered by the live
+ * recalculated verdict so invoices entering the urgent window (`<= 2 days`)
+ * immediately appear under `results: ['exception']`.
  */
 export async function listClaimWindowStatus(
   pool: pg.Pool,
@@ -518,16 +595,12 @@ export async function listClaimWindowStatus(
     let filtered = status.items;
     if (options.results && options.results.length > 0) {
       const allowed = new Set(options.results);
-      filtered = filtered.filter((item) =>
-        item.latestAssessment
-          ? allowed.has(item.latestAssessment.result)
-          : allowed.has('missing_evidence'),
-      );
+      filtered = filtered.filter((entry) => allowed.has(entry.liveResult));
     }
 
     return {
       latestRcvSnapshot: status.latestRcvSnapshot,
-      items: filtered.slice(0, limit),
+      items: filtered.slice(0, limit).map((entry) => entry.item),
     };
   });
 }
@@ -550,11 +623,11 @@ export async function getObligationClaimWindowStatus(
       urgentThresholdDays,
       obligationId,
     );
-    const item = status.items[0];
-    if (!item) return null;
+    const entry = status.items[0];
+    if (!entry) return null;
     return {
       latestRcvSnapshot: status.latestRcvSnapshot,
-      item,
+      item: entry.item,
     };
   });
 }

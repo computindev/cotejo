@@ -164,6 +164,20 @@ function parseNonNegativeIntHeader(raw: string | undefined): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
+function formatYearMonthUtc(d: Date): string | null {
+  if (Number.isNaN(d.getTime())) return null;
+  const y = d.getUTCFullYear();
+  const m = d.getUTCMonth() + 1;
+  return `${String(y).padStart(4, '0')}${String(m).padStart(2, '0')}`;
+}
+
+function isSingleMonthWindow(window: PullWindow): boolean {
+  const startYm = formatYearMonthUtc(window.start);
+  const endYm = formatYearMonthUtc(window.end);
+  if (!startYm || !endYm) return false;
+  return startYm === endYm;
+}
+
 function resolvePeriodCode(window: PullWindow): string | null {
   if (window.periodYear !== undefined && window.periodMonth !== undefined) {
     if (
@@ -176,10 +190,7 @@ function resolvePeriodCode(window: PullWindow): string | null {
     }
     return `${String(window.periodYear).padStart(4, '0')}${String(window.periodMonth).padStart(2, '0')}`;
   }
-  if (Number.isNaN(window.start.getTime())) return null;
-  const y = window.start.getUTCFullYear();
-  const m = window.start.getUTCMonth() + 1;
-  return `${String(y).padStart(4, '0')}${String(m).padStart(2, '0')}`;
+  return formatYearMonthUtc(window.start);
 }
 
 function buildCsvHeaderLineFromSiiJson(
@@ -610,6 +621,12 @@ export class SiiPullAdapter implements PullAdapter<ParsedRcvObligation> {
       !Number.isNaN(window.start.getTime()) &&
       !Number.isNaN(window.end.getTime()) &&
       window.start.getTime() <= window.end.getTime();
+    const singleMonthWindow = windowValid && isSingleMonthWindow(window);
+    if (windowValid && !singleMonthWindow) {
+      warnings.push(
+        'SII RCV pull window spans multiple calendar months; single-month YYYY-MM window required',
+      );
+    }
     const expectedPeriod = resolvePeriodCode(window);
 
     const authRes = await this.authenticate(http, warnings);
@@ -714,8 +731,10 @@ export class SiiPullAdapter implements PullAdapter<ParsedRcvObligation> {
     );
 
     let expectedCount: number | null = headerExpectedCount;
-    let accountMatched = true;
-    let windowMatched = windowValid && expectedPeriod !== null;
+    let rutVerified = false;
+    let rutMismatch = false;
+    let periodVerified = false;
+    let periodMismatch = false;
     let paginationExhausted =
       headerHasMore?.trim().toLowerCase() === 'true' ? false : true;
     let rejectedRowCount = 0;
@@ -723,19 +742,25 @@ export class SiiPullAdapter implements PullAdapter<ParsedRcvObligation> {
 
     if (headerRut) {
       try {
-        if (normalizeRut(headerRut) !== this.companyRut) {
-          accountMatched = false;
+        if (normalizeRut(headerRut) === this.companyRut) {
+          rutVerified = true;
+        } else {
+          rutMismatch = true;
           warnings.push('SII response x-sii-rut does not match requested company RUT');
         }
       } catch {
-        accountMatched = false;
+        rutMismatch = true;
         warnings.push('SII response x-sii-rut is malformed');
       }
     }
 
-    if (headerPeriodo && expectedPeriod && headerPeriodo.trim() !== expectedPeriod) {
-      windowMatched = false;
-      warnings.push('SII response x-sii-periodo does not match requested period');
+    if (headerPeriodo) {
+      if (expectedPeriod && headerPeriodo.trim() === expectedPeriod) {
+        periodVerified = true;
+      } else {
+        periodMismatch = true;
+        warnings.push('SII response x-sii-periodo does not match requested period');
+      }
     }
 
     const looksLikeJson =
@@ -782,23 +807,29 @@ export class SiiPullAdapter implements PullAdapter<ParsedRcvObligation> {
 
       if (env.rutEmpresa) {
         try {
-          if (normalizeRut(env.rutEmpresa) !== this.companyRut) {
-            accountMatched = false;
+          if (normalizeRut(env.rutEmpresa) === this.companyRut) {
+            rutVerified = true;
+          } else {
+            rutMismatch = true;
             warnings.push(
               'SII RCV JSON rutEmpresa does not match requested company RUT',
             );
           }
         } catch {
-          accountMatched = false;
+          rutMismatch = true;
           warnings.push('SII RCV JSON rutEmpresa is malformed');
         }
       }
 
-      if (env.periodo && expectedPeriod && env.periodo.trim() !== expectedPeriod) {
-        windowMatched = false;
-        warnings.push(
-          'SII RCV JSON periodo does not match requested pull period',
-        );
+      if (env.periodo) {
+        if (expectedPeriod && env.periodo.trim() === expectedPeriod) {
+          periodVerified = true;
+        } else {
+          periodMismatch = true;
+          warnings.push(
+            'SII RCV JSON periodo does not match requested pull period',
+          );
+        }
       }
 
       if (typeof env.csv === 'string') {
@@ -903,6 +934,21 @@ export class SiiPullAdapter implements PullAdapter<ParsedRcvObligation> {
         warnings.push('SII RCV row failed ParsedRcvObligation validation');
       }
     }
+
+    if (!rutVerified && !rutMismatch) {
+      warnings.push('SII RCV response omitted affirmative company RUT metadata');
+    }
+    if (!periodVerified && !periodMismatch) {
+      warnings.push('SII RCV response omitted affirmative period metadata');
+    }
+
+    const accountMatched = rutVerified && !rutMismatch;
+    const windowMatched =
+      windowValid &&
+      singleMonthWindow &&
+      expectedPeriod !== null &&
+      periodVerified &&
+      !periodMismatch;
 
     const proof: CoverageProof = {
       paginationExhausted,

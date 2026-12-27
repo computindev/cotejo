@@ -41,12 +41,15 @@ export type DnsLookupFn = (
 
 export type RedirectPolicy = 'ban' | 'reauthorize_hop';
 
+export const DEFAULT_MAX_RESPONSE_BYTES = 10 * 1024 * 1024; // 10 MiB
+
 export interface BrokerHttpRequest {
   url: string;
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD';
   headers?: Record<string, string>;
   body?: string | Buffer;
   timeoutMs?: number;
+  maxResponseBytes?: number;
 }
 
 export interface BrokerHttpResponse {
@@ -110,6 +113,7 @@ export interface ExecuteWithCredentialInput<T = BrokerHttpResponse> {
   privateKeyPem: string;
   redirectPolicy?: RedirectPolicy;
   maxRedirects?: number;
+  maxResponseBytes?: number;
   now?: Date;
   dnsLookup?: DnsLookupFn;
   resolveCredential: (
@@ -117,6 +121,7 @@ export interface ExecuteWithCredentialInput<T = BrokerHttpResponse> {
   ) => Promise<BrokerCredentialMetadata | null>;
   loadSealedSecret: (
     credentialId: string,
+    options?: { expectedLockSeq?: number },
   ) => Promise<BrokerLoadedSecret | null>;
   recordAccessEvent: (entry: BrokerAccessLogEntry) => Promise<void>;
   /** Test-only escape hatches; ALWAYS default to false in production. */
@@ -344,6 +349,7 @@ interface SingleHopOptions {
   headers: Record<string, string>;
   body?: string | Buffer;
   timeoutMs: number;
+  maxResponseBytes: number;
   allowInsecureHttpForTest: boolean;
   tlsRejectUnauthorized: boolean;
 }
@@ -382,13 +388,57 @@ function sendSinglePinnedHop(
       callback(null, opts.pinnedIp.address, opts.pinnedIp.family);
     };
 
+    let settled = false;
+    const resolveOnce = (value: BrokerHttpResponse) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const rejectOnce = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
     const onResponse = (res: http.IncomingMessage) => {
       const chunks: Buffer[] = [];
+      let totalBytes = 0;
+
+      const contentLengthHeader = res.headers['content-length'];
+      const rawContentLength = Array.isArray(contentLengthHeader)
+        ? contentLengthHeader[0]
+        : contentLengthHeader;
+      if (rawContentLength && /^\d+$/.test(rawContentLength.trim())) {
+        const declaredBytes = Number(rawContentLength.trim());
+        if (declaredBytes > opts.maxResponseBytes) {
+          res.destroy();
+          req.destroy();
+          rejectOnce(
+            new Error(
+              `BROKER_RESPONSE_TOO_LARGE: response exceeded maxResponseBytes (${opts.maxResponseBytes})`,
+            ),
+          );
+          return;
+        }
+      }
+
       res.on('data', (chunk: Buffer | string) => {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > opts.maxResponseBytes) {
+          res.destroy();
+          req.destroy();
+          rejectOnce(
+            new Error(
+              `BROKER_RESPONSE_TOO_LARGE: response exceeded maxResponseBytes (${opts.maxResponseBytes})`,
+            ),
+          );
+          return;
+        }
+        chunks.push(buf);
       });
       res.on('end', () => {
-        resolve({
+        resolveOnce({
           status: res.statusCode ?? 0,
           headers: res.headers,
           body: Buffer.concat(chunks),
@@ -396,7 +446,7 @@ function sendSinglePinnedHop(
           pinnedIp: opts.pinnedIp.address,
         });
       });
-      res.on('error', reject);
+      res.on('error', rejectOnce);
     };
 
     const req = isHttps
@@ -435,7 +485,7 @@ function sendSinglePinnedHop(
     req.on('timeout', () => {
       req.destroy(new Error(`BROKER_REQUEST_TIMEOUT after ${opts.timeoutMs}ms`));
     });
-    req.on('error', reject);
+    req.on('error', rejectOnce);
 
     if (opts.body !== undefined) {
       req.write(opts.body);
@@ -488,6 +538,8 @@ export async function executeWithCredential<T = BrokerHttpResponse>(
   const redirectPolicy: RedirectPolicy = input.redirectPolicy ?? 'ban';
   const maxRedirects =
     redirectPolicy === 'ban' ? 0 : (input.maxRedirects ?? 5);
+  const defaultMaxResponseBytes =
+    input.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES;
   const allowPrivateIpForTest = input.allowPrivateIpForTest ?? false;
   const allowInsecureHttpForTest = input.allowInsecureHttpForTest ?? false;
   const tlsRejectUnauthorized = input.tlsRejectUnauthorized ?? true;
@@ -624,9 +676,12 @@ export async function executeWithCredential<T = BrokerHttpResponse>(
   // 4. Unseal ciphertext into OpaqueCredentialHandle and apply inside guaranteed destroy()
   let handle: OpaqueCredentialHandle | null = null;
   let secretCopyForRedaction: Buffer | null = null;
+  let basicAuthCombinedForRedaction: Buffer | null = null;
 
   try {
-    const sealed = await input.loadSealedSecret(metadata.credentialId);
+    const sealed = await input.loadSealedSecret(metadata.credentialId, {
+      expectedLockSeq: lockState.seq,
+    });
     if (!sealed) {
       await logDenied('DECRYPT_FAILED');
       throw new BrokerError(
@@ -645,6 +700,12 @@ export async function executeWithCredential<T = BrokerHttpResponse>(
         aad: sealed.aad,
       });
       secretCopyForRedaction = Buffer.from(handle[OPAQUE_CREDENTIAL_SECRET]());
+      if (input.placement.type === 'basic_auth') {
+        basicAuthCombinedForRedaction = Buffer.from(
+          `${input.placement.username}:${secretCopyForRedaction.toString('utf8')}`,
+          'utf8',
+        );
+      }
     } catch (err) {
       await logDenied('DECRYPT_FAILED');
       throw new BrokerError(
@@ -658,21 +719,38 @@ export async function executeWithCredential<T = BrokerHttpResponse>(
       req: BrokerHttpRequest,
       injectedHeaders: Record<string, string>,
     ): Promise<BrokerHttpResponse> => {
-      let currentUrl = new URL(req.url);
-      let currentHost = normalizeHost(currentUrl.hostname);
-      let currentMethod = req.method ?? 'GET';
-      let currentBody = req.body;
-      let currentPinned =
-        currentHost === targetHost
-          ? initialPinnedIp
-          : await resolveAndValidateHost(currentHost, resolveOpts);
+      let currentUrl: URL;
+      try {
+        currentUrl = new URL(req.url);
+      } catch (err) {
+        throw new BrokerError('HOST_NOT_ALLOWED', 'Malformed target URL', {
+          cause: err,
+        });
+      }
+      if (!allowInsecureHttpForTest && currentUrl.protocol !== 'https:') {
+        throw new BrokerError(
+          'HOST_NOT_ALLOWED',
+          `Protocol '${currentUrl.protocol}' is forbidden; HTTPS required`,
+        );
+      }
 
+      let currentHost = normalizeHost(currentUrl.hostname);
+      // Enforce allowlist BEFORE DNS lookup so unauthorized hosts never trigger DNS resolution.
       if (!authorizedHosts.has(currentHost)) {
         throw new BrokerError(
           'HOST_NOT_ALLOWED',
           `Host '${currentHost}' is not authorized`,
         );
       }
+
+      let currentMethod = req.method ?? 'GET';
+      let currentBody = req.body;
+      let currentPinned =
+        currentHost === targetHost
+          ? initialPinnedIp
+          : await resolveAndValidateHost(currentHost, resolveOpts);
+      const effectiveMaxResponseBytes =
+        req.maxResponseBytes ?? defaultMaxResponseBytes;
 
       for (let hop = 0; hop <= maxRedirects; hop += 1) {
         const mergedHeaders: Record<string, string> = {
@@ -686,6 +764,7 @@ export async function executeWithCredential<T = BrokerHttpResponse>(
           method: currentMethod,
           headers: mergedHeaders,
           timeoutMs: req.timeoutMs ?? 15_000,
+          maxResponseBytes: effectiveMaxResponseBytes,
           allowInsecureHttpForTest,
           tlsRejectUnauthorized,
         };
@@ -724,7 +803,16 @@ export async function executeWithCredential<T = BrokerHttpResponse>(
           );
         }
 
-        const nextUrl = new URL(location, currentUrl);
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(location, currentUrl);
+        } catch (err) {
+          throw new BrokerError(
+            'REDIRECT_BLOCKED',
+            'Malformed Location header in HTTP redirect response',
+            { cause: err },
+          );
+        }
         if (!allowInsecureHttpForTest && nextUrl.protocol !== 'https:') {
           throw new BrokerError(
             'REDIRECT_BLOCKED',
@@ -794,17 +882,50 @@ export async function executeWithCredential<T = BrokerHttpResponse>(
     }
 
     if (secretCopyForRedaction && err instanceof Error) {
-      const sanitizedMsg = redactSecrets(err.message, [secretCopyForRedaction]);
-      if (sanitizedMsg !== err.message) {
-        if (err instanceof BrokerError) {
-          throw new BrokerError(err.reasonCode, sanitizedMsg);
+      const secretsToRedact: Buffer[] = [secretCopyForRedaction];
+      if (basicAuthCombinedForRedaction) {
+        secretsToRedact.push(basicAuthCombinedForRedaction);
+      }
+      const sanitizeErrorChain = (
+        inputErr: unknown,
+        depth = 0,
+      ): { changed: boolean; value: unknown } => {
+        if (depth > 8 || inputErr === null || inputErr === undefined) {
+          return { changed: false, value: inputErr };
         }
-        throw new Error(sanitizedMsg);
+        if (typeof inputErr === 'string') {
+          const redacted = redactSecrets(inputErr, secretsToRedact);
+          return { changed: redacted !== inputErr, value: redacted };
+        }
+        if (inputErr instanceof Error) {
+          const sanitizedMsg = redactSecrets(inputErr.message, secretsToRedact);
+          const causeRes =
+            'cause' in inputErr && inputErr.cause !== undefined
+              ? sanitizeErrorChain(inputErr.cause, depth + 1)
+              : { changed: false, value: undefined };
+          if (sanitizedMsg !== inputErr.message || causeRes.changed) {
+            const opts =
+              causeRes.value !== undefined ? { cause: causeRes.value } : undefined;
+            const rebuilt =
+              inputErr instanceof BrokerError
+                ? new BrokerError(inputErr.reasonCode, sanitizedMsg, opts)
+                : new Error(sanitizedMsg, opts);
+            return { changed: true, value: rebuilt };
+          }
+          return { changed: false, value: inputErr };
+        }
+        return { changed: false, value: inputErr };
+      };
+
+      const sanitized = sanitizeErrorChain(err);
+      if (sanitized.changed) {
+        throw sanitized.value;
       }
     }
     throw err;
   } finally {
     handle?.destroy();
     secretCopyForRedaction?.fill(0);
+    basicAuthCombinedForRedaction?.fill(0);
   }
 }

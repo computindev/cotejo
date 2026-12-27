@@ -625,6 +625,50 @@ describe('BancoChileProvider — Hardened Honest-Coverage Bank Feed Pull', () =>
       reasonCode: 'COMPLETE_EMPTY_VERIFIED',
     });
   });
+
+  it('compares date-only transactions by Chilean calendar date so same-day mid-day windows never fail windowMatched', async () => {
+    const provider = new BancoChileProvider(baseConfig);
+    const { http } = makeBancoChileClient((req) => {
+      if (req.url.endsWith('/oauth/token')) {
+        return makeJsonResponse({
+          access_token: 'tok-same-day',
+          token_type: 'Bearer',
+          expires_in: 300,
+        });
+      }
+      return makeJsonResponse({
+        cuenta: { numeroCuenta: baseConfig.accountNumber, moneda: 'CLP' },
+        movimientos: [
+          {
+            secuencial: 'SAME-DAY-1',
+            fechaTransaccion: '2026-11-15',
+            descripcionLarga: 'TEF 76.086.428-5 FACTURA 1042',
+            monto: 500_000,
+            indicadorCreditoDebito: 'D',
+          },
+        ],
+        paginacion: {
+          totalRegistros: 1,
+          paginaActual: 1,
+          totalPaginas: 1,
+        },
+      });
+    });
+
+    // Mid-day window in UTC (11:00..17:00 CLT on 2026-11-15): start > 12:00Z!
+    const sameDayWindow: PullWindow = {
+      start: new Date('2026-11-15T14:00:00Z'),
+      end: new Date('2026-11-15T20:00:00Z'),
+      accountKey: 'acct-clp-main',
+    };
+    const res = await provider.pull(sameDayWindow, http);
+    expect(res.rows).toHaveLength(1);
+    expect(res.proof.windowMatched).toBe(true);
+    expect(deriveCoverage(res.proof)).toEqual({
+      status: 'complete',
+      reasonCode: 'COMPLETE_VERIFIED',
+    });
+  });
 });
 
 describe('SiiPullAdapter — Experimental Honest-Coverage SII RCV Pull', () => {
@@ -853,6 +897,8 @@ describe('SiiPullAdapter — Experimental Honest-Coverage SII RCV Pull', () => {
           headers: {
             'content-type': 'text/csv',
             'x-sii-total-rows': '2',
+            'x-sii-rut': '76.123.456-K',
+            'x-sii-periodo': '202611',
           },
           body: validRcvCsv,
         };
@@ -946,6 +992,51 @@ describe('SiiPullAdapter — Experimental Honest-Coverage SII RCV Pull', () => {
         status: 'failed',
         reasonCode: 'AUTH_FAILED',
       });
+    }
+  });
+
+  it('rejects multi-month windows and requires affirmative RUT and period metadata (never defaults to true)', async () => {
+    const adapter = new SiiPullAdapter({
+      companyRut: '76123456-K',
+      auth: { kind: 'portal_session', sessionCookie: 'TOKEN=VALID' },
+    });
+
+    // 1. Omitted x-sii-rut / x-sii-periodo headers -> accountMatched & windowMatched MUST be false
+    {
+      const { http } = makeBancoChileClient(() => ({
+        status: 200,
+        headers: {
+          'content-type': 'text/csv',
+          'x-sii-total-rows': '2',
+        },
+        body: validRcvCsv,
+      }));
+      const res = await adapter.pull(DEFAULT_WINDOW, http);
+      expect(res.proof.accountMatched).toBe(false);
+      expect(res.proof.windowMatched).toBe(false);
+      expect(deriveCoverage(res.proof).status).toBe('partial');
+    }
+
+    // 2. Multi-month pull window (Oct -> Nov) -> windowMatched MUST be false
+    {
+      const { http } = makeBancoChileClient(() => ({
+        status: 200,
+        headers: {
+          'content-type': 'text/csv',
+          'x-sii-total-rows': '2',
+          'x-sii-rut': '76.123.456-K',
+          'x-sii-periodo': '202610',
+        },
+        body: validRcvCsv,
+      }));
+      const multiMonthWindow: PullWindow = {
+        start: new Date('2026-10-15T00:00:00Z'),
+        end: new Date('2026-11-15T23:59:59Z'),
+      };
+      const res = await adapter.pull(multiMonthWindow, http);
+      expect(res.proof.windowMatched).toBe(false);
+      expect(res.warnings.some((w) => w.includes('multiple calendar months'))).toBe(true);
+      expect(deriveCoverage(res.proof).status).toBe('partial');
     }
   });
 });

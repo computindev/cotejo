@@ -127,6 +127,25 @@ describe('Chilean Bank Statement CSV Parser', () => {
     expect(res1.transactions[0]!.rawHash).toBe(res2.transactions[0]!.rawHash);
     expect(res1.transactions[0]!.id).toBe(res2.transactions[0]!.id);
   });
+
+  it('uses exact FITID header matching so Entidad / Fecha Operacion never drop real duplicate payments, and rejects calendar rollover dates', () => {
+    const csvWithEntidad = [
+      'Fecha Operacion;Entidad;Descripcion;Cargo;Abono',
+      '04/11/2026;Banco de Chile;Pago Factura 1042 76.086.428-5;1.500.000;',
+      '04/11/2026;Banco de Chile;Pago Factura 1042 76.086.428-5;1.500.000;',
+      '31/02/2026;Banco de Chile;Invalid Feb 31 Date;500.000;',
+      '2026-02-31;Banco de Chile;Invalid ISO Feb 31 Date;500.000;',
+    ].join('\n');
+
+    const res = parseBankStatementCsv(csvWithEntidad);
+    // Both identical-amount payments MUST be preserved (neither dropped as duplicate Entidad/Fecha Operacion!)
+    expect(res.transactions).toHaveLength(2);
+    expect(res.deduplicatedFitIds).toEqual([]);
+    expect(res.transactions[0]!.fitId).not.toBe(res.transactions[1]!.fitId);
+    // Both invalid Feb 31 rollover dates MUST be rejected with warnings
+    expect(res.warnings).toHaveLength(2);
+    expect(() => parseOfxDate('20260231')).toThrow(/rollover|Invalid/i);
+  });
 });
 
 describe('OFX 1.x SGML & OFX 2.x XML Bank Statement Parser', () => {

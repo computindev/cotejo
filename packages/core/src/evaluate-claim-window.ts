@@ -568,8 +568,12 @@ export function evaluateClaimWindowControl(
   }
 
   // Safe within 8-day window (daysRemaining > urgentThresholdDays)
+  // Cap cleanValidUntil at urgent-window entry so a clean assessment NEVER
+  // remains valid once the obligation enters the urgent threshold window.
+  const urgentWindowEntryMs =
+    claimDeadlineAt.getTime() - urgentThresholdDays * MS_PER_DAY;
   const cleanValidUntil = new Date(
-    Math.min(snapshotCeilingMs, claimDeadlineAt.getTime()),
+    Math.min(snapshotCeilingMs, claimDeadlineAt.getTime(), urgentWindowEntryMs),
   );
   return {
     controlKey: 'cl.sii_8day_claim_window',

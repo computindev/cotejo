@@ -62,11 +62,11 @@ export interface RequestVaultCredentialWidenInput {
 export interface ConfirmVaultCredentialWidenInput {
   credentialId: string;
   baseSeq: number;
-  hosts: readonly string[];
-  operations: readonly string[];
-  expiresAt: Date | null;
+  hosts?: readonly string[] | undefined;
+  operations?: readonly string[] | undefined;
+  expiresAt?: Date | null | undefined;
   actorId: string;
-  allowedManifestHosts?: readonly string[];
+  allowedManifestHosts?: readonly string[] | undefined;
 }
 
 export interface RevokeVaultCredentialInput {
@@ -150,6 +150,25 @@ interface RawSecretRow {
   tag: Buffer;
   wrapped_dek: Buffer;
   kek_id: string;
+}
+
+const verifiedPoolRoles = new WeakMap<pg.Pool, Set<string>>();
+
+async function ensureVerifiedPoolRole(
+  pool: pg.Pool,
+  expectedRole: string,
+): Promise<void> {
+  const verified = verifiedPoolRoles.get(pool);
+  if (verified?.has(expectedRole)) {
+    return;
+  }
+  await assertRuntimeRole(pool, expectedRole);
+  let set = verifiedPoolRoles.get(pool);
+  if (!set) {
+    set = new Set<string>();
+    verifiedPoolRoles.set(pool, set);
+  }
+  set.add(expectedRole);
 }
 
 function normalizeHosts(hosts: readonly string[]): string[] {
@@ -334,7 +353,7 @@ export async function createVaultCredential(
   scope: TenantScope,
   input: CreateVaultCredentialInput,
 ): Promise<VaultCredentialSummary> {
-  await assertRuntimeRole(authPool, 'auth_runtime');
+  await ensureVerifiedPoolRole(authPool, 'auth_runtime');
 
   const id = input.id ?? crypto.randomUUID();
   const hosts = normalizeHosts(input.hosts);
@@ -659,28 +678,16 @@ export async function requestVaultCredentialWiden(
 
 /**
  * Confirms a pending `widen_requested` event under `auth_runtime` with exact CAS on `baseSeq`.
- * Any intervening `narrowed` or `revoked` event causes the PG17 trigger to reject fail-closed.
+ * When `hosts`, `operations`, or `expiresAt` are omitted, inherits them from the pending
+ * `widen_requested` event at `baseSeq`. Any intervening `narrowed` or `revoked` event causes
+ * the PG17 trigger to reject fail-closed.
  */
 export async function confirmVaultCredentialWiden(
   authPool: pg.Pool,
   scope: TenantScope,
   input: ConfirmVaultCredentialWidenInput,
 ): Promise<VaultLockState> {
-  await assertRuntimeRole(authPool, 'auth_runtime');
-
-  const hosts = normalizeHosts(input.hosts);
-  const operations = normalizeOperations(input.operations);
-
-  if (input.allowedManifestHosts) {
-    const manifestSet = new Set(normalizeHosts(input.allowedManifestHosts));
-    for (const host of hosts) {
-      if (!manifestSet.has(host)) {
-        throw new Error(
-          `VAULT_HOST_EXCEEDS_MANIFEST: host '${host}' is not permitted by provider manifest`,
-        );
-      }
-    }
-  }
+  await ensureVerifiedPoolRole(authPool, 'auth_runtime');
 
   return withTenantTx(
     authPool,
@@ -695,6 +702,45 @@ export async function confirmVaultCredentialWiden(
         throw new Error(
           `VAULT_CREDENTIAL_NOT_FOUND: credential '${input.credentialId}' not found`,
         );
+      }
+
+      const latest = existing[existing.length - 1]!;
+      const pendingWidenRow = existing.find(
+        (ev) => ev.seq === input.baseSeq && ev.kind === 'widen_requested',
+      );
+
+      if (
+        (input.hosts === undefined || input.operations === undefined) &&
+        !pendingWidenRow
+      ) {
+        if (latest.kind === 'revoked') {
+          throw new Error(
+            `VAULT_CREDENTIAL_REVOKED: credential '${input.credentialId}' is permanently revoked`,
+          );
+        }
+        throw new Error(
+          `VAULT_LOCK_STALE_WIDEN_CONFIRM: base_seq ${input.baseSeq} does not match a pending widen_requested event (latest seq=${latest.seq}, kind=${latest.kind})`,
+        );
+      }
+
+      const hosts = normalizeHosts(input.hosts ?? pendingWidenRow!.hosts);
+      const operations = normalizeOperations(
+        input.operations ?? pendingWidenRow!.operations,
+      );
+      const expiresAt =
+        input.expiresAt !== undefined
+          ? input.expiresAt
+          : (pendingWidenRow?.expires_at ?? null);
+
+      if (input.allowedManifestHosts) {
+        const manifestSet = new Set(normalizeHosts(input.allowedManifestHosts));
+        for (const host of hosts) {
+          if (!manifestSet.has(host)) {
+            throw new Error(
+              `VAULT_HOST_EXCEEDS_MANIFEST: host '${host}' is not permitted by provider manifest`,
+            );
+          }
+        }
       }
 
       const nextSeq = input.baseSeq + 1;
@@ -720,7 +766,7 @@ export async function confirmVaultCredentialWiden(
           nextSeq,
           hosts,
           operations,
-          input.expiresAt,
+          expiresAt,
           input.baseSeq,
           input.actorId.trim(),
         ],
@@ -799,8 +845,9 @@ export async function readVaultSecretForWorker(
   vaultPool: pg.Pool,
   scope: TenantScope,
   credentialId: string,
+  options?: { expectedLockSeq?: number },
 ): Promise<WorkerVaultSecretRecord | null> {
-  await assertRuntimeRole(vaultPool, 'vault_runtime');
+  await ensureVerifiedPoolRole(vaultPool, 'vault_runtime');
 
   return withTenantTx(vaultPool, scope, async (client) => {
     const credRes = await client.query<RawCredentialRow>(
@@ -830,6 +877,15 @@ export async function readVaultSecretForWorker(
     if (lockState.revoked) {
       throw new Error(
         `VAULT_CREDENTIAL_REVOKED: credential '${credentialId}' is permanently revoked`,
+      );
+    }
+
+    if (
+      options?.expectedLockSeq !== undefined &&
+      lockState.seq !== options.expectedLockSeq
+    ) {
+      throw new Error(
+        `VAULT_LOCK_SEQ_MISMATCH: expected lock seq ${options.expectedLockSeq}, got ${lockState.seq} for credential '${credentialId}'`,
       );
     }
 
@@ -901,34 +957,39 @@ export async function recordVaultAccessEvent(
   scope: TenantScope,
   input: RecordVaultAccessEventInput,
 ): Promise<{ id: string; recordedAt: Date }> {
-  await assertRuntimeRole(vaultPool, 'vault_runtime');
+  await ensureVerifiedPoolRole(vaultPool, 'vault_runtime');
 
   const id = input.id ?? crypto.randomUUID();
-  return withTenantTx(vaultPool, scope, async (client) => {
-    const res = await client.query<{ id: string; recorded_at: Date }>(
-      `INSERT INTO vault.credential_access_log
-         (tenant_id, legal_entity_id, id, credential_id, run_id, lock_seq, phase, operation, host, reason_code)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-       RETURNING id, recorded_at`,
-      [
-        scope.tenantId,
-        scope.legalEntityId,
-        id,
-        input.credentialId,
-        input.runId ?? null,
-        input.lockSeq,
-        input.phase,
-        input.operation.trim(),
-        input.host.trim().toLowerCase(),
-        input.reasonCode,
-      ],
-    );
-    const row = res.rows[0]!;
-    return {
-      id: row.id,
-      recordedAt: row.recorded_at,
-    };
-  });
+  return withTenantTx(
+    vaultPool,
+    scope,
+    async (client) => {
+      const res = await client.query<{ id: string; recorded_at: Date }>(
+        `INSERT INTO vault.credential_access_log
+           (tenant_id, legal_entity_id, id, credential_id, run_id, lock_seq, phase, operation, host, reason_code)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+         RETURNING id, recorded_at`,
+        [
+          scope.tenantId,
+          scope.legalEntityId,
+          id,
+          input.credentialId,
+          input.runId ?? null,
+          input.lockSeq,
+          input.phase,
+          input.operation.trim(),
+          input.host.trim().toLowerCase(),
+          input.reasonCode,
+        ],
+      );
+      const row = res.rows[0]!;
+      return {
+        id: row.id,
+        recordedAt: row.recorded_at,
+      };
+    },
+    { serializeEntityWrites: true },
+  );
 }
 
 /**
@@ -999,7 +1060,7 @@ export async function listVaultAccessEvents(
 export async function listVaultCredentialsForDispatcher(
   dispatcherPool: pg.Pool,
 ): Promise<DispatcherVaultCredential[]> {
-  await assertRuntimeRole(dispatcherPool, 'dispatcher_role');
+  await ensureVerifiedPoolRole(dispatcherPool, 'dispatcher_role');
 
   const res = await dispatcherPool.query<{
     tenant_id: string;

@@ -4,12 +4,15 @@ import pg from 'pg';
 import {
   assertRuntimeRole,
   createPool,
+  evaluateAndPersistCession,
   getObligationReconciliation,
   ingestBankStatementAndReconcile,
   ingestObligation,
   linkCreditNoteToObligation,
   listReconciliationStatus,
+  queryObligationAsOf,
   recordCessionEvidence,
+  recordDecision,
   recordSourceSnapshot,
   withTenantTx,
 } from '../src/index.js';
@@ -430,5 +433,155 @@ describe('PostgreSQL 17 Control #2 Bank Reconciliation & FORCE RLS Integration',
         targetObligationId: oblNetTarget.obligationId,
       }),
     ).rejects.toThrow(/OBLIGATION_NOT_FOUND/);
+  }, 20_000);
+
+  it('M8 Hardening: rejects cross-issuer credit notes, blocks double-allocation of a credit note across two invoices, and supersedes active approvals on DUPLICATE_PAYMENT_DETECTED / OVERPAYMENT_IGNORING_CREDIT_NOTE', async () => {
+    const scopeA2 = { tenantId: tenantA, legalEntityId: entityA2 };
+
+    const inv1 = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '76086428-5',
+      folio: '8101',
+      documentType: 'dte_33',
+      amountClp: 1_000_000,
+      issuedAt: new Date('2026-11-01T12:00:00Z'),
+      effectiveAt: new Date('2026-11-01T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-m8-8101-${tenantA}`,
+    });
+    const inv2 = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '76086428-5',
+      folio: '8102',
+      documentType: 'dte_33',
+      amountClp: 1_000_000,
+      issuedAt: new Date('2026-11-02T12:00:00Z'),
+      effectiveAt: new Date('2026-11-02T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-m8-8102-${tenantA}`,
+    });
+    const invOtherIssuer = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '77234567-6',
+      folio: '8103',
+      documentType: 'dte_33',
+      amountClp: 1_000_000,
+      issuedAt: new Date('2026-11-02T12:00:00Z'),
+      effectiveAt: new Date('2026-11-02T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-m8-8103-${tenantA}`,
+    });
+    const cnSameIssuer = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '76086428-5',
+      folio: '68101',
+      documentType: 'dte_61',
+      amountClp: 200_000,
+      issuedAt: new Date('2026-11-03T12:00:00Z'),
+      effectiveAt: new Date('2026-11-03T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-m8-68101-${tenantA}`,
+    });
+
+    // 1. Cross-issuer credit note MUST be rejected
+    await expect(
+      linkCreditNoteToObligation(runtimePool, scopeA2, {
+        creditNoteObligationId: cnSameIssuer.obligationId,
+        targetObligationId: invOtherIssuer.obligationId,
+      }),
+    ).rejects.toThrow(/CREDIT_NOTE_ISSUER_MISMATCH/);
+
+    // 2. Link cnSameIssuer -> inv1 succeeds; double-allocating it to inv2 MUST fail!
+    await linkCreditNoteToObligation(runtimePool, scopeA2, {
+      creditNoteObligationId: cnSameIssuer.obligationId,
+      targetObligationId: inv1.obligationId,
+    });
+    await expect(
+      linkCreditNoteToObligation(runtimePool, scopeA2, {
+        creditNoteObligationId: cnSameIssuer.obligationId,
+        targetObligationId: inv2.obligationId,
+      }),
+    ).rejects.toThrow(/CREDIT_NOTE_ALREADY_ALLOCATED/);
+
+    // 3. Approve both inv1 and inv2 on clean RPETC snapshot
+    await recordSourceSnapshot(runtimePool, scopeA2, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      payloadSha256: `recon-m8-rpetc-${tenantA}`,
+    });
+    const a1 = await evaluateAndPersistCession(runtimePool, scopeA2, inv1.obligationId);
+    const a2 = await evaluateAndPersistCession(runtimePool, scopeA2, inv2.obligationId);
+
+    await recordDecision(runtimePool, scopeA2, {
+      obligationId: inv1.obligationId,
+      expectedAssessmentId: a1.id,
+      actorId: 'cfo-m8',
+      action: 'approve_for_payment',
+      idempotencyKey: `approve-inv1-${inv1.obligationId}`,
+      rationale: 'Clean RPETC',
+    });
+    await recordDecision(runtimePool, scopeA2, {
+      obligationId: inv2.obligationId,
+      expectedAssessmentId: a2.id,
+      actorId: 'cfo-m8',
+      action: 'approve_for_payment',
+      idempotencyKey: `approve-inv2-${inv2.obligationId}`,
+      rationale: 'Clean RPETC',
+    });
+
+    // 4. Ingest bank statement causing OVERPAYMENT_IGNORING_CREDIT_NOTE on inv1 (paid 1M instead of 800k)
+    //    and DUPLICATE_PAYMENT_DETECTED on inv2 (paid 1M twice) -> both approvals MUST be superseded!
+    const recon = await ingestBankStatementAndReconcile(runtimePool, scopeA2, {
+      status: 'complete',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      payloadSha256: `recon-m8-bank-${tenantA}`,
+      transactions: [
+        {
+          id: 'fit-m8-overpay-inv1',
+          fitId: 'fit-m8-overpay-inv1',
+          direction: 'outflow',
+          amountClp: 1_000_000,
+          postedAt: new Date('2026-11-04T12:00:00Z'),
+          counterpartyRut: '76086428-5',
+          description: 'Pago bruto Folio 8101',
+          referenceFolio: '8101',
+        },
+        {
+          id: 'fit-m8-dup-inv2-a',
+          fitId: 'fit-m8-dup-inv2-a',
+          direction: 'outflow',
+          amountClp: 1_000_000,
+          postedAt: new Date('2026-11-04T13:00:00Z'),
+          counterpartyRut: '76086428-5',
+          description: 'Pago 1 Folio 8102',
+          referenceFolio: '8102',
+        },
+        {
+          id: 'fit-m8-dup-inv2-b',
+          fitId: 'fit-m8-dup-inv2-b',
+          direction: 'outflow',
+          amountClp: 1_000_000,
+          postedAt: new Date('2026-11-04T15:00:00Z'),
+          counterpartyRut: '76086428-5',
+          description: 'Pago 2 Folio 8102',
+          referenceFolio: '8102',
+        },
+      ],
+    });
+
+    const stateInv1 = await queryObligationAsOf(
+      runtimePool,
+      scopeA2,
+      inv1.obligationId,
+      recon.recordedAt,
+    );
+    expect(stateInv1.decisions[0]?.status).toBe('superseded_by_recheck');
+
+    const stateInv2 = await queryObligationAsOf(
+      runtimePool,
+      scopeA2,
+      inv2.obligationId,
+      recon.recordedAt,
+    );
+    expect(stateInv2.decisions[0]?.status).toBe('superseded_by_recheck');
   }, 20_000);
 });

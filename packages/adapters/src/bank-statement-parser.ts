@@ -169,11 +169,31 @@ export function parseOfxDate(raw: string): Date {
   const minute = Number(min);
   const second = Number(ss);
 
-  if (month < 1 || month > 12 || day < 1 || day > 31) {
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
     throw new Error(`Out-of-range OFX date: "${raw}"`);
   }
 
-  let utcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  const checkDt = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    checkDt.getUTCFullYear() !== year ||
+    checkDt.getUTCMonth() !== month - 1 ||
+    checkDt.getUTCDate() !== day
+  ) {
+    throw new Error(`Invalid OFX calendar date (rollover rejected): "${raw}"`);
+  }
+
+  let utcMs = checkDt.getTime();
   if (tzHoursStr !== undefined) {
     const offsetHours = Number(tzHoursStr);
     if (Number.isFinite(offsetHours)) {
@@ -187,10 +207,25 @@ export function parseOfxDate(raw: string): Date {
 function parseBankDate(raw: string): Date {
   const trimmed = raw.trim();
   // Explicitly handle ISO YYYY-MM-DD (normalizing to 12:00:00Z if date-only for timezone stability)
+  // with strict calendar round-trip validation (rejecting rollover dates like 2026-02-31).
   const isoDateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
   if (isoDateOnly) {
-    const [, yyyy, mm, dd] = isoDateOnly;
-    return new Date(Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd), 12, 0, 0));
+    const year = Number(isoDateOnly[1]);
+    const month = Number(isoDateOnly[2]);
+    const day = Number(isoDateOnly[3]);
+    const dt = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+    if (
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31 ||
+      dt.getUTCFullYear() !== year ||
+      dt.getUTCMonth() !== month - 1 ||
+      dt.getUTCDate() !== day
+    ) {
+      throw new Error(`Invalid bank calendar date (rollover rejected): "${raw}"`);
+    }
+    return dt;
   }
   return parseChileanDate(trimmed);
 }
@@ -284,13 +319,43 @@ const TIPO_HEADER_ALIASES = ['tipo', 'tipo_movimiento', 'sentido', 'naturaleza',
 const RUT_HEADER_ALIASES = ['rut', 'rut_contraparte', 'rut_beneficiario', 'rut_destinatario', 'rut_emisor', 'rut_proveedor', 'rut_origen'];
 const COUNTERPARTY_HEADER_ALIASES = ['contraparte', 'beneficiario', 'destinatario', 'razon_social', 'nombre', 'proveedor', 'titular'];
 const FOLIO_HEADER_ALIASES = ['folio', 'nro_documento', 'n_documento', 'num_documento', 'documento', 'referencia', 'nro_doc'];
-const FITID_HEADER_ALIASES = ['fitid', 'id_transaccion', 'id_operacion', 'n_operacion', 'nro_operacion', 'operacion', 'id'];
+const FITID_HEADER_ALIASES = [
+  'fitid',
+  'id_transaccion',
+  'id_operacion',
+  'n_operacion',
+  'no_operacion',
+  'nro_operacion',
+  'num_operacion',
+  'numero_operacion',
+  'codigo_operacion',
+  'id_movimiento',
+  'tx_id',
+  'txid',
+  'operacion',
+  'id',
+];
 
 function findCol(headers: string[], aliases: readonly string[]): number {
   // Prefer exact match first, then substring match
   const exact = headers.findIndex((h) => aliases.includes(h));
   if (exact >= 0) return exact;
   return headers.findIndex((h) => aliases.some((a) => h.includes(a)));
+}
+
+/**
+ * Exact-only column header match (zero substring fallback) so generic headers like
+ * `Entidad` or `Fecha Operación` are NEVER misclassified as FITID and never cause
+ * valid duplicate payments to be silently dropped.
+ */
+function findColExact(
+  headers: string[],
+  aliases: readonly string[],
+  excludeIdx: readonly number[] = [],
+): number {
+  return headers.findIndex(
+    (h, idx) => !excludeIdx.includes(idx) && aliases.includes(h),
+  );
 }
 
 /**
@@ -368,7 +433,21 @@ export function parseBankStatementCsv(csvContent: string): BankStatementParseRes
   const colRut = findCol(headers, RUT_HEADER_ALIASES);
   const colCounterparty = findCol(headers, COUNTERPARTY_HEADER_ALIASES);
   const colFolio = findCol(headers, FOLIO_HEADER_ALIASES);
-  const colFitId = findCol(headers, FITID_HEADER_ALIASES);
+  const colFitId = findColExact(
+    headers,
+    FITID_HEADER_ALIASES,
+    [
+      colDate,
+      colDesc,
+      colCargo,
+      colAbono,
+      colMonto,
+      colTipo,
+      colRut,
+      colCounterparty,
+      colFolio,
+    ].filter((idx) => idx >= 0),
+  );
 
   const transactions: ParsedBankTransaction[] = [];
   const warnings: string[] = [];

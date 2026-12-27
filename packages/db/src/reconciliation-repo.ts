@@ -11,6 +11,7 @@ import {
   type CreditNoteAdjustment,
   type DocumentType,
   type Obligation,
+  type PriorDecision,
   type ReconciliationAssessment,
   type SourceCoverageStatus,
   type SourceSnapshot,
@@ -213,6 +214,38 @@ interface SnapshotRow {
   valid_until: Date;
 }
 
+/**
+ * Control #2 exceptions representing an active payment conflict that MUST
+ * supersede prior `approve_for_payment` decisions (`superseded_by_recheck`).
+ * Note: `PAYMENT_NOT_FOUND_IN_STATEMENT` is intentionally excluded because an
+ * approved-but-not-yet-paid invoice has not hit the bank statement yet.
+ */
+const SUPERSEDING_RECONCILIATION_REASON_CODES: ReadonlySet<string> = new Set([
+  'DUPLICATE_PAYMENT_DETECTED',
+  'OVERPAYMENT_IGNORING_CREDIT_NOTE',
+  'OVERPAYMENT_DETECTED',
+  'CREDIT_NOTE_INOPONIBLE_POST_CESSION',
+  'CREDIT_NOTE_EXCEEDS_OBLIGATION',
+]);
+
+function normalizeRutComparable(raw: string): string {
+  const cleaned = raw.replace(/[^0-9kK]/g, '').toUpperCase();
+  if (cleaned.length < 2) return raw.trim().toUpperCase();
+  const body = cleaned.slice(0, -1).replace(/^0+/, '') || '0';
+  const dv = cleaned.slice(-1);
+  return `${body}-${dv}`;
+}
+
+interface PriorDecisionRow {
+  id: string;
+  obligation_id: string;
+  assessment_id: string;
+  assessment_result: PriorDecision['assessmentResult'];
+  action: PriorDecision['action'];
+  status: PriorDecision['status'];
+  recorded_at: Date;
+}
+
 async function dbNow(client: pg.PoolClient): Promise<Date> {
   const res = await client.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
   return res.rows[0]!.ts;
@@ -336,6 +369,43 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
       ORDER BY recorded_at DESC, id ASC`,
     [cutoff],
   );
+  const decRes = await client.query<PriorDecisionRow>(
+    `SELECT DISTINCT ON (d.id)
+        d.id,
+        d.obligation_id,
+        d.assessment_id,
+        a.result AS assessment_result,
+        d.action,
+        de.status,
+        d.recorded_at
+       FROM decisions d
+       JOIN assessments a
+         ON a.tenant_id = d.tenant_id
+        AND a.legal_entity_id = d.legal_entity_id
+        AND a.id = d.assessment_id
+       JOIN decision_events de
+         ON de.tenant_id = d.tenant_id
+        AND de.legal_entity_id = d.legal_entity_id
+        AND de.decision_id = d.id
+      WHERE d.recorded_at <= $1
+        AND de.recorded_at <= $1
+      ORDER BY d.id, de.recorded_at DESC`,
+    [cutoff],
+  );
+
+  const priorDecisionsByObligation = new Map<string, PriorDecision[]>();
+  for (const row of decRes.rows) {
+    const list = priorDecisionsByObligation.get(row.obligation_id) ?? [];
+    list.push({
+      id: row.id,
+      assessmentId: row.assessment_id,
+      assessmentResult: row.assessment_result,
+      action: row.action,
+      status: row.status,
+      recordedAt: row.recorded_at,
+    });
+    priorDecisionsByObligation.set(row.obligation_id, list);
+  }
 
   const obligations = oblRes.rows.map(mapObligationRow);
   const creditNotes = cnRes.rows.map(mapCreditNoteRow);
@@ -374,6 +444,7 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
     bankEvidenceRows,
     cessions,
     bankSnapshots,
+    priorDecisionsByObligation,
     validSnapshotIds,
     validEvidenceIds,
   };
@@ -426,6 +497,28 @@ async function persistReconciliationAssessmentInTx(
        VALUES ($1, $2, $3, NULL, $4)`,
       [scope.tenantId, scope.legalEntityId, assessmentId, evId],
     );
+  }
+
+  if (
+    assessment.result === 'exception' &&
+    SUPERSEDING_RECONCILIATION_REASON_CODES.has(assessment.reasonCode)
+  ) {
+    for (const invalidatedDecisionId of assessment.invalidatesPriorDecisionIds) {
+      await client.query(
+        `INSERT INTO decision_events
+          (tenant_id, legal_entity_id, id, decision_id, status, caused_by_assessment_id, reason, recorded_at)
+         VALUES ($1, $2, $3, $4, 'superseded_by_recheck', $5, $6, $7)`,
+        [
+          scope.tenantId,
+          scope.legalEntityId,
+          crypto.randomUUID(),
+          invalidatedDecisionId,
+          assessmentId,
+          `Superseded by reconciliation recheck (${assessment.reasonCode})`,
+          now,
+        ],
+      );
+    }
   }
 
   return {
@@ -498,20 +591,46 @@ export async function linkCreditNoteToObligation(
         );
       }
 
-      const existingLink = await client.query<{ id: string }>(
-        `SELECT id
+      if (
+        normalizeRutComparable(cnRow.issuer_rut) !==
+        normalizeRutComparable(targetRow.issuer_rut)
+      ) {
+        throw new Error(
+          `CREDIT_NOTE_ISSUER_MISMATCH:Credit note issuer RUT (${cnRow.issuer_rut}) does not match target obligation issuer RUT (${targetRow.issuer_rut})`,
+        );
+      }
+
+      // Check ALL existing credit_note links for this credit note so it cannot be
+      // double-allocated across multiple target obligations.
+      const existingLinks = await client.query<{
+        id: string;
+        to_obligation_id: string;
+      }>(
+        `SELECT id, to_obligation_id
            FROM obligation_links
           WHERE from_obligation_id = $1
-            AND to_obligation_id = $2
             AND link_type = 'credit_note'
-          LIMIT 1`,
-        [input.creditNoteObligationId, input.targetObligationId],
+          ORDER BY recorded_at ASC, id ASC`,
+        [input.creditNoteObligationId],
       );
+
+      const sameTargetLink = existingLinks.rows.find(
+        (r) => r.to_obligation_id === input.targetObligationId,
+      );
+      const otherTargetLink = existingLinks.rows.find(
+        (r) => r.to_obligation_id !== input.targetObligationId,
+      );
+
+      if (otherTargetLink) {
+        throw new Error(
+          `CREDIT_NOTE_ALREADY_ALLOCATED:Credit note ${input.creditNoteObligationId} is already allocated to obligation ${otherTargetLink.to_obligation_id}`,
+        );
+      }
 
       let linkId: string;
       let alreadyLinked = false;
-      if (existingLink.rows[0]) {
-        linkId = existingLink.rows[0].id;
+      if (sameTargetLink) {
+        linkId = sameTargetLink.id;
         alreadyLinked = true;
       } else {
         linkId = crypto.randomUUID();
@@ -542,6 +661,7 @@ export async function linkCreditNoteToObligation(
         bankTransactions: bankTxInputs,
         creditNotes: ctx.creditNotes,
         cessions: ctx.cessions,
+        priorDecisions: ctx.priorDecisionsByObligation.get(targetObligation.id) ?? [],
       });
 
       const persisted = await persistReconciliationAssessmentInTx(
@@ -744,6 +864,7 @@ export async function ingestBankStatementAndReconcile(
           bankTransactions: allBankTxForEval,
           creditNotes: ctx.creditNotes,
           cessions: ctx.cessions,
+          priorDecisions: ctx.priorDecisionsByObligation.get(obligation.id) ?? [],
         });
 
         const persisted = await persistReconciliationAssessmentInTx(

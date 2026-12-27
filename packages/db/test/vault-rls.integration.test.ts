@@ -527,4 +527,91 @@ describe('PostgreSQL 17 Credential Vault Role Isolation, FORCE RLS & Lock State 
       }),
     ).rejects.toThrow(/VAULT_CREDENTIAL_REVOKED/);
   });
+
+  it('M8 Hardening: auth_runtime direct DELETE on vault.credential_secrets is denied (Migration 005), readVaultSecretForWorker enforces expectedLockSeq, and confirmVaultCredentialWiden inherits pending policy from baseSeq', async () => {
+    const tPlus5d = new Date(Date.now() + 5 * 24 * 60 * 60 * 1000);
+    const tPlus10d = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000);
+
+    const cred = await createVaultCredential(authPool, scopeA2, {
+      provider: 'banco_chile',
+      kind: 'rs256_private_key',
+      label: 'M8 Vault Hardening Test',
+      createdBy: 'owner-user-a2',
+      plaintext: 'm8-vault-secret-payload',
+      publicKeyPem: keyPair.publicKeyPem,
+      kekId: 'kek-rsa-2026-v1',
+      hosts: ['api.bancochile.cl'],
+      operations: ['bank.fetch_movements'],
+      expiresAt: tPlus5d,
+    });
+
+    // 1. Migration 005: auth_runtime CANNOT directly DELETE from vault.credential_secrets
+    await expect(
+      withTenantTx(authPool, scopeA2, (client) =>
+        client.query(
+          `DELETE FROM vault.credential_secrets WHERE credential_id = $1`,
+          [cred.id],
+        ),
+      ),
+    ).rejects.toThrow(/permission denied/i);
+
+    // 2. readVaultSecretForWorker verifies expectedLockSeq (rejects stale seq, accepts exact seq)
+    await expect(
+      readVaultSecretForWorker(vaultPool, scopeA2, cred.id, {
+        expectedLockSeq: 99,
+      }),
+    ).rejects.toThrow(/VAULT_LOCK_SEQ_MISMATCH/);
+
+    const validWorkerRead = await readVaultSecretForWorker(
+      vaultPool,
+      scopeA2,
+      cred.id,
+      { expectedLockSeq: 1 },
+    );
+    expect(validWorkerRead?.lockState.seq).toBe(1);
+
+    // 3. confirmVaultCredentialWiden inherits (hosts, operations, expiresAt) from pending widen_requested
+    //    when caller passes ONLY baseSeq!
+    const widenReq = await requestVaultCredentialWiden(vaultPool, scopeA2, {
+      credentialId: cred.id,
+      hosts: ['api.bancochile.cl', 'sandbox.api.bancochile.cl'],
+      operations: ['bank.fetch_movements', 'bank.fetch_balance'],
+      expiresAt: tPlus10d,
+      actorId: 'sync-worker-a2',
+    });
+    expect(widenReq.seq).toBe(2);
+
+    const confirmedInherited = await confirmVaultCredentialWiden(
+      authPool,
+      scopeA2,
+      {
+        credentialId: cred.id,
+        baseSeq: 2,
+        actorId: 'owner-user-a2',
+        allowedManifestHosts: ['api.bancochile.cl', 'sandbox.api.bancochile.cl'],
+      },
+    );
+    expect(confirmedInherited.seq).toBe(3);
+    expect(confirmedInherited.lastEventKind).toBe('widen_confirmed');
+    expect(confirmedInherited.policy.hosts).toEqual([
+      'api.bancochile.cl',
+      'sandbox.api.bancochile.cl',
+    ]);
+    expect(confirmedInherited.policy.operations).toEqual([
+      'bank.fetch_movements',
+      'bank.fetch_balance',
+    ]);
+
+    // 4. Revocation STILL purges ciphertext atomically via SECURITY DEFINER trigger even without auth_runtime DELETE!
+    const revoked = await revokeVaultCredential(authPool, scopeA2, {
+      credentialId: cred.id,
+      actorId: 'owner-user-a2',
+    });
+    expect(revoked.revoked).toBe(true);
+    const remainingSecrets = await adminPool.query<{ c: string }>(
+      `SELECT count(*) AS c FROM vault.credential_secrets WHERE credential_id = $1`,
+      [cred.id],
+    );
+    expect(Number(remainingSecrets.rows[0]!.c)).toBe(0);
+  });
 });

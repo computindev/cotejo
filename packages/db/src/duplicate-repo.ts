@@ -10,6 +10,7 @@ import {
   type IngestionOccurrence,
   type Obligation,
   type PeerObligationSummary,
+  type PriorDecision,
   type SourceCoverageStatus,
   type SourceSnapshot,
 } from '@cotejo/core';
@@ -97,6 +98,17 @@ interface IngestionRow {
   source: string;
   raw_hash: string;
   is_duplicate: boolean;
+  amount_clp: string;
+  recorded_at: Date;
+}
+
+interface PriorDecisionRow {
+  id: string;
+  obligation_id: string;
+  assessment_id: string;
+  assessment_result: PriorDecision['assessmentResult'];
+  action: PriorDecision['action'];
+  status: PriorDecision['status'];
   recorded_at: Date;
 }
 
@@ -130,6 +142,38 @@ interface LatestAssessmentRow {
   summary: string;
   clean_valid_until: Date | null;
   recorded_at: Date;
+}
+
+function normalizeIssuerRutKey(raw: string): string {
+  const trimmed = raw.trim().toUpperCase();
+  if (/^\d[\d.\s]*-?[\dK]$/.test(trimmed)) {
+    const cleaned = trimmed.replace(/[^0-9K]/g, '');
+    if (cleaned.length >= 2) {
+      const body = cleaned.slice(0, -1).replace(/^0+/, '') || '0';
+      const dv = cleaned.slice(-1);
+      if (/^\d{1,9}$/.test(body) && /^[0-9K]$/.test(dv)) {
+        return `${body}-${dv}`;
+      }
+    }
+  }
+  return trimmed.replace(/\s+/g, '');
+}
+
+function normalizeFolioKey(raw: string): string {
+  const trimmed = raw.trim().replace(/^0+/, '');
+  return (trimmed.length > 0 ? trimmed : '0').toUpperCase();
+}
+
+function economicBucketKey(issuerRut: string, amountClp: number): string {
+  return `${normalizeIssuerRutKey(issuerRut)}|${amountClp}`;
+}
+
+function documentaryBucketKey(
+  issuerRut: string,
+  documentType: DocumentType,
+  folio: string,
+): string {
+  return `${normalizeIssuerRutKey(issuerRut)}|${documentType}|${normalizeFolioKey(folio)}`;
 }
 
 async function dbNow(client: pg.PoolClient): Promise<Date> {
@@ -193,10 +237,20 @@ async function loadDuplicateContextInTx(client: pg.PoolClient, cutoff: Date) {
   );
 
   const ingRes = await client.query<IngestionRow>(
-    `SELECT id, obligation_id, source, raw_hash, is_duplicate, recorded_at
-       FROM obligation_ingestions
-      WHERE recorded_at <= $1
-      ORDER BY recorded_at ASC, id ASC`,
+    `SELECT oi.id,
+            oi.obligation_id,
+            oi.source,
+            oi.raw_hash,
+            oi.is_duplicate,
+            COALESCE(oi.amount_clp, o.amount_clp) AS amount_clp,
+            oi.recorded_at
+       FROM obligation_ingestions oi
+       JOIN obligations o
+         ON o.tenant_id = oi.tenant_id
+        AND o.legal_entity_id = oi.legal_entity_id
+        AND o.id = oi.obligation_id
+      WHERE oi.recorded_at <= $1
+      ORDER BY oi.recorded_at ASC, oi.id ASC`,
     [cutoff],
   );
 
@@ -224,6 +278,30 @@ async function loadDuplicateContextInTx(client: pg.PoolClient, cutoff: Date) {
     [cutoff],
   );
 
+  const decRes = await client.query<PriorDecisionRow>(
+    `SELECT DISTINCT ON (d.id)
+        d.id,
+        d.obligation_id,
+        d.assessment_id,
+        a.result AS assessment_result,
+        d.action,
+        de.status,
+        d.recorded_at
+       FROM decisions d
+       JOIN assessments a
+         ON a.tenant_id = d.tenant_id
+        AND a.legal_entity_id = d.legal_entity_id
+        AND a.id = d.assessment_id
+       JOIN decision_events de
+         ON de.tenant_id = d.tenant_id
+        AND de.legal_entity_id = d.legal_entity_id
+        AND de.decision_id = d.id
+      WHERE d.recorded_at <= $1
+        AND de.recorded_at <= $1
+      ORDER BY d.id, de.recorded_at DESC`,
+    [cutoff],
+  );
+
   const rcvSnapshots: SourceSnapshot[] = snapRes.rows.map((s) => ({
     id: s.id,
     source: s.source,
@@ -248,19 +326,34 @@ async function loadDuplicateContextInTx(client: pg.PoolClient, cutoff: Date) {
     obligations.map((obl) => [obl.id, obl]),
   );
 
-  const peerObligations: PeerObligationSummary[] = obligations.map((obl) => ({
-    id: obl.id,
-    issuerRut: obl.issuerRut,
-    documentType: obl.documentType,
-    folio: obl.folio,
-    amountClp: obl.amountClp,
-    issuedAt: obl.issuedAt,
-    effectiveAt: obl.effectiveAt,
-    recordedAt: obl.recordedAt,
-  }));
+  // O(N) bucketing by (issuerRut, amountClp) and documentary key to avoid O(N^2) peer scans
+  const peersByEconomicBucket = new Map<string, PeerObligationSummary[]>();
+  const peersByDocKey = new Map<string, PeerObligationSummary[]>();
+  for (const obl of obligations) {
+    const peer: PeerObligationSummary = {
+      id: obl.id,
+      issuerRut: obl.issuerRut,
+      documentType: obl.documentType,
+      folio: obl.folio,
+      amountClp: obl.amountClp,
+      issuedAt: obl.issuedAt,
+      effectiveAt: obl.effectiveAt,
+      recordedAt: obl.recordedAt,
+    };
+    const ecoKey = economicBucketKey(obl.issuerRut, obl.amountClp);
+    const ecoList = peersByEconomicBucket.get(ecoKey);
+    if (ecoList) ecoList.push(peer);
+    else peersByEconomicBucket.set(ecoKey, [peer]);
+
+    const docKey = documentaryBucketKey(obl.issuerRut, obl.documentType, obl.folio);
+    const docList = peersByDocKey.get(docKey);
+    if (docList) docList.push(peer);
+    else peersByDocKey.set(docKey, [peer]);
+  }
 
   const ingestionCountByObligation = new Map<string, number>();
-  const ingestions: IngestionOccurrence[] = [];
+  const ingestionsByObligation = new Map<string, IngestionOccurrence[]>();
+  const ingestionsByDocKey = new Map<string, IngestionOccurrence[]>();
   for (const row of ingRes.rows) {
     const obl = obligationById.get(row.obligation_id);
     if (!obl) continue;
@@ -268,41 +361,102 @@ async function loadDuplicateContextInTx(client: pg.PoolClient, cutoff: Date) {
       row.obligation_id,
       (ingestionCountByObligation.get(row.obligation_id) ?? 0) + 1,
     );
-    ingestions.push({
+    const occ: IngestionOccurrence = {
       id: row.id,
       obligationId: row.obligation_id,
       issuerRut: obl.issuerRut,
       documentType: obl.documentType,
       folio: obl.folio,
-      amountClp: obl.amountClp,
+      amountClp: Number(row.amount_clp),
       contentDigest: row.raw_hash,
       recordedAt: row.recorded_at,
-    });
+    };
+    const byObl = ingestionsByObligation.get(row.obligation_id);
+    if (byObl) byObl.push(occ);
+    else ingestionsByObligation.set(row.obligation_id, [occ]);
+
+    const docKey = documentaryBucketKey(obl.issuerRut, obl.documentType, obl.folio);
+    const byDoc = ingestionsByDocKey.get(docKey);
+    if (byDoc) byDoc.push(occ);
+    else ingestionsByDocKey.set(docKey, [occ]);
   }
 
-  const creditNotes = cnRes.rows.map(mapCreditNoteRow);
+  const creditNotesByObligation = new Map<string, CreditNoteAdjustment[]>();
+  for (const row of cnRes.rows) {
+    const cn = mapCreditNoteRow(row);
+    const list = creditNotesByObligation.get(cn.obligationId);
+    if (list) list.push(cn);
+    else creditNotesByObligation.set(cn.obligationId, [cn]);
+  }
+
+  const priorDecisionsByObligation = new Map<string, PriorDecision[]>();
+  for (const row of decRes.rows) {
+    const list = priorDecisionsByObligation.get(row.obligation_id) ?? [];
+    list.push({
+      id: row.id,
+      assessmentId: row.assessment_id,
+      assessmentResult: row.assessment_result,
+      action: row.action,
+      status: row.status,
+      recordedAt: row.recorded_at,
+    });
+    priorDecisionsByObligation.set(row.obligation_id, list);
+  }
+
   const validSnapshotIds = new Set<string>(rcvSnapshots.map((s) => s.id));
+
+  const getBucketForObligation = (obl: Obligation) => {
+    const ecoKey = economicBucketKey(obl.issuerRut, obl.amountClp);
+    const docKey = documentaryBucketKey(obl.issuerRut, obl.documentType, obl.folio);
+    const ecoPeers = peersByEconomicBucket.get(ecoKey) ?? [];
+    const docPeers = peersByDocKey.get(docKey) ?? [];
+
+    const peerMap = new Map<string, PeerObligationSummary>();
+    for (const p of ecoPeers) peerMap.set(p.id, p);
+    for (const p of docPeers) peerMap.set(p.id, p);
+    const peers = Array.from(peerMap.values());
+
+    const ingMap = new Map<string, IngestionOccurrence>();
+    for (const ing of ingestionsByObligation.get(obl.id) ?? []) ingMap.set(ing.id, ing);
+    for (const ing of ingestionsByDocKey.get(docKey) ?? []) ingMap.set(ing.id, ing);
+    const ingestions = Array.from(ingMap.values());
+
+    const creditNotes: CreditNoteAdjustment[] = [];
+    const seenOblIds = new Set<string>([obl.id]);
+    for (const cn of creditNotesByObligation.get(obl.id) ?? []) {
+      creditNotes.push(cn);
+    }
+    for (const p of peers) {
+      if (seenOblIds.has(p.id)) continue;
+      seenOblIds.add(p.id);
+      for (const cn of creditNotesByObligation.get(p.id) ?? []) {
+        creditNotes.push(cn);
+      }
+    }
+
+    return { peers, ingestions, creditNotes };
+  };
 
   return {
     rcvSnapshots,
     latestRcvSnapshot,
     obligations,
     obligationById,
-    peerObligations,
-    ingestions,
     ingestionCountByObligation,
-    creditNotes,
+    priorDecisionsByObligation,
     validSnapshotIds,
+    getBucketForObligation,
   };
 }
 
-function sortDuplicateItems(items: DuplicateItem[]): DuplicateItem[] {
-  const rank = (result: ControlResult | null): number => {
+function sortDuplicateItems(
+  items: Array<{ item: DuplicateItem; effectiveResult: ControlResult }>,
+): Array<{ item: DuplicateItem; effectiveResult: ControlResult }> {
+  const rank = (result: ControlResult): number => {
     switch (result) {
       case 'exception':
         return 1;
       case 'missing_evidence':
-      case null:
         return 2;
       case 'clean':
         return 3;
@@ -312,12 +466,11 @@ function sortDuplicateItems(items: DuplicateItem[]): DuplicateItem[] {
   };
 
   return [...items].sort((a, b) => {
-    const rDiff =
-      rank(a.latestAssessment?.result ?? null) - rank(b.latestAssessment?.result ?? null);
+    const rDiff = rank(a.effectiveResult) - rank(b.effectiveResult);
     if (rDiff !== 0) return rDiff;
-    const tDiff = b.issuedAt.getTime() - a.issuedAt.getTime();
+    const tDiff = b.item.issuedAt.getTime() - a.item.issuedAt.getTime();
     if (tDiff !== 0) return tDiff;
-    return a.folio.localeCompare(b.folio);
+    return a.item.folio.localeCompare(b.item.folio);
   });
 }
 
@@ -347,14 +500,16 @@ export async function evaluateAndPersistDuplicates(
       let notApplicableCount = 0;
 
       for (const obligation of ctx.obligations) {
+        const bucket = ctx.getBucketForObligation(obligation);
         const assessment = evaluateDuplicateControl({
           obligation,
           asOfRecordedAt: now,
           evaluatedAt: now,
           snapshots: ctx.rcvSnapshots,
-          peerObligations: ctx.peerObligations,
-          ingestions: ctx.ingestions,
-          creditNotes: ctx.creditNotes,
+          peerObligations: bucket.peers,
+          ingestions: bucket.ingestions,
+          creditNotes: bucket.creditNotes,
+          priorDecisions: ctx.priorDecisionsByObligation.get(obligation.id) ?? [],
           windowDays,
         });
 
@@ -386,6 +541,25 @@ export async function evaluateAndPersistDuplicates(
              VALUES ($1, $2, $3, $4, NULL)`,
             [scope.tenantId, scope.legalEntityId, assessmentId, snapId],
           );
+        }
+
+        if (assessment.result === 'exception') {
+          for (const invalidatedDecisionId of assessment.invalidatesPriorDecisionIds) {
+            await client.query(
+              `INSERT INTO decision_events
+                (tenant_id, legal_entity_id, id, decision_id, status, caused_by_assessment_id, reason, recorded_at)
+               VALUES ($1, $2, $3, $4, 'superseded_by_recheck', $5, $6, $7)`,
+              [
+                scope.tenantId,
+                scope.legalEntityId,
+                crypto.randomUUID(),
+                invalidatedDecisionId,
+                assessmentId,
+                `Superseded by duplicate recheck (${assessment.reasonCode})`,
+                now,
+              ],
+            );
+          }
         }
 
         switch (assessment.result) {
@@ -432,7 +606,11 @@ async function queryDuplicateItemsInTx(
   client: pg.PoolClient,
   windowDays: number,
   obligationIdFilter?: string,
-): Promise<DuplicateStatusList> {
+): Promise<{
+  windowDays: number;
+  latestRcvSnapshot: LatestRcvSnapshotSummary | null;
+  items: Array<{ item: DuplicateItem; effectiveResult: ControlResult }>;
+}> {
   const now = await dbNow(client);
   const ctx = await loadDuplicateContextInTx(client, now);
 
@@ -471,19 +649,20 @@ async function queryDuplicateItemsInTx(
     });
   }
 
-  const items: DuplicateItem[] = targetObligations.map((obligation) => {
+  const items = targetObligations.map((obligation) => {
+    const bucket = ctx.getBucketForObligation(obligation);
     const evaluated = evaluateDuplicateControl({
       obligation,
       asOfRecordedAt: now,
       evaluatedAt: now,
       snapshots: ctx.rcvSnapshots,
-      peerObligations: ctx.peerObligations,
-      ingestions: ctx.ingestions,
-      creditNotes: ctx.creditNotes,
+      peerObligations: bucket.peers,
+      ingestions: bucket.ingestions,
+      creditNotes: bucket.creditNotes,
       windowDays,
     });
 
-    return {
+    const item: DuplicateItem = {
       obligationId: obligation.id,
       issuerRut: obligation.issuerRut,
       folio: obligation.folio,
@@ -496,6 +675,8 @@ async function queryDuplicateItemsInTx(
       annulledPeerObligationIds: evaluated.annulledPeerObligationIds,
       latestAssessment: assByObligation.get(obligation.id) ?? null,
     };
+
+    return { item, effectiveResult: evaluated.result };
   });
 
   return {
@@ -507,7 +688,8 @@ async function queryDuplicateItemsInTx(
 
 /**
  * Lists Control #3 (`cl.duplicate_obligation`) status for obligations in the current
- * tenant/legal-entity scope, ordered exception-first.
+ * tenant/legal-entity scope, ordered exception-first and filtered by the live
+ * evaluation for the requested `windowDays`.
  */
 export async function listDuplicateStatus(
   pool: pg.Pool,
@@ -527,17 +709,13 @@ export async function listDuplicateStatus(
     let filtered = status.items;
     if (options.results && options.results.length > 0) {
       const allowed = new Set(options.results);
-      filtered = filtered.filter((item) =>
-        item.latestAssessment
-          ? allowed.has(item.latestAssessment.result)
-          : allowed.has('missing_evidence'),
-      );
+      filtered = filtered.filter((entry) => allowed.has(entry.effectiveResult));
     }
 
     return {
       windowDays: status.windowDays,
       latestRcvSnapshot: status.latestRcvSnapshot,
-      items: filtered.slice(0, limit),
+      items: filtered.slice(0, limit).map((entry) => entry.item),
     };
   });
 }
@@ -556,12 +734,12 @@ export async function getObligationDuplicateStatus(
 
   return withTenantTx(pool, scope, async (client) => {
     const status = await queryDuplicateItemsInTx(client, windowDays, obligationId);
-    const item = status.items[0];
-    if (!item) return null;
+    const entry = status.items[0];
+    if (!entry) return null;
     return {
       windowDays: status.windowDays,
       latestRcvSnapshot: status.latestRcvSnapshot,
-      item,
+      item: entry.item,
     };
   });
 }

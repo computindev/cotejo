@@ -23,6 +23,9 @@ import { SiiIngestPanel } from './SiiIngestPanel';
 
 const columnHelper = createColumnHelper<QueueItem>();
 
+// Stable reference: a new [] per render makes useReactTable re-render forever while loading.
+const NO_ITEMS: QueueItem[] = [];
+
 const ACTION_SHORT_LABELS: Record<DecisionAction, string> = {
   approve_for_payment: 'Aprobar pago',
   hold_payment: 'Retener pago',
@@ -82,7 +85,7 @@ export function ExceptionInbox({
     },
   });
 
-  const items = queueQuery.data ?? [];
+  const items = queueQuery.data ?? NO_ITEMS;
   const activePolicies = activePoliciesQuery.data ?? [];
 
   useEffect(() => {

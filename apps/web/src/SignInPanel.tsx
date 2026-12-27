@@ -18,7 +18,8 @@ export function SignInPanel() {
     mutationFn: () => signInWithEmail(email, password),
     onSuccess: () => {
       setPassword('');
-      return queryClient.invalidateQueries();
+      // Reset, not invalidate: the previous user's cached rows must never show.
+      return queryClient.resetQueries();
     },
   });
 

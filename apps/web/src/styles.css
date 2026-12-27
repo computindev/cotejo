@@ -2052,7 +2052,7 @@ a:focus-visible,
   position: absolute;
   z-index: 20;
   top: calc(100% + 6px);
-  right: 0;
+  left: 0;
   display: grid;
   min-width: 200px;
   padding: 6px;
@@ -2354,8 +2354,12 @@ form.share-box {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .more-menu-items {
-    right: auto;
-    left: 0;
+  /* Anchor the menu to the whole nav, so it never opens off screen. */
+  .app-nav {
+    position: relative;
+  }
+
+  .more-menu {
+    position: static;
   }
 }

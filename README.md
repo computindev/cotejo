@@ -4,7 +4,7 @@
 
 Cotejo inverts back-office financial verification: deterministic controls evaluate every Chilean DTE obligation into **`clean` (with explicit `clean_valid_until` TTL) | `exception` | `missing_evidence` | `not_applicable`** — **never** a false `clean` when official evidence (SII RCV, SII RPETC, or bank statement snapshots) is missing, partial, or stale.
 
-Built **AX-First** ([docs/AX-FIRST-PRINCIPLES.md](docs/AX-FIRST-PRINCIPLES.md)): external AI agents (Claude, Gemini, Copilot, Codex) consume a strictly read-only + draft-proposal **Streamable HTTP MCP** surface (**11 tools**), while every binding decision requires authenticated human confirmation, compare-and-swap (`expectedAssessmentId`), and an immutable append-only audit trail.
+Built **AX-First** ([docs/AX-FIRST-PRINCIPLES.md](docs/AX-FIRST-PRINCIPLES.md)): external AI agents (Claude, Gemini, Copilot, Codex) consume a strictly read-only + draft-proposal **Streamable HTTP MCP** surface (**12 tools**), while every binding decision requires authenticated human confirmation, compare-and-swap (`expectedAssessmentId`), and an immutable append-only audit trail.
 
 ## 30-Second Local Demo (100% Local PostgreSQL 17 — Zero Cloud Dependencies)
 
@@ -20,7 +20,12 @@ pnpm build:web && pnpm --filter @cotejo/server dev
    - Email: `cfo@grupoandino.cl`
    - Password: `CotejoDemo2026!`
 3. **Switch Legal Entities (Multi-RUT BPO Isolation):** use the header entity switcher to toggle between **`Andino Logistica SpA`** and **`Andino Inmobiliaria Ltda`** — every query runs under PostgreSQL 17 `FORCE ROW LEVEL SECURITY` (`app_runtime`, `NOSUPERUSER NOBYPASSRLS`).
-4. **Explore all 6 UI Views, 4 Live Controls, Signed Audit Packs & Scoped MCP Keys:**
+4. **Start on `Pagos` (the Semáforo):** green, yellow and red totals answer "what can I pay today?". Approve `Folio 4010`, then press **Preparar nómina** to download the verified batch. Also available:
+   - **Cargar archivos:** drop SII purchases, SII cessions (RPETC) or bank statements (CSV, Excel, XML, OFX). Cotejo detects the type and shows what changed. Invoices turn green only after you attest that the cessions file is complete.
+   - **Pedir aprobación:** share a single-use link by WhatsApp, email or Slack. The approver signs in and answers from a phone.
+   - **Ayuda:** ask in Spanish. It runs locally with no API key, over the same read-only + draft MCP tools.
+   - **Más → Conectar asistente (`/agentes`):** create a read-only key and copy the setup for Claude Desktop, Cursor or the CLI.
+5. **Explore the expert views under `Más`, 4 Live Controls, Signed Audit Packs & Scoped MCP Keys:**
    - **Control #1 — Exception Inbox (`Bandeja`):** inspect ceded `Folio 4002` (`exception` → Factoring Austral S.A.), `Folio 4003` (`missing_evidence`), and `Folio 4001` (`clean` + active approval + duplicate ingestion badge). Press `J`/`K` to navigate and `Enter` to open the **Bitemporal Audit Drawer (`AS OF`)**, where you can download a tamper-evident **Signed Audit Pack (`.json`)** respecting the active `AS OF` cut with copyable `SHA-256` and `HMAC-SHA256` key fingerprints. Select an exception/missing row alongside `Folio 4001` and click **Exportar nómina bancaria** to observe fail-closed `409 PAYMENT_BATCH_BLOCKED`.
    - **Control #2 — Bank Reconciliation (`Conciliación`):** inspect `bank_feed` snapshot TTL coverage ("never false clean"), upload or paste Chilean CSV / OFX / QFX bank statements (or click **Cargar cartola demo (CSV)**), link partial `DTE 61` credit notes inline (`POST /api/obligations/:id/credit-notes`), and triage duplicate payments, overpayments ignoring credit notes, partial payments, and Ley 19.983 post-cession credit note blocks.
    - **Control #3 — Economic & Documentary Duplicates (`Duplicados`):** inspect `sii_rcv` snapshot coverage TTL, configure the economic duplicate window (`3`, `7`, `14`, `30` days), trigger on-demand scans (`POST /api/duplicates/scan`), and separate real economic duplicates (`Folio 4005` ↔ `Folio 4008`) & documentary amount conflicts from safe idempotent re-ingestions and re-invoices protected by full `DTE 61` credit-note annulments.
@@ -92,10 +97,10 @@ docker compose -f docker-compose.prod.yml up -d --build
 | `packages/core` (`@cotejo/core`) | Pure deterministic domain logic (cession, reconciliation, economic duplicates, 8-day claim window, policy engine, fail-closed `deriveCoverage`) + 6 `tla-ts` formal TLA+ models + BDD/`fast-check` tests (zero I/O) |
 | `packages/db` (`@cotejo/db`) | PostgreSQL 17 bitemporal append-only ledger + `FORCE ROW LEVEL SECURITY` (`app_runtime`) + least-privilege auth store (`auth_runtime`) + private `@cotejo/db/vault` subpath (`vault_runtime`) + tamper-evident signed audit bundle builder/verifier |
 | `packages/adapters` (`@cotejo/adapters`) | Chilean RUT Modulo 11, SII RCV CSV, SII RPETC CSV/XML, Chilean Bank CSV & OFX/QFX parsers, fail-closed payment batch CSV exporter, plus isolated `@cotejo/adapters/broker` & `@cotejo/adapters/live` subpaths (forbidden in MCP & Web UI) |
-| `packages/mcp` (`@cotejo/mcp`) | Strictly read-only + signed draft-proposal MCP server — **11 tools** (`check_cession`, `check_claim_window`, `check_duplicates`, `check_reconciliation`, `get_audit_pack`, `get_claim_window_queue`, `get_duplicate_queue`, `get_exception_queue`, `get_reconciliation_queue`, `list_policies`, `propose_decision_draft`) |
+| `packages/mcp` (`@cotejo/mcp`) | Strictly read-only + signed draft-proposal MCP server — **12 tools** (`check_cession`, `check_claim_window`, `check_duplicates`, `check_reconciliation`, `get_audit_pack`, `get_claim_window_queue`, `get_duplicate_queue`, `get_exception_queue`, `get_reconciliation_queue`, `get_semaforo`, `list_policies`, `propose_decision_draft`) |
 | `packages/cli` (`@cotejo/cli`) | AX-First Robot CLI with structured JSON output, deterministic exit codes (`0`/`2`/`1`), `claim-window`, `/mcp` caller, offline SII/Bank file parser, and offline signed audit bundle verification |
 | `apps/server` (`@cotejo/server`) | Single-origin Hono API + Better-auth local PG17 sessions + explicit JSON CSRF guard + signed audit bundle endpoints + scoped `/mcp` API keys & Streamable HTTP mount |
-| `apps/web` (`@cotejo/web`) | 6 Exception-First views (`Bandeja`, `Conciliación`, `Duplicados`, `Plazo 8d`, `Políticas`, `Claves MCP`) + Bitemporal Signed Audit Drawer (React 19, TanStack Router w/ Zod `validateSearch`, TanStack Query, TanStack Table) |
+| `apps/web` (`@cotejo/web`) | `Pagos` Semáforo home, universal upload, batch history, `/review` approval links and `Ayuda`, plus 6 expert views (`Bandeja`, `Conciliación`, `Duplicados`, `Plazo 8d`, `Políticas`, `Claves MCP`) + Bitemporal Signed Audit Drawer (React 19, TanStack Router w/ Zod `validateSearch`, TanStack Query, TanStack Table) |
 
 ## Full Verification Suite
 

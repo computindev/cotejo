@@ -186,3 +186,34 @@
 - **When** el control `cl.sii_8day_claim_window` evalúa la obligación
 - **Then** el resultado DEBE ser `exception` (`CREDIT_NOTE_INOPONIBLE_LEY_19983`) con `clean_valid_until = null` (JAMÁS `clean`)
 - **And** cualquier decisión previa activa `approve_for_payment` DEBE listarse en `invalidatesPriorDecisionIds`
+
+---
+
+## Feature 8: Semáforo, cargas, nóminas y enlaces de aprobación (Milestone 10)
+
+### Scenario 8.1: Sin cesiones vigentes y atestiguadas, nada pasa a verde
+- **Given** una factura cargada desde el Registro de Compras
+- **When** se carga un archivo RPETC sin marcar la confirmación de que está completo
+- **Then** el snapshot DEBE guardarse como `partial` y la factura DEBE quedar en amarillo (`sin_verificar`)
+- **And** `validUntil` DEBE ser la hora de descarga + 24 h, nunca la hora de carga
+
+### Scenario 8.2: Un archivo de otra empresa no escribe nada
+- **Given** un archivo cuyo RUT no es el de la empresa activa
+- **When** se intenta cargar
+- **Then** la carga DEBE rechazarse (`UPLOAD_WRONG_ENTITY`) sin crear filas
+
+### Scenario 8.3: La nómina se vuelve a verificar al descargar
+- **Given** una nómina en revisión con una factura aprobada
+- **When** llega una cesión de esa factura antes de la descarga
+- **Then** la nómina completa DEBE bloquearse y no se descarga ningún archivo
+
+### Scenario 8.4: Un enlace de aprobación admite una sola respuesta
+- **Given** un enlace `/review#draft=...` vigente
+- **When** una persona de finanzas autenticada lo aprueba o rechaza
+- **Then** se registra una decisión y cualquier uso posterior DEBE responder `DRAFT_ALREADY_USED`
+- **And** rechazar una aprobación registra `hold_payment`
+
+### Scenario 8.5: Ayuda no puede aprobar ni pagar
+- **Given** una pregunta en `Ayuda`
+- **When** se pide aprobar una factura
+- **Then** a lo más se prepara un borrador y el número de decisiones NO cambia

@@ -13,7 +13,14 @@ async function signInAsDemoCfo(page: Page) {
   await page.getByRole('button', { name: 'Iniciar sesión' }).click();
 
   await expect(page.getByLabel('Cambiar entidad legal activa')).toBeVisible();
-  await expect(page.locator('table.cotejo-table')).toBeVisible();
+  await expect(page.getByRole('heading', { name: '¿Qué puedo pagar hoy?' })).toBeVisible();
+}
+
+/** Expert views live under "Más". */
+async function openExpertView(page: Page, name: string) {
+  const nav = page.getByRole('navigation', { name: 'Vistas principales' });
+  await nav.getByText('Más ▾').click();
+  await nav.getByRole('button', { name, exact: true }).click();
 }
 
 async function ensureActiveEntity(page: Page, entityNameSubstring: string) {
@@ -37,7 +44,7 @@ async function ensureActiveEntity(page: Page, entityNameSubstring: string) {
 }
 
 test.describe('Cotejo Single-Origin Browser E2E', () => {
-  test('Test 1: Unauthenticated visit fails closed to SignInPanel (zero financial rows leaked) and sign-in lands in ExceptionInbox', async ({
+  test('Test 1: Unauthenticated visit fails closed to SignInPanel (zero financial rows leaked) and sign-in lands in the Semáforo', async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -56,12 +63,19 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     await page.getByLabel('Contraseña').fill(DEMO_PASSWORD);
     await page.getByRole('button', { name: 'Iniciar sesión' }).click();
 
-    // Lands in ExceptionInbox scoped to Andino Logistica SpA
+    // Lands in the Semáforo scoped to Andino Logistica SpA
     const entitySelect = page.getByLabel('Cambiar entidad legal activa');
     await expect(entitySelect).toBeVisible();
     await expect(entitySelect.locator('option:checked')).toContainText('Andino Logistica SpA');
 
-    // Seeded exceptions render in Exception-First default view
+    await expect(page.getByRole('heading', { name: '¿Qué puedo pagar hoy?' })).toBeVisible();
+    await page.getByRole('group', { name: 'Semáforo de pagos' }).getByRole('button', { name: 'No pagar' }).click();
+    await expect(page.getByRole('listitem').filter({ hasText: 'Factura 4002' })).toContainText(
+      'Cedida a factoring',
+    );
+
+    // Seeded exceptions render in the expert inbox
+    await openExpertView(page, 'Bandeja');
     await expect(page.locator('table.cotejo-table tbody tr', { hasText: '4002' })).toBeVisible();
     await expect(page.locator('table.cotejo-table tbody tr', { hasText: '4003' })).toBeVisible();
 
@@ -80,6 +94,7 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
 
     await signInAsDemoCfo(page);
     await ensureActiveEntity(page, 'Andino Logistica SpA');
+    await openExpertView(page, 'Bandeja');
 
     // Show all obligations for Andino Logistica SpA so 4001 & 4002 are both visible
     await page.getByRole('button', { name: /^Todas \(/ }).click();
@@ -122,14 +137,12 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
       }
     });
 
-    const nav = page.getByRole('navigation', { name: 'Vistas principales' });
-
     // Tab 1: Bandeja
-    await nav.getByRole('button', { name: 'Bandeja' }).click();
+    await openExpertView(page, 'Bandeja');
     await expect(page.locator('table.cotejo-table tbody tr', { hasText: '4002' })).toBeVisible();
 
     // Tab 2: Conciliación — verify DUPLICATE_PAYMENT_DETECTED (4004) and RECONCILED_EXACT (4001)
-    await nav.getByRole('button', { name: 'Conciliación' }).click();
+    await openExpertView(page, 'Conciliación');
     await expect(
       page.getByRole('heading', { name: /Control #2 — Conciliación Bancaria/ }),
     ).toBeVisible();
@@ -144,7 +157,7 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     ).toContainText('RECONCILED_EXACT');
 
     // Tab 3: Duplicados — verify economic duplicate candidate pair (4005 / 4008)
-    await nav.getByRole('button', { name: 'Duplicados' }).click();
+    await openExpertView(page, 'Duplicados');
     await expect(
       page.getByRole('heading', { name: /Control #3 — Detección de Duplicados/ }),
     ).toBeVisible();
@@ -160,7 +173,7 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     await expect(row4008).toContainText('4005');
 
     // Tab 4: Plazo 8d (Control #4 — Ley 19.983 Art. 3 & 9)
-    await nav.getByRole('button', { name: 'Plazo 8d' }).click();
+    await openExpertView(page, 'Plazo 8d');
     await expect(
       page.getByRole('heading', { name: /Control #4 — Plazo de Reclamo SII 8 días/ }),
     ).toBeVisible();
@@ -193,7 +206,7 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     }
 
     // Tab 5: Políticas — verify seeded propose + shadow policies
-    await nav.getByRole('button', { name: /^Políticas/ }).click();
+    await openExpertView(page, 'Políticas');
     await expect(
       page.getByRole('heading', { name: /Guardrail AX-First — Memoria de Decisiones/ }),
     ).toBeVisible();
@@ -210,7 +223,7 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     await expect(shadowCard).toContainText('shadow');
 
     // Tab 6: Claves MCP — verify seeded ctk_dev_ prefix, create & immediately revoke a test key
-    await nav.getByRole('button', { name: 'Claves MCP' }).click();
+    await openExpertView(page, 'Claves MCP');
     await expect(
       page.getByRole('heading', { name: /Claves MCP por Entidad/ }),
     ).toBeVisible();
@@ -230,7 +243,7 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     await expect(tempRow).toContainText('REVOCADA');
 
     // Return to Bandeja cleanly
-    await nav.getByRole('button', { name: 'Bandeja' }).click();
+    await openExpertView(page, 'Bandeja');
     await expect(page.locator('table.cotejo-table tbody tr', { hasText: '4002' })).toBeVisible();
 
     expect(pageErrors).toEqual([]);
@@ -248,6 +261,7 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
 
     await signInAsDemoCfo(page);
     await ensureActiveEntity(page, 'Andino Logistica SpA');
+    await openExpertView(page, 'Bandeja');
 
     // Switch to Todas so we can select both clean Folio 4001 and ceded Folio 4002
     await page.getByRole('button', { name: /^Todas \(/ }).click();

@@ -20,6 +20,9 @@ import { CoveragePill, formatShortTimestamp } from './CoveragePill';
 
 const columnHelper = createColumnHelper<DuplicateItem>();
 
+// Stable reference: a new [] per render makes useReactTable re-render forever while loading.
+const NO_ITEMS: DuplicateItem[] = [];
+
 const WINDOW_DAY_OPTIONS = [3, 7, 14, 30] as const;
 
 function formatIssuedDate(iso: string): string {
@@ -71,7 +74,7 @@ export function DuplicatesPanel({
     },
   });
 
-  const allItems = duplicatesQuery.data?.items ?? [];
+  const allItems = duplicatesQuery.data?.items ?? NO_ITEMS;
   const items = useMemo(
     () =>
       filter === 'exceptions'

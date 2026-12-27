@@ -20,6 +20,9 @@ import { CoveragePill, formatShortTimestamp } from './CoveragePill';
 
 const columnHelper = createColumnHelper<ClaimWindowItem>();
 
+// Stable reference: a new [] per render makes useReactTable re-render forever while loading.
+const NO_ITEMS: ClaimWindowItem[] = [];
+
 const URGENT_THRESHOLD_OPTIONS = [1, 2, 3] as const;
 
 function formatShortDate(iso: string | null): string {
@@ -72,7 +75,7 @@ export function ClaimWindowPanel({
     },
   });
 
-  const allItems = claimWindowQuery.data?.items ?? [];
+  const allItems = claimWindowQuery.data?.items ?? NO_ITEMS;
   const items = useMemo(
     () =>
       filter === 'exceptions'

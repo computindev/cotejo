@@ -23,6 +23,9 @@ import { CoveragePill, formatShortTimestamp } from './CoveragePill';
 
 const columnHelper = createColumnHelper<ReconciliationItem>();
 
+// Stable reference: a new [] per render makes useReactTable re-render forever while loading.
+const NO_ITEMS: ReconciliationItem[] = [];
+
 const SAMPLE_BANK_CSV = `Fecha;Descripcion;Cargo;Abono;RUT;Folio;ID Operacion
 05/11/2026;TEF Pago Factura 4001 Proveedor Industrial;14.850.000;;76.086.428-5;4001;OP-DEMO-4001
 06/11/2026;TEF Pago Factura 4003 Cordillera;6.450.000;;77.234.567-4;4003;OP-DEMO-4003-A
@@ -166,7 +169,7 @@ export function ReconciliationPanel({
     }
   };
 
-  const allItems = reconQuery.data?.items ?? [];
+  const allItems = reconQuery.data?.items ?? NO_ITEMS;
   const items = useMemo(
     () =>
       filter === 'exceptions'

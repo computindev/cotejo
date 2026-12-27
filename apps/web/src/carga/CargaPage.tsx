@@ -97,7 +97,7 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
         }}
       >
         <p className="dropzone-title">Suelta aquí tus archivos del SII o del banco</p>
-        <p className="muted-text">Reconocemos el tipo solos. CSV, Excel, XML u OFX, hasta 5 MB.</p>
+        <p className="muted-text">Reconocemos el tipo automáticamente. CSV, Excel, XML u OFX, hasta 5 MB.</p>
         <button
           type="button"
           className="btn btn-primary btn-lg"

@@ -249,93 +249,92 @@ export async function loadReadinessFactsInTx(
   const ids = oblRes.rows.map((r) => r.id);
   const params = [scope.tenantId, scope.legalEntityId, ids];
 
-  const [assRes, cnRes, bankRes, cesRes, decRes, batchRes] = await Promise.all([
-    client.query<AssessmentRow>(
-      `SELECT DISTINCT ON (obligation_id, control_key)
-          id, obligation_id, control_key, result, reason_code, clean_valid_until, recorded_at
-         FROM assessments
-        WHERE tenant_id = $1
-          AND legal_entity_id = $2
-          AND obligation_id = ANY($3::uuid[])
-          AND control_key = ANY($4::text[])
-        ORDER BY obligation_id, control_key, recorded_at DESC, id DESC`,
-      [...params, Object.values(READINESS_CONTROL_KEYS)],
-    ),
-    client.query<{ obligation_id: string; total_clp: string }>(
-      `SELECT d.to_obligation_id AS obligation_id, sum(d.amount_clp)::text AS total_clp
-         FROM (
-           SELECT DISTINCT ol.to_obligation_id, cn.id, cn.amount_clp
-             FROM obligation_links ol
-             JOIN obligations cn
-               ON cn.tenant_id = ol.tenant_id
-              AND cn.legal_entity_id = ol.legal_entity_id
-              AND cn.id = ol.from_obligation_id
-            WHERE ol.tenant_id = $1
-              AND ol.legal_entity_id = $2
-              AND ol.link_type = 'credit_note'
-              AND cn.document_type = 'dte_61'
-              AND ol.to_obligation_id = ANY($3::uuid[])
-         ) d
-        GROUP BY d.to_obligation_id`,
-      params,
-    ),
-    client.query<{ obligation_id: string; total_clp: string }>(
-      `SELECT obligation_id, sum((payload->>'amountClp')::numeric)::text AS total_clp
-         FROM evidence
-        WHERE tenant_id = $1
-          AND legal_entity_id = $2
-          AND obligation_id = ANY($3::uuid[])
-          AND kind = 'bank_tx'
-          AND COALESCE(payload->>'direction', 'outflow') = 'outflow'
-          AND COALESCE(payload->>'reversed', 'false') <> 'true'
-          AND (payload->>'amountClp') ~ '^[0-9]+$'
-        GROUP BY obligation_id`,
-      params,
-    ),
-    client.query<{ obligation_id: string; evidence_count: string; latest_recorded_at: Date }>(
-      `SELECT obligation_id, count(*)::text AS evidence_count, max(recorded_at) AS latest_recorded_at
-         FROM evidence
-        WHERE tenant_id = $1
-          AND legal_entity_id = $2
-          AND obligation_id = ANY($3::uuid[])
-          AND kind = 'sii_rpetc_cession'
-        GROUP BY obligation_id`,
-      params,
-    ),
-    client.query<{
-      id: string;
-      obligation_id: string;
-      action: ReadinessDecisionFact['action'];
-      status: ReadinessDecisionFact['status'];
-      decision_recorded_at: Date;
-    }>(
-      `SELECT DISTINCT ON (d.obligation_id)
-          d.id,
-          d.obligation_id,
-          d.action,
-          de.status,
-          d.recorded_at AS decision_recorded_at
-         FROM decisions d
-         JOIN decision_events de
-           ON de.tenant_id = d.tenant_id
-          AND de.legal_entity_id = d.legal_entity_id
-          AND de.decision_id = d.id
-        WHERE d.tenant_id = $1
-          AND d.legal_entity_id = $2
-          AND d.obligation_id = ANY($3::uuid[])
-        ORDER BY d.obligation_id, d.recorded_at DESC, d.id DESC, de.recorded_at DESC, de.id DESC`,
-      params,
-    ),
-    client.query<{ obligation_id: string; batch_id: string; recorded_at: Date }>(
-      `SELECT DISTINCT ON (obligation_id) obligation_id, batch_id, recorded_at
-         FROM payment_batch_items
-        WHERE tenant_id = $1
-          AND legal_entity_id = $2
-          AND obligation_id = ANY($3::uuid[])
-        ORDER BY obligation_id, recorded_at DESC, id DESC`,
-      params,
-    ),
-  ]);
+  // One at a time: a single pg connection cannot run queries concurrently.
+  const assRes = await client.query<AssessmentRow>(
+    `SELECT DISTINCT ON (obligation_id, control_key)
+        id, obligation_id, control_key, result, reason_code, clean_valid_until, recorded_at
+       FROM assessments
+      WHERE tenant_id = $1
+        AND legal_entity_id = $2
+        AND obligation_id = ANY($3::uuid[])
+        AND control_key = ANY($4::text[])
+      ORDER BY obligation_id, control_key, recorded_at DESC, id DESC`,
+    [...params, Object.values(READINESS_CONTROL_KEYS)],
+  );
+  const cnRes = await client.query<{ obligation_id: string; total_clp: string }>(
+    `SELECT d.to_obligation_id AS obligation_id, sum(d.amount_clp)::text AS total_clp
+       FROM (
+         SELECT DISTINCT ol.to_obligation_id, cn.id, cn.amount_clp
+           FROM obligation_links ol
+           JOIN obligations cn
+             ON cn.tenant_id = ol.tenant_id
+            AND cn.legal_entity_id = ol.legal_entity_id
+            AND cn.id = ol.from_obligation_id
+          WHERE ol.tenant_id = $1
+            AND ol.legal_entity_id = $2
+            AND ol.link_type = 'credit_note'
+            AND cn.document_type = 'dte_61'
+            AND ol.to_obligation_id = ANY($3::uuid[])
+       ) d
+      GROUP BY d.to_obligation_id`,
+    params,
+  );
+  const bankRes = await client.query<{ obligation_id: string; total_clp: string }>(
+    `SELECT obligation_id, sum((payload->>'amountClp')::numeric)::text AS total_clp
+       FROM evidence
+      WHERE tenant_id = $1
+        AND legal_entity_id = $2
+        AND obligation_id = ANY($3::uuid[])
+        AND kind = 'bank_tx'
+        AND COALESCE(payload->>'direction', 'outflow') = 'outflow'
+        AND COALESCE(payload->>'reversed', 'false') <> 'true'
+        AND (payload->>'amountClp') ~ '^[0-9]+$'
+      GROUP BY obligation_id`,
+    params,
+  );
+  const cesRes = await client.query<{ obligation_id: string; evidence_count: string; latest_recorded_at: Date }>(
+    `SELECT obligation_id, count(*)::text AS evidence_count, max(recorded_at) AS latest_recorded_at
+       FROM evidence
+      WHERE tenant_id = $1
+        AND legal_entity_id = $2
+        AND obligation_id = ANY($3::uuid[])
+        AND kind = 'sii_rpetc_cession'
+      GROUP BY obligation_id`,
+    params,
+  );
+  const decRes = await client.query<{
+    id: string;
+    obligation_id: string;
+    action: ReadinessDecisionFact['action'];
+    status: ReadinessDecisionFact['status'];
+    decision_recorded_at: Date;
+  }>(
+    `SELECT DISTINCT ON (d.obligation_id)
+        d.id,
+        d.obligation_id,
+        d.action,
+        de.status,
+        d.recorded_at AS decision_recorded_at
+       FROM decisions d
+       JOIN decision_events de
+         ON de.tenant_id = d.tenant_id
+        AND de.legal_entity_id = d.legal_entity_id
+        AND de.decision_id = d.id
+      WHERE d.tenant_id = $1
+        AND d.legal_entity_id = $2
+        AND d.obligation_id = ANY($3::uuid[])
+      ORDER BY d.obligation_id, d.recorded_at DESC, d.id DESC, de.recorded_at DESC, de.id DESC`,
+    params,
+  );
+  const batchRes = await client.query<{ obligation_id: string; batch_id: string; recorded_at: Date }>(
+    `SELECT DISTINCT ON (obligation_id) obligation_id, batch_id, recorded_at
+       FROM payment_batch_items
+      WHERE tenant_id = $1
+        AND legal_entity_id = $2
+        AND obligation_id = ANY($3::uuid[])
+      ORDER BY obligation_id, recorded_at DESC, id DESC`,
+    params,
+  );
 
   const assByKey = new Map<string, AssessmentRow>();
   for (const row of assRes.rows) assByKey.set(`${row.obligation_id}|${row.control_key}`, row);

@@ -635,7 +635,7 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
                 type: 'text',
                 text: JSON.stringify({
                   binding: false,
-                  reviewUrl: 'http://localhost:5173/?draft=signed-token',
+                  reviewUrl: 'http://localhost:5173/review#draft=signed-token',
                   toolReceived: payload.params?.name,
                   argsReceived: payload.params?.arguments,
                 }),
@@ -699,7 +699,7 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
       tool: 'propose_decision_draft',
       data: {
         binding: false,
-        reviewUrl: 'http://localhost:5173/?draft=signed-token',
+        reviewUrl: 'http://localhost:5173/review#draft=signed-token',
       },
     });
 

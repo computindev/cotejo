@@ -14,6 +14,7 @@
  *   - Folio 4001 (DTE 33): clean + active CFO `approve_for_payment` decision + duplicate ingestion occurrence
  *   - Folio 4002 (DTE 33): exception (`CESSION_DETECTED` to Factoring Austral S.A.)
  *   - Folio 801  (DTE 61): not_applicable (Credit Note, non-cedible under Ley 19.983)
+ *   - Folios 4010 & 4011 (DTE 33): clean, unpaid and ready to approve (green in the Semáforo)
  *   - 2 Policy Rules:
  *     1. `maestranza-ceded-dte33-redirect` (`propose` mode — matches Folio 4002 -> `redirect_to_cessionaire`)
  *     2. `cordillera-missing-rpetc-hold` (`shadow` mode — matches Folio 4003 -> `hold_payment`)
@@ -678,6 +679,47 @@ async function main() {
       stats.created += 1;
     } else {
       stats.reused += 1;
+    }
+
+    // 2e-quater-bis. Two unpaid invoices ready to approve, so the Semáforo opens with something payable
+    for (const demo of [
+      { folio: '4010', issuerRut: RUT_PROV_INDUSTRIAL, issuerName: 'Industrial Proveedor SpA', amountClp: 8_400_000 },
+      { folio: '4011', issuerRut: RUT_PROV_PACIFICO, issuerName: 'Servicios Pacifico Ltda', amountClp: 2_150_000 },
+    ]) {
+      const found = await findObligationByKey(
+        runtimePool,
+        scopeLogistica,
+        demo.issuerRut,
+        'dte_33',
+        demo.folio,
+      );
+      const issuedAt = new Date('2026-11-10T10:00:00Z');
+      const obligationId =
+        found?.id ??
+        (
+          await ingestObligation(runtimePool, scopeLogistica, {
+            ...demo,
+            documentType: 'dte_33',
+            issuedAt,
+            effectiveAt: issuedAt,
+            siiReceivedAt: new Date('2026-11-10T10:30:00Z'),
+            source: 'sii_rcv_csv',
+            rawHash: crypto
+              .createHash('sha256')
+              .update(`seed:logistica:dte_33:${demo.folio}`)
+              .digest('hex'),
+          })
+        ).obligationId;
+      const pack = await getObligationAuditPack(runtimePool, scopeLogistica, obligationId);
+      const cleanUntil = pack?.assessments
+        .filter((a) => a.controlKey === 'cl.sii.rpetc_cession')
+        .at(-1)?.cleanValidUntil;
+      if (!cleanUntil || new Date(cleanUntil).getTime() < Date.now() + 60 * 60 * 1000) {
+        await evaluateAndPersistCession(runtimePool, scopeLogistica, obligationId);
+        stats.created += 1;
+      } else {
+        stats.reused += 1;
+      }
     }
 
     const hasFreshRcvSnap = await withTenantTx(

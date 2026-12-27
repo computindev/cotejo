@@ -2,7 +2,7 @@
  * Idempotent Development Demo Seeder for Cotejo (PostgreSQL 17 + FORCE RLS + Better-auth).
  *
  * Seeds:
- * - Applies idempotent `002_auth_sessions.sql` schema if needed (local PG17 Better-auth + API keys)
+ * - Ensures all numbered SQL migrations (`001`..`005`+) are applied via `scripts/migrate-db.mjs`
  * - Tenant: "Grupo Andino Demo"
  * - Demo Better-auth user: `cfo@grupoandino.cl` / `CotejoDemo2026!`
  *   - Memberships to BOTH `Andino Logistica SpA` (default active) and `Andino Inmobiliaria Ltda`
@@ -26,8 +26,8 @@
  * before inserting so re-runs produce zero duplicates and zero errors.
  */
 
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { computeRutDv, normalizeRut } from '../packages/adapters/src/index.js';
@@ -61,14 +61,7 @@ import {
 import { createCotejoAuth } from '../apps/server/src/auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const AUTH_SCHEMA_SQL_PATH = path.resolve(
-  __dirname,
-  '../packages/db/sql/002_auth_sessions.sql',
-);
-const SYNC_COVERAGE_SQL_PATH = path.resolve(
-  __dirname,
-  '../packages/db/sql/003_sync_coverage.sql',
-);
+const MIGRATE_SCRIPT_PATH = path.resolve(__dirname, './migrate-db.mjs');
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -127,12 +120,16 @@ async function main() {
 
   try {
     // -----------------------------------------------------------------------
-    // 0. Ensure 002_auth_sessions.sql & 003_sync_coverage.sql exist (idempotent)
+    // 0. Run idempotent SQL migration runner (001..005+) without replaying
+    //    earlier raw SQL files over newer hardening migrations.
     // -----------------------------------------------------------------------
-    const authSchemaSql = await fs.promises.readFile(AUTH_SCHEMA_SQL_PATH, 'utf8');
-    await adminPool.query(authSchemaSql);
-    const syncCoverageSql = await fs.promises.readFile(SYNC_COVERAGE_SQL_PATH, 'utf8');
-    await adminPool.query(syncCoverageSql);
+    execFileSync(process.execPath, [MIGRATE_SCRIPT_PATH], {
+      stdio: 'inherit',
+      env: {
+        ...process.env,
+        DATABASE_ADMIN_URL: ADMIN_URL,
+      },
+    });
 
     authPool = createPool(AUTH_RUNTIME_URL);
     await assertRuntimeRole(runtimePool, 'app_runtime');

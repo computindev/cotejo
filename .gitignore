@@ -11,3 +11,7 @@ dist-server/
 HANDOFF.md
 docs/research/
 docs/architecture-blueprint.html
+
+# Private agent session notes and memory (public repo)
+/sessions/
+/.pi/

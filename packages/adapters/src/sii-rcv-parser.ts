@@ -21,6 +21,43 @@ export interface RcvParseResult {
   rows: ParsedRcvObligation[];
   warnings: string[];
   payloadSha256: string;
+  /**
+   * Structured file-level rejection (no rows parsed). `RCV_VENTAS_NOT_SUPPORTED` means the
+   * file is a *Registro de Ventas* (sales) export, which must never be ingested as payables.
+   */
+  error?: RcvParseError;
+}
+
+export type RcvParseErrorCode =
+  | 'RCV_VENTAS_NOT_SUPPORTED'
+  | 'RCV_MISSING_REQUIRED_COLUMNS'
+  | 'RCV_EMPTY';
+
+export interface RcvParseError {
+  code: RcvParseErrorCode;
+  message: string;
+  /** Actionable Spanish guidance for normie users. */
+  guidanceEs: string;
+}
+
+const RCV_ISSUER_RUT_HEADERS = ['rut_proveedor', 'rut_emisor'] as const;
+const RCV_SALES_RUT_HEADERS = ['rut_cliente', 'rut_receptor', 'rut_comprador'] as const;
+
+/**
+ * Classifies normalized RCV headers: `compras` (has exact `rut_proveedor` / `rut_emisor`),
+ * `ventas` (has `rut_cliente`-style column without an issuer RUT column), or `unknown`.
+ */
+export function classifyRcvHeaders(
+  normalizedHeaders: readonly string[],
+): 'compras' | 'ventas' | 'unknown' {
+  const hasIssuer = normalizedHeaders.some((h) =>
+    (RCV_ISSUER_RUT_HEADERS as readonly string[]).includes(h),
+  );
+  if (hasIssuer) return 'compras';
+  const hasSalesCounterparty = normalizedHeaders.some((h) =>
+    (RCV_SALES_RUT_HEADERS as readonly string[]).includes(h),
+  );
+  return hasSalesCounterparty ? 'ventas' : 'unknown';
 }
 
 const SII_DOC_MAP: Record<string, DocumentType> = {
@@ -216,7 +253,17 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
     .filter((l) => l.length > 0);
 
   if (lines.length < 2) {
-    return { rows: [], warnings: ['RCV CSV has no data rows'], payloadSha256 };
+    return {
+      rows: [],
+      warnings: ['RCV CSV has no data rows'],
+      payloadSha256,
+      error: {
+        code: 'RCV_EMPTY',
+        message: 'RCV CSV has no data rows',
+        guidanceEs:
+          'El archivo no tiene filas de facturas. Descarga nuevamente el Registro de Compras desde el SII.',
+      },
+    };
   }
 
   const headerLine = lines[0]!;
@@ -232,10 +279,40 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
       (h, idx) => !excludeIdx.includes(idx) && aliases.some((a) => h.includes(a)),
     );
   };
+  const findExact = (aliases: readonly string[], excludeIdx: number[] = []): number =>
+    headers.findIndex((h, idx) => !excludeIdx.includes(idx) && aliases.includes(h));
+
+  if (classifyRcvHeaders(headers) === 'ventas') {
+    const message =
+      'RCV_VENTAS_NOT_SUPPORTED: file looks like an SII Registro de Ventas (rut_cliente without rut_proveedor/rut_emisor); only Registro de Compras can be ingested as payables';
+    return {
+      rows: [],
+      warnings: [message],
+      payloadSha256,
+      error: {
+        code: 'RCV_VENTAS_NOT_SUPPORTED',
+        message,
+        guidanceEs:
+          'Este archivo es de Ventas; sube tu Registro de Compras (SII > Registro de Compras y Ventas > Compras > Descargar detalles).',
+      },
+    };
+  }
 
   const colTipo = findCol(['tipo_doc', 'tipo_dte', 'tipo_documento']);
-  const colRut = findCol(['rut_proveedor', 'rut_emisor', 'rut']);
-  const colRazon = findCol(['razon_social', 'nombre_proveedor', 'emisor']);
+  // Exact normalized issuer RUT column only: never "any header containing rut".
+  const colRut = findExact(RCV_ISSUER_RUT_HEADERS);
+  const colRazon = (() => {
+    const exclude = colRut >= 0 ? [colRut] : [];
+    const exact = findExact(
+      ['razon_social', 'razon_social_proveedor', 'razon_social_emisor', 'nombre_emisor', 'nombre_proveedor', 'proveedor'],
+      exclude,
+    );
+    if (exact >= 0) return exact;
+    return headers.findIndex(
+      (h, idx) =>
+        !exclude.includes(idx) && !h.startsWith('rut') && (h.includes('razon_social') || h.includes('nombre_')),
+    );
+  })();
   const colFolio = findCol(['folio']);
   const colFechaRecepcion = findCol([
     'fecha_recepcion',
@@ -250,9 +327,24 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
   const colMonto = findCol(['monto_total', 'total']);
 
   if (colTipo < 0 || colRut < 0 || colFolio < 0 || colFecha < 0 || colMonto < 0) {
-    throw new Error(
-      `Missing required SII RCV columns. Found headers: ${headers.join(', ')}`,
-    );
+    const missing = [
+      colTipo < 0 ? 'tipo_doc' : null,
+      colRut < 0 ? 'rut_proveedor' : null,
+      colFolio < 0 ? 'folio' : null,
+      colFecha < 0 ? 'fecha_docto' : null,
+      colMonto < 0 ? 'monto_total' : null,
+    ].filter((c): c is string => c !== null);
+    const message = `RCV_MISSING_REQUIRED_COLUMNS: Missing required SII RCV columns (${missing.join(', ')}). Found headers: ${headers.join(', ')}`;
+    return {
+      rows: [],
+      warnings: [message],
+      payloadSha256,
+      error: {
+        code: 'RCV_MISSING_REQUIRED_COLUMNS',
+        message,
+        guidanceEs: `Faltan columnas del Registro de Compras del SII (${missing.join(', ')}). Descarga el detalle de Compras desde el SII sin modificar los encabezados.`,
+      },
+    };
   }
 
   const rows: ParsedRcvObligation[] = [];
@@ -277,7 +369,8 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
       const siiReceivedAt =
         rawReceiptDate.length > 0 ? parseChileanDate(rawReceiptDate) : null;
       const amountClp = parseClpAmount(cells[colMonto] ?? '');
-      const issuerName = colRazon >= 0 ? (cells[colRazon] ?? '').trim() : '';
+      const issuerName =
+        colRazon >= 0 ? (cells[colRazon] ?? '').replace(/\s+/g, ' ').trim() : '';
       const rawHash = crypto.createHash('sha256').update(rawLine).digest('hex');
 
       rows.push(

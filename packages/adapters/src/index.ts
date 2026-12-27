@@ -4,3 +4,7 @@ export * from './sii-rcv-parser.js';
 export * from './sii-rpetc-parser.js';
 export * from './payment-batch-exporter.js';
 export * from './bank-statement-parser.js';
+export * from './decode-text.js';
+export * from './xlsx-sheet-reader.js';
+export * from './bank-profiles.js';
+export * from './file-sniffer.js';

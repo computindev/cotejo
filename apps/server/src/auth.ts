@@ -4,6 +4,7 @@ import { z } from 'zod';
 import {
   listUserMemberships,
   verifyMcpApiKey,
+  type McpApiKeyScope,
   type TenantScope,
   type UserMembership,
 } from '@cotejo/db';
@@ -29,6 +30,13 @@ export interface ResolvedHumanSession {
   user: AuthenticatedHuman;
   memberships: UserMembership[];
   activeMembership: UserMembership | null;
+  /**
+   * Set when the client explicitly sent a `cotejo_active_entity` cookie that is
+   * malformed or points to a `(tenantId, legalEntityId)` outside the user's
+   * memberships. Callers MUST reject domain requests with `403 FORBIDDEN_ENTITY_SCOPE`
+   * instead of silently falling back to another legal entity.
+   */
+  activeEntityError?: 'FORBIDDEN_ENTITY_SCOPE';
 }
 
 export interface SessionApiResponse {
@@ -101,24 +109,44 @@ export function parseCookieHeader(cookieHeader: string | null): Map<string, stri
   return cookies;
 }
 
-export function parseActiveEntityCookie(req: Request): TenantScope | null {
+export type ActiveEntityCookieInspection =
+  | { present: false }
+  | { present: true; valid: false }
+  | { present: true; valid: true; scope: TenantScope };
+
+export function inspectActiveEntityCookie(
+  req: Request,
+): ActiveEntityCookieInspection {
   const cookies = parseCookieHeader(req.headers.get('cookie'));
   const raw = cookies.get(ACTIVE_ENTITY_COOKIE_NAME);
-  if (!raw) return null;
+  if (raw === undefined || raw.trim() === '') {
+    return { present: false };
+  }
 
-  const parts = raw.split(':');
-  if (parts.length !== 2) return null;
+  const parts = raw.trim().split(':');
+  if (parts.length !== 2) {
+    return { present: true, valid: false };
+  }
 
   const tenantParsed = UuidSchema.safeParse(parts[0]);
   const entityParsed = UuidSchema.safeParse(parts[1]);
   if (!tenantParsed.success || !entityParsed.success) {
-    return null;
+    return { present: true, valid: false };
   }
 
   return {
-    tenantId: tenantParsed.data,
-    legalEntityId: entityParsed.data,
+    present: true,
+    valid: true,
+    scope: {
+      tenantId: tenantParsed.data,
+      legalEntityId: entityParsed.data,
+    },
   };
+}
+
+export function parseActiveEntityCookie(req: Request): TenantScope | null {
+  const inspected = inspectActiveEntityCookie(req);
+  return inspected.present && inspected.valid ? inspected.scope : null;
 }
 
 export function serializeActiveEntityCookie(
@@ -157,19 +185,26 @@ export async function resolveHumanSession(
   };
 
   const memberships = await listUserMemberships(authPool, user.id);
-  const requestedScope = parseActiveEntityCookie(req);
+  const cookieState = inspectActiveEntityCookie(req);
 
   let activeMembership: UserMembership | null = null;
-  if (requestedScope) {
-    activeMembership =
-      memberships.find(
-        (m) =>
-          m.tenantId === requestedScope.tenantId &&
-          m.legalEntityId === requestedScope.legalEntityId,
-      ) ?? null;
-  }
+  let activeEntityError: 'FORBIDDEN_ENTITY_SCOPE' | undefined;
 
-  if (!activeMembership && memberships.length > 0) {
+  if (cookieState.present) {
+    if (!cookieState.valid) {
+      activeEntityError = 'FORBIDDEN_ENTITY_SCOPE';
+    } else {
+      activeMembership =
+        memberships.find(
+          (m) =>
+            m.tenantId === cookieState.scope.tenantId &&
+            m.legalEntityId === cookieState.scope.legalEntityId,
+        ) ?? null;
+      if (!activeMembership) {
+        activeEntityError = 'FORBIDDEN_ENTITY_SCOPE';
+      }
+    }
+  } else if (memberships.length > 0) {
     activeMembership = memberships[0]!;
   }
 
@@ -177,6 +212,7 @@ export async function resolveHumanSession(
     user,
     memberships,
     activeMembership,
+    ...(activeEntityError ? { activeEntityError } : {}),
   };
 }
 
@@ -215,7 +251,13 @@ export async function resolveMcpAuth(
   auth: CotejoAuth,
   authPool: pg.Pool,
   req: Request,
-): Promise<{ actorId: string; userId?: string; role?: string; scope: TenantScope } | null> {
+): Promise<{
+  actorId: string;
+  userId?: string;
+  role?: string;
+  scopes: McpApiKeyScope[];
+  scope: TenantScope;
+} | null> {
   const authHeader = req.headers.get('authorization');
   if (authHeader !== null) {
     const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
@@ -230,6 +272,7 @@ export async function resolveMcpAuth(
       actorId: `mcp-key:${verified.keyId}`,
       userId: verified.createdByUserId,
       role: 'viewer',
+      scopes: [...verified.scopes],
       scope: {
         tenantId: verified.tenantId,
         legalEntityId: verified.legalEntityId,
@@ -238,7 +281,7 @@ export async function resolveMcpAuth(
   }
 
   const human = await resolveHumanSession(auth, authPool, req);
-  if (!human?.activeMembership) {
+  if (!human || human.activeEntityError || !human.activeMembership) {
     return null;
   }
 
@@ -246,6 +289,7 @@ export async function resolveMcpAuth(
     actorId: human.user.email,
     userId: human.user.id,
     role: human.activeMembership.role,
+    scopes: ['mcp:read', 'mcp:draft'],
     scope: {
       tenantId: human.activeMembership.tenantId,
       legalEntityId: human.activeMembership.legalEntityId,

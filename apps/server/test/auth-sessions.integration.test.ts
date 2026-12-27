@@ -462,17 +462,28 @@ describe('Better-auth Local PG17 Sessions, Multi-RUT Switching & Scoped MCP API 
       'FORBIDDEN_ENTITY_SCOPE',
     );
 
-    // Tampered active-entity cookie targeting Tenant B MUST NOT leak Tenant B data
+    // Tampered active-entity cookie targeting Tenant B MUST be rejected fail-closed with 403
+    // (never silently falling back to another legal entity or leaking Tenant B data)
     const tamperedJar = new Map(cookieJar);
     tamperedJar.set(ACTIVE_ENTITY_COOKIE_NAME, `${tenantB}:${entityB1}`);
     const tamperedQueueRes = await app.request('/api/queue', {
       headers: { cookie: cookieHeaderFromJar(tamperedJar) },
     });
-    expect(tamperedQueueRes.status).toBe(200);
-    const tamperedQueueJson = (await tamperedQueueRes.json()) as {
-      items: Array<{ folio: string }>;
-    };
-    expect(tamperedQueueJson.items.map((i) => i.folio)).toEqual(['101']);
+    expect(tamperedQueueRes.status).toBe(403);
+    expect(((await tamperedQueueRes.json()) as { error: string }).error).toBe(
+      'FORBIDDEN_ENTITY_SCOPE',
+    );
+
+    // Malformed active-entity cookie MUST also be rejected with 403 FORBIDDEN_ENTITY_SCOPE
+    const malformedJar = new Map(cookieJar);
+    malformedJar.set(ACTIVE_ENTITY_COOKIE_NAME, 'not-a-valid-uuid-pair');
+    const malformedQueueRes = await app.request('/api/queue', {
+      headers: { cookie: cookieHeaderFromJar(malformedJar) },
+    });
+    expect(malformedQueueRes.status).toBe(403);
+    expect(((await malformedQueueRes.json()) as { error: string }).error).toBe(
+      'FORBIDDEN_ENTITY_SCOPE',
+    );
 
     // 11. Create scoped read-only + draft-proposal /mcp API key for active Entity A2
     const createKeyRes = await app.request('/api/auth/api-keys', {
@@ -604,6 +615,100 @@ describe('Better-auth Local PG17 Sessions, Multi-RUT Switching & Scoped MCP API 
       }),
     });
     expect(mcpWithCookieRes.status).toBe(200);
+
+    // 14b. Enforce MCP API key scope isolation (mcp:read-only vs mcp:draft-only)
+    const readOnlyKeyRes = await app.request('/api/auth/api-keys', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin,
+        cookie: cookieHeaderFromJar(cookieJar),
+      },
+      body: JSON.stringify({
+        label: 'Read-Only MCP Auditor',
+        scopes: ['mcp:read'],
+      }),
+    });
+    expect(readOnlyKeyRes.status).toBe(201);
+    const readOnlyKey = (await readOnlyKeyRes.json()) as { rawKey: string; scopes: string[] };
+    expect(readOnlyKey.scopes).toEqual(['mcp:read']);
+
+    const mcpReadListRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${readOnlyKey.rawKey}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 101, method: 'tools/list', params: {} }),
+    });
+    expect(mcpReadListRes.status).toBe(200);
+    const mcpReadTools = (
+      (await mcpReadListRes.json()) as { result: { tools: Array<{ name: string }> } }
+    ).result.tools.map((t) => t.name);
+    expect(mcpReadTools).toHaveLength(10);
+    expect(mcpReadTools).not.toContain('propose_decision_draft');
+
+    // Calling propose_decision_draft with mcp:read-only key MUST fail
+    const mcpReadDraftAttempt = await app.request('/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${readOnlyKey.rawKey}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 102,
+        method: 'tools/call',
+        params: {
+          name: 'propose_decision_draft',
+          arguments: {
+            obligationId: crypto.randomUUID(),
+            expectedAssessmentId: crypto.randomUUID(),
+            proposedAction: 'hold_payment',
+            rationale: 'Must be blocked under mcp:read scope',
+          },
+        },
+      }),
+    });
+    const mcpReadDraftJson = (await mcpReadDraftAttempt.json()) as {
+      error?: { code?: number; message?: string };
+      result?: { isError?: boolean };
+    };
+    expect(Boolean(mcpReadDraftJson.error) || mcpReadDraftJson.result?.isError === true).toBe(true);
+
+    // Draft-only key sees ONLY propose_decision_draft
+    const draftOnlyKeyRes = await app.request('/api/auth/api-keys', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin,
+        cookie: cookieHeaderFromJar(cookieJar),
+      },
+      body: JSON.stringify({
+        label: 'Draft-Only MCP Proposer',
+        scopes: ['mcp:draft'],
+      }),
+    });
+    expect(draftOnlyKeyRes.status).toBe(201);
+    const draftOnlyKey = (await draftOnlyKeyRes.json()) as { rawKey: string; scopes: string[] };
+    expect(draftOnlyKey.scopes).toEqual(['mcp:draft']);
+
+    const mcpDraftListRes = await app.request('/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${draftOnlyKey.rawKey}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 103, method: 'tools/list', params: {} }),
+    });
+    expect(mcpDraftListRes.status).toBe(200);
+    const mcpDraftTools = (
+      (await mcpDraftListRes.json()) as { result: { tools: Array<{ name: string }> } }
+    ).result.tools.map((t) => t.name);
+    expect(mcpDraftTools).toEqual(['propose_decision_draft']);
 
     // 15. Sign-out revokes Better-auth session & clears cotejo_active_entity cookie
     const signOutRes = await app.request('/api/auth/sign-out', {

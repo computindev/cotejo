@@ -449,7 +449,7 @@ describe('Milestone 8 P0/P1 Server & MCP Hardening Regression Suite (PG17 + FORC
     const listedNames = (
       (await listRes.json()) as { result: { tools: Array<{ name: string }> } }
     ).result.tools.map((t) => t.name);
-    expect(listedNames).toHaveLength(10);
+    expect(listedNames).toHaveLength(11);
     expect(listedNames).not.toContain('propose_decision_draft');
 
     const draftCallRes = await app.request('/mcp', {

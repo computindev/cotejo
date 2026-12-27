@@ -309,7 +309,7 @@ describe('Cotejo Control #3 Duplicate Detection E2E + MCP Integration (PG17 + FO
     });
     expect(restoreScanRes.status).toBe(200);
 
-    // 7. MCP Streamable HTTP: verify 11 read-only tools + check_duplicates + get_duplicate_queue
+    // 7. MCP Streamable HTTP: verify 12 tools + check_duplicates + get_duplicate_queue
     const mcpListRes = await app.request('/mcp', {
       method: 'POST',
       headers: mcpHeaders,
@@ -329,6 +329,7 @@ describe('Cotejo Control #3 Duplicate Detection E2E + MCP Integration (PG17 + FO
       'get_duplicate_queue',
       'get_exception_queue',
       'get_reconciliation_queue',
+      'get_semaforo',
       'list_policies',
       'propose_decision_draft',
     ]);

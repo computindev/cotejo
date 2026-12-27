@@ -23,6 +23,21 @@ export async function parseJsonBody(
   }
 }
 
+/** Maps a `recordDecision` failure to its HTTP status and stable error code. */
+export function decisionFailure(err: unknown): {
+  status: 400 | 409;
+  body: { error: string; detail?: string };
+} {
+  const detail = err instanceof Error ? err.message : String(err);
+  for (const error of ['STALE_ASSESSMENT_CAS', 'APPROVAL_REQUIRES_FRESH_CLEAN']) {
+    if (detail.includes(error)) return { status: 409, body: { error, detail } };
+  }
+  if (detail.includes('duplicate key') || detail.includes('idempotency_key')) {
+    return { status: 409, body: { error: 'DUPLICATE_IDEMPOTENCY_KEY' } };
+  }
+  return { status: 400, body: { error: 'DECISION_FAILED', detail } };
+}
+
 export function requireRoles(
   allowedRoles: readonly string[],
 ): MiddlewareHandler<{ Variables: { session: SessionContext } }> {

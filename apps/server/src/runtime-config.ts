@@ -1,3 +1,6 @@
+import { hkdfSync } from 'node:crypto';
+import { parseAssistantLlmUrl, type AssistantLlmConfig } from './copilot-routes.js';
+
 export const DEV_BETTER_AUTH_SECRET =
   'cotejo-dev-better-auth-secret-change-in-prod-32bytes!';
 export const DEV_DRAFT_SIGNING_SECRET =
@@ -18,6 +21,9 @@ export interface ResolvedServerRuntimeConfig {
   betterAuthUrl: string;
   betterAuthSecret: string;
   draftSigningSecret: string;
+  /** Approval-link key: derived from the auth secret, which audit-bundle verifiers never get. */
+  draftLinkSecret: string;
+  assistantLlm: AssistantLlmConfig | null;
   allowedOrigins: string[];
   vaultPublicKeyPem: string | null;
   vaultKekId: string;
@@ -73,6 +79,18 @@ export function resolveServerRuntimeConfig(
   const betterAuthSecret = env.BETTER_AUTH_SECRET?.trim() || DEV_BETTER_AUTH_SECRET;
   const draftSigningSecret = env.DRAFT_SIGNING_SECRET?.trim() || DEV_DRAFT_SIGNING_SECRET;
 
+  const draftLinkSecret = Buffer.from(
+    hkdfSync('sha256', betterAuthSecret, '', 'cotejo:draft-link-secret:v1', 32),
+  ).toString('hex');
+
+  const llmUrl = env.COTEJO_ASSISTANT_LLM_URL?.trim();
+  const llmModel = env.COTEJO_ASSISTANT_LLM_MODEL?.trim();
+  const llmApiKey = env.COTEJO_ASSISTANT_LLM_API_KEY?.trim();
+  const assistantLlm =
+    llmUrl && llmModel
+      ? { url: parseAssistantLlmUrl(llmUrl), model: llmModel, ...(llmApiKey ? { apiKey: llmApiKey } : {}) }
+      : null;
+
   const originList = [webBaseUrl, betterAuthUrl];
   if (!isProduction) {
     originList.push(`http://localhost:${port}`, `http://127.0.0.1:${port}`);
@@ -93,6 +111,8 @@ export function resolveServerRuntimeConfig(
     betterAuthUrl,
     betterAuthSecret,
     draftSigningSecret,
+    draftLinkSecret,
+    assistantLlm,
     allowedOrigins,
     vaultPublicKeyPem,
     vaultKekId,

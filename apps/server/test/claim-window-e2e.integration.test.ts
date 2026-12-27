@@ -342,6 +342,7 @@ describe('Cotejo Control #4 Ley 19.983 Claim Window E2E + MCP Integration (PG17 
       'get_duplicate_queue',
       'get_exception_queue',
       'get_reconciliation_queue',
+      'get_semaforo',
       'list_policies',
       'propose_decision_draft',
     ]);

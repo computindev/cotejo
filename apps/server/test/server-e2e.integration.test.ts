@@ -212,6 +212,7 @@ describe('Cotejo Server + MCP Streamable HTTP End-to-End Integration (Postgres 1
       'get_duplicate_queue',
       'get_exception_queue',
       'get_reconciliation_queue',
+      'get_semaforo',
       'list_policies',
       'propose_decision_draft',
     ]);
@@ -254,13 +255,21 @@ describe('Cotejo Server + MCP Streamable HTTP End-to-End Integration (Postgres 1
       reviewUrl: string;
     };
     expect(draftBody.binding).toBe(false);
-    expect(draftBody.reviewUrl).toContain('/?draft=');
+    expect(draftBody.reviewUrl).toContain('/review#draft=');
 
     // Server verifies the signed draft token cleanly
-    const token = new URL(draftBody.reviewUrl).searchParams.get('draft')!;
+    const token = new URL(draftBody.reviewUrl).hash.slice('#draft='.length);
     const verifyRes = await app.request(
-      `/api/drafts/verify?token=${encodeURIComponent(token)}`,
-      { headers: { authorization: 'Bearer valid-session' } },
+      '/api/drafts/verify',
+      {
+        method: 'POST',
+        headers: {
+          authorization: 'Bearer valid-session',
+          'content-type': 'application/json',
+          origin,
+        },
+        body: JSON.stringify({ token }),
+      },
     );
     expect(verifyRes.status).toBe(200);
     const verifyJson = (await verifyRes.json()) as {

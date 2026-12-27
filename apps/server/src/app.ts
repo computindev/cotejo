@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
+import { secureHeaders } from 'hono/secure-headers';
 import type pg from 'pg';
 import { z } from 'zod';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
@@ -41,7 +42,6 @@ import {
 } from '@cotejo/db';
 import {
   createCotejoMcpServer,
-  verifyDecisionDraftToken,
 } from '@cotejo/mcp';
 import {
   formatSessionApiResponse,
@@ -54,12 +54,15 @@ import {
 import { registerBatchRoutes } from './batch-routes.js';
 import { jsonCsrfGuard } from './csrf.js';
 import {
+  decisionFailure,
   FINANCIAL_MUTATION_ROLES,
   parseJsonBody,
   requireRoles,
   type SessionContext,
 } from './http.js';
 import { commitBankStatement, commitRcv, commitRpetc } from './ingest-service.js';
+import { registerCopilotRoutes, type AssistantLlmConfig } from './copilot-routes.js';
+import { registerReviewRoutes } from './review-routes.js';
 import { registerSemaforoRoutes } from './semaforo-routes.js';
 import { httpTelemetryMiddleware, type TelemetrySink } from './telemetry.js';
 import { registerUploadRoutes } from './upload-routes.js';
@@ -87,7 +90,14 @@ export interface CreateServerOptions {
   pool: pg.Pool;
   allowedOrigins: string[];
   webBaseUrl: string;
+  /** Signs audit bundles. Shared with whoever verifies them through the CLI. */
   draftSigningSecret: string;
+  /** Signs approval links. Must not be known to audit-bundle verifiers. */
+  draftLinkSecret?: string;
+  /** Lets the sign-in screen offer the seeded demo account. Never enable in production. */
+  demoMode?: boolean;
+  /** Optional intent-only classifier for Ayuda (off by default). */
+  assistantLlm?: AssistantLlmConfig;
   /**
    * Local PG17 Better-auth instance + least-privilege `auth_runtime` pool.
    * When provided, mounts `/api/auth/*`, `/api/session`, `/api/session/active-entity`,
@@ -203,6 +213,9 @@ export function createCotejoApp(options: CreateServerOptions) {
     allowedOrigins,
     webBaseUrl,
     draftSigningSecret,
+    draftLinkSecret = draftSigningSecret,
+    demoMode = false,
+    assistantLlm,
     auth,
     authPool,
     resolveSession,
@@ -224,6 +237,24 @@ export function createCotejoApp(options: CreateServerOptions) {
   const secureCookies = webBaseUrl.startsWith('https://');
   const app = new Hono<{ Variables: { session: SessionContext } }>();
 
+  app.use(
+    '*',
+    secureHeaders({
+      referrerPolicy: 'no-referrer',
+      xFrameOptions: 'DENY',
+      contentSecurityPolicy: {
+        defaultSrc: ["'self'"],
+        // React `style` props render as inline style attributes.
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", 'data:'],
+        objectSrc: ["'none'"],
+        baseUri: ["'none'"],
+        formAction: ["'self'"],
+        frameAncestors: ["'none'"],
+      },
+    }),
+  );
+
   // Zero-OTel redacted HTTP request telemetry middleware (route templates only)
   if (onEvent) {
     app.use('*', httpTelemetryMiddleware(onEvent));
@@ -235,6 +266,7 @@ export function createCotejoApp(options: CreateServerOptions) {
       service: 'cotejo-server',
       version: '0.0.1',
       vaultConfigured: Boolean(vault),
+      demoMode,
     }),
   );
 
@@ -929,29 +961,6 @@ export function createCotejoApp(options: CreateServerOptions) {
     return c.json(verification, 422);
   });
 
-  app.get('/api/drafts/verify', (c) => {
-    const session = c.get('session');
-    const token = c.req.query('token');
-    if (!token) {
-      return c.json({ error: 'MISSING_TOKEN' }, 400);
-    }
-    try {
-      const draft = verifyDecisionDraftToken(token, draftSigningSecret);
-      if (
-        draft.tenantId !== session.scope.tenantId ||
-        draft.legalEntityId !== session.scope.legalEntityId
-      ) {
-        return c.json({ error: 'DRAFT_SCOPE_MISMATCH' }, 403);
-      }
-      return c.json({ valid: true, draft });
-    } catch (err) {
-      return c.json(
-        { error: err instanceof Error ? err.message : 'INVALID_DRAFT' },
-        400,
-      );
-    }
-  });
-
   app.post('/api/decisions', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
     const session = c.get('session');
     const rawJson = await parseJsonBody(c);
@@ -974,23 +983,26 @@ export function createCotejoApp(options: CreateServerOptions) {
       });
       return c.json(dec, 201);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('STALE_ASSESSMENT_CAS')) {
-        return c.json({ error: 'STALE_ASSESSMENT_CAS', detail: msg }, 409);
-      }
-      if (msg.includes('APPROVAL_REQUIRES_FRESH_CLEAN')) {
-        return c.json({ error: 'APPROVAL_REQUIRES_FRESH_CLEAN', detail: msg }, 409);
-      }
-      if (msg.includes('duplicate key') || msg.includes('idempotency_key')) {
-        return c.json({ error: 'DUPLICATE_IDEMPOTENCY_KEY' }, 409);
-      }
-      return c.json({ error: 'DECISION_FAILED', detail: msg }, 400);
+      const failure = decisionFailure(err);
+      return c.json(failure.body, failure.status);
     }
   });
 
   registerUploadRoutes(app, { pool });
   registerSemaforoRoutes(app, { pool });
   registerBatchRoutes(app, { pool });
+  registerReviewRoutes(app, {
+    pool,
+    webBaseUrl,
+    draftSigningSecret: draftLinkSecret,
+    ...(authPool ? { authPool } : {}),
+  });
+  registerCopilotRoutes(app, {
+    pool,
+    webBaseUrl,
+    draftSigningSecret: draftLinkSecret,
+    ...(assistantLlm ? { assistantLlm } : {}),
+  });
 
   app.get('/api/policies', async (c) => {
     const session = c.get('session');
@@ -1133,7 +1145,7 @@ export function createCotejoApp(options: CreateServerOptions) {
       pool,
       scope: session.scope,
       webBaseUrl,
-      draftSigningSecret,
+      draftSigningSecret: draftLinkSecret,
       scopes: mcpScopes,
     });
 

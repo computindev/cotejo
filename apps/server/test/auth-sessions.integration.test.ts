@@ -646,7 +646,7 @@ describe('Better-auth Local PG17 Sessions, Multi-RUT Switching & Scoped MCP API 
     const mcpReadTools = (
       (await mcpReadListRes.json()) as { result: { tools: Array<{ name: string }> } }
     ).result.tools.map((t) => t.name);
-    expect(mcpReadTools).toHaveLength(10);
+    expect(mcpReadTools).toHaveLength(11);
     expect(mcpReadTools).not.toContain('propose_decision_draft');
 
     // Calling propose_decision_draft with mcp:read-only key MUST fail

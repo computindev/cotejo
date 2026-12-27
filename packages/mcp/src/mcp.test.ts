@@ -76,10 +76,11 @@ describe('@cotejo/mcp AX-First security invariants', () => {
       'get_duplicate_queue',
       'get_exception_queue',
       'get_reconciliation_queue',
+      'get_semaforo',
       'list_policies',
       'propose_decision_draft',
     ]);
-    expect(READ_ONLY_MCP_TOOLS).toHaveLength(11);
+    expect(READ_ONLY_MCP_TOOLS).toHaveLength(12);
     for (const tool of READ_ONLY_MCP_TOOLS) {
       expect(tool).not.toMatch(/approve|execute|mutate|pay|delete/i);
     }
@@ -107,8 +108,8 @@ describe('@cotejo/mcp AX-First security invariants', () => {
     ).toThrow(/DRAFT_TOKEN_EXPIRED/);
   });
 
-  it('enforces MCP scopes: default registers all 11 tools, mcp:read registers 10 (no propose_decision_draft), mcp:draft registers ONLY propose_decision_draft', async () => {
-    // 1. Default (scopes omitted): all 11 tools
+  it('enforces MCP scopes: default registers all 12 tools, mcp:read registers 11 (no propose_decision_draft), mcp:draft registers ONLY propose_decision_draft', async () => {
+    // 1. Default (scopes omitted): all 12 tools
     const defaultList = await callMcpJsonRpc(undefined, {
       jsonrpc: '2.0',
       id: 1,
@@ -123,7 +124,7 @@ describe('@cotejo/mcp AX-First security invariants', () => {
       .sort();
     expect(defaultTools).toEqual([...READ_ONLY_MCP_TOOLS]);
 
-    // 2. mcp:read only -> 10 read-only tools, NO propose_decision_draft
+    // 2. mcp:read only -> 11 read-only tools, NO propose_decision_draft
     const readOnlyList = await callMcpJsonRpc(['mcp:read'], {
       jsonrpc: '2.0',
       id: 2,
@@ -137,7 +138,7 @@ describe('@cotejo/mcp AX-First security invariants', () => {
       .map((t) => t.name)
       .sort();
     expect(readOnlyTools).toEqual([...MCP_READ_TOOLS]);
-    expect(readOnlyTools).toHaveLength(10);
+    expect(readOnlyTools).toHaveLength(11);
     expect(readOnlyTools).not.toContain('propose_decision_draft');
 
     // Calling propose_decision_draft on an mcp:read-only server MUST fail

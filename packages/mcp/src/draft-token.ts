@@ -15,6 +15,8 @@ export const DecisionDraftPayloadSchema = z.object({
   ]),
   rationale: z.string().min(3).max(1000),
   agentLabel: z.string().min(1).max(120),
+  /** Authenticated requester; absent when an external agent prepared the draft. */
+  requestedByUser: z.string().min(1).max(320).optional(),
   issuedAtEpochMs: z.number().int().positive(),
   expiresAtEpochMs: z.number().int().positive(),
 });
@@ -33,14 +35,19 @@ function base64UrlDecode(str: string): string {
   return Buffer.from(padded, 'base64').toString('utf8');
 }
 
+/** Domain-separated key, so a signature made for anything else never validates as a draft. */
+function draftHmac(encoded: string, secret: string): string {
+  const key = Buffer.from(crypto.hkdfSync('sha256', secret, '', 'cotejo:decision-draft:v1', 32));
+  return base64UrlEncode(crypto.createHmac('sha256', key).update(encoded).digest());
+}
+
 export function signDecisionDraftToken(
   payload: DecisionDraftPayload,
   secret: string,
 ): string {
   const validated = DecisionDraftPayloadSchema.parse(payload);
   const encoded = base64UrlEncode(JSON.stringify(validated));
-  const sig = crypto.createHmac('sha256', secret).update(encoded).digest();
-  return `${encoded}.${base64UrlEncode(sig)}`;
+  return `${encoded}.${draftHmac(encoded, secret)}`;
 }
 
 export function verifyDecisionDraftToken(
@@ -53,9 +60,7 @@ export function verifyDecisionDraftToken(
     throw new Error('INVALID_DRAFT_TOKEN_FORMAT');
   }
   const [encoded, sigPart] = parts as [string, string];
-  const expectedSig = base64UrlEncode(
-    crypto.createHmac('sha256', secret).update(encoded).digest(),
-  );
+  const expectedSig = draftHmac(encoded, secret);
 
   const a = Buffer.from(sigPart);
   const b = Buffer.from(expectedSig);

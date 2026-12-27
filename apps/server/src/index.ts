@@ -44,6 +44,9 @@ const app = createCotejoApp({
   allowedOrigins: config.allowedOrigins,
   webBaseUrl: config.webBaseUrl,
   draftSigningSecret: config.draftSigningSecret,
+  draftLinkSecret: config.draftLinkSecret,
+  demoMode: !config.isProduction,
+  ...(config.assistantLlm ? { assistantLlm: config.assistantLlm } : {}),
   onEvent: (event) => {
     // Strictly redacted PII-free JSON telemetry (zero OTel dependencies)
     process.stdout.write(`${JSON.stringify(event)}\n`);

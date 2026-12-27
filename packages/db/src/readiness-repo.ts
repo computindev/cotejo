@@ -90,7 +90,7 @@ export interface SemaforoResponse {
   /** Whole-entity summary computed BEFORE filtering/pagination. */
   summary: ReadinessSummary;
   filter: { light: ReadinessLight | null; limit: number; offset: number };
-  /** Number of items matching `filter.light` (before offset/limit). */
+  /** Number of items matching every filter (before offset/limit). */
   totalFiltered: number;
   items: SemaforoItem[];
 }
@@ -101,6 +101,11 @@ export interface LoadReadinessOptions {
 
 export interface LoadSemaforoOptions {
   light?: ReadinessLight;
+  obligationId?: string;
+  /** Canonical folio (no leading zeros). */
+  folio?: string;
+  /** Normalized RUT (`12345678-K`). */
+  issuerRut?: string;
   limit?: number;
   offset?: number;
 }
@@ -465,7 +470,13 @@ export async function loadSemaforo(
       }),
     ),
   );
-  const filtered = light ? all.filter((item) => item.readiness.light === light) : all;
+  const filtered = all.filter(
+    (item) =>
+      (!light || item.readiness.light === light) &&
+      (!options.obligationId || item.obligationId === options.obligationId) &&
+      (!options.folio || item.folio === options.folio) &&
+      (!options.issuerRut || item.issuerRut === options.issuerRut),
+  );
 
   return {
     evaluatedAt: loaded.evaluatedAt,

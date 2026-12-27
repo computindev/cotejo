@@ -838,6 +838,31 @@ export async function recordDecision(
   );
 }
 
+/** Decision already recorded under an idempotency key, if any. */
+export async function findDecisionByIdempotencyKey(
+  pool: pg.Pool,
+  scope: TenantScope,
+  idempotencyKey: string,
+): Promise<{ action: string; actorId: string; recordedAt: Date } | null> {
+  return withTenantTx(
+    pool,
+    scope,
+    async (client) => {
+      const res = await client.query<{ action: string; actor_id: string; recorded_at: Date }>(
+        `SELECT action, actor_id, recorded_at
+           FROM decisions
+          WHERE tenant_id = $1 AND legal_entity_id = $2 AND idempotency_key = $3`,
+        [scope.tenantId, scope.legalEntityId, idempotencyKey],
+      );
+      const row = res.rows[0];
+      return row
+        ? { action: row.action, actorId: row.actor_id, recordedAt: row.recorded_at }
+        : null;
+    },
+    { readOnly: true },
+  );
+}
+
 export async function queryObligationAsOf(
   pool: pg.Pool,
   scope: TenantScope,

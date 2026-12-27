@@ -4,7 +4,6 @@ import {
   AuditPackSchema,
   ClaimWindowResponseSchema,
   CreatedMcpApiKeySchema,
-  DraftVerifyResponseSchema,
   DuplicatesResponseSchema,
   IngestBankStatementResponseSchema,
   IngestRcvResponseSchema,
@@ -436,8 +435,8 @@ describe('PaymentBatchBlockedSchema & exportPaymentBatch', () => {
   });
 });
 
-describe('Ingest & Draft schemas', () => {
-  it('validates RCV, RPETC, and draft verification responses', () => {
+describe('Ingest schemas', () => {
+  it('validates RCV and RPETC responses', () => {
     const rcv = IngestRcvResponseSchema.parse({
       ingestedCount: 1,
       warnings: [],
@@ -470,19 +469,6 @@ describe('Ingest & Draft schemas', () => {
       ],
     });
     expect(rpetc.reevaluated[0]?.supersededDecisionIds).toEqual(['dec-1']);
-
-    const draft = DraftVerifyResponseSchema.parse({
-      valid: true,
-      draft: {
-        obligationId: 'obl-1',
-        expectedAssessmentId: 'ass-1',
-        proposedAction: 'redirect_to_cessionaire',
-        rationale: 'Cesión verificada en RPETC',
-        agentLabel: 'claude-desktop',
-        expiresAtEpochMs: 1798300000000,
-      },
-    });
-    expect(draft.draft.proposedAction).toBe('redirect_to_cessionaire');
   });
 });
 
@@ -2374,7 +2360,7 @@ describe('Control #4 Claim Window (Ley 19.983) Schemas, Helpers & Client', () =>
   });
 });
 
-describe('Credential Vault (Kody Lock) Schemas & API Client', () => {
+describe('Credential Vault (lock policy) Schemas & API Client', () => {
   const sampleCred = {
     id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
     provider: 'banco_chile',

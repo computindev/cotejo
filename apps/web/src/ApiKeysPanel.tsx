@@ -38,7 +38,7 @@ export function ApiKeysPanel({
   const [label, setLabel] = useState('');
   const [expiresInDays, setExpiresInDays] = useState('90');
   const [scopeRead, setScopeRead] = useState(true);
-  const [scopeDraft, setScopeDraft] = useState(true);
+  const [scopeDraft, setScopeDraft] = useState(false);
 
   const [createdKey, setCreatedKey] = useState<CreatedMcpApiKey | null>(null);
   const [copiedTarget, setCopiedTarget] = useState<'rawKey' | 'snippet' | 'placeholder' | null>(
@@ -485,11 +485,10 @@ export function ApiKeysPanel({
         </section>
       )}
 
-      {/* Credential Vault (Kody Lock) Governance Section */}
-      <VaultPanel
-        activeEntityName={activeEntityName}
-        activeEntityRut={activeEntityRut}
-      />
+      <details className="card">
+        <summary>Configuración avanzada (Seguridad / Vault)</summary>
+        <VaultPanel activeEntityName={activeEntityName} activeEntityRut={activeEntityRut} />
+      </details>
     </div>
   );
 }

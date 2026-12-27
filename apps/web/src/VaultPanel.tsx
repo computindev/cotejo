@@ -246,12 +246,12 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
   return (
     <section
       className="panel vault-section"
-      aria-label="Bóveda de Credenciales (Kody Lock)"
+      aria-label="Bóveda de Credenciales"
     >
       <div className="panel-header">
         <div className="form-row">
           <h2 className="panel-title">
-            Bóveda de Credenciales (Kody Lock)
+            Bóveda de Credenciales
             <span className="pill pill-clean">RSA-OAEP · Solo Metadatos</span>
           </h2>
           {activeEntityName && (
@@ -278,7 +278,7 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
           Las credenciales bancarias y tributarias se envuelven con{' '}
           <strong>RSA-OAEP + AES-256-GCM</strong> en el servidor HTTP (solo clave pública; jamás
           descifra ni devuelve ciphertext). Los permisos siguen el protocolo monotónico{' '}
-          <strong>Kody Lock</strong>: estrechar (<code className="mono">narrow</code>) es libre en
+          <strong>Bloqueo de credenciales</strong>: estrechar (<code className="mono">narrow</code>) es libre en
           subconjunto, ampliar (<code className="mono">widen-confirm</code>) exige{' '}
           <code className="mono">owner/admin</code> + CAS exacto (<code className="mono">baseSeq</code>
           ), y revocar (<code className="mono">revoke</code>) es terminal.

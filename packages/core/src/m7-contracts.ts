@@ -11,7 +11,7 @@ export const ProviderReadinessSchema = z.enum(['fixture_only', 'live_verified'])
 export type ProviderReadiness = z.infer<typeof ProviderReadinessSchema>;
 
 /**
- * Append-only Kody-style monotonic credential lock event kinds.
+ * Append-only Monotonic credential lock event kinds.
  */
 export const VaultLockEventKindSchema = z.enum([
   'created',

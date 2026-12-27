@@ -1,5 +1,5 @@
 // Formal TLA+ model (checked exhaustively by tla-ts) for Cotejo's Credential Vault
-// monotonic Kody-style lock state machine, CAS human-confirmed widening, terminal
+// monotonic credential lock state machine, CAS human-confirmed widening, terminal
 // revocation, and fail-closed audit-intent-before-decrypt worker protocol.
 //
 // Mirrors:

@@ -74,11 +74,11 @@ function isStrictSubsetPolicy(
 }
 
 /**
- * Kody-Lock stateful test harness implementing `VaultServicePort` with
+ * Credential-lock stateful test harness implementing `VaultServicePort` with
  * per-scope isolation, monotonic narrowing, CAS widen confirmation, and
  * terminal revocation (never returning ciphertext).
  */
-function createTestKodyVaultPort(): VaultServicePort & {
+function createTestVaultPort(): VaultServicePort & {
   storedCiphertexts: Map<string, string>;
 } {
   interface StoredRecord {
@@ -341,7 +341,7 @@ describe('Vault HTTP Routes, RBAC, CSRF, CAS Widening, Terminal Revocation & Tel
   });
 
   it('2. Enforces real Better-auth RBAC (viewer/controller/cfo/owner), JSON CSRF 403, CAS baseSeq 409, terminal revoke, zero ciphertext leak, and redacted onEvent', async () => {
-    const vaultPort = createTestKodyVaultPort();
+    const vaultPort = createTestVaultPort();
     const telemetryEvents: CotejoTelemetryEvent[] = [];
 
     const auth = createCotejoAuth({

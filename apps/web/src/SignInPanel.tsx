@@ -1,49 +1,41 @@
-import React, { useState } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { signInWithEmail } from './api';
-
-export interface SignInPanelProps {
-  onSignedIn?: () => void;
-}
+import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { fetchServerHealth, signInWithEmail } from './api';
+import { describeError } from './copy-es';
 
 const DEMO_EMAIL = 'cfo@grupoandino.cl';
 const DEMO_PASS_HINT = 'CotejoDemo2026!';
 
-export function SignInPanel({ onSignedIn }: SignInPanelProps) {
+export function SignInPanel() {
   const queryClient = useQueryClient();
-  const [email, setEmail] = useState(DEMO_EMAIL);
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+
+  const healthQuery = useQuery({ queryKey: ['health'], queryFn: fetchServerHealth, retry: false });
+  const demoMode = healthQuery.data?.demoMode === true;
 
   const signInMutation = useMutation({
     mutationFn: () => signInWithEmail(email, password),
-    onSuccess: async () => {
+    onSuccess: () => {
       setPassword('');
-      await queryClient.invalidateQueries({ queryKey: ['session'] });
-      await queryClient.invalidateQueries({ queryKey: ['queue'] });
-      await queryClient.invalidateQueries({ queryKey: ['policies'] });
-      await queryClient.invalidateQueries({ queryKey: ['audit'] });
-      onSignedIn?.();
+      return queryClient.invalidateQueries();
     },
   });
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!email.trim() || !password) return;
-    signInMutation.mutate();
-  };
-
   return (
-    <section className="auth-card" aria-label="Inicio de sesión autenticado">
+    <section className="auth-card" aria-label="Inicio de sesión">
       <div className="auth-card-head">
-        <span className="cotejo-env-pill">PostgreSQL 17 · Better-auth · FORCE RLS</span>
-        <h2 className="auth-card-title">Iniciar sesión en Cotejo</h2>
-        <p className="cotejo-subtitle">
-          Autenticación local por cookie <code className="mono">httpOnly</code> con aislamiento
-          estricto por empresa (RUT) en PostgreSQL 17.
-        </p>
+        <h1 className="auth-card-title">Iniciar sesión en Cotejo</h1>
+        <p className="cotejo-subtitle">Revisa qué facturas puedes pagar hoy.</p>
       </div>
 
-      <form className="auth-form" onSubmit={handleSubmit}>
+      <form
+        className="auth-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          signInMutation.mutate();
+        }}
+      >
         <label className="field">
           <span className="field-label">Correo corporativo</span>
           <input
@@ -51,7 +43,6 @@ export function SignInPanel({ onSignedIn }: SignInPanelProps) {
             className="input"
             value={email}
             onChange={(e) => setEmail(e.target.value)}
-            placeholder={DEMO_EMAIL}
             autoComplete="email"
             required
           />
@@ -64,7 +55,6 @@ export function SignInPanel({ onSignedIn }: SignInPanelProps) {
             className="input"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            placeholder="••••••••••••"
             autoComplete="current-password"
             required
           />
@@ -73,40 +63,39 @@ export function SignInPanel({ onSignedIn }: SignInPanelProps) {
         <div className="auth-actions">
           <button
             type="submit"
-            className="btn btn-primary"
+            className="btn btn-primary btn-lg"
             disabled={signInMutation.isPending || !email.trim() || !password}
           >
-            {signInMutation.isPending ? 'Autenticando…' : 'Iniciar sesión'}
+            {signInMutation.isPending ? 'Entrando…' : 'Iniciar sesión'}
           </button>
-
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => {
-              setEmail(DEMO_EMAIL);
-              setPassword(DEMO_PASS_HINT);
-            }}
-          >
-            Rellenar demo local ({DEMO_EMAIL})
-          </button>
+          {demoMode && (
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                setEmail(DEMO_EMAIL);
+                setPassword(DEMO_PASS_HINT);
+              }}
+            >
+              Usar cuenta de demostración
+            </button>
+          )}
         </div>
 
         {signInMutation.isError && (
-          <div className="alert alert-danger" role="alert" style={{ marginBottom: 0 }}>
-            <div className="alert-head">
-              <h3 className="alert-title">No se pudo iniciar sesión</h3>
-            </div>
-            <p style={{ margin: 0 }}>{(signInMutation.error as Error).message}</p>
-          </div>
+          <p className="error-text" role="alert">
+            {describeError(signInMutation.error)}
+          </p>
         )}
       </form>
 
-      <div className="auth-demo-hint">
-        <strong>Entorno local (pnpm dev:seed):</strong> usuario{' '}
-        <code className="mono">{DEMO_EMAIL}</code> · contraseña{' '}
-        <code className="mono">{DEMO_PASS_HINT}</code> (con acceso multi-RUT a{' '}
-        <em>Andino Logistica SpA</em> y <em>Andino Inmobiliaria Ltda</em>).
-      </div>
+      {demoMode && (
+        <div className="auth-demo-hint">
+          <strong>Demostración local:</strong> <code className="mono">{DEMO_EMAIL}</code> ·{' '}
+          <code className="mono">{DEMO_PASS_HINT}</code>. Incluye <em>Andino Logistica SpA</em> y{' '}
+          <em>Andino Inmobiliaria Ltda</em>.
+        </div>
+      )}
     </section>
   );
 }

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   createColumnHelper,
@@ -10,27 +10,15 @@ import {
   buildDecisionIdempotencyKey,
   fetchPolicies,
   fetchQueue,
-  fetchSession,
   isUnauthenticatedError,
   matchPoliciesForItem,
-  signOut,
   submitHumanDecision,
-  switchActiveEntity,
-  verifyDraft,
-  type AppView,
   type DecisionAction,
   type MatchedPolicySuggestion,
   type QueueItem,
 } from './api';
-import { ApiKeysPanel } from './ApiKeysPanel';
-import { AuditDrawer } from './AuditDrawer';
-import { ClaimWindowPanel } from './ClaimWindowPanel';
 import { CoveragePill } from './CoveragePill';
-import { DuplicatesPanel } from './DuplicatesPanel';
 import { PaymentBatchBar } from './PaymentBatchBar';
-import { PolicyPanel } from './PolicyPanel';
-import { ReconciliationPanel } from './ReconciliationPanel';
-import { SignInPanel } from './SignInPanel';
 import { SiiIngestPanel } from './SiiIngestPanel';
 
 const columnHelper = createColumnHelper<QueueItem>();
@@ -51,41 +39,26 @@ interface PendingPolicyConfirmation {
 }
 
 export interface InboxProps {
-  view?: AppView;
   filter: 'exceptions' | 'all';
-  draftToken?: string;
-  initialAuditId?: string;
-  initialAsOf?: string;
-  onChangeView?: (next: AppView) => void;
+  /** Keyboard triage pauses while the audit drawer is open. */
+  auditOpen: boolean;
+  onInspectObligation: (obligationId: string) => void;
   onChangeFilter: (next: 'exceptions' | 'all') => void;
 }
 
 export function ExceptionInbox({
-  view = 'inbox',
   filter,
-  draftToken,
-  initialAuditId,
-  initialAsOf,
-  onChangeView,
+  auditOpen,
+  onInspectObligation,
   onChangeFilter,
 }: InboxProps) {
   const queryClient = useQueryClient();
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [rationale, setRationale] = useState('');
   const [ingestOpen, setIngestOpen] = useState(false);
-  const [auditObligationId, setAuditObligationId] = useState<string | null>(
-    initialAuditId ?? null,
-  );
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [pendingSuggestion, setPendingSuggestion] =
     useState<PendingPolicyConfirmation | null>(null);
-  const [signedOutGate, setSignedOutGate] = useState(false);
-
-  const sessionQuery = useQuery({
-    queryKey: ['session'],
-    queryFn: fetchSession,
-    retry: false,
-  });
 
   const queueQuery = useQuery({
     queryKey: ['queue', filter],
@@ -99,13 +72,6 @@ export function ExceptionInbox({
     retry: false,
   });
 
-  const draftQuery = useQuery({
-    queryKey: ['draft', draftToken],
-    queryFn: () => verifyDraft(draftToken!),
-    enabled: Boolean(draftToken),
-    retry: false,
-  });
-
   const decisionMutation = useMutation({
     mutationFn: submitHumanDecision,
     onSuccess: () => {
@@ -116,43 +82,6 @@ export function ExceptionInbox({
     },
   });
 
-  const switchEntityMutation = useMutation({
-    mutationFn: (vars: { tenantId: string; legalEntityId: string }) =>
-      switchActiveEntity(vars.tenantId, vars.legalEntityId),
-    onSuccess: () => {
-      setSelectedIds(new Set());
-      setAuditObligationId(null);
-      setPendingSuggestion(null);
-      setSelectedIndex(0);
-      void queryClient.invalidateQueries({ queryKey: ['session'] });
-      void queryClient.invalidateQueries({ queryKey: ['queue'] });
-      void queryClient.invalidateQueries({ queryKey: ['reconciliation'] });
-      void queryClient.invalidateQueries({ queryKey: ['duplicates'] });
-      void queryClient.invalidateQueries({ queryKey: ['claimWindow'] });
-      void queryClient.invalidateQueries({ queryKey: ['policies'] });
-      void queryClient.invalidateQueries({ queryKey: ['apiKeys'] });
-      void queryClient.invalidateQueries({ queryKey: ['vaultCredentials'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-    },
-  });
-
-  const signOutMutation = useMutation({
-    mutationFn: signOut,
-    onSuccess: () => {
-      setSignedOutGate(true);
-      setSelectedIds(new Set());
-      setAuditObligationId(null);
-      setPendingSuggestion(null);
-      queryClient.clear();
-    },
-  });
-
-  const needsSignIn =
-    signedOutGate ||
-    (queueQuery.isError && isUnauthenticatedError(queueQuery.error)) ||
-    (activePoliciesQuery.isError && isUnauthenticatedError(activePoliciesQuery.error));
-
-  const session = sessionQuery.data ?? null;
   const items = queueQuery.data ?? [];
   const activePolicies = activePoliciesQuery.data ?? [];
 
@@ -244,9 +173,8 @@ export function ExceptionInbox({
 
   // Keyboard-first triage: J/K navigation, Enter opens Audit Pack Drawer
   useEffect(() => {
-    if (view !== 'inbox' || needsSignIn) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (auditObligationId) return;
+      if (auditOpen) return;
       const target = e.target;
       if (
         target instanceof HTMLInputElement ||
@@ -264,12 +192,12 @@ export function ExceptionInbox({
         setSelectedIndex((i) => Math.max(i - 1, 0));
       } else if (e.key === 'Enter' && selectedItem) {
         e.preventDefault();
-        setAuditObligationId(selectedItem.obligationId);
+        onInspectObligation(selectedItem.obligationId);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [view, needsSignIn, items.length, selectedItem, auditObligationId]);
+  }, [items.length, selectedItem, auditOpen, onInspectObligation]);
 
   const metrics = useMemo(() => {
     let exceptions = 0;
@@ -441,7 +369,7 @@ export function ExceptionInbox({
             className="btn btn-sm"
             onClick={(e) => {
               e.stopPropagation();
-              setAuditObligationId(info.row.original.obligationId);
+              onInspectObligation(info.row.original.obligationId);
             }}
           >
             Auditar
@@ -456,6 +384,7 @@ export function ExceptionInbox({
       toggleAllVisible,
       toggleRowSelection,
       handleStagePolicySuggestion,
+      onInspectObligation,
     ],
   );
 
@@ -465,538 +394,290 @@ export function ExceptionInbox({
     getCoreRowModel: getCoreRowModel(),
   });
 
-  const activeScopeKey = session
-    ? `${session.activeScope.tenantId}:${session.activeScope.legalEntityId}`
-    : '';
-
   return (
-    <div className="cotejo-shell">
-      <header className="cotejo-header">
-        <div className="cotejo-brand">
-          <div className="cotejo-title-row">
-            <h1 className="cotejo-title">Cotejo — Bandeja por Excepción</h1>
-            <span className="cotejo-env-pill">Bitemporal · Fail-Closed</span>
-          </div>
-          <p className="cotejo-subtitle">
-            Control financiero continuo sobre DTE y RPETC · Nunca un falso clean sin evidencia
-            vigente
-          </p>
-          {view === 'inbox' && !needsSignIn && (
-            <div className="kbd-hints" aria-label="Atajos de teclado">
-              <span className="kbd-hint-item">
-                <kbd>J</kbd>/<kbd>K</kbd> navegar cola
-              </span>
-              <span className="kbd-hint-item">
-                <kbd>Enter</kbd> abrir auditoría bitemporal
-              </span>
-              <span className="kbd-hint-item">
-                <kbd>Esc</kbd> cerrar panel
-              </span>
-            </div>
-          )}
+    <>
+      <div className="page-head">
+        <div>
+          <h1 className="page-title">Bandeja por excepción</h1>
+          <section className="kbd-hints" aria-label="Atajos de teclado">
+            <span className="kbd-hint-item">
+              <kbd>J</kbd>/<kbd>K</kbd> navegar cola
+            </span>
+            <span className="kbd-hint-item">
+              <kbd>Enter</kbd> abrir auditoría bitemporal
+            </span>
+            <span className="kbd-hint-item">
+              <kbd>Esc</kbd> cerrar panel
+            </span>
+          </section>
         </div>
-
-        <div className="header-right-stack">
-          {/* Session / Multi-RUT Entity Switcher (gracefully hidden when /api/session is absent) */}
-          {session && !needsSignIn && (
-            <div className="session-bar" aria-label="Sesión y entidad legal activa">
-              {session.memberships.length > 1 ? (
-                <label className="entity-switcher">
-                  <span className="entity-switcher-label">Entidad (RUT)</span>
-                  <select
-                    className="select select-compact mono"
-                    value={activeScopeKey}
-                    disabled={switchEntityMutation.isPending}
-                    aria-label="Cambiar entidad legal activa"
-                    onChange={(e) => {
-                      const chosen = session.memberships.find(
-                        (m) => `${m.tenantId}:${m.legalEntityId}` === e.target.value,
-                      );
-                      if (chosen) {
-                        switchEntityMutation.mutate({
-                          tenantId: chosen.tenantId,
-                          legalEntityId: chosen.legalEntityId,
-                        });
-                      }
-                    }}
-                  >
-                    {session.memberships.map((m) => (
-                      <option
-                        key={`${m.tenantId}:${m.legalEntityId}`}
-                        value={`${m.tenantId}:${m.legalEntityId}`}
-                      >
-                        {m.legalName}
-                        {m.rut ? ` (${m.rut})` : ''}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ) : (
-                <span className="entity-badge mono">
-                  {session.activeScope.legalName ?? session.activeScope.legalEntityId}
-                  {session.activeScope.rut ? ` · ${session.activeScope.rut}` : ''}
-                </span>
-              )}
-
-              <span className="session-user-pill mono" title={session.user.name ?? session.user.email}>
-                {session.user.email}
-              </span>
-
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                disabled={signOutMutation.isPending}
-                onClick={() => signOutMutation.mutate()}
-              >
-                Salir
-              </button>
-            </div>
-          )}
-
-          {!needsSignIn && (
-            <div className="header-controls">
-              {onChangeView && (
-                <nav className="segmented" aria-label="Vistas principales">
-                  <button
-                    type="button"
-                    className={`btn btn-seg ${view === 'inbox' ? 'active' : ''}`}
-                    onClick={() => onChangeView('inbox')}
-                  >
-                    Bandeja
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-seg ${view === 'reconciliation' ? 'active' : ''}`}
-                    onClick={() => onChangeView('reconciliation')}
-                  >
-                    Conciliación
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-seg ${view === 'duplicates' ? 'active' : ''}`}
-                    onClick={() => onChangeView('duplicates')}
-                  >
-                    Duplicados
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-seg ${view === 'claim-window' ? 'active' : ''}`}
-                    onClick={() => onChangeView('claim-window')}
-                  >
-                    Plazo 8d
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-seg ${view === 'policies' ? 'active' : ''}`}
-                    onClick={() => onChangeView('policies')}
-                  >
-                    Políticas
-                    {activePolicies.length > 0 && (
-                      <span className="tab-count mono">{activePolicies.length}</span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className={`btn btn-seg ${view === 'keys' ? 'active' : ''}`}
-                    onClick={() => onChangeView('keys')}
-                  >
-                    Claves MCP
-                  </button>
-                </nav>
-              )}
-
-              {view === 'inbox' && (
-                <>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => setIngestOpen((prev) => !prev)}
-                    aria-expanded={ingestOpen}
-                  >
-                    {ingestOpen ? 'Ocultar Ingesta SII' : 'Ingestar SII (RCV / RPETC)'}
-                  </button>
-
-                  <div className="segmented" role="group" aria-label="Filtro de bandeja">
-                    <button
-                      type="button"
-                      className={`btn btn-seg ${filter === 'exceptions' ? 'active' : ''}`}
-                      onClick={() => onChangeFilter('exceptions')}
-                    >
-                      Solo Excepciones y Sin Evidencia
-                    </button>
-                    <button
-                      type="button"
-                      className={`btn btn-seg ${filter === 'all' ? 'active' : ''}`}
-                      onClick={() => onChangeFilter('all')}
-                    >
-                      Todas ({items.length})
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-          )}
+        <div className="header-controls">
+          <button
+            type="button"
+            className="btn"
+            onClick={() => setIngestOpen((prev) => !prev)}
+            aria-expanded={ingestOpen}
+          >
+            {ingestOpen ? 'Ocultar Ingesta SII' : 'Ingestar SII (RCV / RPETC)'}
+          </button>
+          <fieldset className="segmented" aria-label="Filtro de bandeja">
+            <button
+              type="button"
+              className={`btn btn-seg ${filter === 'exceptions' ? 'active' : ''}`}
+              onClick={() => onChangeFilter('exceptions')}
+            >
+              Solo Excepciones y Sin Evidencia
+            </button>
+            <button
+              type="button"
+              className={`btn btn-seg ${filter === 'all' ? 'active' : ''}`}
+              onClick={() => onChangeFilter('all')}
+            >
+              Todas ({items.length})
+            </button>
+          </fieldset>
         </div>
-      </header>
+      </div>
 
-      {switchEntityMutation.isError && (
-        <div className="alert alert-danger" role="alert">
-          <div className="alert-head">
-            <h3 className="alert-title">No se pudo cambiar de entidad legal</h3>
-          </div>
-          <p style={{ margin: 0 }}>{(switchEntityMutation.error as Error).message}</p>
+      <section className="kpi-strip" aria-label="Resumen de cobertura">
+        <div className="kpi-card">
+          <span className="kpi-label">Excepciones</span>
+          <span className="kpi-value danger">{metrics.exceptions}</span>
         </div>
+        <div className="kpi-card">
+          <span className="kpi-label">Sin Evidencia</span>
+          <span className="kpi-value warning">{metrics.missing}</span>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">Clean + TTL</span>
+          <span className="kpi-value success">{metrics.clean}</span>
+        </div>
+        <div className="kpi-card">
+          <span className="kpi-label">En Lote de Pago</span>
+          <span className="kpi-value">{selectedForBatch.length}</span>
+        </div>
+      </section>
+
+      <SiiIngestPanel open={ingestOpen} onToggle={() => setIngestOpen((prev) => !prev)} />
+
+      <PaymentBatchBar
+        selectedItems={selectedForBatch}
+        onClearSelection={() => setSelectedIds(new Set())}
+        onInspectObligation={(id) => onInspectObligation(id)}
+      />
+
+      {queueQuery.isLoading && <p className="muted-text">Cargando cola bitemporal…</p>}
+      {queueQuery.isError && !isUnauthenticatedError(queueQuery.error) && (
+        <p className="error-text" role="alert">
+          Error cargando cola: {(queueQuery.error as Error).message}
+        </p>
       )}
 
-      {needsSignIn ? (
-        <SignInPanel onSignedIn={() => setSignedOutGate(false)} />
-      ) : view === 'reconciliation' ? (
-        <>
-          <ReconciliationPanel
-            {...(onChangeView ? { onBackToInbox: () => onChangeView('inbox') } : {})}
-            onInspectObligation={(id) => setAuditObligationId(id)}
-          />
-          {auditObligationId && (
-            <AuditDrawer
-              obligationId={auditObligationId}
-              {...(initialAsOf && auditObligationId === initialAuditId
-                ? { initialAsOf }
-                : {})}
-              onClose={() => setAuditObligationId(null)}
-            />
-          )}
-        </>
-      ) : view === 'duplicates' ? (
-        <>
-          <DuplicatesPanel
-            {...(onChangeView ? { onBackToInbox: () => onChangeView('inbox') } : {})}
-            onInspectObligation={(id) => setAuditObligationId(id)}
-          />
-          {auditObligationId && (
-            <AuditDrawer
-              obligationId={auditObligationId}
-              {...(initialAsOf && auditObligationId === initialAuditId
-                ? { initialAsOf }
-                : {})}
-              onClose={() => setAuditObligationId(null)}
-            />
-          )}
-        </>
-      ) : view === 'claim-window' ? (
-        <>
-          <ClaimWindowPanel
-            {...(onChangeView ? { onBackToInbox: () => onChangeView('inbox') } : {})}
-            onInspectObligation={(id) => setAuditObligationId(id)}
-          />
-          {auditObligationId && (
-            <AuditDrawer
-              obligationId={auditObligationId}
-              {...(initialAsOf && auditObligationId === initialAuditId
-                ? { initialAsOf }
-                : {})}
-              onClose={() => setAuditObligationId(null)}
-            />
-          )}
-        </>
-      ) : view === 'policies' ? (
-        <PolicyPanel
-          {...(onChangeView ? { onBackToInbox: () => onChangeView('inbox') } : {})}
-        />
-      ) : view === 'keys' ? (
-        <ApiKeysPanel
-          activeEntityName={session?.activeScope.legalName}
-          activeEntityRut={session?.activeScope.rut}
-          {...(onChangeView ? { onBackToInbox: () => onChangeView('inbox') } : {})}
-        />
-      ) : (
-        <>
-          <section className="kpi-strip" aria-label="Resumen de cobertura">
-            <div className="kpi-card">
-              <span className="kpi-label">Excepciones</span>
-              <span className="kpi-value danger">{metrics.exceptions}</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Sin Evidencia</span>
-              <span className="kpi-value warning">{metrics.missing}</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">Clean + TTL</span>
-              <span className="kpi-value success">{metrics.clean}</span>
-            </div>
-            <div className="kpi-card">
-              <span className="kpi-label">En Lote de Pago</span>
-              <span className="kpi-value">{selectedForBatch.length}</span>
-            </div>
-          </section>
+      <div className="table-wrap">
+        <table className="cotejo-table">
+          <thead>
+            {table.getHeaderGroups().map((hg) => (
+              <tr key={hg.id}>
+                {hg.headers.map((header) => (
+                  <th key={header.id}>
+                    {flexRender(header.column.columnDef.header, header.getContext())}
+                  </th>
+                ))}
+              </tr>
+            ))}
+          </thead>
+          <tbody>
+            {table.getRowModel().rows.length === 0 && !queueQuery.isLoading ? (
+              <tr>
+                <td colSpan={columns.length} className="empty-state">
+                  No hay obligaciones en esta vista. Puedes ingestar un archivo RCV/RPETC o
+                  cambiar el filtro a <strong>Todas</strong>.
+                </td>
+              </tr>
+            ) : (
+              table.getRowModel().rows.map((row, idx) => (
+                <tr
+                  key={row.id}
+                  className={idx === selectedIndex ? 'row-focused' : undefined}
+                  onClick={() => setSelectedIndex(idx)}
+                >
+                  {row.getVisibleCells().map((cell) => (
+                    <td key={cell.id}>
+                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                    </td>
+                  ))}
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
 
-          {draftQuery.data?.valid && (
-            <section className="alert alert-draft" aria-label="Borrador propuesto por agente">
-              <div className="alert-head">
-                <h3 className="alert-title">
-                  Borrador propuesto por agente ({draftQuery.data.draft.agentLabel}) — Requiere
-                  firma humana
-                </h3>
+      {selectedItem && selectedItem.latestAssessment && (
+        <section className="action-card" aria-label="Acción humana autenticada con CAS">
+          <div className="action-card-head">
+            <div>
+              <h2 className="action-card-title">
+                Folio <span className="mono">{selectedItem.folio}</span> (
+                <span className="mono">{selectedItem.issuerRut}</span>) — Acción Humana con CAS
+              </h2>
+              <p className="action-card-summary">{selectedItem.latestAssessment.summary}</p>
+            </div>
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => onInspectObligation(selectedItem.obligationId)}
+            >
+              Auditar historial <kbd>Enter</kbd>
+            </button>
+          </div>
+
+          {selectedItemSuggestions.length > 0 && (
+            <div className="policy-suggestions-strip" aria-label="Políticas aplicables al folio">
+              <span className="field-label">
+                Sugerencias de Políticas Activas ({selectedItemSuggestions.length})
+              </span>
+              <div className="policy-suggestion-list">
+                {selectedItemSuggestions.map((s) => (
+                  <div key={`${s.ruleKey}-v${s.version}`} className="policy-suggestion-item">
+                    <div className="form-row">
+                      <span
+                        className={`pill ${
+                          s.mode === 'enforce' ? 'pill-policy-enforce' : 'pill-policy-propose'
+                        }`}
+                      >
+                        {s.mode}
+                      </span>
+                      <strong className="mono">{s.ruleKey}</strong>
+                      <span className="muted-text mono">v{s.version}</span>
+                      <code className="mono policy-action-code">{s.recommendedAction}</code>
+                    </div>
+                    <p className="muted-text" style={{ margin: '4px 0 0' }}>
+                      {s.rationale}
+                    </p>
+                    <div className="form-row" style={{ marginTop: 6 }}>
+                      {s.blockedByHardControl ? (
+                        <span className="policy-blocked-tag">
+                          Bloqueada por control protegido cl.rpetc_cession (requiere CLEAN + TTL)
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-policy-apply"
+                          onClick={() =>
+                            handleStagePolicySuggestion(selectedItem, selectedIndex, s)
+                          }
+                        >
+                          Preparar sugerencia para confirmación
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
               </div>
-              <p style={{ margin: '0 0 10px' }}>
-                Acción sugerida:{' '}
-                <code className="mono">{draftQuery.data.draft.proposedAction}</code> · Motivo:{' '}
-                {draftQuery.data.draft.rationale}
-              </p>
+            </div>
+          )}
+
+          {pendingSuggestion &&
+            pendingSuggestion.obligationId === selectedItem.obligationId && (
+              <div
+                className="alert alert-draft policy-confirm-strip"
+                role="region"
+                aria-label="Confirmación humana explícita de sugerencia de política"
+              >
+                <div className="alert-head">
+                  <h3 className="alert-title">
+                    Confirmación humana requerida — Política{' '}
+                    <code className="mono">{pendingSuggestion.suggestion.ruleKey}</code> (
+                    {pendingSuggestion.suggestion.mode})
+                  </h3>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setPendingSuggestion(null)}
+                  >
+                    Cancelar
+                  </button>
+                </div>
+                <p style={{ margin: '0 0 10px' }}>
+                  Folio <strong className="mono">{pendingSuggestion.folio}</strong> · Acción:{' '}
+                  <code className="mono">{pendingSuggestion.suggestion.recommendedAction}</code>{' '}
+                  · CAS:{' '}
+                  <code className="mono">
+                    {pendingSuggestion.expectedAssessmentId.slice(0, 8)}…
+                  </code>
+                </p>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={decisionMutation.isPending || rationale.trim().length < 3}
+                  onClick={() =>
+                    decisionMutation.mutate({
+                      obligationId: pendingSuggestion.obligationId,
+                      expectedAssessmentId: pendingSuggestion.expectedAssessmentId,
+                      action: pendingSuggestion.suggestion.recommendedAction,
+                      rationale: rationale.trim(),
+                      idempotencyKey: buildDecisionIdempotencyKey({
+                        obligationId: pendingSuggestion.obligationId,
+                        expectedAssessmentId: pendingSuggestion.expectedAssessmentId,
+                        action: pendingSuggestion.suggestion.recommendedAction,
+                      }),
+                    })
+                  }
+                >
+                  {decisionMutation.isPending
+                    ? 'Registrando decisión…'
+                    : `Confirmar: ${ACTION_SHORT_LABELS[pendingSuggestion.suggestion.recommendedAction]}`}
+                </button>
+              </div>
+            )}
+
+          <div className="action-controls">
+            <input
+              type="text"
+              className="input"
+              value={rationale}
+              onChange={(e) => setRationale(e.target.value)}
+              placeholder="Justificación auditable (mín. 3 caracteres)…"
+            />
+            {(
+              [
+                ['approve_for_payment', 'Aprobar pago', 'btn-success'],
+                ['hold_payment', 'Retener pago', 'btn-warning'],
+                ['redirect_to_cessionaire', 'Redirigir a factoring', 'btn-danger'],
+              ] as const
+            ).map(([action, label, variant]) => (
               <button
+                key={action}
                 type="button"
-                className="btn btn-warning"
-                disabled={decisionMutation.isPending}
+                className={`btn ${variant}`}
+                disabled={decisionMutation.isPending || rationale.trim().length < 3}
                 onClick={() =>
                   decisionMutation.mutate({
-                    obligationId: draftQuery.data!.draft.obligationId,
-                    expectedAssessmentId: draftQuery.data!.draft.expectedAssessmentId,
-                    action: draftQuery.data!.draft.proposedAction,
-                    rationale: draftQuery.data!.draft.rationale,
+                    obligationId: selectedItem.obligationId,
+                    expectedAssessmentId: selectedItem.latestAssessment!.id,
+                    action,
+                    rationale: rationale.trim(),
                     idempotencyKey: buildDecisionIdempotencyKey({
-                      obligationId: draftQuery.data!.draft.obligationId,
-                      expectedAssessmentId: draftQuery.data!.draft.expectedAssessmentId,
-                      action: draftQuery.data!.draft.proposedAction,
+                      obligationId: selectedItem.obligationId,
+                      expectedAssessmentId: selectedItem.latestAssessment!.id,
+                      action,
                     }),
                   })
                 }
               >
-                Confirmar decisión autenticada
+                {label}
               </button>
-            </section>
-          )}
-
-          <SiiIngestPanel open={ingestOpen} onToggle={() => setIngestOpen((prev) => !prev)} />
-
-          <PaymentBatchBar
-            selectedItems={selectedForBatch}
-            onClearSelection={() => setSelectedIds(new Set())}
-            onInspectObligation={(id) => setAuditObligationId(id)}
-          />
-
-          {queueQuery.isLoading && <p className="muted-text">Cargando cola bitemporal…</p>}
-          {queueQuery.isError && !isUnauthenticatedError(queueQuery.error) && (
-            <p className="error-text" role="alert">
-              Error cargando cola: {(queueQuery.error as Error).message}
-            </p>
-          )}
-
-          <div className="table-wrap">
-            <table className="cotejo-table">
-              <thead>
-                {table.getHeaderGroups().map((hg) => (
-                  <tr key={hg.id}>
-                    {hg.headers.map((header) => (
-                      <th key={header.id}>
-                        {flexRender(header.column.columnDef.header, header.getContext())}
-                      </th>
-                    ))}
-                  </tr>
-                ))}
-              </thead>
-              <tbody>
-                {table.getRowModel().rows.length === 0 && !queueQuery.isLoading ? (
-                  <tr>
-                    <td colSpan={columns.length} className="empty-state">
-                      No hay obligaciones en esta vista. Puedes ingestar un archivo RCV/RPETC o
-                      cambiar el filtro a <strong>Todas</strong>.
-                    </td>
-                  </tr>
-                ) : (
-                  table.getRowModel().rows.map((row, idx) => (
-                    <tr
-                      key={row.id}
-                      className={idx === selectedIndex ? 'row-focused' : undefined}
-                      onClick={() => setSelectedIndex(idx)}
-                    >
-                      {row.getVisibleCells().map((cell) => (
-                        <td key={cell.id}>
-                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                        </td>
-                      ))}
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
+            ))}
           </div>
 
-          {selectedItem && selectedItem.latestAssessment && (
-            <section className="action-card" aria-label="Acción humana autenticada con CAS">
-              <div className="action-card-head">
-                <div>
-                  <h2 className="action-card-title">
-                    Folio <span className="mono">{selectedItem.folio}</span> (
-                    <span className="mono">{selectedItem.issuerRut}</span>) — Acción Humana con CAS
-                  </h2>
-                  <p className="action-card-summary">{selectedItem.latestAssessment.summary}</p>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => setAuditObligationId(selectedItem.obligationId)}
-                >
-                  Auditar historial <kbd>Enter</kbd>
-                </button>
-              </div>
-
-              {selectedItemSuggestions.length > 0 && (
-                <div className="policy-suggestions-strip" aria-label="Políticas aplicables al folio">
-                  <span className="field-label">
-                    Sugerencias de Políticas Activas ({selectedItemSuggestions.length})
-                  </span>
-                  <div className="policy-suggestion-list">
-                    {selectedItemSuggestions.map((s) => (
-                      <div key={`${s.ruleKey}-v${s.version}`} className="policy-suggestion-item">
-                        <div className="form-row">
-                          <span
-                            className={`pill ${
-                              s.mode === 'enforce' ? 'pill-policy-enforce' : 'pill-policy-propose'
-                            }`}
-                          >
-                            {s.mode}
-                          </span>
-                          <strong className="mono">{s.ruleKey}</strong>
-                          <span className="muted-text mono">v{s.version}</span>
-                          <code className="mono policy-action-code">{s.recommendedAction}</code>
-                        </div>
-                        <p className="muted-text" style={{ margin: '4px 0 0' }}>
-                          {s.rationale}
-                        </p>
-                        <div className="form-row" style={{ marginTop: 6 }}>
-                          {s.blockedByHardControl ? (
-                            <span className="policy-blocked-tag">
-                              Bloqueada por control protegido cl.rpetc_cession (requiere CLEAN + TTL)
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-policy-apply"
-                              onClick={() =>
-                                handleStagePolicySuggestion(selectedItem, selectedIndex, s)
-                              }
-                            >
-                              Preparar sugerencia para confirmación
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {pendingSuggestion &&
-                pendingSuggestion.obligationId === selectedItem.obligationId && (
-                  <div
-                    className="alert alert-draft policy-confirm-strip"
-                    role="region"
-                    aria-label="Confirmación humana explícita de sugerencia de política"
-                  >
-                    <div className="alert-head">
-                      <h3 className="alert-title">
-                        Confirmación humana requerida — Política{' '}
-                        <code className="mono">{pendingSuggestion.suggestion.ruleKey}</code> (
-                        {pendingSuggestion.suggestion.mode})
-                      </h3>
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        onClick={() => setPendingSuggestion(null)}
-                      >
-                        Cancelar
-                      </button>
-                    </div>
-                    <p style={{ margin: '0 0 10px' }}>
-                      Folio <strong className="mono">{pendingSuggestion.folio}</strong> · Acción:{' '}
-                      <code className="mono">{pendingSuggestion.suggestion.recommendedAction}</code>{' '}
-                      · CAS:{' '}
-                      <code className="mono">
-                        {pendingSuggestion.expectedAssessmentId.slice(0, 8)}…
-                      </code>
-                    </p>
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      disabled={decisionMutation.isPending || rationale.trim().length < 3}
-                      onClick={() =>
-                        decisionMutation.mutate({
-                          obligationId: pendingSuggestion.obligationId,
-                          expectedAssessmentId: pendingSuggestion.expectedAssessmentId,
-                          action: pendingSuggestion.suggestion.recommendedAction,
-                          rationale: rationale.trim(),
-                          idempotencyKey: buildDecisionIdempotencyKey({
-                            obligationId: pendingSuggestion.obligationId,
-                            expectedAssessmentId: pendingSuggestion.expectedAssessmentId,
-                            action: pendingSuggestion.suggestion.recommendedAction,
-                          }),
-                        })
-                      }
-                    >
-                      {decisionMutation.isPending
-                        ? 'Registrando decisión…'
-                        : `Confirmar: ${ACTION_SHORT_LABELS[pendingSuggestion.suggestion.recommendedAction]}`}
-                    </button>
-                  </div>
-                )}
-
-              <div className="action-controls">
-                <input
-                  type="text"
-                  className="input"
-                  value={rationale}
-                  onChange={(e) => setRationale(e.target.value)}
-                  placeholder="Justificación auditable (mín. 3 caracteres)…"
-                />
-                {(
-                  [
-                    ['approve_for_payment', 'Aprobar pago', 'btn-success'],
-                    ['hold_payment', 'Retener pago', 'btn-warning'],
-                    ['redirect_to_cessionaire', 'Redirigir a factoring', 'btn-danger'],
-                  ] as const
-                ).map(([action, label, variant]) => (
-                  <button
-                    key={action}
-                    type="button"
-                    className={`btn ${variant}`}
-                    disabled={decisionMutation.isPending || rationale.trim().length < 3}
-                    onClick={() =>
-                      decisionMutation.mutate({
-                        obligationId: selectedItem.obligationId,
-                        expectedAssessmentId: selectedItem.latestAssessment!.id,
-                        action,
-                        rationale: rationale.trim(),
-                        idempotencyKey: buildDecisionIdempotencyKey({
-                          obligationId: selectedItem.obligationId,
-                          expectedAssessmentId: selectedItem.latestAssessment!.id,
-                          action,
-                        }),
-                      })
-                    }
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-
-              {decisionMutation.isError && (
-                <p className="error-text" role="alert">
-                  {(decisionMutation.error as Error).message}
-                </p>
-              )}
-            </section>
+          {decisionMutation.isError && (
+            <p className="error-text" role="alert">
+              {(decisionMutation.error as Error).message}
+            </p>
           )}
-
-          {auditObligationId && (
-            <AuditDrawer
-              obligationId={auditObligationId}
-              {...(initialAsOf && auditObligationId === initialAuditId
-                ? { initialAsOf }
-                : {})}
-              onClose={() => setAuditObligationId(null)}
-            />
-          )}
-        </>
+        </section>
       )}
-    </div>
+    </>
   );
 }

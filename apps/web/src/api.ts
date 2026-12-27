@@ -1,6 +1,10 @@
 import { z } from 'zod';
 
 export type AppView =
+  | 'pagos'
+  | 'cargar'
+  | 'nominas'
+  | 'agentes'
   | 'inbox'
   | 'reconciliation'
   | 'duplicates'
@@ -65,19 +69,6 @@ export const QueueResponseSchema = z.object({
   items: z.array(QueueItemSchema),
 });
 export type QueueResponse = z.infer<typeof QueueResponseSchema>;
-
-export const DraftVerifyResponseSchema = z.object({
-  valid: z.literal(true),
-  draft: z.object({
-    obligationId: z.string(),
-    expectedAssessmentId: z.string(),
-    proposedAction: DecisionActionSchema,
-    rationale: z.string(),
-    agentLabel: z.string(),
-    expiresAtEpochMs: z.number(),
-  }),
-});
-export type DraftVerifyResponse = z.infer<typeof DraftVerifyResponseSchema>;
 
 export const IngestRcvResultItemSchema = z.object({
   obligationId: z.string(),
@@ -505,7 +496,7 @@ export function matchPoliciesForItem(
   return matches;
 }
 
-async function parseApiError(res: Response, fallback: string): Promise<ApiError> {
+export async function parseApiError(res: Response, fallback: string): Promise<ApiError> {
   const payload = (await res.json().catch(() => null)) as
     | {
         error?: string;
@@ -571,14 +562,6 @@ export async function fetchQueue(filter: 'exceptions' | 'all'): Promise<QueueIte
   if (!res.ok) throw await parseApiError(res, 'Queue fetch failed');
   const parsed = QueueResponseSchema.parse(await res.json());
   return parsed.items;
-}
-
-export async function verifyDraft(token: string): Promise<DraftVerifyResponse> {
-  const res = await fetch(`/api/drafts/verify?token=${encodeURIComponent(token)}`, {
-    credentials: 'include',
-  });
-  if (!res.ok) throw await parseApiError(res, 'Draft verification failed');
-  return DraftVerifyResponseSchema.parse(await res.json());
 }
 
 export async function submitHumanDecision(input: {
@@ -684,21 +667,21 @@ export async function fetchSignedAuditBundle(
 
 export async function exportPaymentBatch(
   obligationIds: string[],
+  idempotencyKey?: string,
 ): Promise<PaymentBatchExportOutcome> {
   const res = await fetch('/api/export/payment-batch', {
     method: 'POST',
     credentials: 'include',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ obligationIds }),
+    body: JSON.stringify({ obligationIds, ...(idempotencyKey ? { idempotencyKey } : {}) }),
   });
 
   if (res.status === 409) {
-    const blocked = PaymentBatchBlockedSchema.parse(await res.json());
-    return {
-      ok: false,
-      error: blocked.error,
-      blockedItems: blocked.blockedItems,
-    };
+    // Other 409s (already exported, idempotency conflict) fall through to the error below.
+    const blocked = PaymentBatchBlockedSchema.safeParse(await res.clone().json().catch(() => null));
+    if (blocked.success) {
+      return { ok: false, error: blocked.data.error, blockedItems: blocked.data.blockedItems };
+    }
   }
 
   if (!res.ok) {
@@ -1887,7 +1870,7 @@ export async function scanClaimWindow(
 }
 
 // ---------------------------------------------------------------------------
-// Credential Vault (Kody Lock) — Metadata & Governance Only (Never Ciphertext)
+// Credential Vault (credential lock policy) — Metadata & Governance Only (Never Ciphertext)
 // ---------------------------------------------------------------------------
 
 export const ServerHealthResponseSchema = z
@@ -1896,6 +1879,7 @@ export const ServerHealthResponseSchema = z
     service: z.string().optional(),
     version: z.string().optional(),
     vaultConfigured: z.boolean().optional(),
+    demoMode: z.boolean().optional(),
   })
   .passthrough();
 export type ServerHealthResponse = z.infer<typeof ServerHealthResponseSchema>;

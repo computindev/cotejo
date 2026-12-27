@@ -1,6 +1,6 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryCache, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
   RouterProvider,
   createRootRoute,
@@ -9,16 +9,27 @@ import {
   Outlet,
 } from '@tanstack/react-router';
 import { z } from 'zod';
-import { ExceptionInbox } from './ExceptionInbox';
+import { isUnauthenticatedError } from './api';
+import { AppShell } from './AppShell';
+import { ReviewPage } from './revisar/ReviewPage';
 import './styles.css';
 
 // Native TanStack Router Zod search-param validation (zero nuqs dependency)
-const InboxSearchSchema = z.object({
+const AppSearchSchema = z.object({
   view: z
-    .enum(['inbox', 'reconciliation', 'duplicates', 'claim-window', 'policies', 'keys'])
-    .catch('inbox'),
+    .enum([
+      'pagos',
+      'cargar',
+      'nominas',
+      'inbox',
+      'reconciliation',
+      'duplicates',
+      'claim-window',
+      'policies',
+      'keys',
+    ])
+    .catch('pagos'),
   filter: z.enum(['exceptions', 'all']).catch('exceptions'),
-  draft: z.string().optional(),
   audit: z.string().optional(),
   asOf: z.string().optional(),
 });
@@ -30,34 +41,57 @@ const rootRoute = createRootRoute({
 const indexRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/',
-  validateSearch: (search) => InboxSearchSchema.parse(search),
-  component: function InboxPage() {
+  validateSearch: (search) => AppSearchSchema.parse(search),
+  component: function AppPage() {
     const search = indexRoute.useSearch();
     const navigate = indexRoute.useNavigate();
 
     return (
-      <ExceptionInbox
+      <AppShell
         view={search.view}
         filter={search.filter}
-        {...(search.draft ? { draftToken: search.draft } : {})}
         {...(search.audit ? { initialAuditId: search.audit } : {})}
         {...(search.asOf ? { initialAsOf: search.asOf } : {})}
         onChangeView={(next) => {
-          window.setTimeout(() => {
-            void navigate({ search: (prev) => ({ ...prev, view: next }) });
-          }, 0);
+          void (next === 'agentes'
+            ? navigate({ to: '/agentes' })
+            : navigate({ search: (prev) => ({ ...prev, view: next }) }));
         }}
         onChangeFilter={(next) => {
-          window.setTimeout(() => {
-            void navigate({ search: (prev) => ({ ...prev, filter: next }) });
-          }, 0);
+          void navigate({ search: (prev) => ({ ...prev, filter: next }) });
         }}
       />
     );
   },
 });
 
-const routeTree = rootRoute.addChildren([indexRoute]);
+const agentsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/agentes',
+  component: function AgentsPage() {
+    const navigate = agentsRoute.useNavigate();
+    return (
+      <AppShell
+        view="agentes"
+        filter="exceptions"
+        onChangeView={(next) => {
+          if (next !== 'agentes') {
+            void navigate({ to: '/', search: { view: next, filter: 'exceptions' } });
+          }
+        }}
+        onChangeFilter={() => undefined}
+      />
+    );
+  },
+});
+
+const reviewRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/review',
+  component: ReviewPage,
+});
+
+const routeTree = rootRoute.addChildren([indexRoute, agentsRoute, reviewRoute]);
 const router = createRouter({ routeTree });
 
 declare module '@tanstack/react-router' {
@@ -67,6 +101,12 @@ declare module '@tanstack/react-router' {
 }
 
 const queryClient = new QueryClient({
+  queryCache: new QueryCache({
+    // An expired session anywhere brings back the sign-in screen.
+    onError: (error) => {
+      if (isUnauthenticatedError(error)) queryClient.setQueryData(['session'], null);
+    },
+  }),
   defaultOptions: {
     queries: {
       staleTime: 20_000,

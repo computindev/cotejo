@@ -1,0 +1,130 @@
+import { ApiError, type DecisionAction } from './api';
+import type { ReadinessLight, ReadinessState } from './cockpit-api';
+
+/** Single es-CL dictionary: raw enums and error codes never reach the main screens. */
+
+export const LIGHT_COPY: Record<ReadinessLight, { icon: string; label: string; hint: string }> = {
+  verde: { icon: '🟢', label: 'Se pueden pagar', hint: 'Sin cesiones informadas ni conflictos' },
+  amarillo: { icon: '🟡', label: 'Por revisar', hint: 'Falta información o una decisión' },
+  rojo: { icon: '🔴', label: 'No pagar', hint: 'Hay un conflicto confirmado' },
+  gris: { icon: '⚪', label: 'Sin pago pendiente', hint: 'Pagadas, en nómina o sin saldo' },
+};
+
+export const STATE_COPY: Record<ReadinessState, { label: string; explain: string }> = {
+  lista: { label: 'Lista para pagar', explain: 'Sin cesiones informadas y aprobada.' },
+  por_aprobar: { label: 'Lista para aprobar', explain: 'No tiene problemas. Falta que alguien la apruebe.' },
+  cedida: { label: 'Cedida a factoring', explain: 'No le pagues al proveedor: el pago va al factoring.' },
+  duplicada: { label: 'Posible pago doble', explain: 'Parece duplicada o ya pagada una vez.' },
+  nota_credito: {
+    label: 'Nota de crédito en conflicto',
+    explain: 'La nota de crédito es posterior a la cesión y no se puede descontar al factoring.',
+  },
+  sin_verificar: { label: 'Falta verificar', explain: 'Sube un archivo de cesiones del SII al día.' },
+  vence_pronto: { label: 'Verificación por vencer', explain: 'La revisión de cesiones vence en menos de 2 horas.' },
+  pago_parcial: { label: 'Pago parcial', explain: 'La cartola muestra un pago por menos del total.' },
+  retenida: { label: 'Retenida', explain: 'La retuvo una persona o el plazo de reclamo del SII.' },
+  pagada: { label: 'Pagada', explain: 'Ya aparece pagada en la cartola.' },
+  en_nomina: { label: 'En nómina', explain: 'Ya salió en una nómina. Para volver a pagarla, apruébala de nuevo.' },
+  sin_saldo: { label: 'Sin saldo', explain: 'Las notas de crédito cubren el total.' },
+  no_aplica: { label: 'No se paga', explain: 'Es un documento que no genera un pago.' },
+};
+
+export const ACTION_COPY: Record<DecisionAction, string> = {
+  approve_for_payment: 'Aprobar para pago',
+  hold_payment: 'Retener el pago',
+  redirect_to_cessionaire: 'Pagar al factoring',
+  mark_duplicate: 'Marcar como duplicada',
+  escalate: 'Escalar a otra persona',
+};
+
+/** Past tense, for links that were already answered. */
+export const ACTION_DONE_COPY: Record<DecisionAction, string> = {
+  approve_for_payment: 'Aprobada para pago',
+  hold_payment: 'Pago retenido',
+  redirect_to_cessionaire: 'Pago redirigido al factoring',
+  mark_duplicate: 'Marcada como duplicada',
+  escalate: 'Escalada',
+};
+
+export const SOURCE_COPY = {
+  sii_rcv: 'Compras SII',
+  sii_rpetc: 'Cesiones',
+  bank_feed: 'Cartola',
+} as const;
+
+export const FILE_KIND_COPY: Record<string, string> = {
+  sii_rcv_csv: 'Registro de Compras del SII',
+  sii_rpetc_csv: 'Cesiones del SII (RPETC)',
+  sii_rpetc_xml: 'Cesiones del SII (RPETC)',
+  bank_csv: 'Cartola bancaria',
+  bank_ofx: 'Cartola bancaria (OFX)',
+  unsupported: 'Archivo no compatible',
+  unknown: 'Archivo no reconocido',
+};
+
+const BLOCK_REASON_COPY: readonly [prefix: string, label: string][] = [
+  ['ALREADY_PAID', 'Ya está pagada según la cartola.'],
+  ['PARTIAL_PAYMENT', 'Tiene un pago parcial por cuadrar.'],
+  ['ALREADY_IN_PAYMENT_BATCH', 'Ya salió en una nómina.'],
+  ['NET_PAYABLE_ZERO', 'No tiene saldo por pagar.'],
+  ['UNASSESSED_RPETC_CESSION_EVIDENCE', 'Llegó una cesión nueva. No la pagues.'],
+  ['DUPLICATE_OBLIGATION_BLOCKED', 'Parece duplicada.'],
+  ['CLAIM_WINDOW_BLOCKED', 'Tiene un conflicto con el plazo de reclamo o una nota de crédito.'],
+  ['RECONCILIATION_BLOCKED', 'La cartola muestra un posible pago doble.'],
+];
+
+export function describeBlockReason(reason: string): string {
+  return (
+    BLOCK_REASON_COPY.find(([prefix]) => reason.startsWith(prefix))?.[1] ??
+    'Le falta una verificación de cesiones vigente o una aprobación activa.'
+  );
+}
+
+const ERROR_COPY: Record<string, string> = {
+  UNAUTHENTICATED: 'Tu sesión terminó. Inicia sesión de nuevo.',
+  INVALID_EMAIL_OR_PASSWORD: 'El correo o la contraseña no coinciden.',
+  FORBIDDEN_ROLE: 'Tu rol no permite hacer esto. Pídeselo a alguien de finanzas.',
+  STALE_ASSESSMENT_CAS: 'La información de esta factura cambió. Actualiza y revísala de nuevo.',
+  APPROVAL_REQUIRES_FRESH_CLEAN: 'No se puede aprobar: falta una verificación de cesiones vigente.',
+  DRAFT_NOT_APPROVABLE: 'Esta factura ya no se puede aprobar. Revisa su estado.',
+  DRAFT_ALREADY_USED: 'Este enlace ya fue respondido.',
+  DRAFT_TOKEN_EXPIRED: 'Este enlace venció. Pide uno nuevo.',
+  INVALID_DRAFT: 'Este enlace no es válido. Pide uno nuevo.',
+  INVALID_DRAFT_TOKEN_FORMAT: 'Este enlace está incompleto. Ábrelo de nuevo desde el mensaje original.',
+  INVALID_DRAFT_TOKEN_SIGNATURE: 'Este enlace no es válido. Pide uno nuevo.',
+  DRAFT_SCOPE_MISMATCH: 'Este enlace es de otra empresa.',
+  OBLIGATION_NOT_FOUND: 'No encontramos esta factura en la empresa activa.',
+  PAYLOAD_TOO_LARGE: 'El archivo es muy grande. El máximo es 5 MB.',
+  UPLOAD_PREVIEW_MISMATCH: 'El archivo cambió después de revisarlo. Selecciónalo de nuevo.',
+  UPLOAD_WRONG_ENTITY: 'Este archivo es de otra empresa. No se cargó nada.',
+  UPLOAD_NOT_SUPPORTED: 'No podemos cargar este archivo.',
+  RPETC_DOWNLOAD_TIME_REQUIRED: 'Indica cuándo descargaste el archivo del SII.',
+  RPETC_DOWNLOAD_TIME_IN_FUTURE: 'La fecha de descarga no puede estar en el futuro.',
+  PAYMENT_BATCH_HASH_MISMATCH: 'No pudimos reconstruir esta nómina de forma idéntica, así que no se descargó.',
+  ALREADY_EXPORTED_OBLIGATIONS: 'Una o más facturas ya salieron en otra nómina.',
+  IDEMPOTENCY_CONFLICT: 'Esta nómina ya se generó con otras facturas. Actualiza e inténtalo de nuevo.',
+};
+
+export function describeError(err: unknown): string {
+  const code = err instanceof ApiError ? err.code : '';
+  return ERROR_COPY[code] ?? 'Algo salió mal. Inténtalo de nuevo en unos segundos.';
+}
+
+export function formatClp(amount: number): string {
+  return `$${amount.toLocaleString('es-CL')}`;
+}
+
+export function formatWhen(iso: string): string {
+  return new Date(iso).toLocaleString('es-CL', {
+    timeZone: 'America/Santiago',
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+export function invoiceCount(n: number): string {
+  return n === 1 ? '1 factura' : `${n} facturas`;
+}

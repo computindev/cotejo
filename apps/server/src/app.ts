@@ -1118,7 +1118,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
   });
 
-  // Credential Vault metadata & Kody Lock routes (fail-closed 503 if vault unconfigured)
+  // Credential Vault metadata & lock policy routes (fail-closed 503 if vault unconfigured)
   registerVaultRoutes(app, {
     ...(vault ? { vault } : {}),
     requireRoles,

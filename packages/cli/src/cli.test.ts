@@ -796,6 +796,36 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
     expect(ofxJson.warnings.length).toBeGreaterThan(0);
   });
 
+  it('check-file decodes Windows-1252 cartolas and rejects an RCV de Ventas with guidance', async () => {
+    const latin1Path = path.join(tmpDir, 'cartola-latin1.csv');
+    await fs.writeFile(
+      latin1Path,
+      Buffer.from(
+        'Fecha;Descripción;Cargos;Abonos\n03/11/2026;Pago Ñuñoa 76.086.428-5 Factura 5050;8.900.000;\n',
+        'latin1',
+      ),
+    );
+    const latin1 = await execCli(['check-file', latin1Path]);
+    expect(latin1.code).toBe(EXIT_CODES.OK);
+    const latin1Json = JSON.parse(latin1.stdout) as {
+      kind: string;
+      sampleRows: Array<{ description: string }>;
+    };
+    expect(latin1Json.kind).toBe('bank-csv');
+    expect(latin1Json.sampleRows[0]!.description).toContain('Ñuñoa');
+
+    const ventasPath = path.join(tmpDir, 'rcv-ventas.csv');
+    await fs.writeFile(
+      ventasPath,
+      'Tipo Doc;RUT Cliente;Razon Social;Folio;Fecha Docto;Monto Total\n33;76.086.428-5;Cliente SpA;1;01/11/2026;1000\n',
+    );
+    const ventas = await execCli(['check-file', ventasPath]);
+    expect(ventas.code).toBe(EXIT_CODES.ERROR);
+    const ventasError = JSON.parse(ventas.stderr) as { code: string; error: string };
+    expect(ventasError.code).toBe('PARSE_ERROR');
+    expect(ventasError.error).toContain('Ventas');
+  });
+
   it('returns structured JSON error envelope with exit code 1 on unknown command, bad args, HTTP 401, and parse errors', async () => {
     // Unknown command
     const unknownCmd = await execCli(['approve-payment']);

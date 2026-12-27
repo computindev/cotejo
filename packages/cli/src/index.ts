@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import { z } from 'zod';
 import {
   parseBankStatement,
   parseSiiRcvCsv,
   parseSiiRpetcCsv,
   parseSiiRpetcXml,
+  sniffFinancialFile,
 } from '@cotejo/adapters';
 import { ControlResultSchema, DocumentTypeSchema, type ControlResult } from '@cotejo/core';
 import { CliError, CotejoHttpClient, type FetchLike } from './http-client.js';
@@ -24,7 +26,7 @@ export type ExitCode = (typeof EXIT_CODES)[keyof typeof EXIT_CODES];
 export interface CliDeps {
   env?: Record<string, string | undefined>;
   fetchImpl?: FetchLike;
-  readFile?: (filePath: string) => Promise<string>;
+  readFile?: (filePath: string) => Promise<string | Uint8Array>;
   writeFile?: (filePath: string, content: string) => Promise<void>;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
@@ -674,78 +676,37 @@ function countItemVerdicts(
   };
 }
 
-function normalizeHeaderLine(line: string): string[] {
-  const delimiter = line.includes(';') ? ';' : ',';
-  return line
-    .split(delimiter)
-    .map((cell) =>
-      cell
-        .trim()
-        .replace(/^"|"$/g, '')
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '_')
-        .replace(/^_|_$/g, ''),
+const SNIFFED_KIND_TO_CLI = {
+  sii_rcv_csv: 'rcv',
+  sii_rpetc_csv: 'rpetc-csv',
+  sii_rpetc_xml: 'rpetc-xml',
+  bank_csv: 'bank',
+  bank_ofx: 'bank',
+} as const;
+
+/** Decodes the file and resolves its kind with the same sniffer the web uploads use. */
+function resolveOfflineFile(
+  filePath: string,
+  raw: string | Uint8Array,
+  requestedKind: CheckFileKindOption,
+): { content: string; kind: Exclude<CheckFileKindOption, 'auto'> } {
+  const sniffed = sniffFinancialFile({
+    filename: path.basename(filePath),
+    ...(typeof raw === 'string' ? { contentText: raw } : { bytes: raw }),
+  });
+  if (sniffed.decodedText === null) {
+    throw new CliError('PARSE_ERROR', sniffed.guidance ?? 'File could not be decoded.');
+  }
+  if (requestedKind !== 'auto') {
+    return { content: sniffed.decodedText, kind: requestedKind };
+  }
+  if (sniffed.kind === 'unsupported' || sniffed.kind === 'unknown') {
+    throw new CliError(
+      'PARSE_ERROR',
+      `${sniffed.guidance ?? 'Could not auto-detect file kind.'} (--kind rcv|rpetc-csv|rpetc-xml|bank)`,
     );
-}
-
-export function detectOfflineFileKind(content: string): Exclude<CheckFileKindOption, 'auto'> {
-  const clean = content.replace(/^\uFEFF/, '').trimStart();
-  if (!clean) {
-    throw new CliError('PARSE_ERROR', 'File is empty.');
   }
-
-  if (/^OFXHEADER:/i.test(clean) || /<OFX[\s>]/i.test(clean) || /<STMTTRN>/i.test(clean)) {
-    return 'bank';
-  }
-
-  if (/<Cesion\b/i.test(clean) || /<AEC[\s>]/i.test(clean) || /^<\?xml\b/i.test(clean)) {
-    return 'rpetc-xml';
-  }
-
-  const lines = clean
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
-
-  for (let i = 0; i < Math.min(lines.length, 15); i += 1) {
-    const headers = normalizeHeaderLine(lines[i]!);
-    const hasHeader = (aliases: readonly string[]) =>
-      headers.some((h) => aliases.some((a) => h === a || h.includes(a)));
-
-    // Check RPETC CSV before RCV CSV because RPETC also contains tipo_dte + folio
-    const isRpetc =
-      hasHeader(['rut_cesionario', 'rut_factoring', 'fecha_cesion', 'cesionario']) &&
-      hasHeader(['folio']);
-    if (isRpetc) return 'rpetc-csv';
-
-    const isRcv =
-      hasHeader(['tipo_doc', 'tipo_dte', 'tipo_documento']) &&
-      hasHeader(['folio']) &&
-      hasHeader(['monto_total', 'rut_proveedor', 'fecha_docto']);
-    if (isRcv) return 'rcv';
-
-    const isBank =
-      hasHeader(['fecha', 'fecha_movimiento', 'fecha_contable', 'fecha_transaccion', 'date']) &&
-      hasHeader([
-        'cargo',
-        'cargos',
-        'abono',
-        'abonos',
-        'debito',
-        'credito',
-        'monto',
-        'importe',
-        'amount',
-      ]);
-    if (isBank) return 'bank';
-  }
-
-  throw new CliError(
-    'PARSE_ERROR',
-    'Could not auto-detect file kind. Pass --kind rcv|rpetc-csv|rpetc-xml|bank explicitly.',
-  );
+  return { content: sniffed.decodedText, kind: SNIFFED_KIND_TO_CLI[sniffed.kind] };
 }
 
 export interface CheckFileSummary {
@@ -762,16 +723,18 @@ export interface CheckFileSummary {
 
 function serializeCheckFile(
   filePath: string,
-  content: string,
+  raw: string | Uint8Array,
   requestedKind: CheckFileKindOption,
   sampleLimit: number,
 ): CheckFileSummary {
-  const effectiveKind =
-    requestedKind === 'auto' ? detectOfflineFileKind(content) : requestedKind;
+  const { content, kind: effectiveKind } = resolveOfflineFile(filePath, raw, requestedKind);
 
   try {
     if (effectiveKind === 'rcv') {
       const parsed = parseSiiRcvCsv(content);
+      if (parsed.error) {
+        throw new CliError('PARSE_ERROR', parsed.error.guidanceEs);
+      }
       return {
         ok: true,
         command: 'check-file',
@@ -1125,7 +1088,7 @@ export async function runCli(
   const env = deps.env ?? process.env;
   const stdout = deps.stdout ?? ((text: string) => process.stdout.write(text));
   const stderr = deps.stderr ?? ((text: string) => process.stderr.write(text));
-  const readFile = deps.readFile ?? ((p: string) => fs.readFile(p, 'utf8'));
+  const readFile = deps.readFile ?? ((p: string) => fs.readFile(p));
   const writeFile = deps.writeFile ?? ((p: string, content: string) => fs.writeFile(p, content, 'utf8'));
   const prettyHint = argv.includes('--pretty');
 
@@ -1177,7 +1140,7 @@ export async function runCli(
 
       const sampleLimit = parseNonNegativeIntFlag(parsed.flags, 'sample', 0) ?? 5;
 
-      let content: string;
+      let content: string | Uint8Array;
       try {
         content = await readFile(filePath);
       } catch (err) {
@@ -1204,7 +1167,8 @@ export async function runCli(
 
       let rawContent: string;
       try {
-        rawContent = await readFile(filePath);
+        const raw = await readFile(filePath);
+        rawContent = typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8');
       } catch (err) {
         throw new CliError(
           'FILE_READ_ERROR',

@@ -9,6 +9,7 @@ import {
 import {
   describeClaimWindowReason,
   fetchClaimWindow,
+  isExceptionOrMissingEvidence,
   isRcvSnapshotFresh,
   scanClaimWindow,
   summarizeClaimWindowItems,
@@ -52,16 +53,12 @@ export function ClaimWindowPanel({
   const [urgentThresholdDays, setUrgentThresholdDays] = useState<number>(2);
   const [scanResult, setScanResult] = useState<ScanClaimWindowResponse | null>(null);
 
+  // Fetch full entity set once and derive exception-first view via useMemo so KPI strip
+  // and Todas counter always reflect the full entity without redundant double-fetching.
   const claimWindowQuery = useQuery({
-    queryKey: ['claimWindow', filter],
-    queryFn: () => fetchClaimWindow(filter),
-    retry: false,
-  });
-
-  // Fetch full entity set so KPI strip & Todas counter always reflect the entire legal entity.
-  const allClaimWindowQuery = useQuery({
     queryKey: ['claimWindow', 'all'],
     queryFn: () => fetchClaimWindow('all'),
+    staleTime: 20_000,
     retry: false,
   });
 
@@ -75,12 +72,15 @@ export function ClaimWindowPanel({
     },
   });
 
-  const items = claimWindowQuery.data?.items ?? [];
-  const allItems = allClaimWindowQuery.data?.items ?? items;
-  const latestRcvSnapshot =
-    claimWindowQuery.data?.latestRcvSnapshot ??
-    allClaimWindowQuery.data?.latestRcvSnapshot ??
-    null;
+  const allItems = claimWindowQuery.data?.items ?? [];
+  const items = useMemo(
+    () =>
+      filter === 'exceptions'
+        ? allItems.filter(isExceptionOrMissingEvidence)
+        : allItems,
+    [allItems, filter],
+  );
+  const latestRcvSnapshot = claimWindowQuery.data?.latestRcvSnapshot ?? null;
   const rcvCoverage = isRcvSnapshotFresh(latestRcvSnapshot);
 
   const metrics = useMemo(() => summarizeClaimWindowItems(allItems), [allItems]);

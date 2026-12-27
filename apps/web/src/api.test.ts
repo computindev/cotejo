@@ -23,8 +23,10 @@ import {
   ScanDuplicatesResponseSchema,
   SessionResponseSchema,
   SignedAuditBundleSchema,
+  VAULT_PROVIDER_PRESETS,
   VaultCredentialListResponseSchema,
   VaultCredentialMetadataSchema,
+  buildDecisionIdempotencyKey,
   buildMcpClientSnippet,
   classifyBlockedReason,
   confirmVaultWiden,
@@ -50,6 +52,7 @@ import {
   getMcpApiKeyStatus,
   ingestBankStatement,
   isBankSnapshotFresh,
+  isExceptionOrMissingEvidence,
   isRcvSnapshotFresh,
   isUnauthenticatedError,
   linkCreditNote,
@@ -65,6 +68,7 @@ import {
   scanDuplicates,
   signInWithEmail,
   signOut,
+  submitHumanDecision,
   summarizeClaimWindowItems,
   summarizeDuplicateItems,
   summarizeReconciliationItems,
@@ -2523,5 +2527,180 @@ describe('Credential Vault (Kody Lock) Schemas & API Client', () => {
     const revoked = await revokeVaultCredential(sampleCred.id, 'Rotate cert');
     expect(revoked.status).toBe('revoked');
     expect(revoked.lock.revoked).toBe(true);
+  });
+
+  it('aligns VAULT_PROVIDER_PRESETS exactly with live adapter manifests and operations', () => {
+    const byProvider = new Map(VAULT_PROVIDER_PRESETS.map((p) => [p.value, p]));
+    expect(Array.from(byProvider.keys())).toEqual(['banco_chile', 'sii_rcv_pull']);
+
+    const bancoChile = byProvider.get('banco_chile');
+    expect(bancoChile).toBeDefined();
+    expect(bancoChile!.allowedHosts).toEqual([
+      'api.bancochile.cl',
+      'sandbox.api.bancochile.cl',
+    ]);
+    expect(parseCommaSeparatedList(bancoChile!.defaultHosts)).toEqual([
+      'api.bancochile.cl',
+      'sandbox.api.bancochile.cl',
+    ]);
+    expect(bancoChile!.operations).toEqual(['bank:pull_movements']);
+    expect(parseCommaSeparatedList(bancoChile!.defaultOps)).toEqual([
+      'bank:pull_movements',
+    ]);
+
+    const siiRcvPull = byProvider.get('sii_rcv_pull');
+    expect(siiRcvPull).toBeDefined();
+    expect(siiRcvPull!.allowedHosts).toEqual([
+      'www.sii.cl',
+      'www4.sii.cl',
+      'palena.sii.cl',
+      'maulin.sii.cl',
+    ]);
+    expect(parseCommaSeparatedList(siiRcvPull!.defaultHosts)).toEqual([
+      'www.sii.cl',
+      'www4.sii.cl',
+      'palena.sii.cl',
+      'maulin.sii.cl',
+    ]);
+    expect(siiRcvPull!.operations).toEqual(['sii:pull_rcv']);
+    expect(parseCommaSeparatedList(siiRcvPull!.defaultOps)).toEqual([
+      'sii:pull_rcv',
+    ]);
+
+    // Guard against legacy drifted hosts/provider IDs that fail manifest checks
+    expect(byProvider.has('sii_rcv')).toBe(false);
+    expect(byProvider.has('sii_rpetc')).toBe(false);
+    for (const preset of VAULT_PROVIDER_PRESETS) {
+      expect(preset.allowedHosts).not.toContain('oauth.bancochile.cl');
+      expect(preset.allowedHosts).not.toContain('zeus.sii.cl');
+    }
+  });
+});
+
+describe('Idempotent Human Decision Retries & Derived Exception-First Filter', () => {
+  it('generates a deterministic idempotencyKey with zero Date.now() drift across retries', async () => {
+    const nowSpy = vi
+      .spyOn(Date, 'now')
+      .mockReturnValueOnce(1_700_000_000_000)
+      .mockReturnValueOnce(1_700_000_060_000);
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: 'GATEWAY_TIMEOUT' }), {
+          status: 504,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'dec-1', recordedAt: '2026-12-27T00:00:00.000Z' }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const input = {
+      obligationId: '11111111-1111-4111-8111-111111111111',
+      expectedAssessmentId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      action: 'redirect_to_cessionaire' as const,
+      rationale: 'Cedida en RPETC a Factoring Austral S.A.',
+    };
+
+    const expectedKey = buildDecisionIdempotencyKey(input);
+    expect(expectedKey).toBe(
+      'ui-11111111-1111-4111-8111-111111111111-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa-redirect_to_cessionaire',
+    );
+    expect(expectedKey.length).toBeGreaterThanOrEqual(4);
+    expect(expectedKey.length).toBeLessThanOrEqual(200);
+
+    // First attempt fails (e.g. timeout), second attempt retries the same user intent
+    await expect(submitHumanDecision(input)).rejects.toBeInstanceOf(ApiError);
+    await expect(submitHumanDecision(input)).resolves.toEqual({
+      id: 'dec-1',
+      recordedAt: '2026-12-27T00:00:00.000Z',
+    });
+
+    expect(nowSpy).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const body1 = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as {
+      idempotencyKey: string;
+    };
+    const body2 = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as {
+      idempotencyKey: string;
+    };
+    expect(body1.idempotencyKey).toBe(expectedKey);
+    expect(body2.idempotencyKey).toBe(expectedKey);
+    expect(body1.idempotencyKey).toBe(body2.idempotencyKey);
+
+    // Changing action, assessment, or obligation changes the deterministic key
+    expect(
+      buildDecisionIdempotencyKey({ ...input, action: 'hold_payment' }),
+    ).not.toBe(expectedKey);
+    expect(
+      buildDecisionIdempotencyKey({
+        ...input,
+        expectedAssessmentId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      }),
+    ).not.toBe(expectedKey);
+    expect(
+      buildDecisionIdempotencyKey({
+        ...input,
+        obligationId: '22222222-2222-4222-8222-222222222222',
+      }),
+    ).not.toBe(expectedKey);
+  });
+
+  it('respects an explicit idempotencyKey and falls back to deterministic key when blank', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'dec-explicit' }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'dec-blank' }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const base = {
+      obligationId: '11111111-1111-4111-8111-111111111111',
+      expectedAssessmentId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      action: 'approve_for_payment' as const,
+      rationale: 'Aprobado tras validar snapshot complete',
+    };
+
+    await submitHumanDecision({ ...base, idempotencyKey: '  custom-intent-key-42  ' });
+    await submitHumanDecision({ ...base, idempotencyKey: '   ' });
+
+    const body1 = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as {
+      idempotencyKey: string;
+    };
+    const body2 = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body)) as {
+      idempotencyKey: string;
+    };
+    expect(body1.idempotencyKey).toBe('custom-intent-key-42');
+    expect(body2.idempotencyKey).toBe(buildDecisionIdempotencyKey(base));
+  });
+
+  it('derives exception-first items matching server results=exception,missing_evidence semantics', () => {
+    const sample = [
+      { id: 'exc', latestAssessment: { result: 'exception' as const } },
+      { id: 'miss', latestAssessment: { result: 'missing_evidence' as const } },
+      { id: 'none', latestAssessment: null },
+      { id: 'clean', latestAssessment: { result: 'clean' as const } },
+      { id: 'na', latestAssessment: { result: 'not_applicable' as const } },
+    ];
+
+    expect(sample.filter(isExceptionOrMissingEvidence).map((x) => x.id)).toEqual([
+      'exc',
+      'miss',
+      'none',
+    ]);
   });
 });

@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ApiError,
+  VAULT_PROVIDER_PRESETS,
   confirmVaultWiden,
   createVaultCredential,
   describeVaultError,
@@ -20,31 +21,7 @@ export interface VaultPanelProps {
   activeEntityRut?: string | null | undefined;
 }
 
-const PROVIDER_PRESETS: Array<{
-  value: string;
-  label: string;
-  defaultHosts: string;
-  defaultOps: string;
-}> = [
-  {
-    value: 'banco_chile',
-    label: 'Banco de Chile (bank_feed)',
-    defaultHosts: 'api.bancochile.cl, oauth.bancochile.cl',
-    defaultOps: 'statements:read, balances:read',
-  },
-  {
-    value: 'sii_rpetc',
-    label: 'SII RPETC (experimental / fixture_only)',
-    defaultHosts: 'zeus.sii.cl, palena.sii.cl',
-    defaultOps: 'rpetc:read',
-  },
-  {
-    value: 'sii_rcv',
-    label: 'SII RCV (experimental / fixture_only)',
-    defaultHosts: 'www4.sii.cl',
-    defaultOps: 'rcv:read',
-  },
-];
+const DEFAULT_PROVIDER_PRESET = VAULT_PROVIDER_PRESETS[0]!;
 
 function formatVaultMutationError(err: unknown): string {
   if (err instanceof ApiError) {
@@ -57,10 +34,10 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
   const queryClient = useQueryClient();
   const [forceProbeVault, setForceProbeVault] = useState(false);
 
-  const [provider, setProvider] = useState('banco_chile');
+  const [provider, setProvider] = useState(DEFAULT_PROVIDER_PRESET.value);
   const [label, setLabel] = useState('');
-  const [hostsText, setHostsText] = useState('api.bancochile.cl, oauth.bancochile.cl');
-  const [opsText, setOpsText] = useState('statements:read, balances:read');
+  const [hostsText, setHostsText] = useState(DEFAULT_PROVIDER_PRESET.defaultHosts);
+  const [opsText, setOpsText] = useState(DEFAULT_PROVIDER_PRESET.defaultOps);
   const [expiresAtInput, setExpiresAtInput] = useState('');
   const [secretPayload, setSecretPayload] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
@@ -229,7 +206,7 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
 
   const handleProviderChange = (nextProvider: string) => {
     setProvider(nextProvider);
-    const preset = PROVIDER_PRESETS.find((p) => p.value === nextProvider);
+    const preset = VAULT_PROVIDER_PRESETS.find((p) => p.value === nextProvider);
     if (preset) {
       setHostsText(preset.defaultHosts);
       setOpsText(preset.defaultOps);
@@ -396,7 +373,7 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
                       value={provider}
                       onChange={(e) => handleProviderChange(e.target.value)}
                     >
-                      {PROVIDER_PRESETS.map((p) => (
+                      {VAULT_PROVIDER_PRESETS.map((p) => (
                         <option key={p.value} value={p.value}>
                           {p.label}
                         </option>
@@ -447,7 +424,7 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
                       className="input mono"
                       value={opsText}
                       onChange={(e) => setOpsText(e.target.value)}
-                      placeholder="statements:read"
+                      placeholder="bank:pull_movements"
                       required
                     />
                   </label>

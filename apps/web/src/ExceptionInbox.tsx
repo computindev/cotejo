@@ -7,6 +7,7 @@ import {
   useReactTable,
 } from '@tanstack/react-table';
 import {
+  buildDecisionIdempotencyKey,
   fetchPolicies,
   fetchQueue,
   fetchSession,
@@ -751,6 +752,11 @@ export function ExceptionInbox({
                     expectedAssessmentId: draftQuery.data!.draft.expectedAssessmentId,
                     action: draftQuery.data!.draft.proposedAction,
                     rationale: draftQuery.data!.draft.rationale,
+                    idempotencyKey: buildDecisionIdempotencyKey({
+                      obligationId: draftQuery.data!.draft.obligationId,
+                      expectedAssessmentId: draftQuery.data!.draft.expectedAssessmentId,
+                      action: draftQuery.data!.draft.proposedAction,
+                    }),
                   })
                 }
               >
@@ -918,6 +924,11 @@ export function ExceptionInbox({
                           expectedAssessmentId: pendingSuggestion.expectedAssessmentId,
                           action: pendingSuggestion.suggestion.recommendedAction,
                           rationale: rationale.trim(),
+                          idempotencyKey: buildDecisionIdempotencyKey({
+                            obligationId: pendingSuggestion.obligationId,
+                            expectedAssessmentId: pendingSuggestion.expectedAssessmentId,
+                            action: pendingSuggestion.suggestion.recommendedAction,
+                          }),
                         })
                       }
                     >
@@ -954,6 +965,11 @@ export function ExceptionInbox({
                         expectedAssessmentId: selectedItem.latestAssessment!.id,
                         action,
                         rationale: rationale.trim(),
+                        idempotencyKey: buildDecisionIdempotencyKey({
+                          obligationId: selectedItem.obligationId,
+                          expectedAssessmentId: selectedItem.latestAssessment!.id,
+                          action,
+                        }),
                       })
                     }
                   >

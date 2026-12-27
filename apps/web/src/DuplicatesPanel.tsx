@@ -9,6 +9,7 @@ import {
 import {
   describeDuplicateReason,
   fetchDuplicates,
+  isExceptionOrMissingEvidence,
   isRcvSnapshotFresh,
   scanDuplicates,
   summarizeDuplicateItems,
@@ -51,16 +52,12 @@ export function DuplicatesPanel({
   const [windowDays, setWindowDays] = useState<number>(7);
   const [scanResult, setScanResult] = useState<ScanDuplicatesResponse | null>(null);
 
+  // Fetch full entity set once and derive exception-first view via useMemo so KPI totals
+  // and peer folio labels stay accurate without redundant double-fetching.
   const duplicatesQuery = useQuery({
-    queryKey: ['duplicates', filter, windowDays],
-    queryFn: () => fetchDuplicates(filter, windowDays),
-    retry: false,
-  });
-
-  // Always fetch full entity set to display accurate totals, peer folio labels, and safe KPI counts.
-  const allDuplicatesQuery = useQuery({
     queryKey: ['duplicates', 'all', windowDays],
     queryFn: () => fetchDuplicates('all', windowDays),
+    staleTime: 20_000,
     retry: false,
   });
 
@@ -74,14 +71,16 @@ export function DuplicatesPanel({
     },
   });
 
-  const items = duplicatesQuery.data?.items ?? [];
-  const allItems = allDuplicatesQuery.data?.items ?? items;
-  const effectiveWindowDays =
-    duplicatesQuery.data?.windowDays ?? allDuplicatesQuery.data?.windowDays ?? windowDays;
-  const latestRcvSnapshot =
-    duplicatesQuery.data?.latestRcvSnapshot ??
-    allDuplicatesQuery.data?.latestRcvSnapshot ??
-    null;
+  const allItems = duplicatesQuery.data?.items ?? [];
+  const items = useMemo(
+    () =>
+      filter === 'exceptions'
+        ? allItems.filter(isExceptionOrMissingEvidence)
+        : allItems,
+    [allItems, filter],
+  );
+  const effectiveWindowDays = duplicatesQuery.data?.windowDays ?? windowDays;
+  const latestRcvSnapshot = duplicatesQuery.data?.latestRcvSnapshot ?? null;
   const rcvCoverage = isRcvSnapshotFresh(latestRcvSnapshot);
 
   // KPI strip summarizes the active entity view (uses allItems when available so safe

@@ -547,6 +547,24 @@ async function parseApiError(res: Response, fallback: string): Promise<ApiError>
   });
 }
 
+export function isExceptionOrMissingEvidence(item: {
+  latestAssessment: { result: ControlResult } | null;
+}): boolean {
+  return (
+    item.latestAssessment === null ||
+    item.latestAssessment.result === 'exception' ||
+    item.latestAssessment.result === 'missing_evidence'
+  );
+}
+
+export function buildDecisionIdempotencyKey(input: {
+  obligationId: string;
+  expectedAssessmentId: string;
+  action: DecisionAction;
+}): string {
+  return `ui-${input.obligationId}-${input.expectedAssessmentId}-${input.action}`.slice(0, 200);
+}
+
 export async function fetchQueue(filter: 'exceptions' | 'all'): Promise<QueueItem[]> {
   const qs = filter === 'exceptions' ? '?results=exception,missing_evidence' : '';
   const res = await fetch(`/api/queue${qs}`, { credentials: 'include' });
@@ -568,13 +586,24 @@ export async function submitHumanDecision(input: {
   expectedAssessmentId: string;
   action: DecisionAction;
   rationale: string;
+  idempotencyKey?: string;
 }) {
-  const idempotencyKey = `ui-${input.obligationId}-${input.expectedAssessmentId}-${input.action}-${Date.now()}`;
+  const explicitKey = input.idempotencyKey?.trim();
+  const idempotencyKey =
+    explicitKey && explicitKey.length > 0
+      ? explicitKey
+      : buildDecisionIdempotencyKey(input);
   const res = await fetch('/api/decisions', {
     method: 'POST',
     credentials: 'include',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ ...input, idempotencyKey }),
+    body: JSON.stringify({
+      obligationId: input.obligationId,
+      expectedAssessmentId: input.expectedAssessmentId,
+      action: input.action,
+      rationale: input.rationale,
+      idempotencyKey,
+    }),
   });
   if (!res.ok) {
     throw await parseApiError(res, 'Decision failed');
@@ -1923,6 +1952,38 @@ export type VaultCredentialListResponse = z.infer<
 export type VaultCredentialsFetchResult =
   | { configured: true; credentials: VaultCredentialMetadata[] }
   | { configured: false; credentials: [] };
+
+export interface VaultProviderPreset {
+  readonly value: string;
+  readonly label: string;
+  readonly allowedHosts: readonly string[];
+  readonly defaultHosts: string;
+  readonly operations: readonly string[];
+  readonly defaultOps: string;
+}
+
+/**
+ * Code-pinned provider presets aligned with `@cotejo/adapters` live adapter manifests
+ * (`BANCO_CHILE_MANIFEST` and `SII_PULL_MANIFEST`).
+ */
+export const VAULT_PROVIDER_PRESETS: readonly VaultProviderPreset[] = [
+  {
+    value: 'banco_chile',
+    label: 'Banco de Chile (bank_feed)',
+    allowedHosts: ['api.bancochile.cl', 'sandbox.api.bancochile.cl'],
+    defaultHosts: 'api.bancochile.cl, sandbox.api.bancochile.cl',
+    operations: ['bank:pull_movements'],
+    defaultOps: 'bank:pull_movements',
+  },
+  {
+    value: 'sii_rcv_pull',
+    label: 'SII RCV Pull (sii_rcv · experimental / fixture_only)',
+    allowedHosts: ['www.sii.cl', 'www4.sii.cl', 'palena.sii.cl', 'maulin.sii.cl'],
+    defaultHosts: 'www.sii.cl, www4.sii.cl, palena.sii.cl, maulin.sii.cl',
+    operations: ['sii:pull_rcv'],
+    defaultOps: 'sii:pull_rcv',
+  },
+] as const;
 
 export function parseCommaSeparatedList(raw: string): string[] {
   const seen = new Set<string>();

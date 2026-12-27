@@ -11,6 +11,7 @@ import {
   fetchReconciliation,
   ingestBankStatement,
   isBankSnapshotFresh,
+  isExceptionOrMissingEvidence,
   linkCreditNote,
   summarizeReconciliationItems,
   type BankStatementFormat,
@@ -101,17 +102,12 @@ export function ReconciliationPanel({
     message: string;
   } | null>(null);
 
+  // Fetch full entity list once and derive the exception-first view via useMemo so DTE 61
+  // credit notes stay available for the inline linker without redundant double-fetching.
   const reconQuery = useQuery({
-    queryKey: ['reconciliation', filter],
-    queryFn: () => fetchReconciliation(filter),
-    retry: false,
-  });
-
-  // Always fetch full list so DTE 61 credit notes (which are `not_applicable`) remain available
-  // in the inline credit-note linker even when the table is in exception-first mode.
-  const allReconQuery = useQuery({
     queryKey: ['reconciliation', 'all'],
     queryFn: () => fetchReconciliation('all'),
+    staleTime: 20_000,
     retry: false,
   });
 
@@ -120,6 +116,8 @@ export function ReconciliationPanel({
     onSuccess: (data) => {
       setIngestResult(data);
       void queryClient.invalidateQueries({ queryKey: ['reconciliation'] });
+      void queryClient.invalidateQueries({ queryKey: ['duplicates'] });
+      void queryClient.invalidateQueries({ queryKey: ['claimWindow'] });
       void queryClient.invalidateQueries({ queryKey: ['queue'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
@@ -139,6 +137,8 @@ export function ReconciliationPanel({
       });
       setLinkCreditNoteId('');
       void queryClient.invalidateQueries({ queryKey: ['reconciliation'] });
+      void queryClient.invalidateQueries({ queryKey: ['duplicates'] });
+      void queryClient.invalidateQueries({ queryKey: ['claimWindow'] });
       void queryClient.invalidateQueries({ queryKey: ['queue'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
@@ -166,10 +166,15 @@ export function ReconciliationPanel({
     }
   };
 
-  const items = reconQuery.data?.items ?? [];
-  const allItems = allReconQuery.data?.items ?? items;
-  const latestSnapshot =
-    reconQuery.data?.latestBankSnapshot ?? allReconQuery.data?.latestBankSnapshot ?? null;
+  const allItems = reconQuery.data?.items ?? [];
+  const items = useMemo(
+    () =>
+      filter === 'exceptions'
+        ? allItems.filter(isExceptionOrMissingEvidence)
+        : allItems,
+    [allItems, filter],
+  );
+  const latestSnapshot = reconQuery.data?.latestBankSnapshot ?? null;
   const snapshotCoverage = isBankSnapshotFresh(latestSnapshot);
 
   const metrics = useMemo(() => summarizeReconciliationItems(items), [items]);

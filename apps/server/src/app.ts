@@ -9,6 +9,7 @@ import {
   parseBankStatementCsv,
   parseBankStatementOfx,
   parseSiiRcvCsv,
+  normalizeRut,
   parseSiiRpetcCsv,
   parseSiiRpetcXml,
 } from '@cotejo/adapters';
@@ -25,6 +26,7 @@ import {
   evaluateAndPersistDuplicates,
   getObligationAuditPack,
   linkCreditNoteToObligation,
+  getEntityProfile,
   listClaimWindowStatus,
   listDuplicateStatus,
   listMcpApiKeys,
@@ -513,9 +515,17 @@ export function createCotejoApp(options: CreateServerOptions) {
         ? parseSiiRpetcXml(body.data.content)
         : parseSiiRpetcCsv(body.data.content);
 
+    const entity = await getEntityProfile(pool, session.scope);
+    if (parsed.query && entity?.rut && parsed.query.holderRut !== normalizeRut(entity.rut)) {
+      return c.json(
+        { error: 'UPLOAD_WRONG_ENTITY', expectedRut: entity.rut, detectedRut: parsed.query.holderRut },
+        422,
+      );
+    }
+
     const now = new Date();
     const validUntil = new Date(now.getTime() + body.data.validForHours * 60 * 60 * 1000);
-    const { batch, status, reevaluated } = await commitRpetc(pool, session.scope, {
+    const { batch, status, warnings, reevaluated } = await commitRpetc(pool, session.scope, {
       parsed,
       status: body.data.status,
       effectiveAt: now,
@@ -530,7 +540,7 @@ export function createCotejoApp(options: CreateServerOptions) {
       parsedCessions: parsed.cessions.length,
       matchedCessions: batch.matchedCount,
       unmatchedCessions: batch.unmatchedCount,
-      warnings: parsed.warnings,
+      warnings,
       reevaluated,
     });
   });

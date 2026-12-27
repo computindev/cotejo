@@ -88,6 +88,8 @@ describe('PostgreSQL 17 M10 Readiness (007, Semáforo, overlap dedup, batch deta
     return recordSourceSnapshot(runtimePool, scope, {
       source: 'sii_rpetc',
       status: 'complete',
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(),
       validUntil: new Date(Date.now() + DAY_MS),
       payloadSha256: `sha256:rpetc-${scope.legalEntityId}-${crypto.randomUUID()}`,
@@ -209,6 +211,8 @@ describe('PostgreSQL 17 M10 Readiness (007, Semáforo, overlap dedup, batch deta
 
     const rpetc = await recordRpetcBatchAtomic(runtimePool, scopeA1, {
       status: 'complete',
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(),
       validUntil: new Date(Date.now() + DAY_MS),
       payloadSha256: `sha256:rpetc-batch-${crypto.randomUUID()}`,
@@ -288,6 +292,8 @@ describe('PostgreSQL 17 M10 Readiness (007, Semáforo, overlap dedup, batch deta
     // Complete RPETC with a cession for folio 1003 -> atomic re-eval to exception.
     await recordRpetcBatchAtomic(runtimePool, scopeA2, {
       status: 'complete',
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(),
       validUntil: new Date(Date.now() + DAY_MS),
       payloadSha256: `sha256:rpetc-a2-${crypto.randomUUID()}`,
@@ -381,6 +387,33 @@ describe('PostgreSQL 17 M10 Readiness (007, Semáforo, overlap dedup, batch deta
     );
     expect(filtered.items).toHaveLength(1);
     expect(filtered.items[0]!.facts.confirmedCessionEvidenceCount).toBe(1);
+
+    // A clean verdict from before files had to state their dates is not green.
+    const undated = await recordSourceSnapshot(runtimePool, scopeA2, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + DAY_MS),
+      payloadSha256: `sha256:undated-${crypto.randomUUID()}`,
+    });
+    const legacyId = crypto.randomUUID();
+    await adminPool.query(
+      `INSERT INTO assessments
+         (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at, recorded_at)
+       VALUES ($1, $2, $3, $4, 'cl.sii.rpetc_cession', 'clean', 'NO_CESSION_WITH_COMPLETE_SNAPSHOT', 'legacy', now() + interval '1 day', now(), clock_timestamp())`,
+      [scopeA2.tenantId, scopeA2.legalEntityId, legacyId, o2.obligationId],
+    );
+    await adminPool.query(
+      `INSERT INTO assessment_evidence (tenant_id, legal_entity_id, assessment_id, source_snapshot_id)
+       VALUES ($1, $2, $3, $4)`,
+      [scopeA2.tenantId, scopeA2.legalEntityId, legacyId, undated.id],
+    );
+    const afterLegacy = await loadSemaforo(runtimePool, scopeA2);
+    expect(afterLegacy.items.find((i) => i.obligationId === o2.obligationId)).toMatchObject({
+      cessionAssessmentId: legacyId,
+      cessionReasonCode: 'RPETC_PERIOD_NOT_COVERED',
+      readiness: { light: 'amarillo', exportable: false },
+    });
 
     // FORCE RLS: sibling entity and other tenant never see A2's obligations.
     const other = await loadSemaforo(runtimePool, scopeB1);

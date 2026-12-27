@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { devices, expect, test, type Browser, type Page } from '@playwright/test';
+import { siiCessionsTxt } from '../../apps/server/test/sii-fixtures.js';
 
 /**
  * Milestone 10 acceptance in a real browser. Every test signs up its own user in its own
@@ -26,11 +27,9 @@ test.afterAll(() => admin.end());
 const PASSWORD = 'CotejoE2E-2026!';
 const RCV_HEADER =
   'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Recepcion;Monto Total';
-const RPETC_HEADER = 'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion';
 const invoice = (folio: string, amount: number) =>
   `33;76.086.428-5;Logistica Austral SpA;${folio};01/11/2026;01/11/2026;${amount}`;
-const cession = (folio: string) =>
-  `76.086.428-5;33;${folio};96.888.777-K;Factoring Sur S.A.;05/11/2026`;
+const cession = (folio: string) => ({ issuerRut: '76086428-5', folio });
 
 interface Company {
   tenantId: string;
@@ -96,15 +95,20 @@ async function dropFile(page: Page, file: ReturnType<typeof csv>) {
   return page.getByRole('article', { name: `Archivo ${file.name}` });
 }
 
+/** One button loads every file on screen. */
+async function loadFiles(page: Page, options: { attest?: boolean } = {}) {
+  const confirm = page.getByRole('region', { name: 'Confirmar la carga' });
+  if (options.attest) await confirm.getByRole('checkbox').check();
+  await confirm.getByRole('button', { name: /^Cargar/ }).click();
+}
+
 /** Loads purchases and an attested cessions file through the UI, ending on Pagos. */
 async function loadInvoices(page: Page, invoices: string[]) {
   await page.getByRole('button', { name: 'Cargar archivos' }).first().click();
   const purchases = await dropFile(page, csv('compras.csv', [RCV_HEADER, ...invoices]));
-  await purchases.getByRole('button', { name: 'Cargar archivo' }).click();
+  const cessions = await dropFile(page, csv('cesiones.txt', [siiCessionsTxt()]));
+  await loadFiles(page, { attest: true });
   await expect(purchases.getByText('Archivo cargado')).toBeVisible();
-  const cessions = await dropFile(page, csv('cesiones.csv', [RPETC_HEADER]));
-  await cessions.getByRole('checkbox').check();
-  await cessions.getByRole('button', { name: 'Cargar archivo' }).click();
   await expect(cessions.getByText('Archivo cargado')).toBeVisible();
   await page.getByRole('button', { name: 'Ver mis pagos' }).click();
 }
@@ -173,14 +177,19 @@ test.describe('Milestone 10: normie-first UX', () => {
     );
     await expect(purchases).toContainText('Registro de Compras del SII');
     await expect(purchases).toContainText('E2E Compradora SpA');
-    await purchases.getByRole('button', { name: 'Cargar archivo' }).click();
+    await loadFiles(page);
     await expect(purchases.getByText('Archivo cargado')).toBeVisible();
+    const months = page.getByRole('list', { name: 'Meses de cesiones que necesitas' });
+    await expect(months).toContainText('Del 01-11-2026 al 30-11-2026 · 2 facturas');
+    await expect(months.getByText('Listo')).toHaveCount(0);
 
     // Unchecked by default: saved as incomplete, nothing turns green.
-    const cessions = csv('cesiones.csv', [RPETC_HEADER, cession('102')]);
+    const cessions = csv('cesiones.txt', [siiCessionsTxt([cession('102')])]);
     const partial = await dropFile(page, cessions);
-    await expect(partial.getByRole('checkbox')).not.toBeChecked();
-    await partial.getByRole('button', { name: 'Cargar archivo' }).click();
+    await expect(
+      page.getByRole('region', { name: 'Confirmar la carga' }).getByRole('checkbox'),
+    ).not.toBeChecked();
+    await loadFiles(page);
     await expect(partial.getByText('Cargado como incompleto')).toBeVisible();
     await partial.getByRole('button', { name: 'Cerrar' }).click();
     await page.getByRole('button', { name: 'Ver mis pagos' }).click();
@@ -189,13 +198,15 @@ test.describe('Milestone 10: normie-first UX', () => {
 
     await page.getByRole('button', { name: 'Actualizar' }).click();
     const attested = await dropFile(page, cessions);
-    await attested.getByRole('checkbox').check();
-    await attested.getByRole('button', { name: 'Cargar archivo' }).click();
+    await loadFiles(page, { attest: true });
     await expect(attested.getByText('Archivo cargado')).toBeVisible();
+    await expect(months.getByText('Falta')).toHaveCount(0);
     await page.getByRole('button', { name: 'Ver mis pagos' }).click();
     await expect(lights.getByRole('button', { name: 'Se pueden pagar' })).toContainText('$1.190.000');
     await expect(lights.getByRole('button', { name: 'No pagar' })).toContainText('1 factura');
 
+    await invoiceCard(page, '101').getByText('¿Qué archivos lo respaldan?').click();
+    await expect(invoiceCard(page, '101')).toContainText(`subido por ${email}`);
     await approve(page, '101');
     await page.getByRole('button', { name: 'Preparar nómina con 1 aprobadas' }).click();
     const review = page.getByRole('region', { name: 'Revisar nómina' });
@@ -232,14 +243,14 @@ test.describe('Milestone 10: normie-first UX', () => {
       ]),
     );
     await expect(sales).toContainText(/Ventas/);
-    await expect(sales.getByRole('button', { name: 'Cargar archivo' })).toHaveCount(0);
+    await expect(page.getByRole('region', { name: 'Confirmar la carga' })).toHaveCount(0);
 
     const other = await dropFile(
       page,
       csv('RCV_COMPRA_REGISTRO_77234567-4_202611.csv', [RCV_HEADER, invoice('101', 1_000)]),
     );
     await expect(other.getByRole('alert')).toContainText('otra empresa');
-    await expect(other.getByRole('button', { name: 'Cargar archivo' })).toHaveCount(0);
+    await expect(page.getByRole('region', { name: 'Confirmar la carga' })).toHaveCount(0);
     await expect(page.getByText('Próximamente')).toHaveCount(2);
   });
 
@@ -260,8 +271,8 @@ test.describe('Milestone 10: normie-first UX', () => {
     await expect(review).toContainText('$3.000.000');
 
     const payload = {
-      filename: 'cesiones.csv',
-      contentBase64: Buffer.from([RPETC_HEADER, cession('102')].join('\n')).toString('base64'),
+      filename: 'cesiones.txt',
+      contentBase64: Buffer.from(siiCessionsTxt([cession('102')])).toString('base64'),
     };
     const headers = { origin: baseURL! };
     const preview = await page.request.post('/api/uploads/preview', { headers, data: payload });

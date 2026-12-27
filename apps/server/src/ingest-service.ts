@@ -1,5 +1,7 @@
 import type pg from 'pg';
 import {
+  normalizeRut,
+  rpetcQueryWindow,
   toBankTransactionInputs,
   type BankStatementParseResult,
   type RcvParseResult,
@@ -10,6 +12,7 @@ import {
   evaluateAndPersistCession,
   evaluateAndPersistClaimWindows,
   evaluateAndPersistDuplicates,
+  getEntityProfile,
   ingestBankStatementAndReconcile,
   ingestObligationsBatchAtomic,
   listAllEntityObligationIds,
@@ -70,6 +73,21 @@ export async function commitRcv(
   };
 }
 
+/**
+ * A cessions file is complete evidence only when it says so itself: this company, asked as the
+ * debtor, over known dates. Anything else is still recorded, but can never turn an invoice green.
+ */
+function findRpetcQueryProblem(parsed: RpetcParseResult, entityRut: string | null): string | null {
+  if (!parsed.query) return 'RPETC_QUERY_MISSING: the file does not state its company and dates';
+  if (parsed.query.role !== 'DEUDOR') {
+    return `RPETC_NOT_DEBTOR_QUERY: the file was queried as ${parsed.query.role || 'unknown'}`;
+  }
+  if (!entityRut || parsed.query.holderRut !== normalizeRut(entityRut)) {
+    return 'RPETC_ENTITY_UNVERIFIED: the file RUT does not match the active company';
+  }
+  return null;
+}
+
 export async function commitRpetc(
   pool: pg.Pool,
   scope: TenantScope,
@@ -82,8 +100,11 @@ export async function commitRpetc(
   },
 ) {
   const { parsed } = input;
+  const entity = await getEntityProfile(pool, scope);
+  const problem = findRpetcQueryProblem(parsed, entity?.rut ?? null);
+  const warnings = problem ? [...parsed.warnings, problem] : parsed.warnings;
   const status: SourceCoverageStatus =
-    input.status === 'complete' && parsed.warnings.length > 0 ? 'partial' : input.status;
+    input.status === 'complete' && warnings.length > 0 ? 'partial' : input.status;
 
   const batch = await recordRpetcBatchAtomic(pool, scope, {
     status,
@@ -91,6 +112,7 @@ export async function commitRpetc(
     validUntil: input.validUntil,
     payloadSha256: parsed.payloadSha256,
     recordedBy: input.recordedBy,
+    ...(parsed.query && !problem ? rpetcQueryWindow(parsed.query) : {}),
     cessions: parsed.cessions.map((ces) => ({
       issuerRut: ces.issuerRut,
       documentType: ces.documentType,
@@ -119,7 +141,7 @@ export async function commitRpetc(
     });
   }
 
-  return { batch, status, reevaluated };
+  return { batch, status, warnings, reevaluated };
 }
 
 export async function commitBankStatement(

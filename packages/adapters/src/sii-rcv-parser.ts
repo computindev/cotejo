@@ -159,8 +159,8 @@ export function parseChileanDate(raw: string): Date {
       trimmed,
     );
   if (isoDateTime) {
-    const [, yyyy, mm, dd, hh, min, ss = '00'] = isoDateTime;
-    buildValidatedUtcDate(
+    const [, yyyy, mm, dd, hh, min, ss = '00', zone] = isoDateTime;
+    const naive = buildValidatedUtcDate(
       Number(yyyy),
       Number(mm),
       Number(dd),
@@ -169,6 +169,8 @@ export function parseChileanDate(raw: string): Date {
       Number(ss),
       raw,
     );
+    // Without a zone, `new Date()` would depend on the server's own time zone.
+    if (!zone) return naive;
     const iso = new Date(trimmed);
     if (Number.isNaN(iso.getTime())) {
       throw new Error(`Invalid Chilean date format: "${raw}"`);
@@ -239,11 +241,22 @@ function normalizeHeader(h: string): string {
     .replace(/^_|_$/g, '');
 }
 
+/** `RCV_COMPRA_REGISTRO_76111222-8_202611_33.csv` -> `33` (tolerates a browser's ` (1)`). */
+function docTypeFromFilename(filename: string | undefined): string | null {
+  return (
+    /^RCV_COMPRA_[A-Z_]+_\d{7,8}-[\dK]_\d{6}_(\d{2,3})(?: ?\(\d+\))?\.csv$/i.exec(filename ?? '')?.[1] ?? null
+  );
+}
+
 /**
  * Deterministic parser for Chilean SII Registro de Compras y Ventas (RCV) CSV exports.
+ * Per-type exports have no "Tipo Doc" column: the type is only in the original filename.
  * Supports `;` (official SII default) and `,` delimiters, UTF-8 BOM, and standard SII headers.
  */
-export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
+export function parseSiiRcvCsv(
+  csvContent: string,
+  options: { filename?: string | undefined } = {},
+): RcvParseResult {
   const cleanContent = csvContent.replace(/^\uFEFF/, '');
   const payloadSha256 = crypto.createHash('sha256').update(cleanContent).digest('hex');
 
@@ -299,6 +312,7 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
   }
 
   const colTipo = findCol(['tipo_doc', 'tipo_dte', 'tipo_documento']);
+  const fileDocType = colTipo < 0 ? docTypeFromFilename(options.filename) : null;
   // Exact normalized issuer RUT column only: never "any header containing rut".
   const colRut = findExact(RCV_ISSUER_RUT_HEADERS);
   const colRazon = (() => {
@@ -326,9 +340,10 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
   );
   const colMonto = findCol(['monto_total', 'total']);
 
-  if (colTipo < 0 || colRut < 0 || colFolio < 0 || colFecha < 0 || colMonto < 0) {
+  const typeUnknown = colTipo < 0 && fileDocType === null;
+  if (typeUnknown || colRut < 0 || colFolio < 0 || colFecha < 0 || colMonto < 0) {
     const missing = [
-      colTipo < 0 ? 'tipo_doc' : null,
+      typeUnknown ? 'tipo_doc' : null,
       colRut < 0 ? 'rut_proveedor' : null,
       colFolio < 0 ? 'folio' : null,
       colFecha < 0 ? 'fecha_docto' : null,
@@ -342,7 +357,10 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
       error: {
         code: 'RCV_MISSING_REQUIRED_COLUMNS',
         message,
-        guidanceEs: `Faltan columnas del Registro de Compras del SII (${missing.join(', ')}). Descarga el detalle de Compras desde el SII sin modificar los encabezados.`,
+        guidanceEs:
+          missing.length === 1 && typeUnknown
+            ? 'Este archivo no dice qué tipo de documento contiene. Súbelo con el nombre original del SII (termina en _33.csv, por ejemplo) o usa "Descargar detalles".'
+            : `Faltan columnas del Registro de Compras del SII (${missing.join(', ')}). Descarga el detalle de Compras desde el SII sin modificar los encabezados.`,
       },
     };
   }
@@ -356,7 +374,7 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
     try {
       const issuerRut = normalizeRut(cells[colRut] ?? '');
       const folio = canonicalizeFolio(cells[colFolio] ?? '');
-      const rawTipo = (cells[colTipo] ?? '').trim();
+      const rawTipo = fileDocType ?? (cells[colTipo] ?? '').trim();
       const documentType = mapSiiDocType(rawTipo);
       if (documentType === 'other') {
         warnings.push(

@@ -1,6 +1,9 @@
 import type pg from 'pg';
 import {
+  CEDIBLE_DOCUMENT_TYPES,
   evaluatePaymentReadiness,
+  planRpetcPeriods,
+  rpetcCoveredDays,
   summarizeReadiness,
   toReadinessSummaryItem,
   type ControlResult,
@@ -11,8 +14,11 @@ import {
   type ReadinessDecisionFact,
   type ReadinessLight,
   type ReadinessSummary,
+  type RpetcPeriod,
   type SourceCoverageStatus,
+  type SourceSnapshot,
 } from '@cotejo/core';
+import { loadRpetcSnapshotsInTx } from './bitemporal-repo.js';
 import { withTenantTx, type TenantScope } from './client.js';
 
 /**
@@ -46,6 +52,16 @@ export interface SourceCoverageSnapshot {
 /** Latest snapshot per source (null when never ingested). */
 export type SourceCoverageSummary = Record<CoverageSource, SourceCoverageSnapshot | null>;
 
+/** An RPETC file the latest cession check relied on. */
+export interface CessionSource {
+  snapshotId: string;
+  /** Days covered, inclusive (`YYYY-MM-DD`). */
+  from: string | null;
+  to: string | null;
+  downloadedAt: Date;
+  recordedBy: string | null;
+}
+
 export interface LoadedReadinessItem {
   obligationId: string;
   issuerRut: string;
@@ -55,12 +71,14 @@ export interface LoadedReadinessItem {
   grossAmountClp: number;
   issuedAt: Date;
   siiReceivedAt: Date | null;
+  cessionSources: CessionSource[];
   facts: PaymentReadinessFacts;
 }
 
 export interface LoadedReadinessFacts {
   evaluatedAt: Date;
   coverage: SourceCoverageSummary;
+  rpetcSnapshots: SourceSnapshot[];
   items: LoadedReadinessItem[];
 }
 
@@ -76,6 +94,7 @@ export interface SemaforoItem {
   /** Latest Control #1 assessment id (needed to record/propose decisions). */
   cessionAssessmentId: string | null;
   cessionReasonCode: string | null;
+  cessionSources: CessionSource[];
   latestDecisionId: string | null;
   latestDecisionAction: ReadinessDecisionFact['action'] | null;
   latestDecisionStatus: ReadinessDecisionFact['status'] | null;
@@ -87,6 +106,8 @@ export interface SemaforoItem {
 export interface SemaforoResponse {
   evaluatedAt: Date;
   coverage: SourceCoverageSummary;
+  /** Monthly cession files needed for every unpaid invoice, newest first. */
+  rpetcPeriods: RpetcPeriod[];
   /** Whole-entity summary computed BEFORE filtering/pagination. */
   summary: ReadinessSummary;
   filter: { light: ReadinessLight | null; limit: number; offset: number };
@@ -210,10 +231,12 @@ export async function loadReadinessFactsInTx(
     };
   }
 
+  const rpetcSnapshots = await loadRpetcSnapshotsInTx(client, evaluatedAt);
+
   const filterIds =
     options.obligationIds !== undefined ? Array.from(new Set(options.obligationIds)) : null;
   if (filterIds !== null && filterIds.length === 0) {
-    return { evaluatedAt, coverage, items: [] };
+    return { evaluatedAt, coverage, rpetcSnapshots, items: [] };
   }
 
   const oblRes = await client.query<ObligationRow>(
@@ -244,7 +267,7 @@ export async function loadReadinessFactsInTx(
     [scope.tenantId, scope.legalEntityId, filterIds],
   );
   if (oblRes.rows.length === 0) {
-    return { evaluatedAt, coverage, items: [] };
+    return { evaluatedAt, coverage, rpetcSnapshots, items: [] };
   }
   const ids = oblRes.rows.map((r) => r.id);
   const params = [scope.tenantId, scope.legalEntityId, ids];
@@ -260,6 +283,29 @@ export async function loadReadinessFactsInTx(
         AND control_key = ANY($4::text[])
       ORDER BY obligation_id, control_key, recorded_at DESC, id DESC`,
     [...params, Object.values(READINESS_CONTROL_KEYS)],
+  );
+  const cessionAssessmentIds = assRes.rows
+    .filter((r) => r.control_key === READINESS_CONTROL_KEYS.cession)
+    .map((r) => r.id);
+  const srcRes = await client.query<{
+    assessment_id: string;
+    id: string;
+    effective_at: Date;
+    window_start: Date | null;
+    window_end: Date | null;
+    recorded_by: string | null;
+  }>(
+    `SELECT ae.assessment_id, s.id, s.effective_at, s.window_start, s.window_end, s.recorded_by
+       FROM assessment_evidence ae
+       JOIN source_snapshots s
+         ON s.tenant_id = ae.tenant_id
+        AND s.legal_entity_id = ae.legal_entity_id
+        AND s.id = ae.source_snapshot_id
+      WHERE ae.tenant_id = $1
+        AND ae.legal_entity_id = $2
+        AND ae.assessment_id = ANY($3::uuid[])
+      ORDER BY s.window_start ASC, s.id ASC`,
+    [scope.tenantId, scope.legalEntityId, cessionAssessmentIds],
   );
   const cnRes = await client.query<{ obligation_id: string; total_clp: string }>(
     `SELECT d.to_obligation_id AS obligation_id, sum(d.amount_clp)::text AS total_clp
@@ -338,6 +384,23 @@ export async function loadReadinessFactsInTx(
 
   const assByKey = new Map<string, AssessmentRow>();
   for (const row of assRes.rows) assByKey.set(`${row.obligation_id}|${row.control_key}`, row);
+  const sourcesByAssessment = new Map<string, CessionSource[]>();
+  for (const row of srcRes.rows) {
+    const days = rpetcCoveredDays({
+      effectiveAt: row.effective_at,
+      windowStart: row.window_start,
+      windowEnd: row.window_end,
+    });
+    const list = sourcesByAssessment.get(row.assessment_id) ?? [];
+    list.push({
+      snapshotId: row.id,
+      from: days?.from ?? null,
+      to: days?.to ?? null,
+      downloadedAt: row.effective_at,
+      recordedBy: row.recorded_by,
+    });
+    sourcesByAssessment.set(row.assessment_id, list);
+  }
   const cnById = new Map(cnRes.rows.map((r) => [r.obligation_id, toSafeInt(r.total_clp)]));
   const bankById = new Map(bankRes.rows.map((r) => [r.obligation_id, toSafeInt(r.total_clp)]));
   const cesById = new Map(cesRes.rows.map((r) => [r.obligation_id, r]));
@@ -345,7 +408,19 @@ export async function loadReadinessFactsInTx(
   const batchById = new Map(batchRes.rows.map((r) => [r.obligation_id, r]));
 
   const items: LoadedReadinessItem[] = oblRes.rows.map((row) => {
-    const cession = toControlFact(assByKey.get(`${row.id}|${READINESS_CONTROL_KEYS.cession}`));
+    const assessed = toControlFact(assByKey.get(`${row.id}|${READINESS_CONTROL_KEYS.cession}`));
+    const cessionSources = assessed ? (sourcesByAssessment.get(assessed.assessmentId) ?? []) : [];
+    // Verdicts recorded before files had to state their dates stay in the ledger, but prove nothing.
+    const provesItsDates = cessionSources.length > 0 && cessionSources.every((s) => s.from !== null);
+    const cession: typeof assessed =
+      assessed?.result === 'clean' && !provesItsDates
+        ? {
+            ...assessed,
+            result: 'missing_evidence',
+            reasonCode: 'RPETC_PERIOD_NOT_COVERED',
+            cleanValidUntil: null,
+          }
+        : assessed;
     const ces = cesById.get(row.id);
     const cessionCount = ces ? toSafeInt(ces.evidence_count) : 0;
     const hasUnassessedCessionEvidence =
@@ -389,11 +464,12 @@ export async function loadReadinessFactsInTx(
       grossAmountClp: toSafeInt(row.amount_clp),
       issuedAt: row.issued_at,
       siiReceivedAt: row.sii_received_at,
+      cessionSources,
       facts,
     };
   });
 
-  return { evaluatedAt, coverage, items };
+  return { evaluatedAt, coverage, rpetcSnapshots, items };
 }
 
 /** Evaluates loaded facts into Semáforo items (pure; no I/O). */
@@ -411,6 +487,7 @@ export function evaluateLoadedReadiness(loaded: LoadedReadinessFacts): SemaforoI
       creditNoteDeductionClp: item.facts.creditNoteDeductionClp,
       cessionAssessmentId: item.facts.cession?.assessmentId ?? null,
       cessionReasonCode: item.facts.cession?.reasonCode ?? null,
+      cessionSources: item.cessionSources,
       latestDecisionId: item.facts.latestDecision?.id ?? null,
       latestDecisionAction: item.facts.latestDecision?.action ?? null,
       latestDecisionStatus: item.facts.latestDecision?.status ?? null,
@@ -418,6 +495,24 @@ export function evaluateLoadedReadiness(loaded: LoadedReadinessFacts): SemaforoI
       latestBatchRecordedAt: item.facts.latestBatchRecordedAt,
       readiness,
     };
+  });
+}
+
+/** Which monthly cession files the unpaid invoices need, and which are already in place. */
+export function planLoadedRpetcPeriods(
+  loaded: LoadedReadinessFacts,
+  items: readonly SemaforoItem[],
+): RpetcPeriod[] {
+  return planRpetcPeriods({
+    issueDates: items
+      .filter(
+        ({ documentType, readiness }) =>
+          CEDIBLE_DOCUMENT_TYPES.has(documentType) &&
+          (readiness.light === 'verde' || readiness.light === 'amarillo'),
+      )
+      .map((item) => item.issuedAt),
+    snapshots: loaded.rpetcSnapshots,
+    evaluatedAt: loaded.evaluatedAt,
   });
 }
 
@@ -480,6 +575,7 @@ export async function loadSemaforo(
   return {
     evaluatedAt: loaded.evaluatedAt,
     coverage: loaded.coverage,
+    rpetcPeriods: planLoadedRpetcPeriods(loaded, all),
     summary,
     filter: { light, limit, offset },
     totalFiltered: filtered.length,

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type pg from 'pg';
 import {
+  DEFAULT_MAX_SNAPSHOT_AGE_MS,
   evaluateCessionControl,
   type CessionAssessment,
   type CessionEvidence,
@@ -549,6 +550,45 @@ export async function recordCessionEvidence(
   );
 }
 
+/**
+ * RPETC files that can still matter: a file older than the maximum age can no longer prove
+ * anything, and the newest one explains why evidence is missing.
+ */
+export async function loadRpetcSnapshotsInTx(
+  client: pg.PoolClient,
+  asOf: Date,
+): Promise<SourceSnapshot[]> {
+  const res = await client.query<{
+    id: string;
+    status: SourceSnapshot['status'];
+    effective_at: Date;
+    recorded_at: Date;
+    valid_until: Date;
+    window_start: Date | null;
+    window_end: Date | null;
+  }>(
+    `SELECT id, status, effective_at, recorded_at, valid_until, window_start, window_end
+       FROM source_snapshots
+      WHERE source = 'sii_rpetc'
+        AND recorded_at <= $1
+        AND (recorded_at >= $2
+             OR recorded_at = (SELECT max(recorded_at) FROM source_snapshots
+                                WHERE source = 'sii_rpetc' AND recorded_at <= $1))
+      ORDER BY recorded_at DESC, id DESC`,
+    [asOf, new Date(asOf.getTime() - DEFAULT_MAX_SNAPSHOT_AGE_MS)],
+  );
+  return res.rows.map((s) => ({
+    id: s.id,
+    source: 'sii_rpetc',
+    status: s.status,
+    effectiveAt: s.effective_at,
+    recordedAt: s.recorded_at,
+    validUntil: s.valid_until,
+    windowStart: s.window_start,
+    windowEnd: s.window_end,
+  }));
+}
+
 async function evaluateAndPersistCessionInTx(
   client: pg.PoolClient,
   scope: TenantScope,
@@ -585,30 +625,7 @@ async function evaluateAndPersistCessionInTx(
     recordedAt: row.recorded_at,
   };
 
-  const snapRes = await client.query<{
-    id: string;
-    source: SourceSnapshot['source'];
-    status: SourceSnapshot['status'];
-    effective_at: Date;
-    recorded_at: Date;
-    valid_until: Date;
-  }>(
-    `SELECT id, source, status, effective_at, recorded_at, valid_until
-       FROM source_snapshots
-      WHERE source = 'sii_rpetc' AND recorded_at <= $1
-      ORDER BY recorded_at DESC
-      LIMIT 1`,
-    [now],
-  );
-
-  const snapshots: SourceSnapshot[] = snapRes.rows.map((s) => ({
-    id: s.id,
-    source: s.source,
-    status: s.status,
-    effectiveAt: s.effective_at,
-    recordedAt: s.recorded_at,
-    validUntil: s.valid_until,
-  }));
+  const snapshots = await loadRpetcSnapshotsInTx(client, now);
 
   const evRes = await client.query<{
     id: string;
@@ -1734,7 +1751,7 @@ function makeObligationNaturalKey(
  *    and bulk-inserts all `obligation_ingestions` via `unnest(...)`.
  * 3. Bulk-links any matching prior `unmatched_cessions` into `evidence` so late-arriving
  *    obligations can NEVER evaluate as false `clean`.
- * 4. Loads the latest `sii_rpetc` snapshot ONCE (`LIMIT 1`), plus cession evidence and prior
+ * 4. Loads the usable `sii_rpetc` snapshots ONCE, plus cession evidence and prior
  *    decisions (with their prior assessment result) in bulk (`= ANY($3::uuid[])`) — ZERO N+1 loops.
  * 5. Evaluates Control #1 in-memory via `evaluateCessionControl` and bulk-inserts
  *    `assessments`, `assessment_evidence`, and any `superseded_by_recheck` `decision_events`.
@@ -2145,34 +2162,8 @@ export async function ingestObligationsBatchAtomic(
       // 6. Read evaluation timestamp AFTER lock & ingestion inserts
       const evaluatedAt = await dbNow(client);
 
-      // 7. Load latest sii_rpetc snapshot ONCE (LIMIT 1)
-      const snapRes = await client.query<{
-        id: string;
-        source: SourceSnapshot['source'];
-        status: SourceSnapshot['status'];
-        effective_at: Date;
-        recorded_at: Date;
-        valid_until: Date;
-      }>(
-        `SELECT id, source, status, effective_at, recorded_at, valid_until
-           FROM source_snapshots
-          WHERE tenant_id = $1
-            AND legal_entity_id = $2
-            AND source = 'sii_rpetc'
-            AND recorded_at <= $3
-          ORDER BY recorded_at DESC
-          LIMIT 1`,
-        [scope.tenantId, scope.legalEntityId, evaluatedAt],
-      );
-
-      const snapshots: SourceSnapshot[] = snapRes.rows.map((s) => ({
-        id: s.id,
-        source: s.source,
-        status: s.status,
-        effectiveAt: s.effective_at,
-        recordedAt: s.recorded_at,
-        validUntil: s.valid_until,
-      }));
+      // 7. Load the usable sii_rpetc snapshots ONCE
+      const snapshots = await loadRpetcSnapshotsInTx(client, evaluatedAt);
 
       // 8. Bulk-load prior decisions + their prior assessment results for all touched obligations
       const priorDecRes = await client.query<{

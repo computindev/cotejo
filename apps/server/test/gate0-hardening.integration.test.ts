@@ -10,6 +10,7 @@ import {
 } from '@cotejo/db';
 import { createCotejoApp } from '../src/app.js';
 import { createCotejoAuth } from '../src/auth.js';
+import { BUYER_RUT, siiCessionsTxt } from './sii-fixtures.js';
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -105,6 +106,11 @@ describe('Milestone 7 Gate 0 Hardening — No False Clean, Unmatched Cessions, H
         entityOtherTenant,
       ],
     );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+      [tenantA, entityOutOfOrder, crypto.randomUUID(), BUYER_RUT],
+    );
   });
 
   afterAll(async () => {
@@ -189,10 +195,7 @@ describe('Milestone 7 Gate 0 Hardening — No False Clean, Unmatched Cessions, H
     });
 
     // RPETC CSV with a malformed row MUST downgrade requested status:'complete' -> 'partial'
-    const rpetcWithBadRow = [
-      'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion',
-      'BAD-RUT;33;8999;96.888.777-K;Factoring Sur S.A.;not-a-date',
-    ].join('\n');
+    const rpetcWithBadRow = siiCessionsTxt([{ issuerRut: 'BAD-RUT', folio: '8999' }]);
 
     const rpetcRes = await app.request('/api/ingest/rpetc', {
       method: 'POST',
@@ -224,10 +227,9 @@ describe('Milestone 7 Gate 0 Hardening — No False Clean, Unmatched Cessions, H
     };
 
     // 1. RPETC arrives FIRST — before Folio 9001 exists in obligations!
-    const rpetcCsv = [
-      'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion',
-      '76.555.444-3;33;9001;96.888.777-K;Factoring Austral S.A.;02/11/2026',
-    ].join('\n');
+    const rpetcCsv = siiCessionsTxt([
+      { issuerRut: '76555444-3', folio: '9001', cessionaire: 'Factoring Austral S.A.', cededOn: '2026-11-02' },
+    ]);
 
     const rpetcRes = await app.request('/api/ingest/rpetc', {
       method: 'POST',

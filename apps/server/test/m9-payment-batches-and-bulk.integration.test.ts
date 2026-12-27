@@ -9,6 +9,9 @@ import {
   withTenantTx,
 } from '@cotejo/db';
 import { createCotejoApp } from '../src/app.js';
+import { BUYER_RUT, siiCessionsTxt } from './sii-fixtures.js';
+
+const BULK_RUT = '76086428-5';
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -49,6 +52,13 @@ describe('Milestone 9 Server Payment Batches Ledger & O(1) Bulk RCV Ingest (PG17
          ($4, $5, 'M9 Rival SpA', 'CL')`,
       [tenantA, entityBatches, entityBulk, tenantB, entityRival],
     );
+    for (const [entity, rut] of [[entityBatches, BUYER_RUT], [entityBulk, BULK_RUT]]) {
+      await adminPool.query(
+        `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+         VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+        [tenantA, entity, crypto.randomUUID(), rut],
+      );
+    }
   });
 
   afterAll(async () => {
@@ -121,7 +131,7 @@ describe('Milestone 9 Server Payment Batches Ledger & O(1) Bulk RCV Ingest (PG17
       headers: authHeaders,
       body: JSON.stringify({
         format: 'csv',
-        content: 'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion\n',
+        content: siiCessionsTxt(),
         status: 'complete',
       }),
     });
@@ -384,10 +394,9 @@ describe('Milestone 9 Server Payment Batches Ledger & O(1) Bulk RCV Ingest (PG17
     const readHeaders = { authorization: 'Bearer m9-session' };
 
     // 1. Pre-seed an out-of-order complete RPETC snapshot containing a cession for folio 5202
-    const preRpetcCsv = [
-      'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion',
-      '76.555.444-3;33;5202;96.888.777-K;Factoring M9 S.A.;02/11/2026',
-    ].join('\n');
+    const preRpetcCsv = siiCessionsTxt([
+      { issuerRut: '76555444-3', folio: '5202', cessionaire: 'Factoring M9 S.A.', cededOn: '2026-11-02' },
+    ], { rut: BULK_RUT });
     const preRpetcRes = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authHeaders,
@@ -466,6 +475,8 @@ describe('Milestone 9 Server Payment Batches Ledger & O(1) Bulk RCV Ingest (PG17
     const lateSnap = await recordSourceSnapshot(runtimePool, scope, {
       source: 'sii_rpetc',
       status: 'complete',
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(),
       validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
       payloadSha256: crypto.createHash('sha256').update('late-cession-rpetc-m9').digest('hex'),

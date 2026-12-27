@@ -6,6 +6,7 @@ import { assertRuntimeRole, createPool } from '@cotejo/db';
 import { signDecisionDraftToken } from '@cotejo/mcp';
 import { createCotejoApp } from '../src/app.js';
 import { maskQuestion, parseAssistantLlmUrl } from '../src/copilot-routes.js';
+import { siiCessionsTxt, type CessionRow } from './sii-fixtures.js';
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -21,9 +22,8 @@ const HOUR_MS = 60 * 60 * 1000;
 
 const RCV_HEADER =
   'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Recepcion;Monto Total';
-const RPETC_HEADER = 'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion';
 const BANK_HEADER = 'Fecha;Descripcion;Cargo;Abono;RUT;Folio;ID Operacion';
-const CEDED_ROW = '76.555.444-3;33;102;96.888.777-K;Factoring Sur S.A.;05/11/2026';
+const CEDED_ROW: CessionRow = { issuerRut: '76555444-3', folio: '102' };
 
 const invoice = (folio: string, amount: number, name = 'Logistica Austral SpA') =>
   `33;76.086.428-5;${name};${folio};01/11/2026;01/11/2026;${amount}`;
@@ -111,8 +111,8 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
         ...extra,
       });
     };
-    const uploadRpetc = (rows: string[], extra: Json = {}) =>
-      upload('cesiones.csv', [RPETC_HEADER, ...rows], {
+    const uploadRpetc = (rows: CessionRow[], extra: Json = {}, query: Parameters<typeof siiCessionsTxt>[1] = {}) =>
+      upload('cesiones.txt', [siiCessionsTxt(rows, query)], {
         downloadedAt: new Date().toISOString(),
         attestComplete: true,
         ...extra,
@@ -197,6 +197,47 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
     expect(connections.coverage.sii_rpetc).toMatchObject({ fresh: true, recordedBy: 'cfo@m10.test' });
     expect(connections.coverage.bank_feed).toBeNull();
     expect(connections.connectors.filter((x: Json) => x.availability === 'available')).toHaveLength(1);
+  });
+
+  it('cessions coverage: green needs every month from the issue date, asked by this company as the debtor', async () => {
+    const co = await company();
+    const today = new Date().toISOString().slice(0, 10);
+    await co.upload('compras.csv', [RCV_HEADER, invoice('501', 1_000_000)]);
+    const periods = async () =>
+      (JSON.parse((await co.get('/api/connections')).text) as Json).rpetcPeriods as Json[];
+    const planned = await periods();
+    expect(planned.at(-1)).toMatchObject({ from: '2026-11-01', to: '2026-11-30', invoiceCount: 1, covered: false });
+    expect(planned.length).toBeGreaterThan(1);
+
+    // Everything except the invoice's own month: still not green, and the gap is named.
+    await co.uploadRpetc([], {}, { from: '2026-12-01', to: today });
+    expect(await co.byFolio('501')).toMatchObject({
+      cessionReasonCode: 'RPETC_PERIOD_NOT_COVERED', readiness: { light: 'amarillo', state: 'sin_verificar' },
+    });
+    expect((await periods()).filter((p) => !p.covered)).toMatchObject([{ from: '2026-11-01', to: '2026-11-30' }]);
+
+    const last = await co.uploadRpetc([], {}, { from: '2026-11-01', to: '2026-11-30' });
+    expect(last.json.delta.newlyGreen.map((entry: Json) => entry.folio)).toEqual(['501']);
+    const green = await co.byFolio('501');
+    expect(green.readiness).toMatchObject({ light: 'verde', state: 'por_aprobar' });
+    expect(green.cessionSources.map((source: Json) => source.from).sort()).toEqual(['2026-11-01', '2026-12-01']);
+    expect(green.cessionSources[0].recordedBy).toBe('cfo@m10.test');
+    expect((await periods()).every((p) => p.covered)).toBe(true);
+
+    // Files that prove nothing about this company's debts: refused on upload, partial through the API.
+    const asAssignor = siiCessionsTxt([], { role: 'CEDENTE' });
+    expect((await co.post('/api/uploads/preview', co.file('cesiones.txt', [asAssignor]))).json).toMatchObject({
+      canCommit: false, file: { reasonCode: 'RPETC_NOT_DEBTOR_QUERY' },
+    });
+    const noQuery = siiCessionsTxt().split('\r\n').slice(1).join('\r\n');
+    const api = (content: string) => co.post('/api/ingest/rpetc', { format: 'csv', content, status: 'complete' });
+    expect((await api(noQuery)).json).toMatchObject({ status: 'partial' });
+    expect((await api(asAssignor)).json).toMatchObject({ status: 'partial' });
+    expect(await api(siiCessionsTxt([], { rut: '76086428-5' }))).toMatchObject({
+      status: 422, json: { error: 'UPLOAD_WRONG_ENTITY' },
+    });
+    // Newer evidence of unknown scope voids the older one.
+    expect((await co.byFolio('501')).readiness.light).toBe('amarillo');
   });
 
   it('payment batches: blocks paid and partially paid invoices, records one batch under concurrency, and re-downloads identical bytes', async () => {
@@ -312,7 +353,7 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
 
     // A cession that arrives between the request and the sign-off wins.
     const late = tokenOf(await request('302'));
-    await co.uploadRpetc([CEDED_ROW, '76.086.428-5;33;302;96.888.777-K;Factoring Sur S.A.;06/11/2026']);
+    await co.uploadRpetc([CEDED_ROW, { issuerRut: '76086428-5', folio: '302' }]);
     expect((await co.post('/api/drafts/decide', { token: late, outcome: 'accept' })).status).toBe(409);
     expect((await co.byFolio('302')).readiness.light).toBe('rojo');
     expect(await co.countRows('decisions')).toBe(1);

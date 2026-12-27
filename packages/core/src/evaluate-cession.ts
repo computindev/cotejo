@@ -1,4 +1,9 @@
 import {
+  DEFAULT_MAX_SNAPSHOT_AGE_MS,
+  resolveRpetcCoverage,
+  type RpetcCoverageGap,
+} from './rpetc-coverage.js';
+import {
   type CessionAssessment,
   type CessionEvidence,
   type DocumentType,
@@ -7,9 +12,14 @@ import {
   type SourceSnapshot,
 } from './types.js';
 
-export const DEFAULT_MAX_SNAPSHOT_AGE_MS = 24 * 60 * 60 * 1000; // 24h
+export const CEDIBLE_DOCUMENT_TYPES: ReadonlySet<DocumentType> = new Set(['dte_33', 'dte_34']);
 
-const CEDIBLE_DOCUMENT_TYPES: ReadonlySet<DocumentType> = new Set(['dte_33', 'dte_34']);
+const GAP_SUMMARY: Record<RpetcCoverageGap, string> = {
+  RPETC_SNAPSHOT_MISSING: 'No SII RPETC snapshot has been recorded',
+  RPETC_SNAPSHOT_INCOMPLETE: 'The newest SII RPETC snapshot for this day is not complete',
+  RPETC_SNAPSHOT_STALE: 'The newest SII RPETC snapshot for this day is stale or expired',
+  RPETC_PERIOD_NOT_COVERED: 'No SII RPETC snapshot covers this day',
+};
 
 export interface EvaluateCessionInput {
   obligation: Obligation;
@@ -27,9 +37,10 @@ export interface EvaluateCessionInput {
  * Pure deterministic bitemporal evaluator for Control #1: RPETC Cession Check (Ley 19.983).
  *
  * Formal invariants (mirrored in models/bitemporal_coverage.tla.ts):
- * 1. NoFalseCleanWithoutFreshSnapshot: result === 'clean' implies a visible 'complete'
- *    sii_rpetc snapshot with validUntil >= evaluatedAt, age <= maxSnapshotAgeMs, and zero
- *    visible cessions; cleanValidUntil is always non-null and <= snapshot.validUntil.
+ * 1. NoFalseCleanWithoutFreshSnapshot: result === 'clean' implies zero visible cessions and
+ *    visible, 'complete', unexpired sii_rpetc snapshots that together cover every day from the
+ *    issue date to the last download (see resolveRpetcCoverage). cleanValidUntil is non-null
+ *    and never later than the first of those snapshots to expire.
  * 2. HistoricalT1Immutable: facts with recordedAt > asOfRecordedAt are strictly invisible.
  * 3. LateCessionInvalidatesCurrentDecision: any active 'approve_for_payment' decision made
  *    prior to a visible cession is surfaced in invalidatesPriorDecisionIds.
@@ -65,15 +76,19 @@ export function evaluateCessionControl(input: EvaluateCessionInput): CessionAsse
         c.obligationId === obligation.id &&
         c.recordedAt.getTime() <= asOfRecordedAt.getTime(),
     )
-    .sort((a, b) => a.recordedAt.getTime() - b.recordedAt.getTime());
+    // Files can list successive cessions of one invoice: the last cessionaire is the one to pay.
+    .sort(
+      (a, b) =>
+        a.recordedAt.getTime() - b.recordedAt.getTime() ||
+        a.effectiveAt.getTime() - b.effectiveAt.getTime(),
+    );
 
   const visibleRpetcSnapshots = snapshots
     .filter(
       (s) =>
         s.source === 'sii_rpetc' &&
         s.recordedAt.getTime() <= asOfRecordedAt.getTime(),
-    )
-    .sort((a, b) => b.recordedAt.getTime() - a.recordedAt.getTime());
+    );
 
   const visibleActivePriorApprovals = priorDecisions.filter(
     (d) =>
@@ -121,66 +136,34 @@ export function evaluateCessionControl(input: EvaluateCessionInput): CessionAsse
     };
   }
 
-  const latestSnapshot = visibleRpetcSnapshots[0];
-  if (!latestSnapshot) {
+  const coverage = resolveRpetcCoverage({
+    from: obligation.issuedAt,
+    snapshots,
+    asOfRecordedAt,
+    evaluatedAt,
+    maxSnapshotAgeMs,
+  });
+  if (!coverage.covered) {
     return {
       controlKey: 'cl.sii.rpetc_cession',
       result: 'missing_evidence',
-      reasonCode: 'RPETC_SNAPSHOT_MISSING',
-      summary: 'No SII RPETC snapshot has been recorded as of evaluation time.',
+      reasonCode: coverage.gap,
+      summary: `${GAP_SUMMARY[coverage.gap]} (first day without evidence: ${coverage.missingFrom}).`,
       cleanValidUntil: null,
-      snapshotIds: [],
+      snapshotIds: coverage.snapshotIds,
       evidenceIds: [],
       invalidatesPriorDecisionIds: [],
       evaluatedAt,
     };
   }
-
-  if (latestSnapshot.status !== 'complete') {
-    return {
-      controlKey: 'cl.sii.rpetc_cession',
-      result: 'missing_evidence',
-      reasonCode: 'RPETC_SNAPSHOT_INCOMPLETE',
-      summary: `Latest SII RPETC snapshot (${latestSnapshot.id}) has status '${latestSnapshot.status}'.`,
-      cleanValidUntil: null,
-      snapshotIds: [latestSnapshot.id],
-      evidenceIds: [],
-      invalidatesPriorDecisionIds: [],
-      evaluatedAt,
-    };
-  }
-
-  const snapshotAgeMs = evaluatedAt.getTime() - latestSnapshot.recordedAt.getTime();
-  const isWithinValidityWindow =
-    latestSnapshot.validUntil.getTime() >= evaluatedAt.getTime();
-  const isWithinMaxAge = snapshotAgeMs >= 0 && snapshotAgeMs <= maxSnapshotAgeMs;
-
-  if (!isWithinValidityWindow || !isWithinMaxAge) {
-    return {
-      controlKey: 'cl.sii.rpetc_cession',
-      result: 'missing_evidence',
-      reasonCode: 'RPETC_SNAPSHOT_STALE',
-      summary: `Latest SII RPETC snapshot (${latestSnapshot.id}) is stale or expired at evaluation time.`,
-      cleanValidUntil: null,
-      snapshotIds: [latestSnapshot.id],
-      evidenceIds: [],
-      invalidatesPriorDecisionIds: [],
-      evaluatedAt,
-    };
-  }
-
-  const maxAgeDeadlineMs = latestSnapshot.recordedAt.getTime() + maxSnapshotAgeMs;
-  const cleanValidUntil = new Date(
-    Math.min(latestSnapshot.validUntil.getTime(), maxAgeDeadlineMs),
-  );
 
   return {
     controlKey: 'cl.sii.rpetc_cession',
     result: 'clean',
     reasonCode: 'NO_CESSION_WITH_COMPLETE_SNAPSHOT',
-    summary: `No cession found in complete RPETC snapshot ${latestSnapshot.id}.`,
-    cleanValidUntil,
-    snapshotIds: [latestSnapshot.id],
+    summary: `No cession found since the issue date in complete RPETC snapshots ${coverage.snapshotIds.join(', ')}.`,
+    cleanValidUntil: coverage.validUntil,
+    snapshotIds: coverage.snapshotIds,
     evidenceIds: [],
     invalidatesPriorDecisionIds: [],
     evaluatedAt,

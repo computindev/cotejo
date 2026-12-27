@@ -1,7 +1,15 @@
 import { useRef, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { fetchConnections, type Coverage } from '../cockpit-api';
-import { SOURCE_COPY, describeError, formatWhen } from '../copy-es';
+import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { readFileAsBase64 } from '../browser';
+import {
+  commitUpload,
+  fetchConnections,
+  previewUpload,
+  type Coverage,
+  type RpetcPeriod,
+  type UploadCommit,
+} from '../cockpit-api';
+import { SOURCE_COPY, describeError, describeSource, formatDay, invoiceCount } from '../copy-es';
 import { FileCard } from './FileCard';
 
 const STEPS: ReadonlyArray<{
@@ -21,11 +29,12 @@ const STEPS: ReadonlyArray<{
   },
   {
     source: 'sii_rpetc',
-    why: 'Las facturas que tus proveedores cedieron a un factoring. Se vence a las 24 horas.',
+    why: 'Las facturas que tus proveedores cedieron a un factoring. Un archivo por mes; valen 24 horas.',
     where: [
-      'Entra a sii.cl con la clave de la empresa.',
-      'Abre Factura electrónica → Registro de cesiones (RPETC).',
-      'Consulta las cesiones donde tu empresa es la deudora y descarga el archivo.',
+      'Abre el Registro de cesión de créditos del SII e ingresa con el RUT de la empresa.',
+      'Elige Consulta de Cesiones en Período.',
+      'Marca "Está obligado a pagar (Consulta para el Deudor)" y el formato TXT.',
+      'Repite la consulta con cada par de fechas de la lista: el SII entrega máximo un mes por vez.',
     ],
   },
   {
@@ -45,28 +54,135 @@ const CONNECTOR_COPY: Record<string, string> = {
   banco_chile: 'Banco de Chile',
 };
 
-function stepStatus(snapshot: Coverage[keyof Coverage]): { icon: string; text: string } {
-  if (!snapshot) return { icon: '○', text: 'Falta subirlo' };
-  if (!snapshot.fresh) return { icon: '!', text: `Venció el ${formatWhen(snapshot.validUntil)}` };
-  if (snapshot.status !== 'complete') return { icon: '!', text: 'Cargado incompleto' };
-  return { icon: '✓', text: `Al día hasta ${formatWhen(snapshot.validUntil)}` };
+const RPETC_URL = 'https://palena.sii.cl/rtc/RTC/RTCMenu.html';
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const VISIBLE_PERIODS = 12;
+
+/** `datetime-local` wants local wall-clock time without a zone. */
+function toLocalInput(epochMs: number): string {
+  const date = new Date(epochMs);
+  return new Date(epochMs - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
+interface UploadEntry {
+  id: string;
+  file: File;
+  downloadedAt: string;
+  committed?: UploadCommit;
+  error?: unknown;
+}
+
+/** The exact date ranges to ask the SII for. */
+function PeriodList({ periods }: { periods: readonly RpetcPeriod[] }) {
+  if (periods.length === 0) {
+    return (
+      <p className="muted-text">
+        Sube primero las compras: con esas facturas te diremos qué fechas pedir.
+      </p>
+    );
+  }
+  const hidden = periods.length - VISIBLE_PERIODS;
+  return (
+    <>
+      <ul className="plain-list compact-list" aria-label="Meses de cesiones que necesitas">
+        {periods.slice(0, VISIBLE_PERIODS).map((p) => (
+          <li key={p.from}>
+            <span>
+              Del <strong>{formatDay(p.from)}</strong> al <strong>{formatDay(p.to)}</strong>
+              {p.invoiceCount > 0 ? ` · ${invoiceCount(p.invoiceCount)}` : ''}
+            </span>
+            <span>
+              <span aria-hidden="true">{p.covered ? '✓' : '○'}</span>{' '}
+              {p.covered ? 'Listo' : 'Falta'}
+            </span>
+          </li>
+        ))}
+      </ul>
+      {hidden > 0 && <p className="muted-text">Y {hidden} meses anteriores.</p>}
+      <p className="muted-text">
+        Una factura pasa a verde cuando están todos los meses desde su emisión hasta hoy. Empieza por
+        el más reciente.
+      </p>
+    </>
+  );
 }
 
 export function CargaPage({ onDone }: { onDone: () => void }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const nextId = useRef(0);
-  const [files, setFiles] = useState<Array<{ id: string; file: File }>>([]);
+  const queryClient = useQueryClient();
+  const [files, setFiles] = useState<UploadEntry[]>([]);
   const [dragging, setDragging] = useState(false);
+  const [attested, setAttested] = useState(false);
+
+  const patchFile = (id: string, patch: Partial<UploadEntry>) =>
+    setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, ...patch } : f)));
+
+  const previews = useQueries({
+    queries: files.map(({ id, file }) => ({
+      queryKey: ['uploadPreview', id],
+      queryFn: async () => {
+        const contentBase64 = await readFileAsBase64(file);
+        const preview = await previewUpload({ filename: file.name, contentBase64 });
+        return { contentBase64, preview };
+      },
+      enabled: file.size <= MAX_FILE_BYTES,
+      retry: false,
+      staleTime: Infinity,
+    })),
+  });
+  const ready = files.flatMap((entry, i) => {
+    const data = previews[i]?.data;
+    return data?.preview.canCommit && !entry.committed ? [{ entry, ...data }] : [];
+  });
+  const readyCessions = ready.filter(({ preview }) => preview.requiresAttestation);
+  const checking = previews.some((p) => p.isLoading);
+
+  const loadAll = useMutation({
+    mutationFn: async () => {
+      // One at a time, and one bad file does not stop the others.
+      for (const { entry, contentBase64, preview } of ready) {
+        try {
+          const committed = await commitUpload({
+            filename: entry.file.name,
+            contentBase64,
+            expectedSha256: preview.file.payloadSha256,
+            expectedKind: preview.file.kind,
+            ...(preview.requiresAttestation
+              ? {
+                  downloadedAt: new Date(entry.downloadedAt).toISOString(),
+                  attestComplete: attested,
+                }
+              : {}),
+          });
+          patchFile(entry.id, { committed, error: undefined });
+        } catch (error) {
+          patchFile(entry.id, { error });
+        }
+      }
+    },
+    onSettled: () => {
+      setAttested(false);
+      return queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'uploadPreview' });
+    },
+  });
 
   const connectionsQuery = useQuery({ queryKey: ['connections'], queryFn: fetchConnections });
   const coverage = connectionsQuery.data?.coverage;
+  const periods = connectionsQuery.data?.rpetcPeriods ?? [];
 
   const addFiles = (list: FileList | null) => {
     if (!list) return;
     const added = Array.from(list, (file) => {
       nextId.current += 1;
-      return { id: `${Date.now()}-${nextId.current}`, file };
+      return {
+        id: `${Date.now()}-${nextId.current}`,
+        file,
+        downloadedAt: toLocalInput(file.lastModified),
+      };
     });
+    // The confirmation covers the files on screen, not the ones added later.
+    setAttested(false);
     setFiles((prev) => [...added, ...prev]);
   };
 
@@ -97,7 +213,7 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
         }}
       >
         <p className="dropzone-title">Suelta aquí tus archivos del SII o del banco</p>
-        <p className="muted-text">Reconocemos el tipo automáticamente. CSV, Excel, XML u OFX, hasta 5 MB.</p>
+        <p className="muted-text">Puedes soltarlos todos juntos. TXT, CSV, Excel u OFX, hasta 5 MB cada uno.</p>
         <button
           type="button"
           className="btn btn-primary btn-lg"
@@ -119,14 +235,61 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
         />
       </section>
 
-      {files.map(({ id, file }) => (
+      {files.map((entry, i) => (
         <FileCard
-          key={id}
-          id={id}
-          file={file}
-          onRemove={() => setFiles((prev) => prev.filter((f) => f.id !== id))}
+          key={entry.id}
+          name={entry.file.name}
+          tooLarge={entry.file.size > MAX_FILE_BYTES}
+          previewQuery={previews[i]!}
+          downloadedAt={entry.downloadedAt}
+          onDownloadedAt={(downloadedAt) => patchFile(entry.id, { downloadedAt })}
+          committed={entry.committed}
+          commitError={entry.error}
+          onRemove={() => setFiles((prev) => prev.filter((f) => f.id !== entry.id))}
         />
       ))}
+
+      {ready.length > 0 && (
+        <section className="card" aria-label="Confirmar la carga">
+          {readyCessions.length > 0 && (
+            <>
+              <label className="check-row">
+                <input
+                  type="checkbox"
+                  className="checkbox"
+                  checked={attested}
+                  onChange={(e) => setAttested(e.target.checked)}
+                />
+                <span>
+                  Confirmo que los archivos de cesiones se descargaron del SII en la fecha indicada y
+                  que nadie los modificó
+                </span>
+              </label>
+              {!attested && (
+                <p className="muted-text">
+                  Sin esta confirmación se guardan, pero ninguna factura pasa a verde.
+                </p>
+              )}
+            </>
+          )}
+          <button
+            type="button"
+            className="btn btn-primary btn-lg"
+            disabled={
+              loadAll.isPending ||
+              checking ||
+              readyCessions.some(({ entry }) => !entry.downloadedAt)
+            }
+            onClick={() => loadAll.mutate()}
+          >
+            {loadAll.isPending
+              ? 'Cargando…'
+              : ready.length === 1
+                ? 'Cargar archivo'
+                : `Cargar ${ready.length} archivos`}
+          </button>
+        </section>
+      )}
 
       <section aria-label="Pasos para conectar tus datos">
         <h2 className="section-title">Qué archivos necesitas</h2>
@@ -137,7 +300,7 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
         )}
         <ol className="step-list">
           {STEPS.map((step) => {
-            const status = coverage ? stepStatus(coverage[step.source]) : null;
+            const status = coverage ? describeSource(step.source, coverage, periods) : null;
             return (
               <li key={step.source} className="card">
                 <div className="card-head">
@@ -150,10 +313,11 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
                   </div>
                   {status && (
                     <span className="status-chip">
-                      <span aria-hidden="true">{status.icon}</span> {status.text}
+                      <span aria-hidden="true">{status.ok ? '✓' : '!'}</span> {status.text}
                     </span>
                   )}
                 </div>
+                {step.source === 'sii_rpetc' && coverage && <PeriodList periods={periods} />}
                 <details>
                   <summary>Dónde descargarlo</summary>
                   <ol>
@@ -161,6 +325,11 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
                       <li key={line}>{line}</li>
                     ))}
                   </ol>
+                  {step.source === 'sii_rpetc' && (
+                    <a href={RPETC_URL} target="_blank" rel="noreferrer">
+                      Abrir el registro en sii.cl
+                    </a>
+                  )}
                 </details>
               </li>
             );

@@ -8,6 +8,7 @@ import {
   type SignedAuditBundle,
 } from '@cotejo/db';
 import { createCotejoApp } from '../src/app.js';
+import { BUYER_RUT, siiCessionsTxt } from './sii-fixtures.js';
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -49,6 +50,11 @@ describe('Tamper-Evident Signed Bitemporal Audit Bundle E2E (Postgres 17 + FORCE
          ($1, $3, 'Audit A Filial Ltda', 'CL'),
          ($4, $5, 'Audit B Corp', 'CL')`,
       [tenantA, entityA1, entityA2, tenantB, entityB1],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+      [tenantA, entityA1, crypto.randomUUID(), BUYER_RUT],
     );
 
     app = createCotejoApp({
@@ -104,8 +110,7 @@ describe('Tamper-Evident Signed Bitemporal Audit Bundle E2E (Postgres 17 + FORCE
     const creditNoteId = rcvJson.results.find((r) => r.folio === '901')!.obligationId;
 
     // 2. Upload empty complete RPETC snapshot -> DTE 33 becomes clean
-    const cleanRpetc =
-      'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion\n';
+    const cleanRpetc = siiCessionsTxt();
     const rpetc1 = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authA1,

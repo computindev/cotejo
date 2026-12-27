@@ -11,8 +11,10 @@ import {
 } from '@cotejo/adapters';
 import { diffReadiness, evaluatePaymentReadiness, toReadinessSummaryItem } from '@cotejo/core';
 import {
+  evaluateLoadedReadiness,
   getEntityProfile,
   loadReadinessFactsInTx,
+  planLoadedRpetcPeriods,
   withTenantTx,
   type LoadedReadinessFacts,
   type TenantScope,
@@ -143,7 +145,7 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
     let status: string;
     if (file.kind === 'sii_rcv_csv') {
       const committed = await commitRcv(pool, scope, {
-        parsed: parseSiiRcvCsv(text),
+        parsed: parseSiiRcvCsv(text, { filename: body.data.filename }),
         source: 'sii_rcv_csv',
         recordedBy: actorId,
         forcePartial: file.willDowngradeToPartial,
@@ -187,15 +189,11 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
 
   app.get('/api/connections', async (c) => {
     const { scope } = c.get('session');
-    const { evaluatedAt, coverage } = await withTenantTx(
-      pool,
-      scope,
-      (client) => loadReadinessFactsInTx(client, scope, { obligationIds: [] }),
-      { readOnly: true },
-    );
+    const loaded = await loadFacts(pool, scope);
     return c.json({
-      evaluatedAt,
-      coverage,
+      evaluatedAt: loaded.evaluatedAt,
+      coverage: loaded.coverage,
+      rpetcPeriods: planLoadedRpetcPeriods(loaded, evaluateLoadedReadiness(loaded)),
       // Live adapters are fixture_only until M11: never offer them, never ask for credentials.
       connectors: [
         { id: 'files', availability: 'available' },

@@ -17,6 +17,7 @@ import { sniffFinancialFile } from './file-sniffer.js';
 import { parseBankStatementCsv, parseBankStatementOfx } from './bank-statement-parser.js';
 import { parseSiiRcvCsv } from './sii-rcv-parser.js';
 import { computeRutDv } from './rut.js';
+import { parseSiiRpetcCsv, rpetcQueryWindow } from './sii-rpetc-parser.js';
 
 // ---------------------------------------------------------------------------
 // Test fixtures: minimal ZIP / XLSX writer (stored + deflate) using node:zlib only.
@@ -396,7 +397,8 @@ describe('SII RCV Compras vs Ventas and RPETC detection', () => {
     expect(sniffFinancialFile({ contentText: rpetcCsv })).toMatchObject({
       kind: 'sii_rpetc_csv',
       recordCount: 1,
-      willDowngradeToPartial: false,
+      reasonCode: 'RPETC_QUERY_MISSING',
+      coveredPeriod: null,
     });
 
     const xml = `<?xml version="1.0" encoding="ISO-8859-1"?><AEC><Cesion><IdDTE><TipoDTE>33</TipoDTE><RUTEmisor>11.111.111-1</RUTEmisor><RUTReceptor>${OTHER_COMPANY_RUT}</RUTReceptor><Folio>5050</Folio></IdDTE><Cesionario><RUT>96.888.777-K</RUT><RazonSocial>Factoring Sur S.A.</RazonSocial></Cesionario><FchCesion>2026-11-01</FchCesion></Cesion></AEC>`;
@@ -405,6 +407,68 @@ describe('SII RCV Compras vs Ventas and RPETC detection', () => {
     expect(res.recordCount).toBe(1);
     expect(res.crossRutMismatch).toEqual({ expectedRut: EXPECTED_ENTITY_RUT, detectedRut: OTHER_COMPANY_RUT });
     expect(res.willDowngradeToPartial).toBe(true);
+  });
+
+  // Layout from the open-source cl-sii parser (cordada/lib-cl-sii-python); values are invented.
+  const SII_TXT_HEADER =
+    'VENDEDOR;ESTADO_CESION;DEUDOR;MAIL_DEUDOR;TIPO_DOC;NOMBRE_DOC;FOLIO_DOC;FCH_EMIS_DTE;MNT_TOTAL;CEDENTE;RZ_CEDENTE;MAIL_CEDENTE;CESIONARIO;RZ_CESIONARIO;MAIL_CESIONARIO;FCH_CESION;MNT_CESION;FCH_VENCIMIENTO';
+  const queryLine = (rut = EXPECTED_ENTITY_RUT, role = 'DEUDOR') =>
+    `DATOS_CONSULTA; RUT=${rut};TIPO_CONSULTA=${role};DESDE_DDMMAAAA=01112026;HASTA_DDMMAAAA=30112026`;
+  // Assigned twice: CEDENTE is already a factoring company, and one mail cell holds two addresses.
+  const siiRow = `${OTHER_COMPANY_RUT};Cesion Vigente;${EXPECTED_ENTITY_RUT};null;33;Factura Electronica;05050;2026-11-01;1000000;96667560-8;PRIMER FACTORING SPA;a@uno.example;96888777-K;SEGUNDO FACTORING SPA;b@dos.example;c@dos.example;2026-11-05 19:56;1000000;2026-12-16`;
+
+  it('reads the SII cessions TXT with rows and header-only', () => {
+    const full = [queryLine(), SII_TXT_HEADER, siiRow, ''].join('\r\n');
+    const parsed = parseSiiRpetcCsv(full);
+    expect(parsed.warnings).toEqual([]);
+    expect(parsed.query).toEqual({
+      holderRut: EXPECTED_ENTITY_RUT, role: 'DEUDOR', from: '2026-11-01', to: '2026-11-30',
+    });
+    expect(parsed.cessions).toMatchObject([
+      {
+        issuerRut: OTHER_COMPANY_RUT, documentType: 'dte_33', folio: '5050',
+        cessionaireRut: '96888777-K', cessionaireName: 'SEGUNDO FACTORING SPA',
+      },
+    ]);
+    expect(rpetcQueryWindow(parsed.query!)).toEqual({
+      windowStart: new Date('2026-11-01T00:00:00Z'), windowEnd: new Date('2026-12-01T00:00:00Z'),
+    });
+
+    for (const [contentText, recordCount] of [[full, 1], [`${queryLine()}\n${SII_TXT_HEADER}\n`, 0]] as const) {
+      expect(sniffFinancialFile({ contentText, expectedEntityRut: EXPECTED_ENTITY_RUT })).toMatchObject({
+        kind: 'sii_rpetc_csv', recordCount, reasonCode: null, willDowngradeToPartial: false,
+        crossRutMismatch: null, coveredPeriod: { from: '2026-11-01', to: '2026-11-30' },
+      });
+    }
+  });
+
+  it('never accepts a cessions TXT of another company, another role, or with unreadable dates or rows', () => {
+    const sniff = (...lines: string[]) =>
+      sniffFinancialFile({ contentText: lines.join('\n'), expectedEntityRut: EXPECTED_ENTITY_RUT });
+    expect(sniff(queryLine(OTHER_COMPANY_RUT), SII_TXT_HEADER).crossRutMismatch).toEqual({
+      expectedRut: EXPECTED_ENTITY_RUT, detectedRut: OTHER_COMPANY_RUT,
+    });
+    expect(sniff(queryLine(EXPECTED_ENTITY_RUT, 'CEDENTE'), SII_TXT_HEADER).reasonCode).toBe('RPETC_NOT_DEBTOR_QUERY');
+    expect(sniff(queryLine().replace('01112026', '99992026'), SII_TXT_HEADER).reasonCode).toBe('RPETC_QUERY_MISSING');
+    expect(sniff(SII_TXT_HEADER, siiRow).reasonCode).toBe('RPETC_QUERY_MISSING');
+    expect(sniff(queryLine(), SII_TXT_HEADER, siiRow.replace(';1000000;2026-12-16', '')).willDowngradeToPartial).toBe(true);
+  });
+
+  it('takes the document type of a per-type RCV file from its SII filename only', () => {
+    const contentText = [
+      'Nro;Tipo Compra;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Recepcion;Fecha Acuse;Monto Exento;Monto Neto;Monto IVA Recuperable;Monto Total',
+      '1;Del Giro;77111222-3;Proveedor SpA;5050;01/11/2026;02/11/2026 10:00:00;;0;1000000;190000;1190000',
+    ].join('\n').replace('77111222-3', OTHER_COMPANY_RUT);
+    const name = `RCV_COMPRA_REGISTRO_${EXPECTED_ENTITY_RUT}_202611`;
+    for (const [suffix, documentType] of [['_33', 'dte_33'], ['_34 (1)', 'dte_34']]) {
+      const parsed = parseSiiRcvCsv(contentText, { filename: `${name}${suffix}.csv` });
+      expect(parsed.rows).toMatchObject([{ documentType, folio: '5050', amountClp: 1_190_000 }]);
+    }
+    for (const filename of [`${name}.csv`, 'compras_33.csv']) {
+      expect(sniffFinancialFile({ filename, contentText })).toMatchObject({
+        reasonCode: 'RCV_MISSING_REQUIRED_COLUMNS', recordCount: 0,
+      });
+    }
   });
 });
 
@@ -570,7 +634,7 @@ describe('sniffFinancialFile — precedence, fail-closed rejections and cross-RU
       expect(res.recordCount).toBe(0);
     }
     expect(sniffFinancialFile({ contentText: '{"x":1}' }).guidance).toContain(
-      'Exporta el RPETC en formato CSV o XML desde el SII',
+      'Descarga las cesiones en formato TXT desde el SII',
     );
   });
 

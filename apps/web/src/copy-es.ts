@@ -1,5 +1,5 @@
 import { ApiError, type DecisionAction } from './api';
-import type { ReadinessLight, ReadinessState } from './cockpit-api';
+import type { Coverage, ReadinessLight, ReadinessState, RpetcPeriod } from './cockpit-api';
 
 /** Single es-CL dictionary: raw enums and error codes never reach the main screens. */
 
@@ -19,7 +19,7 @@ export const STATE_COPY: Record<ReadinessState, { label: string; explain: string
     label: 'Nota de crédito en conflicto',
     explain: 'La nota de crédito es posterior a la cesión y no se puede descontar al factoring.',
   },
-  sin_verificar: { label: 'Falta verificar', explain: 'Sube un archivo de cesiones del SII al día.' },
+  sin_verificar: { label: 'Falta verificar', explain: 'Faltan archivos de cesiones del SII. En Cargar archivos verás qué meses pedir.' },
   vence_pronto: { label: 'Verificación por vencer', explain: 'La revisión de cesiones vence en menos de 2 horas.' },
   pago_parcial: { label: 'Pago parcial', explain: 'La cartola muestra un pago por menos del total.' },
   retenida: { label: 'Retenida', explain: 'La retuvo una persona o el plazo de reclamo del SII.' },
@@ -123,6 +123,37 @@ export function formatWhen(iso: string): string {
     minute: '2-digit',
     hour12: false,
   });
+}
+
+/** `2026-11-30` -> `30-11-2026` */
+export function formatDay(day: string): string {
+  return day.split('-').reverse().join('-');
+}
+
+export interface SourceStatus {
+  ok: boolean;
+  text: string;
+}
+
+/** Cessions need one file per month, so their status depends on every needed month. */
+export function describeSource(
+  source: keyof Coverage,
+  coverage: Coverage,
+  rpetcPeriods: readonly RpetcPeriod[],
+): SourceStatus {
+  if (source === 'sii_rpetc' && rpetcPeriods.length > 0) {
+    const missing = rpetcPeriods.filter((p) => !p.covered).length;
+    if (missing > 0) {
+      return { ok: false, text: missing === 1 ? 'falta 1 mes' : `faltan ${missing} meses` };
+    }
+    const firstToExpire = rpetcPeriods.flatMap((p) => p.validUntil ?? []).sort()[0];
+    return { ok: true, text: firstToExpire ? `al día hasta ${formatWhen(firstToExpire)}` : 'al día' };
+  }
+  const snapshot = coverage[source];
+  if (!snapshot) return { ok: false, text: 'falta subir' };
+  if (snapshot.status !== 'complete') return { ok: false, text: 'incompleto' };
+  if (!snapshot.fresh) return { ok: false, text: 'vencido' };
+  return { ok: true, text: `al día hasta ${formatWhen(snapshot.validUntil)}` };
 }
 
 export function invoiceCount(n: number): string {

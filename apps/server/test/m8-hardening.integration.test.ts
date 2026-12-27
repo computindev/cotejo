@@ -13,6 +13,7 @@ import { createCotejoApp } from '../src/app.js';
 import { ACTIVE_ENTITY_COOKIE_NAME, createCotejoAuth } from '../src/auth.js';
 import { createPgVaultServicePort } from '../src/pg-vault-port.js';
 import { discoverStaleSnapshotsFromDb, recordSyncRunToDb } from '../src/sync-worker.js';
+import { BUYER_RUT, siiCessionsTxt } from './sii-fixtures.js';
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -109,6 +110,11 @@ describe('Milestone 8 P0/P1 Server & MCP Hardening Regression Suite (PG17 + FORC
         entityOther,
       ],
     );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+      [tenantA, entityExport, crypto.randomUUID(), BUYER_RUT],
+    );
   });
 
   afterAll(async () => {
@@ -172,8 +178,7 @@ describe('Milestone 8 P0/P1 Server & MCP Hardening Regression Suite (PG17 + FORC
     const idByFolio = new Map(rcvJson.results.map((r) => [r.folio, r.obligationId]));
 
     // Upload clean complete RPETC snapshot so all DTE 33s become Control #1 clean
-    const cleanRpetc =
-      'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion\n';
+    const cleanRpetc = siiCessionsTxt();
     const rpetcRes = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authHeaders,
@@ -306,6 +311,8 @@ describe('Milestone 8 P0/P1 Server & MCP Hardening Regression Suite (PG17 + FORC
     const raceSnap = await recordSourceSnapshot(runtimePool, scope, {
       source: 'sii_rpetc',
       status: 'complete',
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(),
       validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
       payloadSha256: crypto.createHash('sha256').update('race-cession').digest('hex'),

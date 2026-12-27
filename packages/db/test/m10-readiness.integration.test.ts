@@ -397,17 +397,19 @@ describe('PostgreSQL 17 M10 Readiness (007, Semáforo, overlap dedup, batch deta
       payloadSha256: `sha256:undated-${crypto.randomUUID()}`,
     });
     const legacyId = crypto.randomUUID();
-    await adminPool.query(
-      `INSERT INTO assessments
-         (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at, recorded_at)
-       VALUES ($1, $2, $3, $4, 'cl.sii.rpetc_cession', 'clean', 'NO_CESSION_WITH_COMPLETE_SNAPSHOT', 'legacy', now() + interval '1 day', now(), clock_timestamp())`,
-      [scopeA2.tenantId, scopeA2.legalEntityId, legacyId, o2.obligationId],
-    );
-    await adminPool.query(
-      `INSERT INTO assessment_evidence (tenant_id, legal_entity_id, assessment_id, source_snapshot_id)
-       VALUES ($1, $2, $3, $4)`,
-      [scopeA2.tenantId, scopeA2.legalEntityId, legacyId, undated.id],
-    );
+    await withTenantTx(runtimePool, scopeA2, async (client) => {
+      await client.query(
+        `INSERT INTO assessments
+           (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at, recorded_at)
+         VALUES ($1, $2, $3, $4, 'cl.sii.rpetc_cession', 'clean', 'NO_CESSION_WITH_COMPLETE_SNAPSHOT', 'legacy', now() + interval '1 day', now(), clock_timestamp())`,
+        [scopeA2.tenantId, scopeA2.legalEntityId, legacyId, o2.obligationId],
+      );
+      await client.query(
+        `INSERT INTO assessment_evidence (tenant_id, legal_entity_id, assessment_id, source_snapshot_id)
+         VALUES ($1, $2, $3, $4)`,
+        [scopeA2.tenantId, scopeA2.legalEntityId, legacyId, undated.id],
+      );
+    });
     const afterLegacy = await loadSemaforo(runtimePool, scopeA2);
     expect(afterLegacy.items.find((i) => i.obligationId === o2.obligationId)).toMatchObject({
       cessionAssessmentId: legacyId,

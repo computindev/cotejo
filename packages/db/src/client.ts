@@ -16,7 +16,15 @@ export interface VerifiedRuntimeRole {
 }
 
 export function createPool(connectionString: string): pg.Pool {
-  return new pg.Pool({ connectionString, max: 10 });
+  const pool = new pg.Pool({ connectionString, max: 10 });
+  // Prevent unhandled 'error' events on idle PG clients from crashing the Node process
+  pool.on('error', (err) => {
+    console.error(
+      '[pg:pool] idle client error:',
+      err instanceof Error ? err.message : String(err),
+    );
+  });
+  return pool;
 }
 
 /**
@@ -89,11 +97,24 @@ export async function withTenantTx<T>(
   pool: pg.Pool,
   scope: TenantScope,
   fn: (client: pg.PoolClient) => Promise<T>,
-  options: { serializeEntityWrites?: boolean } = {},
+  options: {
+    serializeEntityWrites?: boolean;
+    isolationLevel?: 'READ COMMITTED' | 'REPEATABLE READ';
+    readOnly?: boolean;
+  } = {},
 ): Promise<T> {
   const client = await pool.connect();
   try {
-    await client.query('BEGIN');
+    const beginClauses: string[] = [];
+    if (options.isolationLevel === 'REPEATABLE READ') {
+      beginClauses.push('ISOLATION LEVEL REPEATABLE READ');
+    }
+    if (options.readOnly) {
+      beginClauses.push('READ ONLY');
+    }
+    const beginSql =
+      beginClauses.length > 0 ? `BEGIN ${beginClauses.join(' ')}` : 'BEGIN';
+    await client.query(beginSql);
     await client.query(`SELECT set_config('app.tenant_id', $1, true)`, [scope.tenantId]);
     await client.query(`SELECT set_config('app.legal_entity_id', $1, true)`, [
       scope.legalEntityId,
@@ -109,7 +130,11 @@ export async function withTenantTx<T>(
     await client.query('COMMIT');
     return result;
   } catch (err) {
-    await client.query('ROLLBACK');
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // Never mask the root error if ROLLBACK fails on a broken connection
+    }
     throw err;
   } finally {
     client.release();

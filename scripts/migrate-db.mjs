@@ -101,6 +101,10 @@ async function detectBaselineState(client, filename) {
     },
     '003_sync_coverage.sql': {
       tables: ['public.unmatched_cessions', 'public.sync_runs'],
+      columns: [
+        { schema: 'public', table: 'obligations', column: 'sii_received_at' },
+      ],
+      indexes: [],
       roles: [],
     },
     '004_credential_vault.sql': {
@@ -110,7 +114,17 @@ async function detectBaselineState(client, filename) {
         'vault.credential_lock_events',
         'vault.credential_access_log',
       ],
+      columns: [],
+      indexes: [],
       roles: ['vault_runtime'],
+    },
+    '005_hardening_and_indexes.sql': {
+      tables: [],
+      columns: [
+        { schema: 'public', table: 'obligation_ingestions', column: 'amount_clp' },
+      ],
+      indexes: ['public.idx_assessment_evidence_ass'],
+      roles: [],
     },
   };
 
@@ -122,7 +136,7 @@ async function detectBaselineState(client, filename) {
   const presentTables = [];
   const missingTables = [];
 
-  for (const table of spec.tables) {
+  for (const table of spec.tables ?? []) {
     const res = await client.query('SELECT to_regclass($1) IS NOT NULL AS exists', [table]);
     if (res.rows[0]?.exists) {
       presentTables.push(`table:${table}`);
@@ -131,16 +145,54 @@ async function detectBaselineState(client, filename) {
     }
   }
 
-  // Roles in PostgreSQL are cluster-global, whereas tables are database-local.
-  // If zero tables from this migration exist in the target database, treat it as
-  // a fresh database (001/002 safely guard CREATE ROLE with IF NOT EXISTS).
-  if (presentTables.length === 0) {
-    return { status: 'none', present: [], missing: missingTables };
+  const presentColumns = [];
+  const missingColumns = [];
+
+  for (const col of spec.columns ?? []) {
+    const res = await client.query(
+      `SELECT EXISTS (
+         SELECT 1
+           FROM information_schema.columns
+          WHERE table_schema = $1
+            AND table_name = $2
+            AND column_name = $3
+       ) AS exists`,
+      [col.schema, col.table, col.column],
+    );
+    const label = `column:${col.schema}.${col.table}.${col.column}`;
+    if (res.rows[0]?.exists) {
+      presentColumns.push(label);
+    } else {
+      missingColumns.push(label);
+    }
+  }
+
+  const presentIndexes = [];
+  const missingIndexes = [];
+
+  for (const indexName of spec.indexes ?? []) {
+    const res = await client.query('SELECT to_regclass($1) IS NOT NULL AS exists', [indexName]);
+    if (res.rows[0]?.exists) {
+      presentIndexes.push(`index:${indexName}`);
+    } else {
+      missingIndexes.push(`index:${indexName}`);
+    }
+  }
+
+  // Roles in PostgreSQL are cluster-global, whereas tables/columns/indexes are database-local.
+  // If zero database-local objects from this migration exist in the target database, treat it as
+  // unapplied (fresh database or upgrading from an earlier migration).
+  if (presentTables.length + presentColumns.length + presentIndexes.length === 0) {
+    return {
+      status: 'none',
+      present: [],
+      missing: [...missingTables, ...missingColumns, ...missingIndexes],
+    };
   }
 
   const presentRoles = [];
   const missingRoles = [];
-  for (const role of spec.roles) {
+  for (const role of spec.roles ?? []) {
     const res = await client.query(
       'SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1) AS exists',
       [role],
@@ -152,8 +204,8 @@ async function detectBaselineState(client, filename) {
     }
   }
 
-  const present = [...presentTables, ...presentRoles];
-  const missing = [...missingTables, ...missingRoles];
+  const present = [...presentTables, ...presentColumns, ...presentIndexes, ...presentRoles];
+  const missing = [...missingTables, ...missingColumns, ...missingIndexes, ...missingRoles];
 
   if (missing.length === 0) {
     return { status: 'all', present, missing };

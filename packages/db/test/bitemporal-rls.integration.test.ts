@@ -3,17 +3,26 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import {
   assertRuntimeRole,
+  buildSignedAuditBundle,
+  computeAuditBundleKeyFingerprint,
   createPool,
   createRuleVersion,
   evaluateAndPersistCession,
+  evaluateAndPersistDuplicates,
+  findObligationByKey,
   ingestObligation,
+  linkCreditNoteToObligation,
+  listObligationsQueue,
   listRuleVersions,
+  loadExportCandidatesAtomic,
   queryObligationAsOf,
   recordCessionEvidence,
   recordDecision,
+  recordRpetcBatchAtomic,
   recordShadowOutcome,
   recordSourceSnapshot,
   transitionRuleMode,
+  verifySignedAuditBundle,
   withTenantTx,
 } from '../src/index.js';
 
@@ -386,4 +395,260 @@ describe('PostgreSQL 17 Bitemporal Ledger & FORCE RLS Integration (Anchor Test)'
     expect(await listRuleVersions(runtimePool, scopeA2)).toEqual([]);
     expect(await listRuleVersions(runtimePool, scopeB1)).toEqual([]);
   });
+
+  it('M8 Hardening: Migration 005 grants/indexes, folio canonicalization, atomic RPETC re-eval, fresh-clean approval guard, SQL-first queue filter, loadExportCandidatesAtomic, and HMAC keyFingerprint audit bundle', async () => {
+    const scopeA2 = { tenantId: tenantA, legalEntityId: entityA2 };
+
+    // 1. Migration 005: app_runtime MUST NOT have SELECT on tenant_memberships or mcp_api_keys
+    await expect(
+      withTenantTx(runtimePool, scopeA2, (client) =>
+        client.query('SELECT id FROM tenant_memberships LIMIT 1'),
+      ),
+    ).rejects.toThrow(/permission denied/i);
+
+    await expect(
+      withTenantTx(runtimePool, scopeA2, (client) =>
+        client.query('SELECT id FROM mcp_api_keys LIMIT 1'),
+      ),
+    ).rejects.toThrow(/permission denied/i);
+
+    // Verify all 7 Migration 005 composite indexes exist and redundant idx_mcp_api_keys_hash is dropped
+    const idxRes = await adminPool.query<{ indexname: string }>(
+      `SELECT indexname FROM pg_indexes WHERE schemaname = 'public'`,
+    );
+    const idxNames = new Set(idxRes.rows.map((r) => r.indexname));
+    for (const expectedIdx of [
+      'idx_decisions_obl_recorded',
+      'idx_ingestions_obl_recorded',
+      'idx_links_target_type',
+      'idx_assessment_evidence_ass',
+      'idx_assessments_ctrl_obl_rec',
+      'idx_rule_events_ver_rec',
+      'idx_snapshots_source_valid',
+    ]) {
+      expect(idxNames.has(expectedIdx), `missing index ${expectedIdx}`).toBe(true);
+    }
+    expect(idxNames.has('idx_mcp_api_keys_hash')).toBe(false);
+
+    // 2. Canonicalized folio ('004002' -> '4002') matches across ingest, lookup, and RPETC batch
+    const oblZero = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '76086428-5',
+      folio: '004002',
+      documentType: 'dte_33',
+      amountClp: 2_000_000,
+      issuedAt: new Date('2026-11-01T12:00:00Z'),
+      effectiveAt: new Date('2026-11-01T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `m8-004002-${tenantA}`,
+    });
+    const foundByShort = await findObligationByKey(
+      runtimePool,
+      scopeA2,
+      '76086428-5',
+      'dte_33',
+      '4002',
+    );
+    const foundByPadded = await findObligationByKey(
+      runtimePool,
+      scopeA2,
+      '76086428-5',
+      'dte_33',
+      '0004002',
+    );
+    expect(foundByShort?.id).toBe(oblZero.obligationId);
+    expect(foundByPadded?.id).toBe(oblZero.obligationId);
+
+    // 3. recordDecision rejects approve_for_payment on non-clean (missing_evidence) assessment!
+    const aMissing = await evaluateAndPersistCession(
+      runtimePool,
+      scopeA2,
+      oblZero.obligationId,
+    );
+    expect(aMissing.assessment.result).toBe('missing_evidence');
+    await expect(
+      recordDecision(runtimePool, scopeA2, {
+        obligationId: oblZero.obligationId,
+        expectedAssessmentId: aMissing.id,
+        actorId: 'user-cfo',
+        action: 'approve_for_payment',
+        idempotencyKey: `approve-missing-${oblZero.obligationId}`,
+        rationale: 'Should fail: not clean',
+      }),
+    ).rejects.toThrow(/APPROVAL_REQUIRES_FRESH_CLEAN/);
+
+    // Complete RPETC snapshot -> clean -> approve succeeds
+    await recordSourceSnapshot(runtimePool, scopeA2, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      payloadSha256: `m8-rpetc-clean-${tenantA}`,
+    });
+    const aClean = await evaluateAndPersistCession(
+      runtimePool,
+      scopeA2,
+      oblZero.obligationId,
+    );
+    expect(aClean.assessment.result).toBe('clean');
+
+    const dApproved = await recordDecision(runtimePool, scopeA2, {
+      obligationId: oblZero.obligationId,
+      expectedAssessmentId: aClean.id,
+      actorId: 'user-cfo',
+      action: 'approve_for_payment',
+      idempotencyKey: `approve-clean-${oblZero.obligationId}`,
+      rationale: 'Clean snapshot verified',
+    });
+
+    // 4. recordRpetcBatchAtomic matches '4002' against '004002' AND IMMEDIATELY re-evaluates
+    //    inside the same serialized transaction, superseding dApproved before commit!
+    const batch = await recordRpetcBatchAtomic(runtimePool, scopeA2, {
+      status: 'complete',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      payloadSha256: `m8-rpetc-ced-${tenantA}`,
+      cessions: [
+        {
+          issuerRut: '76086428-5',
+          documentType: 'dte_33',
+          folio: '4002',
+          cessionaireRut: '96888777-K',
+          cessionaireName: 'Factoring Andes SpA',
+          effectiveAt: new Date('2026-11-02T09:00:00Z'),
+        },
+      ],
+    });
+    expect(batch.matchedCount).toBe(1);
+    expect(batch.unmatchedCount).toBe(0);
+    expect(batch.reevaluatedMatched).toHaveLength(1);
+    expect(batch.reevaluatedMatched![0]).toMatchObject({
+      obligationId: oblZero.obligationId,
+      result: 'exception',
+      supersededDecisionIds: [dApproved.id],
+    });
+
+    // 5. SQL-first queue `results` filter returns clean obligation even when limit=1 and exception sorts first!
+    const oblClean = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '77234567-6',
+      folio: '4010',
+      documentType: 'dte_33',
+      amountClp: 1_000_000,
+      issuedAt: new Date('2026-11-02T12:00:00Z'),
+      effectiveAt: new Date('2026-11-02T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `m8-4010-${tenantA}`,
+    });
+    const oblCleanAss = await evaluateAndPersistCession(
+      runtimePool,
+      scopeA2,
+      oblClean.obligationId,
+    );
+    expect(oblCleanAss.assessment.result).toBe('clean');
+    await recordDecision(runtimePool, scopeA2, {
+      obligationId: oblClean.obligationId,
+      expectedAssessmentId: oblCleanAss.id,
+      actorId: 'user-cfo',
+      action: 'approve_for_payment',
+      idempotencyKey: `approve-4010-${oblClean.obligationId}`,
+      rationale: 'Clean invoice',
+    });
+
+    const cleanOnlyLimit1 = await listObligationsQueue(runtimePool, scopeA2, {
+      results: ['clean'],
+      limit: 1,
+    });
+    expect(cleanOnlyLimit1).toHaveLength(1);
+    expect(cleanOnlyLimit1[0]!.obligationId).toBe(oblClean.obligationId);
+
+    // 6. loadExportCandidatesAtomic computes netPayableClp minus linked DTE 61, loads Control #3
+    //    exceptions, and re-evaluates if un-assessed RPETC evidence exists!
+    const cnForClean = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '77234567-6',
+      folio: '6410',
+      documentType: 'dte_61',
+      amountClp: 250_000,
+      issuedAt: new Date('2026-11-03T12:00:00Z'),
+      effectiveAt: new Date('2026-11-03T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `m8-6410-${tenantA}`,
+    });
+    await linkCreditNoteToObligation(runtimePool, scopeA2, {
+      creditNoteObligationId: cnForClean.obligationId,
+      targetObligationId: oblClean.obligationId,
+    });
+    // Also seed a same-amount economic duplicate peer to verify Control #3 blocking exception
+    await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '77234567-6',
+      folio: '4011',
+      documentType: 'dte_33',
+      amountClp: 1_000_000,
+      issuedAt: new Date('2026-11-03T12:00:00Z'),
+      effectiveAt: new Date('2026-11-03T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `m8-4011-${tenantA}`,
+    });
+    await evaluateAndPersistDuplicates(runtimePool, scopeA2);
+
+    const exportLoaded = await loadExportCandidatesAtomic(runtimePool, scopeA2, [
+      oblClean.obligationId,
+      oblClean.obligationId, // duplicate requested ID tracked cleanly
+    ]);
+    expect(exportLoaded.duplicateRequestedIds).toEqual([oblClean.obligationId]);
+    expect(exportLoaded.candidates).toHaveLength(1);
+    expect(exportLoaded.candidates[0]).toMatchObject({
+      obligationId: oblClean.obligationId,
+      grossAmountClp: 1_000_000,
+      creditNotesTotalClp: 250_000,
+      netPayableClp: 750_000,
+      amountClp: 750_000,
+      linkedCreditNoteIds: [cnForClean.obligationId],
+      blockingControlExceptions: [
+        expect.objectContaining({
+          controlKey: 'cl.duplicate_obligation',
+          reasonCode: 'ECONOMIC_DUPLICATE_CANDIDATE',
+        }),
+      ],
+    });
+
+    // If raw cession evidence is inserted AFTER latest clean assessment, loadExportCandidatesAtomic
+    // re-evaluates immediately inside the serialized export tx!
+    await recordCessionEvidence(runtimePool, scopeA2, {
+      obligationId: oblClean.obligationId,
+      sourceSnapshotId: batch.snapshotId,
+      cessionaireRut: '96888777-K',
+      cessionaireName: 'Factoring Late Race SpA',
+      effectiveAt: new Date('2026-11-02T14:00:00Z'),
+    });
+    const exportAfterRace = await loadExportCandidatesAtomic(runtimePool, scopeA2, [
+      oblClean.obligationId,
+    ]);
+    expect(exportAfterRace.candidates[0]?.reevaluatedOnExport).toBe(true);
+    expect(exportAfterRace.candidates[0]?.latestAssessment?.result).toBe('exception');
+    expect(exportAfterRace.candidates[0]?.latestDecision?.status).toBe(
+      'superseded_by_recheck',
+    );
+
+    // 7. Signed audit bundle runs inside single REPEATABLE READ tx & uses domain-separated HMAC keyFingerprint
+    const secret = 'm8-test-signing-secret-xyz';
+    const bundle = await buildSignedAuditBundle(
+      runtimePool,
+      scopeA2,
+      oblClean.obligationId,
+      { signingSecret: secret },
+    );
+    expect(bundle).not.toBeNull();
+    const rawSha256Fp = crypto
+      .createHash('sha256')
+      .update(secret, 'utf8')
+      .digest('hex')
+      .slice(0, 16);
+    expect(bundle!.integrity.keyFingerprint).toBe(
+      computeAuditBundleKeyFingerprint(secret),
+    );
+    expect(bundle!.integrity.keyFingerprint).not.toBe(rawSha256Fp);
+    expect(verifySignedAuditBundle(bundle, secret)).toMatchObject({
+      valid: true,
+      reason: 'OK',
+    });
+  }, 20_000);
 });

@@ -384,4 +384,85 @@ describe('PostgreSQL 17 Control #3 Duplicate Detection & FORCE RLS Integration',
     expect(scanB1.scannedCount).toBe(0);
     expect(scanB1.latestRcvSnapshot).toBeNull();
   }, 20_000);
+
+  it('M8 Hardening: persists obligation_ingestions.amount_clp so DOCUMENTARY_AMOUNT_MISMATCH fires in PG17 and aligns listDuplicateStatus filtering with live windowDays', async () => {
+    const scopeA2 = { tenantId: tenantA, legalEntityId: entityA2 };
+
+    // 1. Ingest invoice folio 7701 at 1.000.000 CLP, then re-ingest SAME documentary key at 1.250.000 CLP
+    const first = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '76086428-5',
+      folio: '7701',
+      documentType: 'dte_33',
+      amountClp: 1_000_000,
+      issuedAt: new Date('2026-11-01T12:00:00Z'),
+      effectiveAt: new Date('2026-11-01T12:00:00Z'),
+      source: 'sii_rcv_csv',
+      rawHash: `m8-doc-mismatch-a-${tenantA}`,
+    });
+    const conflicting = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '76086428-5',
+      folio: '007701', // also exercises canonical folio matching!
+      documentType: 'dte_33',
+      amountClp: 1_250_000,
+      issuedAt: new Date('2026-11-01T12:00:00Z'),
+      effectiveAt: new Date('2026-11-01T12:00:00Z'),
+      source: 'email_pdf',
+      rawHash: `m8-doc-mismatch-b-${tenantA}`,
+    });
+    expect(conflicting.obligationId).toBe(first.obligationId);
+    expect(conflicting.isDuplicate).toBe(true);
+
+    // 2. Pair 5 days apart (exception at windowDays=7, clean at windowDays=2)
+    await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '77234567-6',
+      folio: '7801',
+      documentType: 'dte_33',
+      amountClp: 900_000,
+      issuedAt: new Date('2026-11-01T12:00:00Z'),
+      effectiveAt: new Date('2026-11-01T12:00:00Z'),
+      source: 'sii_rcv_csv',
+      rawHash: `m8-win-7801-${tenantA}`,
+    });
+    await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: '77234567-6',
+      folio: '7802',
+      documentType: 'dte_33',
+      amountClp: 900_000,
+      issuedAt: new Date('2026-11-06T12:00:00Z'),
+      effectiveAt: new Date('2026-11-06T12:00:00Z'),
+      source: 'sii_rcv_csv',
+      rawHash: `m8-win-7802-${tenantA}`,
+    });
+
+    await recordSourceSnapshot(runtimePool, scopeA2, {
+      source: 'sii_rcv',
+      status: 'complete',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      payloadSha256: `m8-dup-rcv-${tenantA}`,
+    });
+
+    const scan = await evaluateAndPersistDuplicates(runtimePool, scopeA2, {
+      windowDays: 7,
+    });
+    const mismatchAss = scan.assessments.find(
+      (a) => a.obligationId === first.obligationId,
+    )!;
+    expect(mismatchAss.assessment.result).toBe('exception');
+    expect(mismatchAss.assessment.reasonCode).toBe('DOCUMENTARY_AMOUNT_MISMATCH');
+
+    // Live windowDays filtering: with windowDays=2, 7801 & 7802 (5 days apart) are NOT exceptions!
+    const excWindow2 = await listDuplicateStatus(runtimePool, scopeA2, {
+      windowDays: 2,
+      results: ['exception'],
+    });
+    expect(excWindow2.items.map((i) => i.folio)).toEqual(['7701']);
+
+    // With windowDays=7, all three (7701, 7801, 7802) are exceptions!
+    const excWindow7 = await listDuplicateStatus(runtimePool, scopeA2, {
+      windowDays: 7,
+      results: ['exception'],
+    });
+    expect(excWindow7.items.map((i) => i.folio).sort()).toEqual(['7701', '7801', '7802']);
+  }, 20_000);
 });

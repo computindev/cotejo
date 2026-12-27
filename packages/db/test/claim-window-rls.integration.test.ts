@@ -459,4 +459,46 @@ describe('PostgreSQL 17 Control #4 Ley 19.983 8-Day SII Claim Window & FORCE RLS
       cleanValidUntil: null,
     });
   }, 20_000);
+
+  it('M8 Hardening: listClaimWindowStatus filters by live recalculated verdict so invoices entering urgent window appear in results=exception immediately', async () => {
+    const scopeB1 = { tenantId: tenantB, legalEntityId: entityB1 };
+    const nowMs = Date.now();
+    const fourDaysAgo = new Date(nowMs - 4 * MS_PER_DAY); // ~4 days remaining
+
+    const oblLive = await ingestObligation(runtimePool, scopeB1, {
+      issuerRut: '76086428-5',
+      folio: '9950',
+      documentType: 'dte_33',
+      amountClp: 3_000_000,
+      issuedAt: fourDaysAgo,
+      effectiveAt: fourDaysAgo,
+      siiReceivedAt: fourDaysAgo,
+      source: 'sii_rcv_csv',
+      rawHash: `cw-live-9950-${tenantB}`,
+    });
+
+    await recordSourceSnapshot(runtimePool, scopeB1, {
+      source: 'sii_rcv',
+      status: 'complete',
+      effectiveAt: new Date(nowMs),
+      validUntil: new Date(nowMs + 24 * 60 * 60 * 1000),
+      payloadSha256: `cw-live-snap-${tenantB}`,
+    });
+
+    // Persisted at default urgentThresholdDays=2 -> stored assessment is 'clean'
+    const scan = await evaluateAndPersistClaimWindows(runtimePool, scopeB1, {
+      urgentThresholdDays: 2,
+    });
+    expect(scan.assessments[0]?.assessment.result).toBe('clean');
+
+    // Querying with urgentThresholdDays=5 (4 days remaining <= 5 -> live verdict is 'exception'!)
+    // MUST immediately return the obligation under results=['exception']!
+    const liveExceptions = await listClaimWindowStatus(runtimePool, scopeB1, {
+      urgentThresholdDays: 5,
+      results: ['exception'],
+    });
+    expect(liveExceptions.items.map((i) => i.obligationId)).toEqual([
+      oblLive.obligationId,
+    ]);
+  }, 20_000);
 });

@@ -42,10 +42,20 @@ export type PaymentBatchExportResult =
       blockedItems: BlockedPaymentItem[];
     };
 
+function sanitizeCsvField(raw: string): string {
+  const hasLeadingTabOrCr = /^[\t\r]/.test(raw);
+  let clean = raw.replace(/[\r\n]+/g, ' ').replace(/;/g, ' ').trim();
+  if (hasLeadingTabOrCr || /^[=+\-@\t]/.test(clean)) {
+    clean = `'${clean}`;
+  }
+  return clean;
+}
+
 /**
  * Deterministic fail-closed bank payment batch exporter (Chilean `;` CSV).
  *
  * HARD INVARIANT: Refuses the ENTIRE batch if ANY candidate obligation is:
+ * - duplicated within `candidates` (`DUPLICATE_OBLIGATION_ID_IN_BATCH`)
  * - missing an assessment or not `clean`
  * - past its `cleanValidUntil` TTL at `exportedAt`
  * - missing an `active` `approve_for_payment` decision (e.g., `superseded_by_recheck`)
@@ -55,8 +65,19 @@ export function buildPaymentBatchCsv(
   exportedAt: Date,
 ): PaymentBatchExportResult {
   const blockedItems: BlockedPaymentItem[] = [];
+  const seenObligationIds = new Set<string>();
 
   for (const item of candidates) {
+    if (seenObligationIds.has(item.obligationId)) {
+      blockedItems.push({
+        obligationId: item.obligationId,
+        folio: item.folio,
+        reason: 'DUPLICATE_OBLIGATION_ID_IN_BATCH',
+      });
+      continue;
+    }
+    seenObligationIds.add(item.obligationId);
+
     if (!item.latestAssessment) {
       blockedItems.push({
         obligationId: item.obligationId,
@@ -119,13 +140,13 @@ export function buildPaymentBatchCsv(
     totalAmountClp += item.amountClp;
     lines.push(
       [
-        item.issuerRut,
-        (item.issuerName ?? '').replace(/;/g, ' '),
-        item.documentType,
-        item.folio,
+        sanitizeCsvField(item.issuerRut),
+        sanitizeCsvField(item.issuerName ?? ''),
+        sanitizeCsvField(item.documentType),
+        sanitizeCsvField(item.folio),
         String(item.amountClp),
-        item.latestAssessment!.id,
-        item.latestDecision!.id,
+        sanitizeCsvField(item.latestAssessment!.id),
+        sanitizeCsvField(item.latestDecision!.id),
         item.latestAssessment!.cleanValidUntil!.toISOString(),
       ].join(';'),
     );

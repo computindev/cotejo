@@ -19,8 +19,12 @@ let evaluatedSnapshotSeq = 0;
 let cleanValidUntil = 0;
 let lastAssessmentBackedByComplete = false;
 
+// Append-only ledger projection at t1 (recorded_at <= 1) vs. frozen original t1 capture
 let t1RecordedResult = 'none';
-let t1OverwriteCount = 0;
+let t1DecisionStatus = 'none';
+let originalT1Captured = false;
+let originalT1Result = 'none';
+let originalT1DecisionStatus = 'none';
 
 let decisionStatus = 'none'; // 'none' | 'active' | 'superseded_by_recheck'
 let decisionAssessmentAt = 0;
@@ -28,6 +32,12 @@ let decisionApprovedOnComplete = false;
 
 export const tick = () => {
   if (clock < 3) {
+    // Capture the exact historical state at the end of t1 before time advances past t1
+    if (clock === 1 && !originalT1Captured) {
+      originalT1Captured = true;
+      originalT1Result = t1RecordedResult;
+      originalT1DecisionStatus = t1DecisionStatus;
+    }
     clock = clock + 1;
   }
 };
@@ -88,7 +98,7 @@ export const evaluateControl = () => {
   evaluatedSnapshotSeq = snapshotSeq;
   lastAssessmentBackedByComplete = backedByComplete;
 
-  if (clock === 1 && t1RecordedResult === 'none') {
+  if (clock === 1) {
     t1RecordedResult = nextResult;
   }
 };
@@ -105,6 +115,9 @@ export const approvePayment = () => {
     decisionStatus = 'active';
     decisionAssessmentAt = assessmentRecordedAt;
     decisionApprovedOnComplete = lastAssessmentBackedByComplete;
+    if (clock === 1) {
+      t1DecisionStatus = 'active';
+    }
   }
 };
 
@@ -133,7 +146,10 @@ export const lateCessionInvalidatesActiveDecision = () =>
     assessmentRecordedAt >= cessionRecordedAt
   ) || decisionStatus !== 'active';
 
-export const historicalT1Immutable = () => t1OverwriteCount === 0;
+export const asOfT1MatchesOriginal = () =>
+  !originalT1Captured ||
+  (t1RecordedResult === originalT1Result &&
+    t1DecisionStatus === originalT1DecisionStatus);
 
 export const activeDecisionRequiresCompleteFreshAssessment = () =>
   decisionStatus !== 'active' ||

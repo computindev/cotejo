@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import type { DocumentType } from '@cotejo/core';
 import { normalizeRut } from './rut.js';
+import { canonicalizeFolio } from './folio.js';
 
 export const ParsedRcvObligationSchema = z.object({
   issuerRut: z.string().min(3),
@@ -35,30 +36,135 @@ export function mapSiiDocType(raw: string): DocumentType {
   return SII_DOC_MAP[digits] ?? 'other';
 }
 
+function buildValidatedUtcDate(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  raw: string,
+): Date {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    !Number.isInteger(hour) ||
+    !Number.isInteger(minute) ||
+    !Number.isInteger(second) ||
+    year < 1900 ||
+    year > 2100 ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    throw new Error(`Invalid Chilean date format: "${raw}"`);
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day ||
+    dt.getUTCHours() !== hour ||
+    dt.getUTCMinutes() !== minute ||
+    dt.getUTCSeconds() !== second
+  ) {
+    throw new Error(`Invalid calendar date (rollover rejected): "${raw}"`);
+  }
+  return dt;
+}
+
 export function parseChileanDate(raw: string): Date {
   const trimmed = raw.trim();
   // DD/MM/YYYY or DD-MM-YYYY (with optional time)
-  const dmy = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(
-    trimmed,
-  );
+  const dmy =
+    /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?$/.exec(
+      trimmed,
+    );
   if (dmy) {
     const [, dd, mm, yyyy, hh = '12', min = '00', ss = '00'] = dmy;
-    return new Date(
-      Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd), Number(hh), Number(min), Number(ss)),
+    return buildValidatedUtcDate(
+      Number(yyyy),
+      Number(mm),
+      Number(dd),
+      Number(hh),
+      Number(min),
+      Number(ss),
+      raw,
     );
   }
-  const iso = new Date(trimmed);
-  if (Number.isNaN(iso.getTime())) {
-    throw new Error(`Invalid Chilean date format: "${raw}"`);
+
+  // Strict ISO date-only YYYY-MM-DD (validates real calendar day, no JS rollover)
+  const isoDateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (isoDateOnly) {
+    const [, yyyy, mm, dd] = isoDateOnly;
+    return buildValidatedUtcDate(
+      Number(yyyy),
+      Number(mm),
+      Number(dd),
+      0,
+      0,
+      0,
+      raw,
+    );
   }
-  return iso;
+
+  // Strict ISO datetime YYYY-MM-DDTHH:MM(:SS)(.sss)(Z|±HH:MM)
+  const isoDateTime =
+    /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/.exec(
+      trimmed,
+    );
+  if (isoDateTime) {
+    const [, yyyy, mm, dd, hh, min, ss = '00'] = isoDateTime;
+    buildValidatedUtcDate(
+      Number(yyyy),
+      Number(mm),
+      Number(dd),
+      Number(hh),
+      Number(min),
+      Number(ss),
+      raw,
+    );
+    const iso = new Date(trimmed);
+    if (Number.isNaN(iso.getTime())) {
+      throw new Error(`Invalid Chilean date format: "${raw}"`);
+    }
+    return iso;
+  }
+
+  throw new Error(`Invalid Chilean date format: "${raw}"`);
 }
 
 function parseClpAmount(raw: string): number {
-  const cleaned = raw.replace(/[$.\s]/g, '').replace(/,00$/, '').replace(/,/g, '');
-  const num = Number.parseInt(cleaned, 10);
-  if (!Number.isFinite(num) || num < 0) {
+  const trimmed = raw.trim().replace(/^CLP\s*/i, '').replace(/^\$\s*/, '').trim();
+  if (trimmed.length === 0) {
     throw new Error(`Invalid CLP amount: "${raw}"`);
+  }
+
+  // Accept ONLY plain non-negative integer digits ("1500000") OR Chilean dot thousands
+  // separators ("1.500.000"). Reject ambiguous/decimal strings like "1500000.00" or
+  // "1.234,50" so amounts are never silently inflated 100x.
+  let digits: string;
+  if (/^\d+$/.test(trimmed)) {
+    digits = trimmed;
+  } else if (/^\d{1,3}(\.\d{3})+$/.test(trimmed)) {
+    digits = trimmed.replace(/\./g, '');
+  } else {
+    throw new Error(
+      `Invalid CLP integer amount (ambiguous or fractional format rejected): "${raw}"`,
+    );
+  }
+
+  const num = Number(digits);
+  if (!Number.isSafeInteger(num) || num < 0) {
+    throw new Error(`CLP amount out of safe non-negative integer range: "${raw}"`);
   }
   return num;
 }
@@ -157,8 +263,14 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
     const cells = splitCsvLine(rawLine, delimiter);
     try {
       const issuerRut = normalizeRut(cells[colRut] ?? '');
-      const folio = (cells[colFolio] ?? '').trim();
-      const documentType = mapSiiDocType(cells[colTipo] ?? '');
+      const folio = canonicalizeFolio(cells[colFolio] ?? '');
+      const rawTipo = (cells[colTipo] ?? '').trim();
+      const documentType = mapSiiDocType(rawTipo);
+      if (documentType === 'other') {
+        warnings.push(
+          `Row ${idx + 1}: unknown SII document type "${rawTipo}" mapped to "other"`,
+        );
+      }
       const issuedAt = parseChileanDate(cells[colFecha] ?? '');
       const rawReceiptDate =
         colFechaRecepcion >= 0 ? (cells[colFechaRecepcion] ?? '').trim() : '';

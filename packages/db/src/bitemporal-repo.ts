@@ -74,6 +74,13 @@ export interface RecordRpetcBatchAtomicResult {
   unmatchedCount: number;
   matchedObligationIds: string[];
   unmatchedCessionIds: string[];
+  reevaluatedMatched?: Array<{
+    obligationId: string;
+    assessmentId: string;
+    result: CessionAssessment['result'];
+    reasonCode: CessionAssessment['reasonCode'];
+    supersededDecisionIds: string[];
+  }>;
 }
 
 export interface RecordDecisionInput {
@@ -113,6 +120,13 @@ export interface AsOfObligationState {
     status: string;
     recordedAt: Date;
   }>;
+}
+
+function canonicalizeFolio(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return '';
+  const stripped = trimmed.replace(/^0+/, '');
+  return stripped.length > 0 ? stripped : '0';
 }
 
 async function dbNow(client: pg.PoolClient): Promise<Date> {
@@ -172,10 +186,11 @@ export async function ingestObligation(
     scope,
     async (client) => {
       const recordedAt = await dbNow(client);
+      const canonicalFolio = canonicalizeFolio(input.folio);
       const existing = await client.query<{ id: string }>(
         `SELECT id FROM obligations
           WHERE issuer_rut = $1 AND document_type = $2 AND folio = $3`,
-        [input.issuerRut, input.documentType, input.folio],
+        [input.issuerRut, input.documentType, canonicalFolio],
       );
 
       let obligationId: string;
@@ -195,7 +210,7 @@ export async function ingestObligation(
             scope.legalEntityId,
             obligationId,
             input.issuerRut,
-            input.folio,
+            canonicalFolio,
             input.documentType,
             input.amountClp,
             input.issuedAt,
@@ -209,8 +224,8 @@ export async function ingestObligation(
       const ingestionId = crypto.randomUUID();
       await client.query(
         `INSERT INTO obligation_ingestions
-          (tenant_id, legal_entity_id, id, obligation_id, source, raw_hash, is_duplicate, recorded_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          (tenant_id, legal_entity_id, id, obligation_id, source, raw_hash, is_duplicate, amount_clp, recorded_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
         [
           scope.tenantId,
           scope.legalEntityId,
@@ -219,6 +234,7 @@ export async function ingestObligation(
           input.source,
           input.rawHash,
           isDuplicate,
+          input.amountClp,
           recordedAt,
         ],
       );
@@ -239,7 +255,7 @@ export async function ingestObligation(
             AND document_type = $2
             AND folio = $3
           ORDER BY recorded_at ASC, id ASC`,
-        [input.issuerRut, input.documentType, input.folio],
+        [input.issuerRut, input.documentType, canonicalFolio],
       );
 
       let linkedUnmatchedCessionCount = 0;
@@ -336,11 +352,12 @@ export async function recordRpetcBatchAtomic(
       const unmatchedCessionIds: string[] = [];
 
       for (const ces of input.cessions) {
+        const canonicalFolio = canonicalizeFolio(ces.folio);
         const found = await client.query<{ id: string }>(
           `SELECT id FROM obligations
             WHERE issuer_rut = $1 AND document_type = $2 AND folio = $3
             LIMIT 1`,
-          [ces.issuerRut, ces.documentType, ces.folio],
+          [ces.issuerRut, ces.documentType, canonicalFolio],
         );
 
         if (found.rows[0]) {
@@ -377,7 +394,7 @@ export async function recordRpetcBatchAtomic(
               snapshotId,
               ces.issuerRut,
               ces.documentType,
-              ces.folio,
+              canonicalFolio,
               ces.cessionaireRut,
               ces.cessionaireName,
               ces.effectiveAt,
@@ -388,6 +405,30 @@ export async function recordRpetcBatchAtomic(
         }
       }
 
+      // Immediately re-evaluate all matched obligations INSIDE this serialized transaction
+      // so ceded obligations flip to `exception` and prior active approvals are superseded
+      // atomically before commit (zero RPETC-ingest vs. payment-export race window).
+      const uniqueMatchedIds = Array.from(new Set(matchedObligationIds));
+      const reevaluatedMatched: NonNullable<
+        RecordRpetcBatchAtomicResult['reevaluatedMatched']
+      > = [];
+      for (const obligationId of uniqueMatchedIds) {
+        const evalNow = await dbNow(client);
+        const persisted = await evaluateAndPersistCessionInTx(
+          client,
+          scope,
+          obligationId,
+          evalNow,
+        );
+        reevaluatedMatched.push({
+          obligationId,
+          assessmentId: persisted.id,
+          result: persisted.assessment.result,
+          reasonCode: persisted.assessment.reasonCode,
+          supersededDecisionIds: persisted.supersededDecisionIds,
+        });
+      }
+
       return {
         snapshotId,
         recordedAt,
@@ -395,6 +436,7 @@ export async function recordRpetcBatchAtomic(
         unmatchedCount: unmatchedCessionIds.length,
         matchedObligationIds,
         unmatchedCessionIds,
+        reevaluatedMatched,
       };
     },
     { serializeEntityWrites: true },
@@ -478,6 +520,202 @@ export async function recordCessionEvidence(
   );
 }
 
+async function evaluateAndPersistCessionInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  obligationId: string,
+  now: Date,
+): Promise<PersistedAssessment> {
+  const oblRes = await client.query<{
+    id: string;
+    issuer_rut: string;
+    folio: string;
+    document_type: DocumentType;
+    amount_clp: string;
+    issued_at: Date;
+    effective_at: Date;
+    recorded_at: Date;
+  }>(
+    `SELECT id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at, recorded_at
+       FROM obligations WHERE id = $1`,
+    [obligationId],
+  );
+  const row = oblRes.rows[0];
+  if (!row) {
+    throw new Error(`Obligation not found in tenant/entity scope: ${obligationId}`);
+  }
+
+  const obligation: Obligation = {
+    id: row.id,
+    issuerRut: row.issuer_rut,
+    folio: row.folio,
+    documentType: row.document_type,
+    amountClp: Number(row.amount_clp),
+    issuedAt: row.issued_at,
+    effectiveAt: row.effective_at,
+    recordedAt: row.recorded_at,
+  };
+
+  const snapRes = await client.query<{
+    id: string;
+    source: SourceSnapshot['source'];
+    status: SourceSnapshot['status'];
+    effective_at: Date;
+    recorded_at: Date;
+    valid_until: Date;
+  }>(
+    `SELECT id, source, status, effective_at, recorded_at, valid_until
+       FROM source_snapshots
+      WHERE source = 'sii_rpetc' AND recorded_at <= $1
+      ORDER BY recorded_at DESC
+      LIMIT 1`,
+    [now],
+  );
+
+  const snapshots: SourceSnapshot[] = snapRes.rows.map((s) => ({
+    id: s.id,
+    source: s.source,
+    status: s.status,
+    effectiveAt: s.effective_at,
+    recordedAt: s.recorded_at,
+    validUntil: s.valid_until,
+  }));
+
+  const evRes = await client.query<{
+    id: string;
+    obligation_id: string;
+    source_snapshot_id: string;
+    payload: { cessionaireRut: string; cessionaireName: string };
+    effective_at: Date;
+    recorded_at: Date;
+  }>(
+    `SELECT id, obligation_id, source_snapshot_id, payload, effective_at, recorded_at
+       FROM evidence
+      WHERE obligation_id = $1 AND kind = 'sii_rpetc_cession' AND recorded_at <= $2
+      ORDER BY recorded_at ASC`,
+    [obligationId, now],
+  );
+
+  const cessions: CessionEvidence[] = evRes.rows.map((e) => ({
+    id: e.id,
+    obligationId: e.obligation_id,
+    sourceSnapshotId: e.source_snapshot_id,
+    cessionaireRut: e.payload.cessionaireRut,
+    cessionaireName: e.payload.cessionaireName,
+    effectiveAt: e.effective_at,
+    recordedAt: e.recorded_at,
+  }));
+
+  const decRes = await client.query<{
+    id: string;
+    assessment_id: string;
+    assessment_result: PriorDecision['assessmentResult'];
+    action: PriorDecision['action'];
+    status: PriorDecision['status'];
+    recorded_at: Date;
+  }>(
+    `SELECT DISTINCT ON (d.id)
+        d.id,
+        d.assessment_id,
+        a.result AS assessment_result,
+        d.action,
+        de.status,
+        d.recorded_at
+       FROM decisions d
+       JOIN assessments a
+         ON a.tenant_id = d.tenant_id
+        AND a.legal_entity_id = d.legal_entity_id
+        AND a.id = d.assessment_id
+       JOIN decision_events de
+         ON de.tenant_id = d.tenant_id
+        AND de.legal_entity_id = d.legal_entity_id
+        AND de.decision_id = d.id
+      WHERE d.obligation_id = $1 AND de.recorded_at <= $2
+      ORDER BY d.id, de.recorded_at DESC`,
+    [obligationId, now],
+  );
+
+  const priorDecisions: PriorDecision[] = decRes.rows.map((d) => ({
+    id: d.id,
+    assessmentId: d.assessment_id,
+    assessmentResult: d.assessment_result,
+    action: d.action,
+    status: d.status,
+    recordedAt: d.recorded_at,
+  }));
+
+  const assessment = evaluateCessionControl({
+    obligation,
+    asOfRecordedAt: now,
+    evaluatedAt: now,
+    snapshots,
+    cessions,
+    priorDecisions,
+  });
+
+  const assessmentId = crypto.randomUUID();
+  await client.query(
+    `INSERT INTO assessments
+      (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at, recorded_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+    [
+      scope.tenantId,
+      scope.legalEntityId,
+      assessmentId,
+      obligationId,
+      assessment.controlKey,
+      assessment.result,
+      assessment.reasonCode,
+      assessment.summary,
+      assessment.cleanValidUntil,
+      now,
+      now,
+    ],
+  );
+
+  for (const snapId of assessment.snapshotIds) {
+    await client.query(
+      `INSERT INTO assessment_evidence
+        (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
+       VALUES ($1, $2, $3, $4, NULL)`,
+      [scope.tenantId, scope.legalEntityId, assessmentId, snapId],
+    );
+  }
+
+  for (const evId of assessment.evidenceIds) {
+    await client.query(
+      `INSERT INTO assessment_evidence
+        (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
+       VALUES ($1, $2, $3, NULL, $4)`,
+      [scope.tenantId, scope.legalEntityId, assessmentId, evId],
+    );
+  }
+
+  for (const invalidatedDecisionId of assessment.invalidatesPriorDecisionIds) {
+    await client.query(
+      `INSERT INTO decision_events
+        (tenant_id, legal_entity_id, id, decision_id, status, caused_by_assessment_id, reason, recorded_at)
+       VALUES ($1, $2, $3, $4, 'superseded_by_recheck', $5, $6, $7)`,
+      [
+        scope.tenantId,
+        scope.legalEntityId,
+        crypto.randomUUID(),
+        invalidatedDecisionId,
+        assessmentId,
+        `Superseded by recheck (${assessment.reasonCode})`,
+        now,
+      ],
+    );
+  }
+
+  return {
+    id: assessmentId,
+    assessment,
+    recordedAt: now,
+    supersededDecisionIds: assessment.invalidatesPriorDecisionIds,
+  };
+}
+
 export async function evaluateAndPersistCession(
   pool: pg.Pool,
   scope: TenantScope,
@@ -488,194 +726,7 @@ export async function evaluateAndPersistCession(
     scope,
     async (client) => {
       const now = await dbNow(client);
-
-      const oblRes = await client.query<{
-        id: string;
-        issuer_rut: string;
-        folio: string;
-        document_type: DocumentType;
-        amount_clp: string;
-        issued_at: Date;
-        effective_at: Date;
-        recorded_at: Date;
-      }>(
-        `SELECT id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at, recorded_at
-           FROM obligations WHERE id = $1`,
-        [obligationId],
-      );
-      const row = oblRes.rows[0];
-      if (!row) {
-        throw new Error(`Obligation not found in tenant/entity scope: ${obligationId}`);
-      }
-
-      const obligation: Obligation = {
-        id: row.id,
-        issuerRut: row.issuer_rut,
-        folio: row.folio,
-        documentType: row.document_type,
-        amountClp: Number(row.amount_clp),
-        issuedAt: row.issued_at,
-        effectiveAt: row.effective_at,
-        recordedAt: row.recorded_at,
-      };
-
-      const snapRes = await client.query<{
-        id: string;
-        source: SourceSnapshot['source'];
-        status: SourceSnapshot['status'];
-        effective_at: Date;
-        recorded_at: Date;
-        valid_until: Date;
-      }>(
-        `SELECT id, source, status, effective_at, recorded_at, valid_until
-           FROM source_snapshots
-          WHERE source = 'sii_rpetc' AND recorded_at <= $1
-          ORDER BY recorded_at DESC`,
-        [now],
-      );
-
-      const snapshots: SourceSnapshot[] = snapRes.rows.map((s) => ({
-        id: s.id,
-        source: s.source,
-        status: s.status,
-        effectiveAt: s.effective_at,
-        recordedAt: s.recorded_at,
-        validUntil: s.valid_until,
-      }));
-
-      const evRes = await client.query<{
-        id: string;
-        obligation_id: string;
-        source_snapshot_id: string;
-        payload: { cessionaireRut: string; cessionaireName: string };
-        effective_at: Date;
-        recorded_at: Date;
-      }>(
-        `SELECT id, obligation_id, source_snapshot_id, payload, effective_at, recorded_at
-           FROM evidence
-          WHERE obligation_id = $1 AND kind = 'sii_rpetc_cession' AND recorded_at <= $2
-          ORDER BY recorded_at ASC`,
-        [obligationId, now],
-      );
-
-      const cessions: CessionEvidence[] = evRes.rows.map((e) => ({
-        id: e.id,
-        obligationId: e.obligation_id,
-        sourceSnapshotId: e.source_snapshot_id,
-        cessionaireRut: e.payload.cessionaireRut,
-        cessionaireName: e.payload.cessionaireName,
-        effectiveAt: e.effective_at,
-        recordedAt: e.recorded_at,
-      }));
-
-      const decRes = await client.query<{
-        id: string;
-        assessment_id: string;
-        assessment_result: PriorDecision['assessmentResult'];
-        action: PriorDecision['action'];
-        status: PriorDecision['status'];
-        recorded_at: Date;
-      }>(
-        `SELECT DISTINCT ON (d.id)
-            d.id,
-            d.assessment_id,
-            a.result AS assessment_result,
-            d.action,
-            de.status,
-            d.recorded_at
-           FROM decisions d
-           JOIN assessments a
-             ON a.tenant_id = d.tenant_id
-            AND a.legal_entity_id = d.legal_entity_id
-            AND a.id = d.assessment_id
-           JOIN decision_events de
-             ON de.tenant_id = d.tenant_id
-            AND de.legal_entity_id = d.legal_entity_id
-            AND de.decision_id = d.id
-          WHERE d.obligation_id = $1 AND de.recorded_at <= $2
-          ORDER BY d.id, de.recorded_at DESC`,
-        [obligationId, now],
-      );
-
-      const priorDecisions: PriorDecision[] = decRes.rows.map((d) => ({
-        id: d.id,
-        assessmentId: d.assessment_id,
-        assessmentResult: d.assessment_result,
-        action: d.action,
-        status: d.status,
-        recordedAt: d.recorded_at,
-      }));
-
-      const assessment = evaluateCessionControl({
-        obligation,
-        asOfRecordedAt: now,
-        evaluatedAt: now,
-        snapshots,
-        cessions,
-        priorDecisions,
-      });
-
-      const assessmentId = crypto.randomUUID();
-      await client.query(
-        `INSERT INTO assessments
-          (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at, recorded_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-        [
-          scope.tenantId,
-          scope.legalEntityId,
-          assessmentId,
-          obligationId,
-          assessment.controlKey,
-          assessment.result,
-          assessment.reasonCode,
-          assessment.summary,
-          assessment.cleanValidUntil,
-          now,
-          now,
-        ],
-      );
-
-      for (const snapId of assessment.snapshotIds) {
-        await client.query(
-          `INSERT INTO assessment_evidence
-            (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
-           VALUES ($1, $2, $3, $4, NULL)`,
-          [scope.tenantId, scope.legalEntityId, assessmentId, snapId],
-        );
-      }
-
-      for (const evId of assessment.evidenceIds) {
-        await client.query(
-          `INSERT INTO assessment_evidence
-            (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
-           VALUES ($1, $2, $3, NULL, $4)`,
-          [scope.tenantId, scope.legalEntityId, assessmentId, evId],
-        );
-      }
-
-      for (const invalidatedDecisionId of assessment.invalidatesPriorDecisionIds) {
-        await client.query(
-          `INSERT INTO decision_events
-            (tenant_id, legal_entity_id, id, decision_id, status, caused_by_assessment_id, reason, recorded_at)
-           VALUES ($1, $2, $3, $4, 'superseded_by_recheck', $5, $6, $7)`,
-          [
-            scope.tenantId,
-            scope.legalEntityId,
-            crypto.randomUUID(),
-            invalidatedDecisionId,
-            assessmentId,
-            `Superseded by recheck (${assessment.reasonCode})`,
-            now,
-          ],
-        );
-      }
-
-      return {
-        id: assessmentId,
-        assessment,
-        recordedAt: now,
-        supersededDecisionIds: assessment.invalidatesPriorDecisionIds,
-      };
+      return evaluateAndPersistCessionInTx(client, scope, obligationId, now);
     },
     { serializeEntityWrites: true },
   );
@@ -693,18 +744,37 @@ export async function recordDecision(
       const now = await dbNow(client);
 
       // CAS check: expectedAssessmentId MUST still be the latest assessment for this obligation
-      const latest = await client.query<{ id: string }>(
-        `SELECT id FROM assessments
+      const latest = await client.query<{
+        id: string;
+        result: 'clean' | 'exception' | 'missing_evidence' | 'not_applicable';
+        clean_valid_until: Date | null;
+      }>(
+        `SELECT id, result, clean_valid_until FROM assessments
           WHERE obligation_id = $1 AND control_key = 'cl.sii.rpetc_cession'
           ORDER BY recorded_at DESC
           LIMIT 1`,
         [input.obligationId],
       );
 
-      if (!latest.rows[0] || latest.rows[0].id !== input.expectedAssessmentId) {
+      const latestRow = latest.rows[0];
+      if (!latestRow || latestRow.id !== input.expectedAssessmentId) {
         throw new Error(
-          `STALE_ASSESSMENT_CAS: expected ${input.expectedAssessmentId}, latest is ${latest.rows[0]?.id ?? 'none'}`,
+          `STALE_ASSESSMENT_CAS: expected ${input.expectedAssessmentId}, latest is ${latestRow?.id ?? 'none'}`,
         );
+      }
+
+      // Hard invariant (mirrors bitemporal_coverage.tla.ts): approve_for_payment
+      // strictly requires an unexpired `clean` assessment.
+      if (input.action === 'approve_for_payment') {
+        if (
+          latestRow.result !== 'clean' ||
+          !latestRow.clean_valid_until ||
+          latestRow.clean_valid_until.getTime() <= now.getTime()
+        ) {
+          throw new Error(
+            `APPROVAL_REQUIRES_FRESH_CLEAN: cannot approve_for_payment against assessment ${latestRow.id} (result=${latestRow.result}, cleanValidUntil=${latestRow.clean_valid_until?.toISOString() ?? 'null'})`,
+          );
+        }
       }
 
       const id = input.id ?? crypto.randomUUID();
@@ -842,12 +912,13 @@ export async function findObligationByKey(
   documentType: DocumentType,
   folio: string,
 ): Promise<{ id: string } | null> {
+  const canonicalFolio = canonicalizeFolio(folio);
   return withTenantTx(pool, scope, async (client) => {
     const res = await client.query<{ id: string }>(
       `SELECT id FROM obligations
         WHERE issuer_rut = $1 AND document_type = $2 AND folio = $3
         LIMIT 1`,
-      [issuerRut, documentType, folio],
+      [issuerRut, documentType, canonicalFolio],
     );
     return res.rows[0] ?? null;
   });
@@ -864,7 +935,25 @@ export async function listObligationsQueue(
 ): Promise<QueueObligationItem[]> {
   return withTenantTx(pool, scope, async (client) => {
     const hasIdFilter = Boolean(options.obligationIds && options.obligationIds.length > 0);
+    const hasResultsFilter = Boolean(options.results && options.results.length > 0);
     const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
+
+    const params: unknown[] = [limit];
+    const whereClauses: string[] = [];
+
+    if (hasIdFilter) {
+      params.push(options.obligationIds);
+      whereClauses.push(`o.id = ANY($${params.length}::uuid[])`);
+    }
+    if (hasResultsFilter) {
+      params.push(options.results);
+      whereClauses.push(
+        `COALESCE(la.result, 'missing_evidence') = ANY($${params.length}::text[])`,
+      );
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+
     const res = await client.query<{
       obligation_id: string;
       issuer_rut: string;
@@ -942,7 +1031,7 @@ export async function listObligationsQueue(
        LEFT JOIN ing_stats i ON i.obligation_id = o.id
        LEFT JOIN latest_assessment la ON la.obligation_id = o.id
        LEFT JOIN latest_decision_event ld ON ld.obligation_id = o.id
-       ${hasIdFilter ? 'WHERE o.id = ANY($2::uuid[])' : ''}
+       ${whereSql}
        ORDER BY
          CASE la.result
            WHEN 'exception' THEN 1
@@ -953,10 +1042,10 @@ export async function listObligationsQueue(
          END,
          o.recorded_at DESC
        LIMIT $1`,
-      hasIdFilter ? [limit, options.obligationIds] : [limit],
+      params,
     );
 
-    const mapped: QueueObligationItem[] = res.rows.map((r) => ({
+    return res.rows.map((r) => ({
       obligationId: r.obligation_id,
       issuerRut: r.issuer_rut,
       folio: r.folio,
@@ -986,15 +1075,343 @@ export async function listObligationsQueue(
           }
         : null,
     }));
-
-    if (options.results && options.results.length > 0) {
-      const allowed = new Set(options.results);
-      return mapped.filter((m) =>
-        m.latestAssessment ? allowed.has(m.latestAssessment.result) : allowed.has('missing_evidence'),
-      );
-    }
-    return mapped;
   });
+}
+
+export interface ExportCandidateAtomic {
+  obligationId: string;
+  issuerRut: string;
+  documentType: DocumentType;
+  folio: string;
+  grossAmountClp: number;
+  creditNotesTotalClp: number;
+  netPayableClp: number;
+  /** Net payable CLP (gross minus linked DTE 61 credit notes, clamped >= 0). */
+  amountClp: number;
+  linkedCreditNoteIds: string[];
+  latestAssessment: {
+    id: string;
+    result: 'clean' | 'exception' | 'missing_evidence' | 'not_applicable';
+    reasonCode: string;
+    cleanValidUntil: Date | null;
+    recordedAt: Date;
+  } | null;
+  latestDecision: {
+    id: string;
+    action: string;
+    status: string;
+    recordedAt: Date;
+  } | null;
+  duplicateAssessment: {
+    id: string;
+    result: 'clean' | 'exception' | 'missing_evidence' | 'not_applicable';
+    reasonCode: string;
+    recordedAt: Date;
+  } | null;
+  claimWindowAssessment: {
+    id: string;
+    result: 'clean' | 'exception' | 'missing_evidence' | 'not_applicable';
+    reasonCode: string;
+    recordedAt: Date;
+  } | null;
+  blockingControlExceptions: Array<{
+    controlKey: 'cl.duplicate_obligation' | 'cl.sii_8day_claim_window';
+    assessmentId: string;
+    reasonCode: string;
+  }>;
+  reevaluatedOnExport: boolean;
+}
+
+export interface LoadExportCandidatesAtomicResult {
+  evaluatedAt: Date;
+  candidates: ExportCandidateAtomic[];
+  missingObligationIds: string[];
+  duplicateRequestedIds: string[];
+}
+
+/**
+ * Atomically loads and verifies payment-batch export candidates inside ONE serialized
+ * per-entity transaction (`pg_advisory_xact_lock`):
+ * 1. Re-verifies latest RPETC cession evidence and immediately re-evaluates any obligation
+ *    with cession evidence newer than (or contradicting) its latest Control #1 assessment.
+ * 2. Loads linked DTE 61 credit notes to compute `netPayableClp = Math.max(0, amountClp - creditNotesTotal)`.
+ * 3. Loads latest Control #3 (`cl.duplicate_obligation`) and Control #4 (`cl.sii_8day_claim_window`)
+ *    verdicts so duplicate or Ley 19.983 inoponible exceptions can fail-close the export.
+ * 4. Loads the latest decision + status (reflecting any `superseded_by_recheck` event just recorded).
+ */
+export async function loadExportCandidatesAtomic(
+  pool: pg.Pool,
+  scope: TenantScope,
+  obligationIds: readonly string[],
+): Promise<LoadExportCandidatesAtomicResult> {
+  const seen = new Set<string>();
+  const uniqueIds: string[] = [];
+  const duplicateRequestedIds: string[] = [];
+  for (const id of obligationIds) {
+    if (seen.has(id)) {
+      duplicateRequestedIds.push(id);
+    } else {
+      seen.add(id);
+      uniqueIds.push(id);
+    }
+  }
+
+  return withTenantTx(
+    pool,
+    scope,
+    async (client) => {
+      const now = await dbNow(client);
+      if (uniqueIds.length === 0) {
+        return {
+          evaluatedAt: now,
+          candidates: [],
+          missingObligationIds: [],
+          duplicateRequestedIds,
+        };
+      }
+
+      const oblRes = await client.query<{
+        id: string;
+        issuer_rut: string;
+        folio: string;
+        document_type: DocumentType;
+        amount_clp: string;
+      }>(
+        `SELECT id, issuer_rut, folio, document_type, amount_clp
+           FROM obligations
+          WHERE id = ANY($1::uuid[])`,
+        [uniqueIds],
+      );
+
+      const oblById = new Map(oblRes.rows.map((r) => [r.id, r]));
+      const foundIds = uniqueIds.filter((id) => oblById.has(id));
+      const missingObligationIds = uniqueIds.filter((id) => !oblById.has(id));
+
+      if (foundIds.length === 0) {
+        return {
+          evaluatedAt: now,
+          candidates: [],
+          missingObligationIds,
+          duplicateRequestedIds,
+        };
+      }
+
+      // Check latest Control #1 assessment vs latest RPETC cession evidence for each obligation
+      const latestC1Res = await client.query<{
+        obligation_id: string;
+        result: 'clean' | 'exception' | 'missing_evidence' | 'not_applicable';
+        recorded_at: Date;
+      }>(
+        `SELECT DISTINCT ON (obligation_id)
+            obligation_id, result, recorded_at
+           FROM assessments
+          WHERE control_key = 'cl.sii.rpetc_cession'
+            AND obligation_id = ANY($1::uuid[])
+          ORDER BY obligation_id, recorded_at DESC`,
+        [foundIds],
+      );
+      const latestC1ByObl = new Map(
+        latestC1Res.rows.map((r) => [r.obligation_id, r]),
+      );
+
+      const latestCesRes = await client.query<{
+        obligation_id: string;
+        latest_recorded_at: Date;
+      }>(
+        `SELECT obligation_id, max(recorded_at) AS latest_recorded_at
+           FROM evidence
+          WHERE kind = 'sii_rpetc_cession'
+            AND obligation_id = ANY($1::uuid[])
+          GROUP BY obligation_id`,
+        [foundIds],
+      );
+
+      const reevaluatedIds = new Set<string>();
+      for (const cesRow of latestCesRes.rows) {
+        const c1 = latestC1ByObl.get(cesRow.obligation_id);
+        const needsReeval =
+          !c1 ||
+          c1.result === 'clean' ||
+          cesRow.latest_recorded_at.getTime() >= c1.recorded_at.getTime();
+        if (needsReeval) {
+          const evalNow = await dbNow(client);
+          await evaluateAndPersistCessionInTx(
+            client,
+            scope,
+            cesRow.obligation_id,
+            evalNow,
+          );
+          reevaluatedIds.add(cesRow.obligation_id);
+        }
+      }
+
+      // Reload latest assessments across Controls #1, #3, #4 after any re-evaluation
+      const assRes = await client.query<{
+        id: string;
+        obligation_id: string;
+        control_key: string;
+        result: 'clean' | 'exception' | 'missing_evidence' | 'not_applicable';
+        reason_code: string;
+        clean_valid_until: Date | null;
+        recorded_at: Date;
+      }>(
+        `SELECT DISTINCT ON (obligation_id, control_key)
+            id, obligation_id, control_key, result, reason_code, clean_valid_until, recorded_at
+           FROM assessments
+          WHERE obligation_id = ANY($1::uuid[])
+            AND control_key IN ('cl.sii.rpetc_cession', 'cl.duplicate_obligation', 'cl.sii_8day_claim_window')
+          ORDER BY obligation_id, control_key, recorded_at DESC`,
+        [foundIds],
+      );
+
+      const c1Map = new Map<string, ExportCandidateAtomic['latestAssessment']>();
+      const c3Map = new Map<string, ExportCandidateAtomic['duplicateAssessment']>();
+      const c4Map = new Map<string, ExportCandidateAtomic['claimWindowAssessment']>();
+      for (const row of assRes.rows) {
+        if (row.control_key === 'cl.sii.rpetc_cession') {
+          c1Map.set(row.obligation_id, {
+            id: row.id,
+            result: row.result,
+            reasonCode: row.reason_code,
+            cleanValidUntil: row.clean_valid_until,
+            recordedAt: row.recorded_at,
+          });
+        } else if (row.control_key === 'cl.duplicate_obligation') {
+          c3Map.set(row.obligation_id, {
+            id: row.id,
+            result: row.result,
+            reasonCode: row.reason_code,
+            recordedAt: row.recorded_at,
+          });
+        } else if (row.control_key === 'cl.sii_8day_claim_window') {
+          c4Map.set(row.obligation_id, {
+            id: row.id,
+            result: row.result,
+            reasonCode: row.reason_code,
+            recordedAt: row.recorded_at,
+          });
+        }
+      }
+
+      // Load linked DTE 61 credit notes
+      const cnRes = await client.query<{
+        to_obligation_id: string;
+        from_obligation_id: string;
+        amount_clp: string;
+      }>(
+        `SELECT ol.to_obligation_id, ol.from_obligation_id, cn.amount_clp
+           FROM obligation_links ol
+           JOIN obligations cn
+             ON cn.tenant_id = ol.tenant_id
+            AND cn.legal_entity_id = ol.legal_entity_id
+            AND cn.id = ol.from_obligation_id
+          WHERE ol.link_type = 'credit_note'
+            AND cn.document_type = 'dte_61'
+            AND ol.to_obligation_id = ANY($1::uuid[])
+          ORDER BY ol.recorded_at ASC, ol.id ASC`,
+        [foundIds],
+      );
+
+      const cnTotalByObl = new Map<string, number>();
+      const cnIdsByObl = new Map<string, string[]>();
+      for (const row of cnRes.rows) {
+        cnTotalByObl.set(
+          row.to_obligation_id,
+          (cnTotalByObl.get(row.to_obligation_id) ?? 0) + Number(row.amount_clp),
+        );
+        const ids = cnIdsByObl.get(row.to_obligation_id) ?? [];
+        ids.push(row.from_obligation_id);
+        cnIdsByObl.set(row.to_obligation_id, ids);
+      }
+
+      // Load latest decision + latest decision event status
+      const decRes = await client.query<{
+        id: string;
+        obligation_id: string;
+        action: string;
+        status: string;
+        recorded_at: Date;
+      }>(
+        `SELECT DISTINCT ON (d.obligation_id)
+            d.id,
+            d.obligation_id,
+            d.action,
+            de.status,
+            de.recorded_at
+           FROM decisions d
+           JOIN decision_events de
+             ON de.tenant_id = d.tenant_id
+            AND de.legal_entity_id = d.legal_entity_id
+            AND de.decision_id = d.id
+          WHERE d.obligation_id = ANY($1::uuid[])
+          ORDER BY d.obligation_id, d.recorded_at DESC, de.recorded_at DESC`,
+        [foundIds],
+      );
+
+      const decMap = new Map<string, ExportCandidateAtomic['latestDecision']>();
+      for (const row of decRes.rows) {
+        decMap.set(row.obligation_id, {
+          id: row.id,
+          action: row.action,
+          status: row.status,
+          recordedAt: row.recorded_at,
+        });
+      }
+
+      const finalNow = reevaluatedIds.size > 0 ? await dbNow(client) : now;
+
+      const candidates: ExportCandidateAtomic[] = foundIds.map((id) => {
+        const obl = oblById.get(id)!;
+        const grossAmountClp = Number(obl.amount_clp);
+        const creditNotesTotalClp = cnTotalByObl.get(id) ?? 0;
+        const netPayableClp = Math.max(0, grossAmountClp - creditNotesTotalClp);
+        const duplicateAssessment = c3Map.get(id) ?? null;
+        const claimWindowAssessment = c4Map.get(id) ?? null;
+        const blockingControlExceptions: ExportCandidateAtomic['blockingControlExceptions'] =
+          [];
+        if (duplicateAssessment?.result === 'exception') {
+          blockingControlExceptions.push({
+            controlKey: 'cl.duplicate_obligation',
+            assessmentId: duplicateAssessment.id,
+            reasonCode: duplicateAssessment.reasonCode,
+          });
+        }
+        if (claimWindowAssessment?.result === 'exception') {
+          blockingControlExceptions.push({
+            controlKey: 'cl.sii_8day_claim_window',
+            assessmentId: claimWindowAssessment.id,
+            reasonCode: claimWindowAssessment.reasonCode,
+          });
+        }
+
+        return {
+          obligationId: id,
+          issuerRut: obl.issuer_rut,
+          documentType: obl.document_type,
+          folio: obl.folio,
+          grossAmountClp,
+          creditNotesTotalClp,
+          netPayableClp,
+          amountClp: netPayableClp,
+          linkedCreditNoteIds: cnIdsByObl.get(id) ?? [],
+          latestAssessment: c1Map.get(id) ?? null,
+          latestDecision: decMap.get(id) ?? null,
+          duplicateAssessment,
+          claimWindowAssessment,
+          blockingControlExceptions,
+          reevaluatedOnExport: reevaluatedIds.has(id),
+        };
+      });
+
+      return {
+        evaluatedAt: finalNow,
+        candidates,
+        missingObligationIds,
+        duplicateRequestedIds,
+      };
+    },
+    { serializeEntityWrites: true },
+  );
 }
 
 export interface ObligationAuditPack {

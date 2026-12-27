@@ -584,15 +584,25 @@ export function createCotejoApp(options: CreateServerOptions) {
       })),
     });
 
-    // Re-evaluate ALL obligations in entity scope via keyset pagination (no 500-row cap)
-    const allObligationIds = await listAllEntityObligationIds(pool, session.scope);
+    // Re-evaluate remaining obligations in entity scope via keyset pagination (no 500-row cap),
+    // preserving the atomic in-tx re-evaluation results (and supersededDecisionIds) for matched cessions.
+    const matchedReevaluated = batch.reevaluatedMatched ?? [];
+    const alreadyReevaluated = new Set(matchedReevaluated.map((r) => r.obligationId));
     const reevaluated: Array<{
       obligationId: string;
       result: string;
       supersededDecisionIds: string[];
-    }> = [];
+    }> = matchedReevaluated.map((r) => ({
+      obligationId: r.obligationId,
+      result: r.result,
+      supersededDecisionIds: r.supersededDecisionIds,
+    }));
 
+    const allObligationIds = await listAllEntityObligationIds(pool, session.scope);
     for (const obligationId of allObligationIds) {
+      if (alreadyReevaluated.has(obligationId)) {
+        continue;
+      }
       const ass = await evaluateAndPersistCession(pool, session.scope, obligationId);
       reevaluated.push({
         obligationId,
@@ -929,6 +939,18 @@ export function createCotejoApp(options: CreateServerOptions) {
         return c.json({ error: 'OBLIGATION_NOT_FOUND', detail: msg }, 404);
       }
       if (
+        msg.startsWith('CREDIT_NOTE_ALREADY_ALLOCATED:') ||
+        msg.includes('CREDIT_NOTE_ALREADY_ALLOCATED')
+      ) {
+        return c.json({ error: 'CREDIT_NOTE_ALREADY_ALLOCATED', detail: msg }, 409);
+      }
+      if (
+        msg.startsWith('CREDIT_NOTE_ISSUER_MISMATCH:') ||
+        msg.includes('CREDIT_NOTE_ISSUER_MISMATCH')
+      ) {
+        return c.json({ error: 'CREDIT_NOTE_ISSUER_MISMATCH', detail: msg }, 400);
+      }
+      if (
         msg.startsWith('INVALID_CREDIT_NOTE_TYPE:') ||
         msg.startsWith('INVALID_TARGET_OBLIGATION_TYPE:') ||
         msg.startsWith('INVALID_CREDIT_NOTE_LINK:')
@@ -1099,6 +1121,9 @@ export function createCotejoApp(options: CreateServerOptions) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('STALE_ASSESSMENT_CAS')) {
         return c.json({ error: 'STALE_ASSESSMENT_CAS', detail: msg }, 409);
+      }
+      if (msg.includes('APPROVAL_REQUIRES_FRESH_CLEAN')) {
+        return c.json({ error: 'APPROVAL_REQUIRES_FRESH_CLEAN', detail: msg }, 409);
       }
       if (msg.includes('duplicate key') || msg.includes('idempotency_key')) {
         return c.json({ error: 'DUPLICATE_IDEMPOTENCY_KEY' }, 409);

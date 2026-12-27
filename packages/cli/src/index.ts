@@ -387,7 +387,10 @@ export function verifyAuditBundleOffline(
       signingSecret,
       `${computedSha256}:${payload.tenantId}:${payload.legalEntityId}:${payload.asOfRecordedAt}`,
     );
-    const expectedFingerprint = sha256Hex(signingSecret).slice(0, 16);
+    const expectedFingerprint = hmacSha256Hex(
+      signingSecret,
+      'cotejo:audit-bundle:key-fingerprint:v1',
+    ).slice(0, 16);
 
     if (
       !timingSafeEqualHex(expectedSig, integrity.signature) ||

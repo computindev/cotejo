@@ -1026,8 +1026,8 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
       .update(`${payloadSha256}:${tenantId}:${legalEntityId}:${asOfRecordedAt}`, 'utf8')
       .digest('hex');
     const keyFingerprint = crypto
-      .createHash('sha256')
-      .update(signingSecret, 'utf8')
+      .createHmac('sha256', signingSecret)
+      .update('cotejo:audit-bundle:key-fingerprint:v1', 'utf8')
       .digest('hex')
       .slice(0, 16);
 
@@ -1145,6 +1145,31 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
       reason: 'SIGNATURE_MISMATCH',
       hmacVerified: false,
       computedSha256: payloadSha256,
+    });
+
+    // 7b. Legacy unsalted SHA-256 keyFingerprint MUST be rejected -> exit 2 (SIGNATURE_MISMATCH)
+    const legacyFpPath = path.join(tmpDir, 'legacy-fp-audit-5050.json');
+    const legacyBundle = structuredClone(signedBundle);
+    legacyBundle.integrity.keyFingerprint = crypto
+      .createHash('sha256')
+      .update(signingSecret, 'utf8')
+      .digest('hex')
+      .slice(0, 16);
+    await fs.writeFile(legacyFpPath, JSON.stringify(legacyBundle, null, 2), 'utf8');
+
+    const verifyLegacyFp = await execCli([
+      'verify-bundle',
+      legacyFpPath,
+      '--secret',
+      signingSecret,
+    ]);
+    expect(verifyLegacyFp.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(JSON.parse(verifyLegacyFp.stdout)).toMatchObject({
+      ok: false,
+      command: 'verify-bundle',
+      valid: false,
+      reason: 'SIGNATURE_MISMATCH',
+      hmacVerified: false,
     });
 
     // 8. Missing file & invalid JSON -> exit 1

@@ -638,5 +638,11 @@ describe('M8 Runtime Config, RBAC Role Alignment & Vault Error Mapping', () => {
       status: 409,
       error: 'VAULT_CREDENTIAL_REVOKED',
     });
+    expect(
+      classifyVaultError(new Error('VAULT_LOCK_SEQ_MISMATCH: expected seq 2, got 3')),
+    ).toMatchObject({
+      status: 409,
+      error: 'VAULT_CONFLICT',
+    });
   });
 });

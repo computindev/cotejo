@@ -1,0 +1,27 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "./dist-server",
+    "noEmit": false,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": true
+  },
+  "include": [
+    "packages/core/src/**/*.ts",
+    "packages/db/src/**/*.ts",
+    "packages/adapters/src/**/*.ts",
+    "packages/mcp/src/**/*.ts",
+    "apps/server/src/**/*.ts"
+  ],
+  "exclude": [
+    "**/*.test.ts",
+    "**/*.spec.ts",
+    "**/test/**",
+    "**/models/**",
+    "node_modules",
+    "dist",
+    "dist-server"
+  ]
+}

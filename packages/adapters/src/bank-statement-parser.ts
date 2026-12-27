@@ -3,6 +3,20 @@ import { z } from 'zod';
 import type { BankTransactionInput } from '@cotejo/core';
 import { isValidRut, normalizeRut } from './rut.js';
 import { parseChileanDate } from './sii-rcv-parser.js';
+import {
+  detectDelimiter,
+  normalizeFreeText,
+  normalizeHeader,
+  splitCsvLine,
+  splitNonEmptyLines,
+} from './csv-utils.js';
+import {
+  CHILEAN_BANK_PROFILES,
+  detectChileanBankProfile,
+  isKnownBankFooterRow,
+  type ChileanBankProfileId,
+  type DetectedChileanBankProfile,
+} from './bank-profiles.js';
 
 export const ParsedBankTransactionSchema = z.object({
   id: z.string().min(1),
@@ -25,43 +39,24 @@ export interface BankStatementParseResult {
   deduplicatedFitIds: string[];
   warnings: string[];
   payloadSha256: string;
+  /** CSV only: detected (or explicit) Chilean bank profile. */
+  bankProfile?: DetectedChileanBankProfile;
+  /** CSV only: number of known footer/summary rows (Total cargos, Saldo final...) skipped silently. */
+  footerRowsSkipped?: number;
 }
+
+export interface BankStatementCsvOptions {
+  /** Force a bank profile instead of auto-detecting it from preamble + headers. */
+  profileId?: ChileanBankProfileId;
+  /** Extra preamble hints (e.g. the uploaded filename) used for bank profile detection. */
+  preambleHints?: readonly string[];
+}
+
+/** Error-message prefix for OFX amounts that look like Chilean thousands grouping (`-150.000`). */
+export const OFX_AMBIGUOUS_AMOUNT = 'OFX_AMBIGUOUS_AMOUNT';
 
 function sha256Hex(value: string): string {
   return crypto.createHash('sha256').update(value).digest('hex');
-}
-
-function splitCsvLine(line: string, delimiter: string): string[] {
-  const cells: string[] = [];
-  let current = '';
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i]!;
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        current += '"';
-        i += 1;
-      } else {
-        inQuotes = !inQuotes;
-      }
-    } else if (ch === delimiter && !inQuotes) {
-      cells.push(current.trim());
-      current = '';
-    } else {
-      current += ch;
-    }
-  }
-  cells.push(current.trim());
-  return cells;
-}
-
-function normalizeHeader(h: string): string {
-  return h
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_|_$/g, '');
 }
 
 /**
@@ -108,8 +103,10 @@ function parseSignedClpAmount(raw: string): number | null {
     normalizedNum = normalizedNum.replace(/,/g, '').replace(/\.\d{1,2}$/, '');
   } else if (/^\d+[.,]\d{1,2}$/.test(normalizedNum)) {
     normalizedNum = normalizedNum.replace(/[.,]\d{1,2}$/, '');
-  } else {
-    normalizedNum = normalizedNum.replace(/[.,]/g, '');
+  } else if (/[.,]/.test(normalizedNum)) {
+    // Irregular grouping ("1234.567", "1.23.456", "12,34,567") is rejected instead of
+    // silently stripping separators (which would turn 1234.567 into 1234567).
+    throw new Error(`Invalid CLP bank amount (irregular thousands grouping): "${raw}"`);
   }
 
   if (!/^\d+$/.test(normalizedNum)) {
@@ -133,10 +130,24 @@ function parseOfxSignedAmount(raw: string): number {
   if (!trimmed) {
     throw new Error('Empty OFX TRNAMT');
   }
-  // OFX uses standard decimal point (sometimes comma in regional banks)
-  const normalized = trimmed.includes('.')
-    ? trimmed.replace(/,/g, '')
-    : trimmed.replace(',', '.');
+  let normalized: string;
+  if (/^[+-]?\d{1,3}(\.\d{3})+,\d+$/.test(trimmed)) {
+    // Chilean grouping with decimal comma: "-1.500.000,00"
+    normalized = trimmed.replace(/\./g, '').replace(',', '.');
+  } else if (/^[+-]?\d{1,3}(,\d{3})+\.\d+$/.test(trimmed)) {
+    // US grouping with decimal point: "-1,500,000.00"
+    normalized = trimmed.replace(/,/g, '');
+  } else if (/^[+-]?\d{1,3}([.,]\d{3})+$/.test(trimmed)) {
+    // "-150.000" could be CLP 150 (OFX decimal point) or CLP 150.000 (Chilean thousands).
+    // Never guess: the caller skips the movement and the snapshot degrades to `partial`.
+    throw new Error(
+      `${OFX_AMBIGUOUS_AMOUNT}: TRNAMT "${raw}" is ambiguous (decimal separator vs Chilean thousands grouping)`,
+    );
+  } else if (/^[+-]?\d+([.,]\d+)?$/.test(trimmed)) {
+    normalized = trimmed.replace(',', '.');
+  } else {
+    throw new Error(`Invalid OFX TRNAMT: "${raw}"`);
+  }
   const num = Number(normalized);
   if (!Number.isFinite(num)) {
     throw new Error(`Invalid OFX TRNAMT: "${raw}"`);
@@ -310,15 +321,42 @@ function extractOfxTagValue(block: string, tagName: string): string | null {
   return null;
 }
 
-const DATE_HEADER_ALIASES = ['fecha', 'fecha_movimiento', 'fecha_contable', 'fecha_transaccion', 'date'];
+const DATE_HEADER_ALIASES = ['fecha', 'fecha_movimiento', 'fecha_contable', 'fecha_transaccion', 'fecha_operacion', 'date'];
 const DESC_HEADER_ALIASES = ['descripcion', 'glosa', 'detalle', 'concepto', 'memo', 'movimiento'];
-const CARGO_HEADER_ALIASES = ['cargo', 'cargos', 'debito', 'debitos', 'egreso', 'egresos', 'giro', 'retiro', 'monto_cargo'];
-const ABONO_HEADER_ALIASES = ['abono', 'abonos', 'credito', 'creditos', 'ingreso', 'ingresos', 'deposito', 'monto_abono'];
+const CARGO_HEADER_ALIASES = [
+  'cargo',
+  'cargos',
+  'cargo_clp',
+  'cargos_clp',
+  'monto_cargo',
+  'cheques_y_otros_cargos',
+  'debito',
+  'debitos',
+  'egreso',
+  'egresos',
+  'giro',
+  'giros',
+  'retiro',
+];
+const ABONO_HEADER_ALIASES = [
+  'abono',
+  'abonos',
+  'abono_clp',
+  'abonos_clp',
+  'monto_abono',
+  'depositos_y_abonos',
+  'credito',
+  'creditos',
+  'ingreso',
+  'ingresos',
+  'deposito',
+  'depositos',
+];
 const MONTO_HEADER_ALIASES = ['monto', 'importe', 'valor', 'amount', 'monto_clp'];
 const TIPO_HEADER_ALIASES = ['tipo', 'tipo_movimiento', 'sentido', 'naturaleza', 'trntype'];
 const RUT_HEADER_ALIASES = ['rut', 'rut_contraparte', 'rut_beneficiario', 'rut_destinatario', 'rut_emisor', 'rut_proveedor', 'rut_origen'];
 const COUNTERPARTY_HEADER_ALIASES = ['contraparte', 'beneficiario', 'destinatario', 'razon_social', 'nombre', 'proveedor', 'titular'];
-const FOLIO_HEADER_ALIASES = ['folio', 'nro_documento', 'n_documento', 'num_documento', 'documento', 'referencia', 'nro_doc'];
+const FOLIO_HEADER_ALIASES = ['folio', 'nro_documento', 'n_documento', 'num_documento', 'documento', 'referencia', 'nro_doc', 'n_doc'];
 const FITID_HEADER_ALIASES = [
   'fitid',
   'id_transaccion',
@@ -336,11 +374,111 @@ const FITID_HEADER_ALIASES = [
   'id',
 ];
 
-function findCol(headers: string[], aliases: readonly string[]): number {
-  // Prefer exact match first, then substring match
-  const exact = headers.findIndex((h) => aliases.includes(h));
+function findCol(
+  headers: readonly string[],
+  aliases: readonly string[],
+  excludeIdx: readonly number[] = [],
+): number {
+  // Prefer exact match first, then substring match (never re-using an already-claimed column,
+  // e.g. `fecha_movimiento` must not be picked as the description column).
+  const exact = headers.findIndex((h, idx) => !excludeIdx.includes(idx) && aliases.includes(h));
   if (exact >= 0) return exact;
-  return headers.findIndex((h) => aliases.some((a) => h.includes(a)));
+  return headers.findIndex(
+    (h, idx) => !excludeIdx.includes(idx) && aliases.some((a) => h.includes(a)),
+  );
+}
+
+export interface BankCsvHeaderLocation {
+  headerIdx: number;
+  delimiter: ';' | ',';
+  /** Normalized header names (`normalizeHeader`). */
+  headers: string[];
+}
+
+/**
+ * Locates the bank CSV header row (date + cargo/abono/monto) within the first 15 non-empty
+ * lines, skipping bank account metadata preamble lines. Returns `null` when none is found.
+ */
+export function locateBankCsvHeader(lines: readonly string[]): BankCsvHeaderLocation | null {
+  for (let i = 0; i < Math.min(lines.length, 15); i += 1) {
+    const candidateLine = lines[i]!;
+    const candidateDelim = detectDelimiter(candidateLine);
+    const candidateHeaders = splitCsvLine(candidateLine, candidateDelim).map(normalizeHeader);
+
+    const hasDate = findCol(candidateHeaders, DATE_HEADER_ALIASES) >= 0;
+    const hasAmount =
+      findCol(candidateHeaders, CARGO_HEADER_ALIASES) >= 0 ||
+      findCol(candidateHeaders, ABONO_HEADER_ALIASES) >= 0 ||
+      findCol(candidateHeaders, MONTO_HEADER_ALIASES) >= 0;
+
+    if (hasDate && hasAmount) {
+      return { headerIdx: i, delimiter: candidateDelim, headers: candidateHeaders };
+    }
+  }
+  return null;
+}
+
+interface BankCsvColumns {
+  colDate: number;
+  colDesc: number;
+  colCargo: number;
+  colAbono: number;
+  colMonto: number;
+  colTipo: number;
+  colRut: number;
+  colCounterparty: number;
+  colFolio: number;
+  colFitId: number;
+}
+
+function resolveBankCsvColumns(headers: readonly string[]): BankCsvColumns {
+  const claimed: number[] = [];
+  const claim = (idx: number): number => {
+    if (idx >= 0) claimed.push(idx);
+    return idx;
+  };
+  const colDate = claim(findCol(headers, DATE_HEADER_ALIASES));
+  const colCargo = claim(findCol(headers, CARGO_HEADER_ALIASES, claimed));
+  const colAbono = claim(findCol(headers, ABONO_HEADER_ALIASES, claimed));
+  const colMonto = claim(findCol(headers, MONTO_HEADER_ALIASES, claimed));
+  const colFolio = claim(findCol(headers, FOLIO_HEADER_ALIASES, claimed));
+  const colRut = claim(findCol(headers, RUT_HEADER_ALIASES, claimed));
+  const colDesc = claim(findCol(headers, DESC_HEADER_ALIASES, claimed));
+  const colTipo = claim(findCol(headers, TIPO_HEADER_ALIASES, claimed));
+  const colCounterparty = claim(findCol(headers, COUNTERPARTY_HEADER_ALIASES, claimed));
+  const colFitId = findColExact(headers, FITID_HEADER_ALIASES, claimed);
+  return {
+    colDate,
+    colDesc,
+    colCargo,
+    colAbono,
+    colMonto,
+    colTipo,
+    colRut,
+    colCounterparty,
+    colFolio,
+    colFitId,
+  };
+}
+
+/**
+ * Row-index-independent synthetic FITID:
+ * `sha256(postedAt|amount|direction|normalizedText)` + occurrence counter within the file.
+ */
+function buildSyntheticFitId(
+  prefix: 'csv' | 'ofx',
+  postedAt: Date,
+  amountClp: number,
+  direction: 'outflow' | 'inflow',
+  text: string,
+  occurrences: Map<string, number>,
+): string {
+  const digest = sha256Hex(
+    `${postedAt.toISOString()}|${amountClp}|${direction}|${normalizeFreeText(text)}`,
+  ).slice(0, 16);
+  const occurrence = (occurrences.get(digest) ?? 0) + 1;
+  occurrences.set(digest, occurrence);
+  return `${prefix}-${digest}-${occurrence}`;
 }
 
 /**
@@ -349,7 +487,7 @@ function findCol(headers: string[], aliases: readonly string[]): number {
  * valid duplicate payments to be silently dropped.
  */
 function findColExact(
-  headers: string[],
+  headers: readonly string[],
   aliases: readonly string[],
   excludeIdx: readonly number[] = [],
 ): number {
@@ -370,14 +508,14 @@ function findColExact(
  * - Structured or free-text Chilean RUT normalization and folio extraction
  * - Export-level deduplication when identical explicit `FITID` / operation ID repeats
  */
-export function parseBankStatementCsv(csvContent: string): BankStatementParseResult {
+export function parseBankStatementCsv(
+  csvContent: string,
+  options: BankStatementCsvOptions = {},
+): BankStatementParseResult {
   const cleanContent = csvContent.replace(/^\uFEFF/, '');
   const payloadSha256 = sha256Hex(cleanContent);
 
-  const lines = cleanContent
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
+  const lines = splitNonEmptyLines(cleanContent);
 
   if (lines.length < 2) {
     return {
@@ -386,85 +524,87 @@ export function parseBankStatementCsv(csvContent: string): BankStatementParseRes
       deduplicatedFitIds: [],
       warnings: ['Bank statement CSV has no data rows'],
       payloadSha256,
+      footerRowsSkipped: 0,
     };
   }
 
-  // Locate header row (skipping optional bank account metadata preamble lines)
-  let headerIdx = -1;
-  let delimiter = ';';
-  let headers: string[] = [];
+  const header = locateBankCsvHeader(lines);
 
-  for (let i = 0; i < Math.min(lines.length, 15); i += 1) {
-    const candidateLine = lines[i]!;
-    const semiCount = (candidateLine.match(/;/g) ?? []).length;
-    const commaCount = (candidateLine.match(/,/g) ?? []).length;
-    const candidateDelim = semiCount >= commaCount && semiCount > 0 ? ';' : ',';
-    const candidateHeaders = splitCsvLine(candidateLine, candidateDelim).map(normalizeHeader);
-
-    const hasDate = findCol(candidateHeaders, DATE_HEADER_ALIASES) >= 0;
-    const hasAmount =
-      findCol(candidateHeaders, CARGO_HEADER_ALIASES) >= 0 ||
-      findCol(candidateHeaders, ABONO_HEADER_ALIASES) >= 0 ||
-      findCol(candidateHeaders, MONTO_HEADER_ALIASES) >= 0;
-
-    if (hasDate && hasAmount) {
-      headerIdx = i;
-      delimiter = candidateDelim;
-      headers = candidateHeaders;
-      break;
-    }
-  }
-
-  if (headerIdx < 0) {
-    const firstHeaders = splitCsvLine(lines[0]!, lines[0]!.includes(';') ? ';' : ',').map(
-      normalizeHeader,
-    );
+  if (!header) {
+    const firstHeaders = splitCsvLine(lines[0]!, detectDelimiter(lines[0]!)).map(normalizeHeader);
     throw new Error(
       `Missing required bank statement CSV columns (fecha + cargo/abono or monto). Found headers: ${firstHeaders.join(', ')}`,
     );
   }
 
-  const colDate = findCol(headers, DATE_HEADER_ALIASES);
-  const colDesc = findCol(headers, DESC_HEADER_ALIASES);
-  const colCargo = findCol(headers, CARGO_HEADER_ALIASES);
-  const colAbono = findCol(headers, ABONO_HEADER_ALIASES);
-  const colMonto = findCol(headers, MONTO_HEADER_ALIASES);
-  const colTipo = findCol(headers, TIPO_HEADER_ALIASES);
-  const colRut = findCol(headers, RUT_HEADER_ALIASES);
-  const colCounterparty = findCol(headers, COUNTERPARTY_HEADER_ALIASES);
-  const colFolio = findCol(headers, FOLIO_HEADER_ALIASES);
-  const colFitId = findColExact(
-    headers,
-    FITID_HEADER_ALIASES,
-    [
-      colDate,
-      colDesc,
-      colCargo,
-      colAbono,
-      colMonto,
-      colTipo,
-      colRut,
-      colCounterparty,
-      colFolio,
-    ].filter((idx) => idx >= 0),
-  );
+  const { headerIdx, delimiter, headers } = header;
+  const detectedProfile = detectChileanBankProfile(headers, [
+    ...lines.slice(0, headerIdx),
+    ...(options.preambleHints ?? []),
+  ]);
+  const profileId = options.profileId ?? detectedProfile.profileId;
+  const bankProfile = {
+    profileId,
+    displayName: CHILEAN_BANK_PROFILES[profileId].displayName,
+    matchedSignals: options.profileId ? [`explicit:${options.profileId}`] : detectedProfile.matchedSignals,
+  };
+
+  const cols = resolveBankCsvColumns(headers);
+  const {
+    colDate,
+    colDesc,
+    colCargo,
+    colAbono,
+    colMonto,
+    colTipo,
+    colRut,
+    colCounterparty,
+    colFolio,
+    colFitId,
+  } = cols;
 
   const transactions: ParsedBankTransaction[] = [];
   const warnings: string[] = [];
   const deduplicatedFitIds: string[] = [];
   const seenExplicitFitIds = new Set<string>();
+  const syntheticOccurrences = new Map<string, number>();
+  let footerRowsSkipped = 0;
 
   for (let idx = headerIdx + 1; idx < lines.length; idx += 1) {
     const rawLine = lines[idx]!;
     const cells = splitCsvLine(rawLine, delimiter);
 
+    // Spreadsheet exports often contain rows of bare delimiters; they carry no data.
+    if (cells.every((c) => c === '')) {
+      continue;
+    }
+
+    const rawDate = cells[colDate] ?? '';
+    let postedAt: Date | null = null;
+    let dateError: unknown = null;
+    if (rawDate) {
+      try {
+        postedAt = parseBankDate(rawDate);
+      } catch (err) {
+        dateError = err;
+      }
+    }
+
+    // Known footer / summary rows (Total cargos, Saldo final, Resumen...) never carry a
+    // posting date. They are skipped silently so a clean cartola stays `complete`.
+    if (postedAt === null && isKnownBankFooterRow(cells, profileId)) {
+      footerRowsSkipped += 1;
+      continue;
+    }
+
     try {
-      const rawDate = cells[colDate] ?? '';
       if (!rawDate) {
         warnings.push(`Row ${idx + 1} skipped: empty date`);
         continue;
       }
-      const postedAt = parseBankDate(rawDate);
+      if (postedAt === null) {
+        throw dateError instanceof Error ? dateError : new Error(String(dateError));
+      }
 
       let direction: 'outflow' | 'inflow';
       let amountClp: number;
@@ -542,11 +682,12 @@ export function parseBankStatementCsv(csvContent: string): BankStatementParseRes
         seenExplicitFitIds.add(explicitFitId);
       }
 
-      // Deterministic FITID fallback includes row index so two distinct identical-amount
-      // outflows in the same cartola are BOTH preserved for Control #2 duplicate payment detection.
+      // Synthetic FITID is independent of the absolute CSV row index: two overlapping cartolas
+      // produce the SAME id for the same real movement, while N genuinely identical movements
+      // inside one file stay distinct via the per-file occurrence counter.
       const fitId =
         explicitFitId ||
-        `csv-${sha256Hex(`${idx}|${postedAt.toISOString()}|${direction}|${amountClp}|${description}`).slice(0, 16)}`;
+        buildSyntheticFitId('csv', postedAt, amountClp, direction, combinedText, syntheticOccurrences);
 
       transactions.push(
         ParsedBankTransactionSchema.parse({
@@ -576,6 +717,8 @@ export function parseBankStatementCsv(csvContent: string): BankStatementParseRes
     deduplicatedFitIds,
     warnings,
     payloadSha256,
+    bankProfile,
+    footerRowsSkipped,
   };
 }
 
@@ -607,6 +750,7 @@ export function parseBankStatementOfx(ofxContent: string): BankStatementParseRes
   const deduplicatedFitIds: string[] = [];
   const warnings: string[] = [];
   const seenFitIds = new Set<string>();
+  const syntheticOccurrences = new Map<string, number>();
 
   let blockIndex = 0;
   let match: RegExpExecArray | null;
@@ -660,7 +804,7 @@ export function parseBankStatementOfx(ofxContent: string): BankStatementParseRes
 
       const fitId =
         explicitFitId ??
-        `ofx-${sha256Hex(`${blockIndex}|${postedAt.toISOString()}|${direction}|${amountClp}|${description}`).slice(0, 16)}`;
+        buildSyntheticFitId('ofx', postedAt, amountClp, direction, description, syntheticOccurrences);
 
       transactions.push(
         ParsedBankTransactionSchema.parse({

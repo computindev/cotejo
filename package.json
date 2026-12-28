@@ -19,6 +19,7 @@
     "test:browser": "playwright test",
     "build:web": "pnpm --filter @cotejo/web build",
     "build:server": "node scripts/build-server.mjs",
+    "verify:oss-package": "node scripts/verify-oss-package.mjs",
     "db:migrate": "node scripts/migrate-db.mjs",
     "db:up": "docker compose up -d postgres",
     "db:down": "docker compose down -v"

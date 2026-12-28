@@ -138,12 +138,15 @@ describe('Privacy output contracts (Issue #4)', () => {
       `/api/queue?rut=${CANARIES.rut}`,
       `/api/queue#${CANARIES.siiSecret}`,
     ]) {
-      const res = buildChannelOutputEvent({
-        ...makeValidChannelPayload('traces', 'parse_error'),
-        routeTemplate: badRoute,
-      });
-      expect(res.ok).toBe(false);
-      expect(checkCanaryLeakage(JSON.stringify(res), CANARIES).leaked).toBe(false);
+      // Repeated validation of the same unparameterized route must NEVER alternate due to regex state.
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const res = buildChannelOutputEvent({
+          ...makeValidChannelPayload('traces', 'parse_error'),
+          routeTemplate: badRoute,
+        });
+        expect(res.ok).toBe(false);
+        expect(checkCanaryLeakage(JSON.stringify(res), CANARIES).leaked).toBe(false);
+      }
     }
 
     // Free text in reasonCode is rejected.

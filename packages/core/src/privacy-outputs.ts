@@ -85,6 +85,11 @@ const RUT_SEGMENT_RE = /\b\d{1,2}\.?\d{3}\.?\d{3}-[0-9kK]\b/g;
 const NUMERIC_ID_SEGMENT_RE = /\/[0-9]{2,}(?=\/|$)/g;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
 
+// Non-global validation patterns (zero regex lastIndex state across repeated .test() calls).
+const UUID_TEST_RE =
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i;
+const RUT_TEST_RE = /\b\d{1,2}\.?\d{3}\.?\d{3}-[0-9kK]\b/;
+
 /**
  * Strips origins, query strings, fragments, UUIDs, Chilean RUTs, emails, and numeric IDs
  * from a URL or path, producing a safe parameterized route template.
@@ -120,7 +125,7 @@ export const ParameterizedRouteTemplateSchema = z
   .refine((v) => !v.includes('?') && !v.includes('#') && !v.includes('://'), {
     message: 'Route template must not contain URLs, query parameters or fragments',
   })
-  .refine((v) => !UUID_SEGMENT_RE.test(v) && !RUT_SEGMENT_RE.test(v), {
+  .refine((v) => !UUID_TEST_RE.test(v) && !RUT_TEST_RE.test(v), {
     message: 'Route template must parameterize UUIDs and RUTs',
   });
 

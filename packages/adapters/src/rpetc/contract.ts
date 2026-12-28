@@ -638,6 +638,22 @@ export function projectRpetcDownloadToCoverage(
   if (!parsed.success) {
     return { coverageStatus: 'partial', effectiveAt: null, recordCount: 0, reason: 'CONTRACT_VALIDATION_FAILED' };
   }
+  if (status && status.status === 'ready') {
+    const mismatch =
+      parsed.data.taskId !== status.taskId ||
+      parsed.data.debtorRut !== status.debtorRut ||
+      parsed.data.environment !== status.environment ||
+      parsed.data.reportCutoffAt !== status.reportCutoffAt ||
+      parsed.data.records.length !== status.recordCount;
+    if (mismatch) {
+      return {
+        coverageStatus: 'partial',
+        effectiveAt: null,
+        recordCount: 0,
+        reason: 'STATUS_DOWNLOAD_MISMATCH',
+      };
+    }
+  }
   const cutoff = new Date(parsed.data.reportCutoffAt);
   if (cutoff.getTime() > evaluatedAt.getTime()) {
     return { coverageStatus: 'missing', effectiveAt: null, recordCount: 0, reason: 'FUTURE_CUTOFF' };

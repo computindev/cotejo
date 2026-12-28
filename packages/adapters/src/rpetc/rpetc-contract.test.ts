@@ -657,4 +657,72 @@ describe('RPETC network-free simulator scenarios', () => {
       }),
     ).toMatchObject({ ok: false, failureKind: 'access_denied', accessBlockers: ['PERMISSION_REVOKED'] });
   });
+
+  it('reconciles downloaded report against ready status and scopes idempotency keys by debtor and parameters', () => {
+    const sim = createRpetcDebtorSimulator({
+      environment: 'certification',
+      clock: () => BASE_TIME,
+      defaultScript: {
+        queuedPolls: 0,
+        processingPolls: 0,
+        terminalState: 'ready',
+        records: [makeSyntheticCession()],
+      },
+    });
+    const accessA = makeAccess();
+    const accessB = makeAccess({
+      debtorEntity: { legalEntityId: 'entity-debtor-02', debtorRut: '76000004-3' },
+      permission: { ...accessA.permission, debtorRut: '76000004-3' },
+    });
+
+    // Debtor A and Debtor B reusing the same idempotencyKey get separate isolated tasks.
+    const createA = sim.createDebtorReport(accessA, makeCreateRequest({ idempotencyKey: 'shared-key' }));
+    const createB = sim.createDebtorReport(
+      accessB,
+      makeCreateRequest({ debtorRut: '76000004-3', idempotencyKey: 'shared-key' }),
+    );
+    expect(createA.ok && createB.ok).toBe(true);
+    if (!createA.ok || !createB.ok) return;
+    expect(createA.data.taskId).not.toBe(createB.data.taskId);
+    expect(createB.data.debtorRut).toBe('76000004-3');
+
+    // Same debtor reusing idempotencyKey with a different period fails with idempotency_conflict.
+    expect(
+      sim.createDebtorReport(
+        accessA,
+        makeCreateRequest({ idempotencyKey: 'shared-key', periodFrom: '2026-10-01', periodTo: '2026-10-31' }),
+      ),
+    ).toMatchObject({ ok: false, failureKind: 'idempotency_conflict' });
+
+    // Truncated or mismatched download relative to `ready` status never projects `complete`.
+    const statusA = sim.getReportStatus(accessA, {
+      contractVersion: RPETC_CONTRACT_VERSION,
+      operation: 'get_report_status',
+      environment: 'certification',
+      debtorRut: '76000001-9',
+      taskId: createA.data.taskId,
+    });
+    expect(statusA.ok).toBe(true);
+    if (!statusA.ok || statusA.data.status !== 'ready') return;
+    const dlA = sim.downloadReport(accessA, {
+      contractVersion: RPETC_CONTRACT_VERSION,
+      operation: 'download_report',
+      environment: 'certification',
+      debtorRut: '76000001-9',
+      taskId: createA.data.taskId,
+      downloadToken: statusA.data.downloadToken,
+    });
+    expect(dlA.ok).toBe(true);
+    if (!dlA.ok) return;
+
+    // Advertised recordCount = 1 vs truncated empty download -> partial STATUS_DOWNLOAD_MISMATCH.
+    expect(
+      projectRpetcDownloadToCoverage({ ...dlA.data, records: [] }, statusA.data, BASE_TIME),
+    ).toMatchObject({ coverageStatus: 'partial', effectiveAt: null, reason: 'STATUS_DOWNLOAD_MISMATCH' });
+
+    // Different taskId between status and download -> partial STATUS_DOWNLOAD_MISMATCH.
+    expect(
+      projectRpetcDownloadToCoverage({ ...dlA.data, taskId: 'other-task-id' }, statusA.data, BASE_TIME),
+    ).toMatchObject({ coverageStatus: 'partial', effectiveAt: null, reason: 'STATUS_DOWNLOAD_MISMATCH' });
+  });
 });

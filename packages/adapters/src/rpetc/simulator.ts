@@ -24,6 +24,7 @@ import {
 export type RpetcSimulatorFailureKind =
   | 'access_denied'
   | 'invalid_request'
+  | 'idempotency_conflict'
   | 'future_period'
   | 'lost_response'
   | 'upstream_error'
@@ -88,6 +89,7 @@ interface SimulatedTask {
   readonly idempotencyKey: string;
   readonly environment: RpetcEnvironment;
   readonly debtorRut: string;
+  readonly actorRut: string;
   readonly periodFrom: string;
   readonly periodTo: string;
   readonly taskCreatedAt: string;
@@ -268,9 +270,22 @@ export function createRpetcDebtorSimulator(
         };
       }
 
-      // Idempotent replay on same key returns the existing task without duplicating.
-      const existing = tasksByIdempotencyKey.get(req.idempotencyKey);
+      // Scope idempotency keys per debtor and reject parameter conflicts on replay.
+      const scopedIdempotencyKey = `${req.debtorRut}:${req.idempotencyKey}`;
+      const existing = tasksByIdempotencyKey.get(scopedIdempotencyKey);
       if (existing) {
+        if (
+          existing.periodFrom !== req.periodFrom ||
+          existing.periodTo !== req.periodTo ||
+          existing.actorRut !== req.actorRut
+        ) {
+          return {
+            ok: false,
+            failureKind: 'idempotency_conflict',
+            message: 'idempotencyKey already used for a different reporting window or actor',
+            retryable: false,
+          };
+        }
         return {
           ok: true,
           data: RpetcCreateDebtorReportResponseSchema.parse({
@@ -294,7 +309,7 @@ export function createRpetcDebtorSimulator(
       const expiresAt = isoUtc(new Date(now.getTime() + ttlMs));
       const downloadToken = crypto
         .createHash('sha256')
-        .update(`${taskId}:${req.idempotencyKey}:token`)
+        .update(`${taskId}:${scopedIdempotencyKey}:token`)
         .digest('hex')
         .slice(0, 32);
 
@@ -303,6 +318,7 @@ export function createRpetcDebtorSimulator(
         idempotencyKey: req.idempotencyKey,
         environment,
         debtorRut: req.debtorRut,
+        actorRut: req.actorRut,
         periodFrom: req.periodFrom,
         periodTo: req.periodTo,
         taskCreatedAt,
@@ -315,10 +331,10 @@ export function createRpetcDebtorSimulator(
         reportCutoffAt: script.reportCutoffAt ?? null,
       };
       tasksById.set(taskId, task);
-      tasksByIdempotencyKey.set(req.idempotencyKey, task);
+      tasksByIdempotencyKey.set(scopedIdempotencyKey, task);
 
-      if (script.loseCreateResponseOnce && !lostCreateOnceKeys.has(req.idempotencyKey)) {
-        lostCreateOnceKeys.add(req.idempotencyKey);
+      if (script.loseCreateResponseOnce && !lostCreateOnceKeys.has(scopedIdempotencyKey)) {
+        lostCreateOnceKeys.add(scopedIdempotencyKey);
         return {
           ok: false,
           failureKind: 'lost_response',

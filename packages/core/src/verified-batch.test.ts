@@ -1,0 +1,214 @@
+import fc from 'fast-check';
+import { describe, expect, it } from 'vitest';
+import { evaluatePaymentReadiness } from './payment-readiness.js';
+import { evaluateVerifiedBatch, type VerifiedBatchInput } from './verified-batch.js';
+
+const now = new Date('2026-11-05T12:00:00Z');
+const at = (offset: number) => new Date(now.getTime() + offset);
+const ttl = { recordedAt: at(-3), validUntil: at(60_000) };
+const snapshot = { ...ttl, effectiveAt: at(-4), status: 'complete' } as const;
+const clean = { recordedAt: at(-2), cleanValidUntil: ttl.validUntil, result: 'clean' } as const;
+const destination = { payeeId: 'recipient-1', accountId: 'destination-1' };
+const bank = {
+  ...snapshot, source: 'bank_feed', assessmentId: 'c2', periodCovered: true,
+  ambiguousPayment: false, accountId: 'a', id: 'statement-a',
+} as const;
+const approval = {
+  id: 'decision-1', action: 'approve_for_payment', status: 'active', human: true,
+  obligationId: 'invoice-1', assessmentId: 'c1', revisionId: 'rev-1', amountClp: 100,
+  policyVersion: 1, ...destination, actorId: 'reviewer-1', permissionId: 'grant-1',
+  recordedAt: at(-1), validUntil: ttl.validUntil,
+} as const;
+
+function invoice(): VerifiedBatchInput {
+  return {
+    policyVersion: 1, revisionId: 'rev-1', obligationId: 'invoice-1', documentType: 'dte_33',
+    grossAmountClp: 100, creditNoteDeductionClp: 0, matchedBankOutflowClp: 0,
+    confirmedCessionEvidenceCount: 0, hasUnassessedCessionEvidence: false,
+    cession: { ...clean, assessmentId: 'c1', reasonCode: 'NO_CESSION_WITH_COMPLETE_SNAPSHOT' },
+    reconciliation: {
+      assessmentId: 'c2', recordedAt: at(-2), result: 'exception',
+      reasonCode: 'PAYMENT_NOT_FOUND_IN_STATEMENT', cleanValidUntil: null,
+    },
+    duplicate: { ...clean, assessmentId: 'c3', reasonCode: 'NO_DUPLICATE_DETECTED' },
+    claimWindow: { ...clean, assessmentId: 'c4', reasonCode: 'WITHIN_8_DAY_CLAIM_WINDOW' },
+    latestBatchRecordedAt: null, latestDecision: approval,
+    rpetc: {
+      ...snapshot, id: 'snapshot-1', source: 'sii_rpetc', assessmentId: 'c1',
+      obligationId: 'invoice-1', official: true, periodCovered: true,
+    },
+    requiredAccountIds: ['a', 'b'],
+    statements: [bank, { ...bank, accountId: 'b', id: 'statement-b' }],
+    purchases: {
+      ...snapshot, id: 'purchases-1', source: 'sii_rcv', missingMonths: [],
+      hasLinkedCreditNote: false, hasUnlinkedCreditNote: false,
+    },
+    payee: { ...ttl, ...destination, verified: true },
+    permission: { ...ttl, id: 'grant-1', actorId: 'reviewer-1', status: 'active' },
+  };
+}
+
+const evaluate = (changes: Partial<VerifiedBatchInput> = {}, instant = now) =>
+  evaluateVerifiedBatch({ ...invoice(), ...changes }, instant);
+
+describe('Verified batch v1 — one obligation at the supplied cut-off', () => {
+  it('only narrows shared readiness; clean cession and approval alone do not suffice', () => {
+    expect(evaluate()).toMatchObject({ status: 'ready', policyVersion: 1, validUntil: ttl.validUntil });
+    const missing = { statements: [], purchases: null, payee: null, permission: null };
+    expect(evaluatePaymentReadiness({ ...invoice(), ...missing }, now).exportable).toBe(true);
+    expect(evaluate(missing)).toMatchObject({
+      status: 'held', validUntil: null,
+      controls: {
+        cession: { status: 'satisfied' },
+        payments: { status: 'missing', causes: [
+          { code: 'BANK_STATEMENT_MISSING', accountId: 'a' },
+          { code: 'BANK_STATEMENT_MISSING', accountId: 'b' },
+        ] },
+        notes: { status: 'missing' }, payee: { status: 'missing' }, permission: { status: 'missing' },
+      },
+    });
+    expect(evaluate({ latestBatchRecordedAt: now })).toMatchObject({
+      status: 'held', blockers: expect.arrayContaining(['ALREADY_IN_PAYMENT_BATCH']),
+    });
+  });
+
+  it('requires C4 for DTE 33 only, never treats an unsupported document as payable', () => {
+    expect(evaluate({ claimWindow: null }).status).toBe('held');
+    expect(evaluate({ documentType: 'dte_34', claimWindow: null })).toMatchObject({
+      status: 'ready', controls: { claimWindow: { status: 'not_applicable' } },
+    });
+    for (const documentType of ['dte_61', 'dte_56', 'dte_39', 'other'] as const) {
+      expect(evaluate({ documentType }).status).toBe('held');
+    }
+  });
+
+  it.each([
+    ['late cession', { confirmedCessionEvidenceCount: 1 }, 'cession', 'CESSION_DETECTED'],
+    ['unassessed cession', { hasUnassessedCessionEvidence: true }, 'cession', 'CESSION_EVIDENCE_UNASSESSED'],
+    ['partial payment', { matchedBankOutflowClp: 1 }, 'payments', 'PARTIAL_PAYMENT'],
+    ['full payment', { matchedBankOutflowClp: 100 }, 'payments', 'ALREADY_PAID'],
+    ['credit note', { creditNoteDeductionClp: 1 }, 'notes', 'LINKED_CREDIT_NOTE'],
+    ['new payee', { payee: { ...invoice().payee!, payeeId: 'recipient-2' } }, 'approval', 'PAYEE_CHANGED'],
+    ['new account', { payee: { ...invoice().payee!, accountId: 'destination-2' } }, 'approval', 'ACCOUNT_CHANGED'],
+    ['revoked permission', { permission: { ...invoice().permission!, status: 'revoked' } }, 'permission', 'PERMISSION_REVOKED'],
+    ['new revision', { revisionId: 'rev-2' }, 'approval', 'REVISION_CHANGED'],
+  ] as const)('ready → held on %s', (_, changes, control, cause) => {
+    const before = invoice();
+    expect(evaluateVerifiedBatch(before, now).status).toBe('ready');
+    const result = evaluateVerifiedBatch({ ...before, ...changes }, at(1));
+    expect(result).toMatchObject({ status: 'held', validUntil: null,
+      controls: { [control]: { status: 'conflict' } }, blockers: expect.arrayContaining([cause]) });
+    expect(evaluateVerifiedBatch(before, now).status).toBe('ready');
+  });
+
+  it('retains simultaneous causes, including gaps and confirmed conflicts behind exceptions', () => {
+    const result = evaluate({
+      cession: { ...invoice().cession!, result: 'exception', reasonCode: 'LATE_CESSION_DETECTED', cleanValidUntil: null },
+      matchedBankOutflowClp: 5,
+      statements: [{ ...bank, ambiguousPayment: true }],
+      purchases: { ...invoice().purchases!, hasUnlinkedCreditNote: true, missingMonths: ['202610'] },
+      duplicate: { ...invoice().duplicate!, result: 'exception', reasonCode: 'ECONOMIC_DUPLICATE_CANDIDATE', cleanValidUntil: null },
+    });
+    expect(result).toMatchObject({ status: 'held', controls: {
+      cession: { status: 'conflict' }, payments: { status: 'conflict' },
+      duplicates: { status: 'exception' },
+      notes: { causes: expect.arrayContaining([{ code: 'PURCHASES_MONTH_MISSING', month: '202610' }]) },
+    } });
+    expect(result.blockers).toEqual(expect.arrayContaining([
+      'LATE_CESSION_DETECTED', 'PARTIAL_PAYMENT', 'AMBIGUOUS_BANK_PAYMENT', 'BANK_STATEMENT_MISSING',
+      'UNLINKED_CREDIT_NOTE', 'PURCHASES_MONTH_MISSING', 'ECONOMIC_DUPLICATE_CANDIDATE',
+    ]));
+  });
+
+  it('rejects gaps, stale or mismatched assessments and unsupported approval evidence', () => {
+    const f = invoice();
+    const changes: Partial<VerifiedBatchInput>[] = [
+      ...[{ official: false }, { status: 'partial' as const }, { periodCovered: false },
+        { assessmentId: 'older' }, { obligationId: 'other' }, { effectiveAt: at(-86_400_000) },
+      ].map((change) => ({ rpetc: { ...f.rpetc!, ...change } })),
+      { cession: { ...f.cession!, cleanValidUntil: null } },
+      { cession: { ...f.cession!, reasonCode: 'CESSION_DETECTED' } },
+      { requiredAccountIds: [] }, { statements: [bank, bank] },
+      ...[{ status: 'partial' as const }, { periodCovered: false }, { ambiguousPayment: true },
+        { assessmentId: 'older' }, { effectiveAt: at(-86_400_000) },
+      ].map((change) => ({ statements: [{ ...bank, ...change }, f.statements[1]!] })),
+      { reconciliation: { ...f.reconciliation!, reasonCode: 'UNDERPAYMENT_OR_PARTIAL_PAYMENT' } },
+      { reconciliation: { ...clean, assessmentId: 'c2', reasonCode: 'RECONCILED_EXACT' } },
+      { duplicate: { ...f.duplicate!, reasonCode: 'DOCUMENTARY_AMOUNT_MISMATCH' } },
+      { claimWindow: { ...f.claimWindow!, reasonCode: 'CLAIMED_WITHIN_8_DAYS' } },
+      { purchases: { ...f.purchases!, status: 'partial' } },
+      { purchases: { ...f.purchases!, hasLinkedCreditNote: true } },
+      { payee: { ...f.payee!, verified: false } },
+      { permission: { ...f.permission!, actorId: 'other' } },
+      ...[{ human: false }, { status: 'revoked' as const }, { action: 'hold_payment' as const },
+        { amountClp: 1 }, { obligationId: 'other' }, { assessmentId: 'older' },
+        { policyVersion: 2 }, { permissionId: 'other' }, { recordedAt: at(-5) },
+      ].map((change) => ({ latestDecision: { ...approval, ...change } })),
+    ];
+    for (const change of changes) expect(evaluate(change), JSON.stringify(change)).toMatchObject({ status: 'held', validUntil: null });
+  });
+
+  it('holds malformed, unknown or future inputs rather than guessing', () => {
+    const f = invoice();
+    for (const change of [
+      { policyVersion: 2 }, { documentType: 'new' }, { override: true }, { obligationId: ' ' },
+      { matchedBankOutflowClp: -1 }, { grossAmountClp: 2 ** 54 }, { latestBatchRecordedAt: at(1) },
+      { rpetc: { ...f.rpetc, source: 'sii_rcv' } }, { rpetc: { ...f.rpetc, recordedAt: at(1) } },
+      { payee: { ...f.payee, recordedAt: at(1) } }, { permission: { ...f.permission, recordedAt: at(1) } },
+      { latestDecision: { ...approval, recordedAt: at(1) } }, { purchases: { ...f.purchases, effectiveAt: at(1) } },
+      { cession: { ...f.cession, recordedAt: at(1) } }, { reconciliation: { ...f.reconciliation, recordedAt: at(1) } },
+      { claimWindow: { ...f.claimWindow, recordedAt: at(1) } }, { duplicate: { ...f.duplicate, reasonCode: 'UNKNOWN' } },
+      { statements: [bank, { ...f.statements[1], recordedAt: at(1) }] },
+    ]) expect(evaluateVerifiedBatch({ ...f, ...change }, now).status).toBe('held');
+    expect(evaluateVerifiedBatch(null, now).status).toBe('held');
+    expect(evaluateVerifiedBatch(f, new Date(NaN)).status).toBe('held');
+  });
+
+  it('holds exactly at each required deadline, never one millisecond before', () => {
+    const f = invoice();
+    const deadline = at(500);
+    const changes: Partial<VerifiedBatchInput>[] = [
+      ...(['cession', 'duplicate', 'claimWindow'] as const).map((key) => ({ [key]: { ...f[key], cleanValidUntil: deadline } })),
+      ...(['rpetc', 'purchases', 'payee', 'permission', 'latestDecision'] as const).map((key) => ({ [key]: { ...f[key], validUntil: deadline } })),
+      { statements: [bank, { ...f.statements[1]!, validUntil: deadline }] },
+      { rpetc: { ...f.rpetc!, effectiveAt: at(500 - 86_400_000) } },
+    ];
+    for (const change of changes) {
+      expect(evaluate(change, at(499))).toMatchObject({ status: 'ready', validUntil: deadline });
+      const expired = evaluate(change, deadline);
+      expect(expired).toMatchObject({ status: 'held', validUntil: null });
+      expect(Object.values(expired.controls).some((c) => c.status === 'expired')).toBe(true);
+    }
+  });
+
+  it('fast-check: removing any nonempty subset of mandatory evidence can never enable export', () => {
+    const required = ['cession', 'rpetc', 'reconciliation', 'statements', 'purchases', 'duplicate',
+      'claimWindow', 'payee', 'latestDecision', 'permission'] as const;
+    fc.assert(fc.property(fc.subarray([...required], { minLength: 1 }), fc.boolean(), (remove, conflict) => {
+      const f = invoice();
+      if (conflict) f.matchedBankOutflowClp = 10;
+      expect(evaluateVerifiedBatch(f, now).status).toBe(conflict ? 'held' : 'ready');
+      for (const key of remove) {
+        if (key === 'statements') f.statements.pop();
+        else f[key] = null;
+      }
+      expect(evaluateVerifiedBatch(f, now)).toMatchObject({ status: 'held', validUntil: null });
+    }), { numRuns: 300 });
+  });
+
+  it('fast-check: deterministic minimum across sources, accounts and approval; never overrides the engine', () => {
+    const offset = fc.integer({ min: 1, max: 60_000 });
+    fc.assert(fc.property(offset, offset, offset, offset, offset, fc.boolean(), (s, a, b, d, p, ceded) => {
+      const f = invoice();
+      f.rpetc!.validUntil = at(s);
+      f.statements = [{ ...bank, validUntil: at(a) }, { ...f.statements[1]!, validUntil: at(b) }];
+      f.latestDecision = { ...approval, validUntil: at(d) };
+      f.permission!.validUntil = at(p);
+      f.hasUnassessedCessionEvidence = ceded;
+      const result = evaluateVerifiedBatch(f, now);
+      expect(result).toEqual(evaluateVerifiedBatch(f, now));
+      expect(result.status === 'ready').toBe(evaluatePaymentReadiness(f, now).exportable);
+      expect(result.validUntil).toEqual(ceded ? null : at(Math.min(s, a, b, d, p)));
+    }), { numRuns: 300 });
+  });
+});

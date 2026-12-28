@@ -1,0 +1,77 @@
+name: Release Provenance (Isolated)
+
+# Strictly separated from PR validation: runs only on explicit tag push or manual dispatch.
+# External PRs never trigger this workflow and never receive signing/attestation permissions.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Synthetic or release version label (e.g. 0.1.0-rc.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-attest:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install pinned dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify boundaries, formal models, types and tests
+        run: pnpm verify:boundaries && pnpm test:tla && pnpm typecheck && pnpm test
+
+      - name: Build self-hosted OSS distribution
+        run: pnpm build:web && pnpm build:server
+
+      - name: Run OSS package allowlist, SBOM and provenance verification
+        run: pnpm verify:oss-package
+
+      - name: Generate CycloneDX SBOM and SHA-256 checksums for commit
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
+        run: |
+          node -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            import { generateCycloneDxSbom, inspectDistributionDir } from "./scripts/oss-provenance-lib.mjs";
+            const outDir = path.resolve("dist-release");
+            fs.mkdirSync(outDir, { recursive: true });
+            const inspection = inspectDistributionDir(path.resolve("dist-server"));
+            if (!inspection.ok) throw new Error("Distribution inspection failed");
+            const { sbomJson } = generateCycloneDxSbom({
+              repoRoot: process.cwd(),
+              version: process.env.RELEASE_VERSION,
+              commitSha: process.env.GITHUB_SHA,
+            });
+            fs.writeFileSync(path.join(outDir, "checksums.sha256"), inspection.checksumsText, "utf8");
+            fs.writeFileSync(path.join(outDir, "sbom.cdx.json"), sbomJson, "utf8");
+          '
+
+      - name: Generate Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist-release/checksums.sha256
+            dist-release/sbom.cdx.json

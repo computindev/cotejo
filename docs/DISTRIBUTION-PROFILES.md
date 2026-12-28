@@ -19,15 +19,9 @@ Después de instalar dependencias y preparar PostgreSQL 17 local, iniciar `node 
 
 ### Arranque limitado
 
-Usar un proceso aislado con un entorno nuevo. Pasar únicamente `DATABASE_URL` para una base PostgreSQL 17 dedicada, `PORT` opcional (por defecto 4100) y, si se desea, `COTEJO_PROFILE=limited-sync`. No pasar variables de autenticación, administración, asistentes o bóveda, ni siquiera vacías. No reutilizar la base o las claves del perfil autónomo. No incluir valores de configuración en registros de diagnóstico.
+Usar un proceso aislado con un entorno limpio. El proceso acepta exclusivamente las tres variables documentadas (`DATABASE_URL`, `PORT` opcional —por defecto 4100— y `COTEJO_PROFILE=limited-sync` opcional) más una lista corta de variables del sistema (`PATH`, `TZ`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `PWD`, `TERM`). Cualquier otra variable —incluidas claves tributarias, bancarias, de administración, sesión, bóveda, `PG*` o `HOME`, incluso vacías— impide arrancar e informa únicamente el nombre de la variable. En `DATABASE_URL` solo se aceptan los parámetros de consulta `sslmode` (valores estándar) y `connect_timeout`; parámetros como `sslkey`, `sslcert`, `sslrootcert`, `passfile`, `options`, `service` o `host` se rechazan antes de abrir la conexión y sin mostrar su valor. No reutilizar la base ni las claves del perfil autónomo. No incluir valores de configuración en registros de diagnóstico.
 
-El administrador prepara el rol `app_runtime` sin superusuario, `BYPASSRLS`, creación de roles o bases, replicación ni membresías. No necesita tablas financieras ni esquema `vault`. Si la base de prueba dedicada se preparó con las migraciones existentes, la 004 deja `EXECUTE` a `PUBLIC` sobre una función de disparador. El proceso **rechaza** ese permiso incluso sin `USAGE`. Solo en esa base aislada, el administrador debe quitarlo antes de arrancar:
-
-```sql
-REVOKE EXECUTE ON FUNCTION vault.enforce_credential_lock_event() FROM PUBLIC;
-```
-
-No se modifica ninguna migración ni se corrigen permisos desde la aplicación. `node dist/limited-sync/server.cjs` comprueba la identidad de sesión y actual y los permisos efectivos del catálogo (incluidos los públicos, los de columna y las funciones), cierra la conexión y recién entonces escucha en la interfaz de bucle local. Si no puede comprobarlos, no escucha. Solo ofrece `GET /` y `GET /api/health`. No hay sesiones, carga de archivos, escritura, túnel, agente, destino configurable ni API de sincronización.
+El administrador prepara una base PostgreSQL 17 dedicada y **vacía**, junto al rol `app_runtime` sin superusuario, `BYPASSRLS`, creación de roles o bases, replicación ni membresías. Este perfil no necesita tablas, vistas, secuencias ni funciones propias. Al arrancar, `node dist/limited-sync/server.cjs` comprueba la identidad de sesión y actual y rechaza cualquier propiedad o privilegio efectivo (incluidos `PUBLIC`, vistas, funciones `SECURITY DEFINER`, secuencias y privilegios por columna) sobre objetos fuera de `pg_catalog` e `information_schema` —por lo que también rechaza arrancar sobre una base autónoma completa—, cierra la conexión y recién entonces escucha únicamente en `127.0.0.1`. Si no puede comprobarlos, no escucha. Las rutas se declaran en una única tabla (`LIMITED_ROUTES`: `GET /` y `GET /api/health`) de la que deriva el inventario; cualquier otro método o ruta responde `404`. No hay sesiones, carga de archivos, escritura, túnel, agente, destino configurable ni API de sincronización.
 
 ## Datos, credenciales y límites
 
@@ -41,7 +35,7 @@ No se modifica ninguna migración ni se corrigen permisos desde la aplicación. 
 
 ### Contrato opcional v1
 
-`SyncStatusSchema` acepta exclusivamente una referencia aleatoria UUID v4 en minúsculas (no el identificador de la factura), estado `held` o `ready`, revisión entera segura positiva, vigencia UTC con milisegundos y versión `1`. La referencia también puede ser vinculable: no publicarla. `ready` no es una orden ni acredita una aprobación. El comprobador local lee un único mensaje UTF-8 de hasta 1024 bytes antes de validar; no almacena, no reenvía ni reproduce el contenido rechazado.
+`SyncStatusSchema` acepta exclusivamente una referencia aleatoria UUID v4 en minúsculas (no el identificador de la factura), estado `held` o `ready`, revisión entera segura positiva, vigencia UTC con milisegundos y versión `1`. La referencia también puede ser vinculable: no publicarla. `ready` no es una orden ni acredita una aprobación. El comprobador local lee un único mensaje UTF-8 de hasta 1024 bytes y exige forma JSON canónica exacta (orden `version`, `caseId`, `state`, `revision`, `validUntil`, sin BOM, espacios, escapes ni claves repetidas o números redondeados), comparando los bytes con la serialización canónica del resultado; no almacena, no reenvía ni reproduce el contenido rechazado.
 
 ```sh
 printf '%s' '{"version":1,"caseId":"00000000-0000-4000-8000-000000000001","state":"held","revision":1,"validUntil":"2026-12-01T10:00:00.000Z"}' | node dist/limited-sync/preflight.cjs

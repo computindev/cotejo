@@ -245,7 +245,7 @@ async function loadScopedPermissionInTx(
           WHERE spe.tenant_id = sp.tenant_id
             AND spe.legal_entity_id = sp.legal_entity_id
             AND spe.permission_id = sp.id
-          ORDER BY spe.recorded_at DESC, spe.id DESC
+          ORDER BY spe.event_seq DESC
           LIMIT 1
        ) ev ON TRUE
       WHERE sp.tenant_id = $1
@@ -279,7 +279,6 @@ export async function grantScopedPermission(
     pool,
     scope,
     async (client) => {
-      const dbNow = await readDbNow(client);
       const authoritativeRut = await resolveAuthoritativeEntityRut(client, scope);
       if (input.claimedEntityRut !== undefined) {
         const claimed = normalizeCanonicalRutForComparison(input.claimedEntityRut);
@@ -294,7 +293,7 @@ export async function grantScopedPermission(
            device_id, environment, purpose, operations, allowed_fields,
            granted_by_actor_id, valid_from, valid_until, recorded_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, clock_timestamp())
          RETURNING id`,
         [
           scope.tenantId,
@@ -310,7 +309,6 @@ export async function grantScopedPermission(
           input.grantedByActorId,
           input.validFrom,
           input.validUntil,
-          dbNow,
         ],
       );
       const permissionId = inserted.rows[0]!.id;
@@ -320,7 +318,7 @@ export async function grantScopedPermission(
            tenant_id, legal_entity_id, permission_id, event_type, actor_id,
            operations, allowed_fields, valid_from, valid_until, reason_code, recorded_at
          )
-         VALUES ($1, $2, $3, 'granted', $4, $5, $6, $7, $8, 'INITIAL_GRANT', $9)`,
+         VALUES ($1, $2, $3, 'granted', $4, $5, $6, $7, $8, 'INITIAL_GRANT', clock_timestamp())`,
         [
           scope.tenantId,
           scope.legalEntityId,
@@ -330,7 +328,6 @@ export async function grantScopedPermission(
           allowedFields,
           input.validFrom,
           input.validUntil,
-          dbNow,
         ],
       );
 
@@ -361,7 +358,6 @@ export async function updateScopedPermission(
     pool,
     scope,
     async (client) => {
-      const dbNow = await readDbNow(client);
       const current = await loadScopedPermissionInTx(client, scope, input.permissionId);
       if (!current) {
         throw new Error('PERMISSION_NOT_FOUND');
@@ -375,7 +371,7 @@ export async function updateScopedPermission(
            tenant_id, legal_entity_id, permission_id, event_type, actor_id,
            operations, allowed_fields, valid_from, valid_until, reason_code, recorded_at
          )
-         VALUES ($1, $2, $3, 'updated', $4, $5, $6, $7, $8, $9, $10)`,
+         VALUES ($1, $2, $3, 'updated', $4, $5, $6, $7, $8, $9, clock_timestamp())`,
         [
           scope.tenantId,
           scope.legalEntityId,
@@ -386,7 +382,6 @@ export async function updateScopedPermission(
           input.validFrom,
           input.validUntil,
           input.reasonCode,
-          dbNow,
         ],
       );
 
@@ -412,20 +407,21 @@ export async function revokeScopedPermission(
     pool,
     scope,
     async (client) => {
-      const dbNow = await readDbNow(client);
       const current = await loadScopedPermissionInTx(client, scope, input.permissionId);
       if (!current) {
         throw new Error('PERMISSION_NOT_FOUND');
       }
 
       const alreadyRevoked = current.status === 'revoked';
+      let revokedAt = current.recordedAt;
       if (!alreadyRevoked) {
-        await client.query(
+        const revRow = await client.query<{ recorded_at: Date }>(
           `INSERT INTO scoped_permission_events (
              tenant_id, legal_entity_id, permission_id, event_type, actor_id,
              operations, allowed_fields, valid_from, valid_until, reason_code, recorded_at
            )
-           VALUES ($1, $2, $3, 'revoked', $4, $5, $6, $7, $8, $9, $10)`,
+           VALUES ($1, $2, $3, 'revoked', $4, $5, $6, $7, $8, $9, clock_timestamp())
+           RETURNING recorded_at`,
           [
             scope.tenantId,
             scope.legalEntityId,
@@ -436,9 +432,9 @@ export async function revokeScopedPermission(
             current.validFrom,
             current.validUntil,
             input.reasonCode,
-            dbNow,
           ],
         );
+        revokedAt = new Date(revRow.rows[0]!.recorded_at);
       }
 
       // Cancel every in-flight pending delivery for this permission atomically.
@@ -451,7 +447,7 @@ export async function revokeScopedPermission(
               WHERE pde.tenant_id = pd.tenant_id
                 AND pde.legal_entity_id = pd.legal_entity_id
                 AND pde.delivery_id = pd.id
-              ORDER BY pde.recorded_at DESC, pde.id DESC
+              ORDER BY pde.event_seq DESC
               LIMIT 1
            ) latest ON TRUE
           WHERE pd.tenant_id = $1
@@ -468,7 +464,7 @@ export async function revokeScopedPermission(
              tenant_id, legal_entity_id, delivery_id, permission_id,
              event_type, reason_code, actor_id, recorded_at
            )
-           VALUES ($1, $2, $3, $4, 'cancelled_on_revocation', $5, $6, $7)`,
+           VALUES ($1, $2, $3, $4, 'cancelled_on_revocation', $5, $6, clock_timestamp())`,
           [
             scope.tenantId,
             scope.legalEntityId,
@@ -476,7 +472,6 @@ export async function revokeScopedPermission(
             input.permissionId,
             input.reasonCode || 'PERMISSION_REVOKED_IN_FLIGHT',
             input.actorId,
-            dbNow,
           ],
         );
         cancelledDeliveryIds.push(row.id);
@@ -486,7 +481,7 @@ export async function revokeScopedPermission(
         permissionId: input.permissionId,
         status: 'revoked',
         alreadyRevoked,
-        revokedAt: alreadyRevoked ? current.recordedAt : dbNow,
+        revokedAt,
         cancelledDeliveryIds,
       };
     },
@@ -634,13 +629,13 @@ export async function enqueuePermissionDelivery(
         throw new Error(`PERMISSION_DENIED: OPERATION_NOT_PERMITTED (${input.operation})`);
       }
 
-      const inserted = await client.query<{ id: string }>(
+      const inserted = await client.query<{ id: string; recorded_at: Date }>(
         `INSERT INTO permission_deliveries (
            tenant_id, legal_entity_id, permission_id, operation, purpose,
            requested_fields, environment, payload_ref, recorded_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         RETURNING id`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, clock_timestamp())
+         RETURNING id, recorded_at`,
         [
           scope.tenantId,
           scope.legalEntityId,
@@ -650,24 +645,23 @@ export async function enqueuePermissionDelivery(
           requestedFields,
           input.environment,
           input.payloadRef,
-          dbNow,
         ],
       );
       const deliveryId = inserted.rows[0]!.id;
+      const recordedAt = new Date(inserted.rows[0]!.recorded_at);
 
       await client.query(
         `INSERT INTO permission_delivery_events (
            tenant_id, legal_entity_id, delivery_id, permission_id,
            event_type, reason_code, actor_id, recorded_at
          )
-         VALUES ($1, $2, $3, $4, 'queued', 'ENQUEUED_WITH_ACTIVE_GRANT', $5, $6)`,
+         VALUES ($1, $2, $3, $4, 'queued', 'ENQUEUED_WITH_ACTIVE_GRANT', $5, clock_timestamp())`,
         [
           scope.tenantId,
           scope.legalEntityId,
           deliveryId,
           input.permissionId,
           input.actorId,
-          dbNow,
         ],
       );
 
@@ -681,7 +675,7 @@ export async function enqueuePermissionDelivery(
         payloadRef: input.payloadRef,
         latestStatus: 'queued',
         latestReasonCode: 'ENQUEUED_WITH_ACTIVE_GRANT',
-        recordedAt: dbNow,
+        recordedAt,
       };
     },
     { serializeEntityWrites: true },
@@ -728,7 +722,7 @@ export async function listPermissionDeliveries(
               WHERE pde.tenant_id = pd.tenant_id
                 AND pde.legal_entity_id = pd.legal_entity_id
                 AND pde.delivery_id = pd.id
-              ORDER BY pde.recorded_at DESC, pde.id DESC
+              ORDER BY pde.event_seq DESC
               LIMIT 1
            ) latest ON TRUE
           ORDER BY pd.recorded_at DESC, pd.id DESC`,
@@ -761,14 +755,19 @@ export async function processPendingPermissionDeliveries(
   scope: TenantScope,
   options: {
     workerActorId: string;
-    evaluatedAtOverride?: Date;
+    evaluatedAtOverride?: Date | (() => Date);
   },
 ): Promise<ProcessPendingDeliveriesResult> {
   return withTenantTx(
     pool,
     scope,
     async (client) => {
-      const dbNow = options.evaluatedAtOverride ?? (await readDbNow(client));
+      const resolveItemNow = async (): Promise<Date> => {
+        if (typeof options.evaluatedAtOverride === 'function') {
+          return options.evaluatedAtOverride();
+        }
+        return options.evaluatedAtOverride ?? (await readDbNow(client));
+      };
       const authoritativeEntityRut = await resolveAuthoritativeEntityRut(client, scope);
 
       const pending = await client.query<{
@@ -792,7 +791,7 @@ export async function processPendingPermissionDeliveries(
               WHERE pde.tenant_id = pd.tenant_id
                 AND pde.legal_entity_id = pd.legal_entity_id
                 AND pde.delivery_id = pd.id
-              ORDER BY pde.recorded_at DESC, pde.id DESC
+              ORDER BY pde.event_seq DESC
               LIMIT 1
            ) latest ON TRUE
           WHERE latest.event_type IN ('queued', 'revalidated')
@@ -805,6 +804,9 @@ export async function processPendingPermissionDeliveries(
       const blockedScopeIds: string[] = [];
 
       for (const item of pending.rows) {
+        // Re-read the database clock immediately before evaluating each item so a grant
+        // expiring mid-batch never releases subsequent deliveries.
+        const itemNow = await resolveItemNow();
         const grant = await loadScopedPermissionInTx(client, scope, item.permission_id);
         if (!grant) {
           await client.query(
@@ -812,8 +814,8 @@ export async function processPendingPermissionDeliveries(
                tenant_id, legal_entity_id, delivery_id, permission_id,
                event_type, reason_code, actor_id, recorded_at
              )
-             VALUES ($1, $2, $3, $4, 'blocked_scope', 'PERMISSION_NOT_FOUND', $5, $6)`,
-            [scope.tenantId, scope.legalEntityId, item.id, item.permission_id, options.workerActorId, dbNow],
+             VALUES ($1, $2, $3, $4, 'blocked_scope', 'PERMISSION_NOT_FOUND', $5, clock_timestamp())`,
+            [scope.tenantId, scope.legalEntityId, item.id, item.permission_id, options.workerActorId],
           );
           blockedScopeIds.push(item.id);
           continue;
@@ -834,7 +836,7 @@ export async function processPendingPermissionDeliveries(
             operation: 'deliver_results',
             requestedFields: item.requested_fields,
           },
-          dbNow,
+          itemNow,
         );
 
         const operationStillAllowed = grant.operations.includes(item.operation);
@@ -844,8 +846,8 @@ export async function processPendingPermissionDeliveries(
                tenant_id, legal_entity_id, delivery_id, permission_id,
                event_type, reason_code, actor_id, recorded_at
              )
-             VALUES ($1, $2, $3, $4, 'delivered', 'REVALIDATED_AT_DELIVERY', $5, $6)`,
-            [scope.tenantId, scope.legalEntityId, item.id, item.permission_id, options.workerActorId, dbNow],
+             VALUES ($1, $2, $3, $4, 'delivered', 'REVALIDATED_AT_DELIVERY', $5, clock_timestamp())`,
+            [scope.tenantId, scope.legalEntityId, item.id, item.permission_id, options.workerActorId],
           );
           deliveredIds.push(item.id);
         } else if (evalRes.blockers.includes('PERMISSION_REVOKED')) {
@@ -854,8 +856,8 @@ export async function processPendingPermissionDeliveries(
                tenant_id, legal_entity_id, delivery_id, permission_id,
                event_type, reason_code, actor_id, recorded_at
              )
-             VALUES ($1, $2, $3, $4, 'cancelled_on_revocation', 'PERMISSION_REVOKED', $5, $6)`,
-            [scope.tenantId, scope.legalEntityId, item.id, item.permission_id, options.workerActorId, dbNow],
+             VALUES ($1, $2, $3, $4, 'cancelled_on_revocation', 'PERMISSION_REVOKED', $5, clock_timestamp())`,
+            [scope.tenantId, scope.legalEntityId, item.id, item.permission_id, options.workerActorId],
           );
           cancelledOnRevocationIds.push(item.id);
         } else if (
@@ -867,8 +869,8 @@ export async function processPendingPermissionDeliveries(
                tenant_id, legal_entity_id, delivery_id, permission_id,
                event_type, reason_code, actor_id, recorded_at
              )
-             VALUES ($1, $2, $3, $4, 'blocked_expired', 'PERMISSION_EXPIRED', $5, $6)`,
-            [scope.tenantId, scope.legalEntityId, item.id, item.permission_id, options.workerActorId, dbNow],
+             VALUES ($1, $2, $3, $4, 'blocked_expired', 'PERMISSION_EXPIRED', $5, clock_timestamp())`,
+            [scope.tenantId, scope.legalEntityId, item.id, item.permission_id, options.workerActorId],
           );
           blockedExpiredIds.push(item.id);
         } else {
@@ -878,8 +880,8 @@ export async function processPendingPermissionDeliveries(
                tenant_id, legal_entity_id, delivery_id, permission_id,
                event_type, reason_code, actor_id, recorded_at
              )
-             VALUES ($1, $2, $3, $4, 'blocked_scope', $5, $6, $7)`,
-            [scope.tenantId, scope.legalEntityId, item.id, item.permission_id, reason, options.workerActorId, dbNow],
+             VALUES ($1, $2, $3, $4, 'blocked_scope', $5, $6, clock_timestamp())`,
+            [scope.tenantId, scope.legalEntityId, item.id, item.permission_id, reason, options.workerActorId],
           );
           blockedScopeIds.push(item.id);
         }

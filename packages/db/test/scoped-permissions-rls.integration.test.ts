@@ -449,4 +449,118 @@ describe('PostgreSQL 17 Scoped Entity Permissions & Delivery Queue (014 FORCE RL
     expect(expiredRun.deliveredIds).not.toContain(expQueued.id);
     expect(expiredRun.blockedExpiredIds).toContain(expQueued.id);
   });
+
+  it('orders same-timestamp events monotonically via event_seq and refreshes clock per delivery item mid-batch', async () => {
+    const scope = { tenantId: tenantA, legalEntityId: entityA2 };
+    const now = new Date();
+    const validFrom = new Date(now.getTime() - 60_000);
+    const validUntil = new Date(now.getTime() + 60_000);
+
+    // 1. Even if a grant and revocation share the exact same recorded_at timestamp AND
+    // the revocation has a lexicographically smaller UUID, event_seq DESC ensures revocation wins!
+    const grant = await grantScopedPermission(runtimePool, scope, {
+      subjectPersonId: 'person-seq-test',
+      applicationId: 'cotejo-cli',
+      deviceId: 'dev-seq',
+      environment: 'local',
+      purpose: 'deliver_results',
+      operations: ['start_review', 'deliver_results'],
+      allowedFields: ['obligation.folio'],
+      validFrom,
+      validUntil,
+      grantedByActorId: 'owner-a2',
+    });
+
+    await withTenantTx(
+      runtimePool,
+      scope,
+      async (client) => {
+        const sameTimestamp = new Date('2026-12-01T12:00:00.000Z');
+        await client.query(
+          `INSERT INTO scoped_permission_events (
+             id, tenant_id, legal_entity_id, permission_id, event_type, actor_id,
+             operations, allowed_fields, valid_from, valid_until, reason_code, recorded_at
+           )
+           VALUES
+             ('ffffffff-ffff-4fff-8fff-ffffffffffff', $1, $2, $3, 'updated', 'owner-a2', $4, $5, $6, $7, 'TIE_UPDATE', $8),
+             ('00000000-0000-4000-8000-000000000001', $1, $2, $3, 'revoked', 'owner-a2', $4, $5, $6, $7, 'TIE_REVOKE', $8)`,
+          [
+            scope.tenantId,
+            scope.legalEntityId,
+            grant.id,
+            ['start_review', 'deliver_results'],
+            ['obligation.folio'],
+            validFrom,
+            validUntil,
+            sameTimestamp,
+          ],
+        );
+      },
+      { serializeEntityWrites: true },
+    );
+
+    const afterTie = await revalidateScopedPermission(runtimePool, scope, {
+      permissionId: grant.id,
+      subjectPersonId: 'person-seq-test',
+      applicationId: 'cotejo-cli',
+      deviceId: 'dev-seq',
+      environment: 'local',
+      purpose: 'deliver_results',
+      checkpoint: 'deliver_result',
+      operation: 'deliver_results',
+      requestedFields: ['obligation.folio'],
+    });
+    expect(afterTie?.allowed).toBe(false);
+    expect(afterTie?.blockers).toContain('PERMISSION_REVOKED');
+
+    // 2. Per-item clock refresh: two queued items under a grant that expires between item 1 and item 2.
+    const midGrant = await grantScopedPermission(runtimePool, scope, {
+      subjectPersonId: 'person-mid-exp',
+      applicationId: 'cotejo-cli',
+      deviceId: 'dev-mid',
+      environment: 'local',
+      purpose: 'deliver_results',
+      operations: ['start_review', 'deliver_results'],
+      allowedFields: ['obligation.folio'],
+      validFrom,
+      validUntil,
+      grantedByActorId: 'owner-a2',
+    });
+    const d1 = await enqueuePermissionDelivery(runtimePool, scope, {
+      permissionId: midGrant.id,
+      subjectPersonId: 'person-mid-exp',
+      applicationId: 'cotejo-cli',
+      deviceId: 'dev-mid',
+      environment: 'local',
+      purpose: 'deliver_results',
+      operation: 'deliver_results',
+      requestedFields: ['obligation.folio'],
+      payloadRef: 'mid-batch-1',
+      actorId: 'worker-mid',
+    });
+    const d2 = await enqueuePermissionDelivery(runtimePool, scope, {
+      permissionId: midGrant.id,
+      subjectPersonId: 'person-mid-exp',
+      applicationId: 'cotejo-cli',
+      deviceId: 'dev-mid',
+      environment: 'local',
+      purpose: 'deliver_results',
+      operation: 'deliver_results',
+      requestedFields: ['obligation.folio'],
+      payloadRef: 'mid-batch-2',
+      actorId: 'worker-mid',
+    });
+
+    let tick = 0;
+    const midBatchRun = await processPendingPermissionDeliveries(runtimePool, scope, {
+      workerActorId: 'bg-worker-mid',
+      evaluatedAtOverride: () => {
+        tick += 1;
+        return tick === 1 ? new Date(validUntil.getTime() - 1) : validUntil;
+      },
+    });
+    expect(midBatchRun.deliveredIds).toContain(d1.id);
+    expect(midBatchRun.deliveredIds).not.toContain(d2.id);
+    expect(midBatchRun.blockedExpiredIds).toContain(d2.id);
+  });
 });

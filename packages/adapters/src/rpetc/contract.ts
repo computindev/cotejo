@@ -512,7 +512,15 @@ export const RpetcDebtorCessionRecordSchema = z.object({
   documentType: RpetcDocumentTypeSchema,
   folio: z.string().min(1).transform((raw, ctx) => {
     try {
-      return canonicalizeFolio(raw);
+      const canonical = canonicalizeFolio(raw);
+      if (canonical.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: 'Folio cannot be empty after canonicalization',
+        });
+        return z.NEVER;
+      }
+      return canonical;
     } catch (err) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,

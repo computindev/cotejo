@@ -724,5 +724,37 @@ describe('RPETC network-free simulator scenarios', () => {
     expect(
       projectRpetcDownloadToCoverage({ ...dlA.data, taskId: 'other-task-id' }, statusA.data, BASE_TIME),
     ).toMatchObject({ coverageStatus: 'partial', effectiveAt: null, reason: 'STATUS_DOWNLOAD_MISMATCH' });
+
+    // Formatted (dotted) RUTs in access context work consistently across create, status, and download.
+    const formattedAccess = makeAccess({
+      certificateActor: { ...accessA.certificateActor, actorRut: '11.111.111-1' },
+      debtorEntity: { ...accessA.debtorEntity, debtorRut: '76.000.001-9' },
+      permission: { ...accessA.permission, debtorRut: '76.000.001-9', actorRut: '11.111.111-1' },
+    });
+    const createdFmt = sim.createDebtorReport(formattedAccess, makeCreateRequest({ idempotencyKey: 'dotted-rut-ok' }));
+    expect(createdFmt.ok).toBe(true);
+    if (!createdFmt.ok) return;
+    const statusFmt = sim.getReportStatus(formattedAccess, {
+      contractVersion: RPETC_CONTRACT_VERSION,
+      operation: 'get_report_status',
+      environment: 'certification',
+      debtorRut: '76.000.001-9',
+      taskId: createdFmt.data.taskId,
+    });
+    expect(statusFmt.ok).toBe(true);
+    if (!statusFmt.ok || statusFmt.data.status !== 'ready') return;
+    expect(
+      sim.downloadReport(formattedAccess, {
+        contractVersion: RPETC_CONTRACT_VERSION,
+        operation: 'download_report',
+        environment: 'certification',
+        debtorRut: '76.000.001-9',
+        taskId: createdFmt.data.taskId,
+        downloadToken: statusFmt.data.downloadToken,
+      }).ok,
+    ).toBe(true);
+
+    // Whitespace-only folio is rejected after canonicalization.
+    expect(RpetcDebtorCessionRecordSchema.safeParse({ ...makeSyntheticCession(), folio: '   ' }).success).toBe(false);
   });
 });

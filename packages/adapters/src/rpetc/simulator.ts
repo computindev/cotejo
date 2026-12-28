@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import {
   RPETC_CONTRACT_VERSION,
+  RpetcAccessContextSchema,
   RpetcCreateDebtorReportRequestSchema,
   RpetcCreateDebtorReportResponseSchema,
   RpetcDownloadReportRequestSchema,
@@ -200,8 +201,9 @@ export function createRpetcDebtorSimulator(
       rawRequest: unknown,
     ): RpetcSimulatorResult<RpetcCreateDebtorReportResponse> {
       const now = clock();
+      const parsedAccess = RpetcAccessContextSchema.safeParse(access);
       const gate = evaluateRpetcAccessReadiness(access, environment, 'create_debtor_report', now);
-      if (!gate.allowed) {
+      if (!gate.allowed || !parsedAccess.success) {
         return {
           ok: false,
           failureKind: 'access_denied',
@@ -210,6 +212,7 @@ export function createRpetcDebtorSimulator(
           accessBlockers: gate.blockers,
         };
       }
+      const normAccess = parsedAccess.data;
 
       const parsedReq = RpetcCreateDebtorReportRequestSchema.safeParse(rawRequest);
       if (!parsedReq.success) {
@@ -230,7 +233,7 @@ export function createRpetcDebtorSimulator(
           accessBlockers: ['ENVIRONMENT_MISMATCH'],
         };
       }
-      if (req.debtorRut !== access.debtorEntity.debtorRut) {
+      if (req.debtorRut !== normAccess.debtorEntity.debtorRut) {
         return {
           ok: false,
           failureKind: 'access_denied',
@@ -239,7 +242,7 @@ export function createRpetcDebtorSimulator(
           accessBlockers: ['DEBTOR_MISMATCH'],
         };
       }
-      if (req.actorRut !== access.certificateActor.actorRut) {
+      if (req.actorRut !== normAccess.certificateActor.actorRut) {
         return {
           ok: false,
           failureKind: 'access_denied',
@@ -365,8 +368,9 @@ export function createRpetcDebtorSimulator(
       rawRequest: unknown,
     ): RpetcSimulatorResult<RpetcReportStatusResponse> {
       const now = clock();
+      const parsedAccess = RpetcAccessContextSchema.safeParse(access);
       const gate = evaluateRpetcAccessReadiness(access, environment, 'get_report_status', now);
-      if (!gate.allowed) {
+      if (!gate.allowed || !parsedAccess.success) {
         return {
           ok: false,
           failureKind: 'access_denied',
@@ -375,6 +379,7 @@ export function createRpetcDebtorSimulator(
           accessBlockers: gate.blockers,
         };
       }
+      const normAccess = parsedAccess.data;
 
       const parsedReq = RpetcReportStatusRequestSchema.safeParse(rawRequest);
       if (!parsedReq.success) {
@@ -395,7 +400,7 @@ export function createRpetcDebtorSimulator(
           accessBlockers: ['ENVIRONMENT_MISMATCH'],
         };
       }
-      if (req.debtorRut !== access.debtorEntity.debtorRut) {
+      if (req.debtorRut !== normAccess.debtorEntity.debtorRut) {
         return {
           ok: false,
           failureKind: 'access_denied',
@@ -546,8 +551,9 @@ export function createRpetcDebtorSimulator(
       rawRequest: unknown,
     ): RpetcSimulatorResult<RpetcDownloadReportResponse> {
       const now = clock();
+      const parsedAccess = RpetcAccessContextSchema.safeParse(access);
       const gate = evaluateRpetcAccessReadiness(access, environment, 'download_report', now);
-      if (!gate.allowed) {
+      if (!gate.allowed || !parsedAccess.success) {
         return {
           ok: false,
           failureKind: 'access_denied',
@@ -556,6 +562,7 @@ export function createRpetcDebtorSimulator(
           accessBlockers: gate.blockers,
         };
       }
+      const normAccess = parsedAccess.data;
 
       const parsedReq = RpetcDownloadReportRequestSchema.safeParse(rawRequest);
       if (!parsedReq.success) {
@@ -576,7 +583,7 @@ export function createRpetcDebtorSimulator(
           accessBlockers: ['ENVIRONMENT_MISMATCH'],
         };
       }
-      if (req.debtorRut !== access.debtorEntity.debtorRut) {
+      if (req.debtorRut !== normAccess.debtorEntity.debtorRut) {
         return {
           ok: false,
           failureKind: 'access_denied',

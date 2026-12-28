@@ -72,13 +72,56 @@ describe('Verified batch v1 — one obligation at the supplied cut-off', () => {
     });
   });
 
+  it('requires a new statement per account and a new reconciliation after export', () => {
+    const after = evaluate({ latestBatchRecordedAt: at(-5) });
+    expect(after).toMatchObject({ status: 'ready', caveats: expect.arrayContaining(['REAPPROVED_AFTER_BATCH']) });
+    for (const effectiveAt of [at(-6), at(-5)]) {
+      const result = evaluate({ latestBatchRecordedAt: at(-5),
+        statements: [bank, { ...invoice().statements[1]!, effectiveAt }] });
+      expect(result).toMatchObject({ status: 'held', controls: { payments: { status: 'missing',
+        causes: [{ code: 'BANK_STATEMENT_NOT_AFTER_BATCH', accountId: 'b' }],
+      } } });
+    }
+    expect(evaluate({ latestBatchRecordedAt: at(-2) })).toMatchObject({ status: 'held',
+      controls: { payments: { status: 'missing' } },
+      blockers: expect.arrayContaining(['RECONCILIATION_NOT_AFTER_BATCH']),
+    });
+  });
+
+  it('requires approval strictly later than all evidence and keeps the account on future causes', () => {
+    const f = invoice();
+    for (const key of ['cession', 'reconciliation', 'duplicate', 'claimWindow', 'rpetc', 'purchases', 'payee', 'permission'] as const) {
+      expect(evaluate({ [key]: { ...f[key], recordedAt: approval.recordedAt } })).toMatchObject({
+        status: 'held', blockers: expect.arrayContaining(['APPROVAL_PREDATES_EVIDENCE']),
+      });
+    }
+    const result = evaluate({ statements: [bank, { ...f.statements[1]!, recordedAt: at(1) }] });
+    expect(result.controls.payments.causes).toContainEqual({ code: 'FUTURE_EVIDENCE', accountId: 'b' });
+    expect(evaluate({ statements: [{ ...bank, recordedAt: approval.recordedAt }, f.statements[1]!],
+      reconciliation: { ...f.reconciliation!, recordedAt: approval.recordedAt } }).status).toBe('held');
+  });
+
+  it.each(['mark_duplicate', 'hold_payment', 'redirect_to_cessionaire', 'escalate'] as const)(
+    'retains %s and prior batch causes even behind a cession', (action) => {
+      const duplicate = action === 'mark_duplicate';
+      const code = duplicate ? 'MARKED_DUPLICATE' : 'HELD_BY_DECISION';
+      const result = evaluate({ latestBatchRecordedAt: at(-5), confirmedCessionEvidenceCount: 1,
+        latestDecision: { ...approval, action } });
+      expect(result.controls[duplicate ? 'duplicates' : 'approval'].causes).toContainEqual({ code });
+      expect(result.controls.payments.causes).toContainEqual({ code: 'ALREADY_IN_PAYMENT_BATCH' });
+      expect(result.blockers).toEqual(expect.arrayContaining([code, 'CESSION_DETECTED', 'ALREADY_IN_PAYMENT_BATCH']));
+    },
+  );
+
   it('requires C4 for DTE 33 only, never treats an unsupported document as payable', () => {
     expect(evaluate({ claimWindow: null }).status).toBe('held');
     expect(evaluate({ documentType: 'dte_34', claimWindow: null })).toMatchObject({
       status: 'ready', controls: { claimWindow: { status: 'not_applicable' } },
     });
     for (const documentType of ['dte_61', 'dte_56', 'dte_39', 'other'] as const) {
-      expect(evaluate({ documentType }).status).toBe('held');
+      expect(evaluate({ documentType, claimWindow: null })).toMatchObject({
+        status: 'held', blockers: ['DOCUMENT_NOT_PAYABLE'],
+      });
     }
   });
 
@@ -118,6 +161,28 @@ describe('Verified batch v1 — one obligation at the supplied cut-off', () => {
       'LATE_CESSION_DETECTED', 'PARTIAL_PAYMENT', 'AMBIGUOUS_BANK_PAYMENT', 'BANK_STATEMENT_MISSING',
       'UNLINKED_CREDIT_NOTE', 'PURCHASES_MONTH_MISSING', 'ECONOMIC_DUPLICATE_CANDIDATE',
     ]));
+  });
+
+  it('isolates each assessment timing, account inventory and batch consistency guard', () => {
+    const f = invoice();
+    const b = f.statements[1]!;
+    const cases: [Partial<VerifiedBatchInput>, string][] = [
+      [{ cession: { ...f.cession!, recordedAt: at(-4) } }, 'ASSESSMENT_MISMATCH'],
+      [{ reconciliation: { ...f.reconciliation!, result: 'clean' } }, 'ASSESSMENT_MISMATCH'],
+      [{ reconciliation: { ...f.reconciliation!, cleanValidUntil: ttl.validUntil } }, 'ASSESSMENT_MISMATCH'],
+      [{ requiredAccountIds: ['a', 'b', 'a'] }, 'BANK_ACCOUNT_MISMATCH'],
+      [{ statements: [bank, b, { ...bank, accountId: 'c', id: 'statement-c' }] }, 'BANK_ACCOUNT_MISMATCH'],
+      [{ statements: [bank, b, { ...bank, id: 'statement-c' }] }, 'BANK_ACCOUNT_MISMATCH'],
+      [{ statements: [bank, { ...b, id: bank.id }] }, 'BANK_ACCOUNT_MISMATCH'],
+      [{ reconciliation: { ...f.reconciliation!, recordedAt: at(-4) } }, 'ASSESSMENT_MISMATCH'],
+      [{ duplicate: { ...f.duplicate!, recordedAt: at(-4) } }, 'ASSESSMENT_MISMATCH'],
+      [{ claimWindow: { ...f.claimWindow!, recordedAt: at(-4) } }, 'ASSESSMENT_MISMATCH'],
+      [{ documentType: 'dte_34' }, 'ASSESSMENT_MISMATCH'],
+      [{ latestBatchId: 'batch-1' }, 'INVALID_INPUT'],
+    ];
+    for (const [change, code] of cases) {
+      expect(evaluate(change), JSON.stringify(change)).toMatchObject({ status: 'held', blockers: [code] });
+    }
   });
 
   it('rejects gaps, stale or mismatched assessments and unsupported approval evidence', () => {

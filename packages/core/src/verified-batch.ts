@@ -3,7 +3,8 @@ import { DEFAULT_MAX_SNAPSHOT_AGE_MS } from './evaluate-cession.js';
 import { ClaimWindowReasonCodeSchema } from './evaluate-claim-window.js';
 import { DuplicateReasonCodeSchema, DEFAULT_RCV_SNAPSHOT_MAX_AGE_MS } from './evaluate-duplicate.js';
 import {
-  evaluatePaymentReadiness, PaymentReadinessFactsSchema, ReadinessBlockerSchema,
+  evaluatePaymentReadiness, readinessDecisionFacts, PaymentReadinessFactsSchema, ReadinessBlockerSchema,
+  type ReadinessCaveat,
   ReadinessControlFactSchema, ReadinessDecisionFactSchema,
 } from './payment-readiness.js';
 import { DEFAULT_BANK_SNAPSHOT_MAX_AGE_MS, ReconciliationReasonCodeSchema } from './reconcile-payments.js';
@@ -68,6 +69,7 @@ export const VerifiedBatchReasonSchema = z.enum([
   'RPETC_NOT_OFFICIAL', 'RPETC_PERIOD_NOT_COVERED', 'BANK_ACCOUNTS_MISSING',
   'BANK_ACCOUNT_MISMATCH', 'BANK_STATEMENT_MISSING', 'BANK_STATEMENT_INCOMPLETE',
   'BANK_STATEMENT_EXPIRED', 'BANK_PERIOD_NOT_COVERED', 'AMBIGUOUS_BANK_PAYMENT',
+  'BANK_STATEMENT_NOT_AFTER_BATCH', 'RECONCILIATION_NOT_AFTER_BATCH',
   'RECONCILIATION_MISSING', 'DUPLICATE_CHECK_MISSING', 'DUPLICATE_CHECK_EXPIRED',
   'CLAIM_WINDOW_MISSING', 'CLAIM_WINDOW_EXPIRED', 'PURCHASES_MISSING', 'PURCHASES_INCOMPLETE',
   'PURCHASES_EXPIRED', 'PURCHASES_MONTH_MISSING', 'LINKED_CREDIT_NOTE', 'UNLINKED_CREDIT_NOTE',
@@ -107,7 +109,8 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
     cession: check(initial), payments: check(initial), duplicates: check(initial), notes: check(initial),
     claimWindow: check(initial), payee: check(initial), permission: check(initial), approval: check(initial),
   };
-  const held = (blockers: Reason[]) => ({ status: 'held' as const, validUntil: null, policyVersion, controls, blockers });
+  const caveats: ReadinessCaveat[] = [];
+  const held = (blockers: Reason[]) => ({ status: 'held' as const, validUntil: null, policyVersion, controls, blockers, caveats });
   if (!parsed.success || !instant.success) {
     for (const control of Object.values(controls)) block(control, 'missing', 'INVALID_INPUT');
     return held(['INVALID_INPUT']);
@@ -122,11 +125,16 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
   const readiness = evaluatePaymentReadiness(f, now);
   const { cession, payments, duplicates, notes, claimWindow, payee, permission, approval } = controls;
   const decision = f.latestDecision;
-  const { rpetc, purchases, reconciliation } = f;
+  const { rpetc, purchases, reconciliation, latestBatchRecordedAt: batch } = f;
+  const flags = readinessDecisionFacts(f);
+  caveats.push(...readiness.caveats);
+  if (flags.markedDuplicate) block(duplicates, 'conflict', 'MARKED_DUPLICATE');
+  if (flags.held) block(approval, 'conflict', 'HELD_BY_DECISION');
+  if (batch && !flags.reapproved) block(payments, 'conflict', 'ALREADY_IN_PAYMENT_BATCH');
 
-  function visible(control: Control, recordedAt: Date) {
-    if (recordedAt > now) block(control, 'missing', 'FUTURE_EVIDENCE');
-    if (decision && recordedAt > decision.recordedAt) block(approval, 'conflict', 'APPROVAL_PREDATES_EVIDENCE');
+  function visible(control: Control, recordedAt: Date, detail: { accountId?: string } = {}) {
+    if (recordedAt > now) block(control, 'missing', 'FUTURE_EVIDENCE', detail);
+    if (decision && recordedAt >= decision.recordedAt) block(approval, 'conflict', 'APPROVAL_PREDATES_EVIDENCE', detail);
   }
   function expires(control: Control, until: Date, code: Reason, detail: { accountId?: string } = {}) {
     if (!control.validUntil || until < control.validUntil) control.validUntil = until;
@@ -136,7 +144,7 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
     control: Control, source: z.infer<typeof evidence>, ttl: number,
     incomplete: Reason, expired: Reason, detail: { accountId?: string } = {},
   ) {
-    visible(control, source.recordedAt);
+    visible(control, source.recordedAt, detail);
     if (source.effectiveAt > source.recordedAt) block(control, 'missing', 'FUTURE_EVIDENCE', detail);
     if (source.status !== 'complete') block(control, 'missing', incomplete, detail);
     expires(control, new Date(Math.min(+source.validUntil, +source.effectiveAt + ttl)), expired, detail);
@@ -176,12 +184,15 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
   if (!reconciliation) block(payments, 'missing', 'RECONCILIATION_MISSING');
   else {
     visible(payments, reconciliation.recordedAt);
+    if (batch && reconciliation.recordedAt <= batch) block(payments, 'missing', 'RECONCILIATION_NOT_AFTER_BATCH');
     const reason = reconciliation.reasonCode;
-    if (reason === 'BANK_SNAPSHOT_EXPIRED') block(payments, 'expired', reason);
+    if (reason === 'PAYMENT_NOT_FOUND_IN_STATEMENT') {
+      if (reconciliation.result !== 'exception' || reconciliation.cleanValidUntil !== null) {
+        block(payments, 'conflict', 'ASSESSMENT_MISMATCH');
+      }
+    } else if (reason === 'BANK_SNAPSHOT_EXPIRED') block(payments, 'expired', reason);
     else if (reconciliation.result === 'missing_evidence') block(payments, 'missing', reason);
-    else if (reason !== 'PAYMENT_NOT_FOUND_IN_STATEMENT' || reconciliation.result !== 'exception' || reconciliation.cleanValidUntil !== null) {
-      block(payments, 'conflict', reason);
-    }
+    else block(payments, 'conflict', reason);
   }
   const required = new Set(f.requiredAccountIds);
   const covered = new Set<string>();
@@ -196,6 +207,7 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
     covered.add(accountId);
     statementIds.add(statement.id);
     snapshot(payments, statement, DEFAULT_BANK_SNAPSHOT_MAX_AGE_MS, 'BANK_STATEMENT_INCOMPLETE', 'BANK_STATEMENT_EXPIRED', { accountId });
+    if (batch && statement.effectiveAt <= batch) block(payments, 'missing', 'BANK_STATEMENT_NOT_AFTER_BATCH', { accountId });
     if (!statement.periodCovered) block(payments, 'missing', 'BANK_PERIOD_NOT_COVERED', { accountId });
     if (statement.ambiguousPayment) block(payments, 'exception', 'AMBIGUOUS_BANK_PAYMENT', { accountId });
     if (reconciliation && (statement.assessmentId !== reconciliation.assessmentId || statement.recordedAt > reconciliation.recordedAt)) {
@@ -244,7 +256,7 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
   }
   if (!decision) block(approval, 'missing', 'APPROVAL_MISSING');
   else {
-    visible(approval, decision.recordedAt);
+    if (decision.recordedAt > now) block(approval, 'missing', 'FUTURE_EVIDENCE');
     expires(approval, decision.validUntil, 'APPROVAL_EXPIRED');
     if (!readiness.hasActiveApproval) block(approval, 'conflict', 'APPROVAL_INACTIVE');
     if (!decision.human) block(approval, 'conflict', 'APPROVAL_NOT_HUMAN');
@@ -265,6 +277,6 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
   if (!readiness.exportable || blockers.size) return held([...blockers]);
   const deadline = Math.min(...applicable.map((control) => control.validUntil?.getTime() ?? -Infinity));
   if (deadline <= +now) return held(['INVALID_INPUT']);
-  return { status: 'ready' as const, validUntil: new Date(deadline), policyVersion, controls, blockers: [] };
+  return { status: 'ready' as const, validUntil: new Date(deadline), policyVersion, controls, blockers: [], caveats };
 }
 export type VerifiedBatchDecision = ReturnType<typeof evaluateVerifiedBatch>;

@@ -45,13 +45,102 @@ export function sha256Text(text) {
   return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
+function hashPackageTree(rootDir, memo) {
+  if (memo.has(rootDir)) return memo.get(rootDir);
+  const entries = [];
+  let totalBytes = 0;
+
+  const visit = (dir) => {
+    const items = fs.readdirSync(dir, { withFileTypes: true });
+    items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const item of items) {
+      if (item.name === 'node_modules') continue;
+      const full = path.join(dir, item.name);
+      const rel = path.relative(rootDir, full).split(path.sep).join('/');
+      if (item.isDirectory()) {
+        visit(full);
+      } else if (item.isFile()) {
+        const buf = fs.readFileSync(full);
+        totalBytes += buf.length;
+        entries.push(`${sha256Bytes(buf)}  ${rel}\n`);
+      }
+    }
+  };
+  visit(rootDir);
+  const result = { sha256: sha256Text(entries.join('')), bytes: totalBytes };
+  memo.set(rootDir, result);
+  return result;
+}
+
+function inspectNodeModulesDir(nmDir, distDir, allowedRoot, violations, files, depHashMemo) {
+  const topEntries = fs.readdirSync(nmDir, { withFileTypes: true });
+  topEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+
+  const inspectDepEntry = (entryPath) => {
+    const relLink = path.relative(distDir, entryPath).split(path.sep).join('/');
+    let realTarget;
+    try {
+      realTarget = fs.realpathSync(entryPath);
+    } catch {
+      violations.push({
+        code: 'BROKEN_DEPENDENCY_LINK',
+        path: relLink,
+        detail: 'Runtime dependency link target does not exist',
+      });
+      return;
+    }
+    const relFromAllowed = path.relative(allowedRoot, realTarget);
+    if (relFromAllowed.startsWith('..') || path.isAbsolute(relFromAllowed)) {
+      violations.push({
+        code: 'ESCAPING_DEPENDENCY_LINK',
+        path: relLink,
+        detail: 'Runtime dependency target escapes allowed workspace root',
+      });
+      return;
+    }
+    const stat = fs.statSync(realTarget);
+    if (!stat.isDirectory()) {
+      violations.push({
+        code: 'INVALID_DEPENDENCY_ENTRY',
+        path: relLink,
+        detail: 'Runtime dependency target is not a directory',
+      });
+      return;
+    }
+    const hashed = hashPackageTree(realTarget, depHashMemo);
+    files.push({
+      path: `runtime-dep:${relLink}`,
+      sha256: hashed.sha256,
+      bytes: hashed.bytes,
+    });
+  };
+
+  for (const entry of topEntries) {
+    const full = path.join(nmDir, entry.name);
+    if (entry.name.startsWith('@') && entry.isDirectory() && !entry.isSymbolicLink()) {
+      const scoped = fs.readdirSync(full, { withFileTypes: true });
+      scoped.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const child of scoped) {
+        inspectDepEntry(path.join(full, child.name));
+      }
+    } else {
+      inspectDepEntry(full);
+    }
+  }
+}
+
 /**
  * Inspects a built distribution directory against the positive path allowlist and
- * forbidden-content scanners, computing deterministic SHA-256 digests for all files.
+ * forbidden-content scanners, verifying runtime dependency links/payloads and
+ * computing deterministic SHA-256 digests for all files and runtime dependencies.
  */
-export function inspectDistributionDir(distDir) {
+export function inspectDistributionDir(distDir, options = {}) {
   const violations = [];
   const files = [];
+  const depHashMemo = new Map();
+  const allowedRoot = fs.existsSync(options.allowedRoot ?? path.resolve(distDir, '..'))
+    ? fs.realpathSync(options.allowedRoot ?? path.resolve(distDir, '..'))
+    : path.resolve(distDir, '..');
 
   if (!fs.existsSync(distDir)) {
     return {
@@ -70,10 +159,9 @@ export function inspectDistributionDir(distDir) {
       const fullPath = path.join(currentDir, entry.name);
       const relPath = path.relative(distDir, fullPath).split(path.sep).join('/');
 
-      // Production dependency symlinks emitted by build-server.mjs live only under
-      // `(packages|apps)/<pkg>/node_modules`. Skip traversing into external node_modules,
-      // while rejecting unexpected symlinks anywhere else in the bundle.
+      // Inspect production dependency links & hashed payloads under `(packages|apps)/<pkg>/node_modules`.
       if (entry.isDirectory() && /^(?:packages|apps)\/[a-z0-9-]+\/node_modules$/.test(relPath)) {
+        inspectNodeModulesDir(fullPath, distDir, allowedRoot, violations, files, depHashMemo);
         continue;
       }
       if (entry.isSymbolicLink()) {
@@ -494,6 +582,15 @@ export function runTestRegistryRehearsal({ sourceDistDir, repoRoot, commitSha })
       const verDist = path.join(registryDir, ver, 'dist');
       const verManifest = path.join(registryDir, ver, 'manifest');
       copyDistWithoutNodeModules(sourceDistDir, verDist);
+      // Include a real runtime dependency directory so dependency tampering is also tested.
+      const synthDepDir = path.join(verDist, 'apps/server/node_modules/synthetic-runtime-dep');
+      fs.mkdirSync(synthDepDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(synthDepDir, 'package.json'),
+        JSON.stringify({ name: 'synthetic-runtime-dep', version: '1.0.0' }),
+        'utf8',
+      );
+      fs.writeFileSync(path.join(synthDepDir, 'index.js'), 'export const ok = true;\n', 'utf8');
       createSignedReleaseManifests({
         distDir: verDist,
         outDir: verManifest,
@@ -530,11 +627,27 @@ export function runTestRegistryRehearsal({ sourceDistDir, repoRoot, commitSha })
 
     // Negative #1: Tampered JS artifact (1-byte modification after signing).
     const tamperedDist = path.join(workRoot, 'neg-tampered-dist');
-    copyDistWithoutNodeModules(v2.verDist, tamperedDist);
+    fs.cpSync(v2.verDist, tamperedDist, { recursive: true });
     const targetJs = path.join(tamperedDist, 'apps/server/src/index.js');
     fs.appendFileSync(targetJs, '\n// tampered\n', 'utf8');
     const negTampered = verifyReleaseBundle({
       distDir: tamperedDist,
+      manifestDir: v2.verManifest,
+      trustedPublicKeys,
+      expectedBuilderIdentity: builderIdentity,
+      revocationsDir,
+    });
+
+    // Negative #1b: Tampered runtime dependency payload under node_modules.
+    const tamperedDepDist = path.join(workRoot, 'neg-tampered-dep-dist');
+    fs.cpSync(v2.verDist, tamperedDepDist, { recursive: true });
+    fs.appendFileSync(
+      path.join(tamperedDepDist, 'apps/server/node_modules/synthetic-runtime-dep/index.js'),
+      '// dep-tampered\n',
+      'utf8',
+    );
+    const negTamperedDep = verifyReleaseBundle({
+      distDir: tamperedDepDist,
       manifestDir: v2.verManifest,
       trustedPublicKeys,
       expectedBuilderIdentity: builderIdentity,
@@ -574,7 +687,7 @@ export function runTestRegistryRehearsal({ sourceDistDir, repoRoot, commitSha })
 
     // Negative #3: Forbidden files leaked into distribution (`.map` + `.env`).
     const leakedDist = path.join(workRoot, 'neg-leaked-dist');
-    copyDistWithoutNodeModules(v2.verDist, leakedDist);
+    fs.cpSync(v2.verDist, leakedDist, { recursive: true });
     fs.writeFileSync(path.join(leakedDist, 'apps/server/src/index.js.map'), '{"version":3}', 'utf8');
     fs.writeFileSync(path.join(leakedDist, '.env'), 'SYNTHETIC_SECRET=1\n', 'utf8');
     const negForbidden = verifyReleaseBundle({
@@ -613,6 +726,7 @@ export function runTestRegistryRehearsal({ sourceDistDir, repoRoot, commitSha })
       validInstallV1: installV1,
       validUpgradeV2: upgradeV2,
       negativeTampered: negTampered,
+      negativeTamperedRuntimeDep: negTamperedDep,
       negativeUntrustedSigner: negUntrusted,
       negativeMissingSignature: negMissingSig,
       negativeForbiddenFiles: negForbidden,

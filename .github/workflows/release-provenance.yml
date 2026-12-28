@@ -75,3 +75,14 @@ jobs:
           subject-path: |
             dist-release/checksums.sha256
             dist-release/sbom.cdx.json
+
+      - name: Preserve verified distribution and attested manifests as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cotejo-oss-release-${{ github.sha }}
+          path: |
+            dist-release/checksums.sha256
+            dist-release/sbom.cdx.json
+            dist-server/
+          retention-days: 30
+          include-hidden-files: false

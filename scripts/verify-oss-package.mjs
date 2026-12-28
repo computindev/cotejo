@@ -57,6 +57,12 @@ assert.ok(
   'Expected CHECKSUM_MISMATCH for tampered artifact',
 );
 
+assert.equal(rehearsal.negativeTamperedRuntimeDep.ok, false, 'Tampered runtime dependency unexpectedly passed');
+assert.ok(
+  rehearsal.negativeTamperedRuntimeDep.failures.some((f) => f.code === 'CHECKSUM_MISMATCH'),
+  'Expected CHECKSUM_MISMATCH for tampered runtime dependency',
+);
+
 assert.equal(rehearsal.negativeUntrustedSigner.ok, false, 'Untrusted signer unexpectedly passed');
 assert.ok(
   rehearsal.negativeUntrustedSigner.failures.some((f) => f.code === 'UNTRUSTED_PUBLISHER'),
@@ -98,6 +104,7 @@ console.log(
       },
       negativeCases: {
         tamperedArtifact: rehearsal.negativeTampered.failures.map((f) => f.code),
+        tamperedRuntimeDependency: rehearsal.negativeTamperedRuntimeDep.failures.map((f) => f.code),
         untrustedPublisher: rehearsal.negativeUntrustedSigner.failures.map((f) => f.code),
         missingSignature: rehearsal.negativeMissingSignature.failures.map((f) => f.code),
         forbiddenFiles: rehearsal.negativeForbiddenFiles.failures.map((f) => f.code),

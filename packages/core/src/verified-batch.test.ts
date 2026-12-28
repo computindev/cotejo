@@ -7,7 +7,7 @@ const now = new Date('2026-11-05T12:00:00Z');
 const at = (offset: number) => new Date(now.getTime() + offset);
 const ttl = { recordedAt: at(-3), validUntil: at(60_000) };
 const snapshot = { ...ttl, effectiveAt: at(-4), status: 'complete' } as const;
-const clean = { recordedAt: at(-2), cleanValidUntil: ttl.validUntil, result: 'clean' } as const;
+const clean = { obligationId: 'invoice-1', recordedAt: at(-2), cleanValidUntil: ttl.validUntil, result: 'clean' } as const;
 const destination = { payeeId: 'recipient-1', accountId: 'destination-1' };
 const bank = {
   ...snapshot, source: 'bank_feed', assessmentId: 'c2', periodCovered: true,
@@ -23,11 +23,11 @@ const approval = {
 function invoice(): VerifiedBatchInput {
   return {
     policyVersion: 1, revisionId: 'rev-1', obligationId: 'invoice-1', documentType: 'dte_33',
-    grossAmountClp: 100, creditNoteDeductionClp: 0, matchedBankOutflowClp: 0,
+    issuerId: 'issuer-1', grossAmountClp: 100, creditNoteDeductionClp: 0, matchedBankOutflowClp: 0,
     confirmedCessionEvidenceCount: 0, hasUnassessedCessionEvidence: false,
     cession: { ...clean, assessmentId: 'c1', reasonCode: 'NO_CESSION_WITH_COMPLETE_SNAPSHOT' },
     reconciliation: {
-      assessmentId: 'c2', recordedAt: at(-2), result: 'exception',
+      obligationId: 'invoice-1', assessmentId: 'c2', recordedAt: at(-2), result: 'exception',
       reasonCode: 'PAYMENT_NOT_FOUND_IN_STATEMENT', cleanValidUntil: null,
     },
     duplicate: { ...clean, assessmentId: 'c3', reasonCode: 'NO_DUPLICATE_DETECTED' },
@@ -43,7 +43,7 @@ function invoice(): VerifiedBatchInput {
       ...snapshot, id: 'purchases-1', source: 'sii_rcv', missingMonths: [],
       hasLinkedCreditNote: false, hasUnlinkedCreditNote: false,
     },
-    payee: { ...ttl, ...destination, verified: true },
+    payee: { ...ttl, ...destination, issuerId: 'issuer-1', verified: true },
     permission: { ...ttl, id: 'grant-1', actorId: 'reviewer-1', status: 'active' },
   };
 }
@@ -69,6 +69,22 @@ describe('Verified batch v1 — one obligation at the supplied cut-off', () => {
     });
     expect(evaluate({ latestBatchRecordedAt: now })).toMatchObject({
       status: 'held', blockers: expect.arrayContaining(['ALREADY_IN_PAYMENT_BATCH']),
+    });
+  });
+
+  it('binds every assessment to the invoice and the verified destination to its issuer', () => {
+    const f = invoice();
+    const checks = [ ['cession', 'cession'], ['reconciliation', 'payments'],
+      ['duplicate', 'duplicates'], ['claimWindow', 'claimWindow'] ] as const;
+    for (const [key, control] of checks) {
+      const result = evaluateVerifiedBatch({ ...f, [key]: { ...f[key], obligationId: 'invoice-2' } }, now);
+      expect(result).toMatchObject({ status: 'held', controls: {
+        [control]: { status: 'conflict', causes: [{ code: 'OBLIGATION_MISMATCH' }] },
+      } });
+    }
+    const wrongIssuer = { ...f.payee, issuerId: 'issuer-2' };
+    expect(evaluateVerifiedBatch({ ...f, payee: wrongIssuer }, now)).toMatchObject({
+      status: 'held', controls: { payee: { status: 'conflict', causes: [{ code: 'ISSUER_MISMATCH' }] } },
     });
   });
 
@@ -163,7 +179,7 @@ describe('Verified batch v1 — one obligation at the supplied cut-off', () => {
     ]));
   });
 
-  it('isolates each assessment timing, account inventory and batch consistency guard', () => {
+  describe('isolated assessment timing, account inventory and batch consistency guards', () => {
     const f = invoice();
     const b = f.statements[1]!;
     const cases: [Partial<VerifiedBatchInput>, string][] = [
@@ -179,10 +195,18 @@ describe('Verified batch v1 — one obligation at the supplied cut-off', () => {
       [{ claimWindow: { ...f.claimWindow!, recordedAt: at(-4) } }, 'ASSESSMENT_MISMATCH'],
       [{ documentType: 'dte_34' }, 'ASSESSMENT_MISMATCH'],
       [{ latestBatchId: 'batch-1' }, 'INVALID_INPUT'],
+      [{ documentType: 'dte_39', claimWindow: null }, 'DOCUMENT_NOT_PAYABLE'],
     ];
-    for (const [change, code] of cases) {
-      expect(evaluate(change), JSON.stringify(change)).toMatchObject({ status: 'held', blockers: [code] });
-    }
+    it.each(cases)('case %# holds for %j with %s', (change, code) => {
+      expect(evaluate(change)).toMatchObject({ status: 'held', blockers: [code] });
+    });
+    it('does not hide an adverse C4 on DTE 34 behind not_applicable', () => {
+      const claimWindow = { ...f.claimWindow!, result: 'exception' as const,
+        reasonCode: 'CLAIM_WINDOW_EXPIRING_URGENT' as const, cleanValidUntil: null };
+      expect(evaluate({ documentType: 'dte_34', claimWindow }).controls.claimWindow).toMatchObject({
+        status: 'conflict', causes: [{ code: 'ASSESSMENT_MISMATCH' }],
+      });
+    });
   });
 
   it('rejects gaps, stale or mismatched assessments and unsupported approval evidence', () => {

@@ -19,11 +19,13 @@
 | `duplicates` | C3 limpio: ausencia de duplicados, reingesta idéntica o reemisión tras anulación previa | Diferencia documental o candidato económico |
 | `notes` | Compras `sii_rcv` completas y sin notas que afecten a la factura | Mes faltante, nota vinculada incluso parcial o nota sin asignar |
 | `claimWindow` | C4 limpio en ventana segura o aceptación irrevocable sin conflicto | Falta recepción, reclamo, urgencia o nota inoponible. Un reclamo oportuno protege el plazo, no habilita pagar. |
-| `payee` | Destinatario y cuenta con verificación independiente vigente | Verificación ausente o vencida |
+| `payee` | Destinatario y cuenta del emisor (`issuerId`) con verificación independiente vigente | Verificación ausente o vencida |
 | `permission` | Permiso activo y vigente del firmante, mismo identificador que en la decisión | Revocación o firmante distinto |
-| `approval` | Decisión humana `approve_for_payment` activa, vigente y no anterior a la evidencia, misma obligación, revisión, C1, política, monto CLP, destinatario y cuenta | Cambio de destinatario o versión, decisión sustituida, borrador o ausencia de aprobación |
+| `approval` | Decisión humana `approve_for_payment` activa, vigente y estrictamente posterior a la evidencia (un empate no basta), misma obligación, revisión, C1, política, monto CLP, destinatario y cuenta | Cambio de destinatario o versión, decisión sustituida, borrador o ausencia de aprobación |
 
 C2 comprueba **liquidación**. Su `clean` indica pago, no autorización para repetirlo. La excepción de C2 por no encontrar un pago es la observación esperada antes de pagar (BDD 6.6); no prueba cobertura por sí sola. Una excepción de revisión, por ejemplo una transferencia ambigua, nunca dispensa un requisito ni borra un conflicto.
+
+C1 a C4 deben corresponder al `obligationId` de la factura. Tras una nómina anterior, además de otra aprobación se exige una descarga (`effectiveAt`) por cada cuenta y una conciliación (`recordedAt`) estrictamente posteriores a esa nómina. La nueva aprobación conserva el aviso `REAPPROVED_AFTER_BATCH` del semáforo en `caveats`.
 
 Cada control incluye `status`, `causes` (con `accountId` o `month` cuando corresponde) y su plazo conocido. Si concurren causas, se conservan todas y prevalece `conflict` sobre `exception`, `expired` y `missing`. `not_applicable` depende de la clase, no de la falta de datos. El resultado `held` reúne los códigos en `blockers` y no ofrece vigencia (`validUntil: null`).
 

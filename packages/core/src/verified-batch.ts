@@ -21,14 +21,14 @@ export const VERIFIED_BATCH_POLICY = Object.freeze({
 
 const id = z.string().regex(/^\S+$/);
 const clp = z.number().int().safe().nonnegative();
-const assessment = ReadinessControlFactSchema.extend({ assessmentId: id }).strict();
+const assessment = ReadinessControlFactSchema.extend({ assessmentId: id, obligationId: id }).strict();
 const evidence = SourceSnapshotSchema.extend({ id }).strict();
 const validity = { recordedAt: z.date(), validUntil: z.date() };
 const destination = { payeeId: id, accountId: id };
 
 /** A single entity-scoped revision. Coverage is resolved by the source controls, not by the UI. */
 export const VerifiedBatchInputSchema = PaymentReadinessFactsSchema.extend({
-  policyVersion: z.literal(VERIFIED_BATCH_POLICY.version), revisionId: id, obligationId: id,
+  policyVersion: z.literal(VERIFIED_BATCH_POLICY.version), revisionId: id, obligationId: id, issuerId: id,
   grossAmountClp: clp, matchedBankOutflowClp: clp, creditNoteDeductionClp: clp,
   confirmedCessionEvidenceCount: z.number().int().safe().nonnegative(),
   latestBatchId: id.nullish(),
@@ -49,7 +49,7 @@ export const VerifiedBatchInputSchema = PaymentReadinessFactsSchema.extend({
     source: z.literal('sii_rcv'), missingMonths: z.array(z.string().regex(/^\d{4}(0[1-9]|1[0-2])$/)),
     hasLinkedCreditNote: z.boolean(), hasUnlinkedCreditNote: z.boolean(),
   }).nullable().default(null),
-  payee: z.object({ ...validity, ...destination, verified: z.boolean() }).strict().nullable().default(null),
+  payee: z.object({ ...validity, ...destination, issuerId: id, verified: z.boolean() }).strict().nullable().default(null),
   permission: z.object({
     ...validity, id, actorId: id, status: z.enum(['active', 'revoked']),
   }).strict().nullable().default(null),
@@ -73,7 +73,7 @@ export const VerifiedBatchReasonSchema = z.enum([
   'RECONCILIATION_MISSING', 'DUPLICATE_CHECK_MISSING', 'DUPLICATE_CHECK_EXPIRED',
   'CLAIM_WINDOW_MISSING', 'CLAIM_WINDOW_EXPIRED', 'PURCHASES_MISSING', 'PURCHASES_INCOMPLETE',
   'PURCHASES_EXPIRED', 'PURCHASES_MONTH_MISSING', 'LINKED_CREDIT_NOTE', 'UNLINKED_CREDIT_NOTE',
-  'PAYEE_MISSING', 'PAYEE_UNVERIFIED', 'PAYEE_EXPIRED', 'PAYEE_CHANGED', 'ACCOUNT_CHANGED',
+  'PAYEE_MISSING', 'PAYEE_UNVERIFIED', 'PAYEE_EXPIRED', 'PAYEE_CHANGED', 'ACCOUNT_CHANGED', 'ISSUER_MISMATCH',
   'PERMISSION_MISSING', 'PERMISSION_REVOKED', 'PERMISSION_EXPIRED', 'PERMISSION_MISMATCH',
   'APPROVAL_NOT_HUMAN', 'APPROVAL_INACTIVE', 'APPROVAL_EXPIRED', 'APPROVAL_PREDATES_EVIDENCE',
   'REVISION_CHANGED', 'POLICY_CHANGED', 'AMOUNT_CHANGED',
@@ -126,6 +126,11 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
   const { cession, payments, duplicates, notes, claimWindow, payee, permission, approval } = controls;
   const decision = f.latestDecision;
   const { rpetc, purchases, reconciliation, latestBatchRecordedAt: batch } = f;
+  for (const [control, fact] of [
+    [cession, f.cession], [payments, reconciliation], [duplicates, f.duplicate], [claimWindow, f.claimWindow],
+  ] as const) {
+    if (fact && fact.obligationId !== f.obligationId) block(control, 'conflict', 'OBLIGATION_MISMATCH');
+  }
   const flags = readinessDecisionFacts(f);
   caveats.push(...readiness.caveats);
   if (flags.markedDuplicate) block(duplicates, 'conflict', 'MARKED_DUPLICATE');
@@ -225,7 +230,7 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
     requireClean(claimWindow, f.claimWindow, ['WITHIN_8_DAY_CLAIM_WINDOW', 'IRREVOCABLY_ACCEPTED_NO_CONFLICT'],
       'CLAIM_WINDOW_MISSING', 'CLAIM_WINDOW_EXPIRED');
   } else {
-    claimWindow.status = 'not_applicable';
+    if (!claimWindow.causes.length) claimWindow.status = 'not_applicable';
     if (f.claimWindow && (f.claimWindow.result !== 'not_applicable' || f.claimWindow.reasonCode !== 'NON_APPLICABLE_DOCUMENT_TYPE' ||
       f.claimWindow.cleanValidUntil !== null || f.claimWindow.recordedAt > now)) block(claimWindow, 'conflict', 'ASSESSMENT_MISMATCH');
   }
@@ -244,6 +249,7 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
     visible(payee, f.payee.recordedAt);
     expires(payee, f.payee.validUntil, 'PAYEE_EXPIRED');
     if (!f.payee.verified) block(payee, 'missing', 'PAYEE_UNVERIFIED');
+    if (f.payee.issuerId !== f.issuerId) block(payee, 'conflict', 'ISSUER_MISMATCH');
   }
   if (!f.permission) block(permission, 'missing', 'PERMISSION_MISSING');
   else {

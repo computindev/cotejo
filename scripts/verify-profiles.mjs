@@ -80,6 +80,12 @@ for (const name of ['VAULT_PRIVATE_KEY_PEM', 'VAULT_PUBLIC_KEY_PEM', 'VAULT_KEK_
     assert.ok(run.stderr.includes(name), `expected refusal naming ${name}`);
   }
 }
+assert.match(execute('server.cjs', { COTEJO_PROFILE: 'self-hosted' }).stderr, /COTEJO_PROFILE/);
+const wrongProfile = spawnSync(process.execPath, [join(self, 'apps/server/src/index.js')], {
+  env: { COTEJO_PROFILE: 'limited-sync', DATABASE_URL: `postgres://[${marker}` }, encoding: 'utf8', timeout: 10000,
+});
+assert.equal(wrongProfile.status, 1);
+assert.match(wrongProfile.stderr, /INCOMPATIBLE_SETTING: COTEJO_PROFILE/);
 assert.match(execute('server.cjs', {}).stderr, /DATABASE_URL/);
 assert.match(execute('server.cjs', { DATABASE_URL: `postgres://[${marker}` }).stderr, /SQL_CHECK_FAILED/);
 console.log('limited-sync: strict offline preflight and incompatible configuration refusals passed');

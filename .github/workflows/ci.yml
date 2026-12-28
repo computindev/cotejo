@@ -54,6 +54,9 @@ jobs:
       - name: Build Production Server Bundle
         run: pnpm build:server
 
+      - name: Compare self-hosted and limited-sync artifacts
+        run: pnpm build:limited-sync && pnpm verify:profiles
+
       - name: Apply PostgreSQL 17 Migrations (Idempotent)
         run: pnpm db:migrate
 
@@ -71,3 +74,26 @@ jobs:
 
       - name: Real-Browser Playwright E2E Suite (Single-Origin Server)
         run: pnpm test:browser
+
+      # Last step: only this job's disposable PostgreSQL service.
+      - name: Verify startup and effective SQL privileges of both distributions
+        run: |
+          db=127.0.0.1:5439/cotejo_dev
+          export DATABASE_URL="postgres://app_runtime:app_runtime_dev_only@$db"
+          auth=auth_runtime:auth_runtime_dev_only
+          export DATABASE_AUTH_URL="postgres://$auth@$db"
+          admin() {
+            PGPASSWORD=postgres_dev_only psql -X -v ON_ERROR_STOP=1 \
+              -h 127.0.0.1 -p 5439 -U postgres -d cotejo_dev -c "$1"
+          }
+          # Migration 004 leaves PUBLIC EXECUTE on its trigger function.
+          node scripts/verify-profile-start.mjs --refuse
+          admin 'REVOKE EXECUTE ON FUNCTION
+            vault.enforce_credential_lock_event() FROM PUBLIC'
+          admin 'GRANT auth_runtime TO app_runtime WITH INHERIT FALSE, SET TRUE'
+          node scripts/verify-profile-start.mjs --refuse
+          admin 'REVOKE auth_runtime FROM app_runtime;
+            GRANT SELECT (id) ON vault.credentials TO app_runtime'
+          node scripts/verify-profile-start.mjs --refuse
+          admin 'REVOKE SELECT (id) ON vault.credentials FROM app_runtime'
+          node scripts/verify-profile-start.mjs

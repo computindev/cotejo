@@ -729,5 +729,97 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     const filtered = (await filteredRes.json()) as { controlTotalsByAccount: Array<{ currency: string }> };
     expect(filtered.controlTotalsByAccount).toHaveLength(1);
     expect(filtered.controlTotalsByAccount[0]!.currency).toBe('USD');
+
+    // Regression (Codex P2 #1): foreign-currency (USD) movement CANNOT be human-allocated to a CLP obligation (400 INVALID_RESOLUTION)
+    const usdMovId = await withTenantTx(
+      runtimePool,
+      { tenantId: tenantA, legalEntityId: entityA },
+      async (client) => {
+        const res = await client.query<{ id: string }>(
+          `SELECT id FROM bank_statement_movements WHERE currency = 'USD' LIMIT 1`,
+        );
+        return res.rows[0]!.id;
+      },
+      { readOnly: true },
+    );
+    const badUsdAssign = await app.request('/api/reconciliation/resolutions', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        movementId: usdMovId,
+        resolutionType: 'assign_obligations',
+        allocations: [{ obligationId: obl4, amountClp: 1000 }],
+        causeCode: 'WRONG_CURRENCY_ASSIGNMENT',
+        rationale: 'Intento de asignar cargo USD a factura CLP que debe fallar 400',
+      }),
+    });
+    expect(badUsdAssign.status).toBe(400);
+    expect(((await badUsdAssign.json()) as { error: string }).error).toBe('INVALID_RESOLUTION');
+
+    // Regression (Codex P2 #2): statement imported BEFORE invoice exists -> invoice uploaded later ->
+    // re-importing the same statement retries previously unallocated movements and matches uniquely!
+    const earlyStmtCsv = [
+      'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+      `${issueDateStr};TEF Factura 9099;175000;0;OP-EARLY-9099;${SUPPLIER_C_RUT}`,
+    ].join('\n');
+    const earlyImport1 = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: earlyStmtCsv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(earlyImport1.status).toBe(200);
+    expect(((await earlyImport1.json()) as { insertedMovements: number; autoAllocationsCount: number })).toMatchObject({
+      insertedMovements: 1,
+      autoAllocationsCount: 0,
+    });
+
+    // Now invoice 9099 arrives in RCV
+    const lateRcvRes = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_C_RUT};Proveedor Gamma Sintetico S.A.;9099;${issueDateStr};175000`,
+        ].join('\n'),
+      }),
+    });
+    expect(lateRcvRes.status).toBe(200);
+    const obl9099 = ((await lateRcvRes.json()) as { results: Array<{ obligationId: string }> })
+      .results[0]!.obligationId;
+
+    // Re-importing the exact same statement deduplicates the movement (0 inserted) AND matches it now!
+    const earlyImport2 = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: earlyStmtCsv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(earlyImport2.status).toBe(200);
+    const earlyImport2Json = (await earlyImport2.json()) as {
+      insertedMovements: number;
+      deduplicatedMovements: number;
+      autoAllocationsCount: number;
+      dossiers: Array<{ obligationId: string; status: string; remainingBalanceClp: number }>;
+    };
+    expect(earlyImport2Json.insertedMovements).toBe(0);
+    expect(earlyImport2Json.deduplicatedMovements).toBe(1);
+    expect(earlyImport2Json.autoAllocationsCount).toBe(1);
+    const d9099 = earlyImport2Json.dossiers.find((d) => d.obligationId === obl9099)!;
+    expect(d9099.status).toBe('paid');
+    expect(d9099.remainingBalanceClp).toBe(0);
   });
 });

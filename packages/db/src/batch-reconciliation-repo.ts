@@ -219,6 +219,8 @@ async function loadLedgerStateInTx(
     currency: string;
     fit_id: string;
     dedup_key: string;
+    raw_hash: string | null;
+    occurrence_index: number | null;
     direction: 'outflow' | 'inflow';
     movement_kind: BankMovementKind;
     amount_clp: string;
@@ -230,6 +232,7 @@ async function loadLedgerStateInTx(
     recorded_at: Date;
   }>(
     `SELECT id, source_snapshot_id, account_key, currency, fit_id, dedup_key,
+            raw_hash, occurrence_index,
             direction, movement_kind, amount_clp, posted_at,
             counterparty_rut, counterparty_name, description, reference_folio, recorded_at
        FROM bank_statement_movements
@@ -337,23 +340,33 @@ async function loadLedgerStateInTx(
     recordedAt: s.recorded_at,
   }));
 
-  const movements: StatementMovementRecord[] = movRes.rows.map((m) => ({
-    id: m.id,
-    sourceSnapshotId: m.source_snapshot_id,
-    accountKey: m.account_key,
-    currency: m.currency,
-    fitId: m.fit_id,
-    dedupKey: m.dedup_key,
-    direction: m.direction,
-    movementKind: m.movement_kind,
-    amountClp: Number(m.amount_clp),
-    postedAt: m.posted_at,
-    counterpartyRut: m.counterparty_rut,
-    counterpartyName: m.counterparty_name,
-    description: m.description,
-    referenceFolio: m.reference_folio,
-    recordedAt: m.recorded_at,
-  }));
+  const movementMetaById = new Map<
+    string,
+    { rawHash: string | null; occurrenceIndex: number | null }
+  >();
+  const movements: StatementMovementRecord[] = movRes.rows.map((m) => {
+    movementMetaById.set(m.id, {
+      rawHash: m.raw_hash,
+      occurrenceIndex: m.occurrence_index,
+    });
+    return {
+      id: m.id,
+      sourceSnapshotId: m.source_snapshot_id,
+      accountKey: m.account_key,
+      currency: m.currency,
+      fitId: m.fit_id,
+      dedupKey: m.dedup_key,
+      direction: m.direction,
+      movementKind: m.movement_kind,
+      amountClp: Number(m.amount_clp),
+      postedAt: m.posted_at,
+      counterpartyRut: m.counterparty_rut,
+      counterpartyName: m.counterparty_name,
+      description: m.description,
+      referenceFolio: m.reference_folio,
+      recordedAt: m.recorded_at,
+    };
+  });
 
   const allocations: PersistedAllocationRecord[] = allocRes.rows.map((a) => ({
     id: a.id,
@@ -373,7 +386,15 @@ async function loadLedgerStateInTx(
     recordedAt: a.recorded_at,
   }));
 
-  return { obligations, creditNotes, exportedBatches, snapshots, movements, allocations };
+  return {
+    obligations,
+    creditNotes,
+    exportedBatches,
+    snapshots,
+    movements,
+    movementMetaById,
+    allocations,
+  };
 }
 
 /**
@@ -866,7 +887,6 @@ export async function importStatementForBatchReconciliation(
       const rawHashCounts = new Map<string, number>();
       let insertedMovements = 0;
       let deduplicatedMovements = 0;
-      const insertedRecords: StatementMovementRecord[] = [];
       const insertedMetaById = new Map<
         string,
         { rawHash: string | null; occurrenceIndex: number | null }
@@ -922,23 +942,6 @@ export async function importStatementForBatchReconciliation(
             rawHash,
             occurrenceIndex: rawHash ? occIdx : null,
           });
-          insertedRecords.push({
-            id: movId,
-            sourceSnapshotId: snapshotId,
-            accountKey,
-            currency,
-            fitId,
-            dedupKey,
-            direction: tx.direction,
-            movementKind,
-            amountClp: tx.amountClp,
-            postedAt: tx.postedAt,
-            counterpartyRut: tx.counterpartyRut ?? null,
-            counterpartyName: tx.counterpartyName ?? '',
-            description: tx.description ?? '',
-            referenceFolio: tx.referenceFolio ?? null,
-            recordedAt: now,
-          });
         } else {
           deduplicatedMovements += 1;
         }
@@ -946,12 +949,15 @@ export async function importStatementForBatchReconciliation(
 
       const snapshotCurrencyOverride = new Map<string, string>([[snapshotId, currency]]);
       const ledgerBefore = await loadLedgerStateInTx(client, now, snapshotCurrencyOverride);
+      // Pass ALL persisted movements so previously unallocated movements (e.g., statements
+      // imported before their invoices arrived) are reconsidered; `matchStatementMovementsToBatchesAndObligations`
+      // skips every movement that already has an allocation or ambiguous_hold.
       const proposals = matchStatementMovementsToBatchesAndObligations({
         obligations: ledgerBefore.obligations,
         creditNotes: ledgerBefore.creditNotes,
         exportedBatches: ledgerBefore.exportedBatches,
         existingAllocations: ledgerBefore.allocations,
-        newMovements: insertedRecords,
+        newMovements: ledgerBefore.movements,
       });
 
       const movById = new Map(ledgerBefore.movements.map((m) => [m.id, m]));
@@ -998,7 +1004,8 @@ export async function importStatementForBatchReconciliation(
               (prop.allocationKind === 'payment_match' ||
                 prop.allocationKind === 'grouped_payment_split')
             ) {
-              const meta = insertedMetaById.get(mov.id);
+              const meta =
+                insertedMetaById.get(mov.id) ?? ledgerBefore.movementMetaById.get(mov.id);
               await mirrorBankTxEvidenceInTx(client, scope, now, {
                 obligationId: prop.obligationId,
                 movement: mov,
@@ -1195,45 +1202,56 @@ export async function resolveAmbiguousReconciliationMovement(
         );
       }
 
-      // Validate resolution semantics & amounts
+      // Validate resolution semantics, currency compatibility & amounts
       if (input.resolutionType === 'mark_non_payable_expense') {
         if (input.allocations.length > 0) {
           throw new Error(
             'INVALID_RESOLUTION: mark_non_payable_expense must not include obligation allocations',
           );
         }
-      } else if (input.resolutionType === 'assign_obligations') {
-        if (movement.direction !== 'outflow') {
-          throw new Error('INVALID_RESOLUTION: assign_obligations requires an outflow movement');
-        }
-        if (input.allocations.length === 0) {
-          throw new Error('INVALID_RESOLUTION: assign_obligations requires at least one allocation');
-        }
-        const sum = input.allocations.reduce((acc, a) => acc + a.amountClp, 0);
-        if (sum !== movement.amountClp) {
+      } else {
+        // SII RCV obligations in Cotejo are denominated in CLP; disallow allocating foreign-currency
+        // movements directly onto CLP obligations without explicit FX conversion support.
+        if (movement.currency.toUpperCase() !== 'CLP') {
           throw new Error(
-            `ALLOCATION_SUM_MISMATCH: sum of allocations (${sum}) must equal movement amount (${movement.amountClp})`,
+            `INVALID_RESOLUTION: foreign-currency movement (${movement.currency}) cannot be allocated directly to CLP obligations`,
           );
         }
-      } else if (
-        input.resolutionType === 'assign_refund' ||
-        input.resolutionType === 'confirm_rejection'
-      ) {
-        if (movement.direction !== 'inflow') {
-          throw new Error(
-            `INVALID_RESOLUTION: ${input.resolutionType} requires an inflow/return movement`,
-          );
-        }
-        if (input.allocations.length === 0) {
-          throw new Error(
-            `INVALID_RESOLUTION: ${input.resolutionType} requires at least one obligation allocation`,
-          );
-        }
-        const sum = input.allocations.reduce((acc, a) => acc + a.amountClp, 0);
-        if (sum <= 0 || sum > movement.amountClp) {
-          throw new Error(
-            `ALLOCATION_SUM_MISMATCH: refund/rejection sum (${sum}) must be > 0 and <= movement amount (${movement.amountClp})`,
-          );
+        if (input.resolutionType === 'assign_obligations') {
+          if (movement.direction !== 'outflow') {
+            throw new Error('INVALID_RESOLUTION: assign_obligations requires an outflow movement');
+          }
+          if (input.allocations.length === 0) {
+            throw new Error(
+              'INVALID_RESOLUTION: assign_obligations requires at least one allocation',
+            );
+          }
+          const sum = input.allocations.reduce((acc, a) => acc + a.amountClp, 0);
+          if (sum !== movement.amountClp) {
+            throw new Error(
+              `ALLOCATION_SUM_MISMATCH: sum of allocations (${sum}) must equal movement amount (${movement.amountClp})`,
+            );
+          }
+        } else if (
+          input.resolutionType === 'assign_refund' ||
+          input.resolutionType === 'confirm_rejection'
+        ) {
+          if (movement.direction !== 'inflow') {
+            throw new Error(
+              `INVALID_RESOLUTION: ${input.resolutionType} requires an inflow/return movement`,
+            );
+          }
+          if (input.allocations.length === 0) {
+            throw new Error(
+              `INVALID_RESOLUTION: ${input.resolutionType} requires at least one obligation allocation`,
+            );
+          }
+          const sum = input.allocations.reduce((acc, a) => acc + a.amountClp, 0);
+          if (sum <= 0 || sum > movement.amountClp) {
+            throw new Error(
+              `ALLOCATION_SUM_MISMATCH: refund/rejection sum (${sum}) must be > 0 and <= movement amount (${movement.amountClp})`,
+            );
+          }
         }
       }
 

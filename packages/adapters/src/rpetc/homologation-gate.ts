@@ -513,6 +513,55 @@ function buildRawDownloadFromSyntheticFacts(input: {
   };
 }
 
+function parseIsoDayNumber(iso: string | null | undefined): number | null {
+  if (!iso || !/^\d{4}-\d{2}-\d{2}$/.test(iso)) return null;
+  const [yStr, mStr, dStr] = iso.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() + 1 !== m ||
+    dt.getUTCDate() !== d
+  ) {
+    return null;
+  }
+  return Math.floor(dt.getTime() / 86_400_000);
+}
+
+function coversObservationWindowContiguously(
+  intervals: readonly { readonly periodFrom: string | null | undefined; readonly periodTo: string | null | undefined }[],
+  obsPeriodFrom: string,
+  obsPeriodTo: string,
+): boolean {
+  const obsFromDay = parseIsoDayNumber(obsPeriodFrom);
+  const obsToDay = parseIsoDayNumber(obsPeriodTo);
+  if (obsFromDay === null || obsToDay === null || obsFromDay > obsToDay || intervals.length === 0) {
+    return false;
+  }
+  const parsed: Array<{ from: number; to: number }> = [];
+  for (const iv of intervals) {
+    const from = parseIsoDayNumber(iv.periodFrom);
+    const to = parseIsoDayNumber(iv.periodTo);
+    if (from === null || to === null || from > to || from < obsFromDay || to > obsToDay) {
+      return false;
+    }
+    parsed.push({ from, to });
+  }
+  parsed.sort((a, b) => a.from - b.from || a.to - b.to);
+  if (parsed[0]!.from !== obsFromDay) return false;
+  let coveredThrough = parsed[0]!.to;
+  for (let i = 1; i < parsed.length; i += 1) {
+    const next = parsed[i]!;
+    if (next.from > coveredThrough + 1) {
+      return false; // Interior gap detected
+    }
+    if (next.to > coveredThrough) coveredThrough = next.to;
+  }
+  return coveredThrough === obsToDay;
+}
+
 function canonicalizeFiltersApplied(filtersApplied: readonly string[]): string[] {
   const canonical = new Set<string>();
   for (const raw of filtersApplied) {
@@ -762,13 +811,12 @@ export function runControlledParallelObservation(input: {
     }
 
     // Verify all portal & API downloads match the observation's exact legalEntityId, RUT,
-    // full window span, cutoff, expected channel/format, and evaluated environment provenance.
+    // contiguous window span (zero interior gaps), cutoff, expected channel/format,
+    // evaluated environment provenance, and authorized actor.
     const checkDownloads = (
       downloads: readonly RpetcRawDownloadInput[],
       side: 'portal' | 'api',
     ) => {
-      let minPeriodFrom: string | null = null;
-      let maxPeriodTo: string | null = null;
       for (const dl of downloads) {
         if (side === 'portal') {
           if (dl.metadata.channel !== 'portal_file' || dl.metadata.declaredFormat !== 'portal_txt') {
@@ -806,26 +854,6 @@ export function runControlledParallelObservation(input: {
         if (metaRut !== normalizedObsRut) {
           obsCodes.add('CONTRAST_SCOPE_MISMATCH');
         }
-        if (dl.metadata.periodFrom) {
-          if (dl.metadata.periodFrom < obs.periodFrom) {
-            obsCodes.add('CONTRAST_SCOPE_MISMATCH');
-          }
-          if (minPeriodFrom === null || dl.metadata.periodFrom < minPeriodFrom) {
-            minPeriodFrom = dl.metadata.periodFrom;
-          }
-        } else {
-          obsCodes.add('CONTRAST_SCOPE_MISMATCH');
-        }
-        if (dl.metadata.periodTo) {
-          if (dl.metadata.periodTo > obs.periodTo) {
-            obsCodes.add('CONTRAST_SCOPE_MISMATCH');
-          }
-          if (maxPeriodTo === null || dl.metadata.periodTo > maxPeriodTo) {
-            maxPeriodTo = dl.metadata.periodTo;
-          }
-        } else {
-          obsCodes.add('CONTRAST_SCOPE_MISMATCH');
-        }
         if (
           dl.metadata.reportCutoffAt &&
           obs.dimension === 'same_rut_window_cutoff' &&
@@ -836,7 +864,14 @@ export function runControlledParallelObservation(input: {
       }
       if (
         downloads.length > 0 &&
-        (minPeriodFrom !== obs.periodFrom || maxPeriodTo !== obs.periodTo)
+        !coversObservationWindowContiguously(
+          downloads.map((dl) => ({
+            periodFrom: dl.metadata.periodFrom,
+            periodTo: dl.metadata.periodTo,
+          })),
+          obs.periodFrom,
+          obs.periodTo,
+        )
       ) {
         obsCodes.add('CONTRAST_SCOPE_MISMATCH');
       }
@@ -890,6 +925,20 @@ export function runControlledParallelObservation(input: {
       if (!seg.actorRut || (authorizedActorRut && seg.actorRut !== authorizedActorRut)) {
         obsCodes.add('ACTOR_MISMATCH');
       }
+    }
+    if (
+      portalSegments.length > 0 &&
+      portalSegments.every((s) => s.coverageStatus === 'complete') &&
+      !coversObservationWindowContiguously(portalSegments, obs.periodFrom, obs.periodTo)
+    ) {
+      obsCodes.add('CONTRAST_SCOPE_MISMATCH');
+    }
+    if (
+      apiSegments.length > 0 &&
+      apiSegments.every((s) => s.coverageStatus === 'complete') &&
+      !coversObservationWindowContiguously(apiSegments, obs.periodFrom, obs.periodTo)
+    ) {
+      obsCodes.add('CONTRAST_SCOPE_MISMATCH');
     }
 
     const decisionsForObs = obs.priorDecisions ?? frozenBaselineDecisions;

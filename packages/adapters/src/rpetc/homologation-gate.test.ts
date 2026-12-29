@@ -619,6 +619,66 @@ describe('RPETC Homologation Gate, Parallel Observation & Pause/Fallback (Issue 
     expect(narrowerSummary.materialDiscrepancyCount).toBeGreaterThan(0);
     expect(narrowerSummary.discrepancyCodes).toContain('CONTRAST_SCOPE_MISMATCH');
     expect(narrowerSummary.sourceCanBeEnabled).toBe(false);
+
+    // Regression 6b (Codex P2): interior gap in multi-segment observation window (Oct 1-31 + Nov 5-20
+    // missing Nov 1-4 on BOTH sides) MUST flag CONTRAST_SCOPE_MISMATCH and block enablement!
+    const monthBoundaryIdx = cleanCertJsonObs.findIndex((o) => o.dimension === 'month_boundaries');
+    const mbObs = cleanCertJsonObs[monthBoundaryIdx]!;
+    const gapSegNov: SyntheticRpetcSegmentFacts = {
+      segmentId: 'seg-hom-3b-gapped',
+      periodFrom: '2026-11-05',
+      periodTo: '2026-11-20',
+      reportCutoffAt: '2026-11-20T15:00:00.000Z',
+      downloadedAt: '2026-11-20T15:01:00.000Z',
+      ingestedAt: '2026-11-20T15:02:00.000Z',
+      records: [],
+    };
+    const gapPortalNov = renderSyntheticRpetcPayload('76111222-8', gapSegNov, 'portal_txt');
+    const gapApiNov = renderSyntheticRpetcPayload('76111222-8', gapSegNov, 'api_json');
+    const interiorGapObs = cleanCertJsonObs.map((obs, idx) =>
+      idx !== monthBoundaryIdx
+        ? obs
+        : {
+            ...obs,
+            portalDownloads: [
+              mbObs.portalDownloads[0]!, // Oct 1-31
+              {
+                payload: gapPortalNov.payload,
+                metadata: {
+                  ...mbObs.portalDownloads[1]!.metadata,
+                  periodFrom: '2026-11-05',
+                  periodTo: '2026-11-20',
+                  declaredByteLength: gapPortalNov.declaredByteLength,
+                  declaredLineCount: gapPortalNov.declaredLineCount,
+                },
+              },
+            ],
+            apiDownloads: [
+              mbObs.apiDownloads[0]!, // Oct 1-31
+              {
+                payload: gapApiNov.payload,
+                metadata: {
+                  ...mbObs.apiDownloads[1]!.metadata,
+                  periodFrom: '2026-11-05',
+                  periodTo: '2026-11-20',
+                  declaredByteLength: gapApiNov.declaredByteLength,
+                  declaredLineCount: gapApiNov.declaredLineCount,
+                },
+              },
+            ],
+          },
+    );
+    const interiorGapSummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: interiorGapObs,
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(interiorGapSummary.materialDiscrepancyCount).toBe(1);
+    expect(interiorGapSummary.discrepancyCodes).toContain('CONTRAST_SCOPE_MISMATCH');
+    expect(interiorGapSummary.sourceCanBeEnabled).toBe(false);
   });
 
   it('preserves individual cessions for multi-cession documents and binds API sample actorRut to holder authorization', () => {

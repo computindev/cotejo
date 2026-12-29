@@ -351,10 +351,23 @@ export function detectBankStatementEntityMismatch(input: {
   const candidates: string[] = [];
   if (input.filename) candidates.push(...findValidRuts(input.filename));
   if (input.contentText) {
-    const lines = splitNonEmptyLines(input.contentText.replace(/^\uFEFF/, ''));
-    const header = locateBankCsvHeader(lines);
-    const preamble = header ? lines.slice(0, header.headerIdx) : lines.slice(0, Math.min(lines.length, 15));
-    candidates.push(...findBankHeadingHolderRuts(preamble, input.expectedEntityRut));
+    const cleaned = input.contentText.replace(/^\uFEFF/, '');
+    const head = cleaned.slice(0, 512).trimStart();
+    // Skip CSV heading extraction for OFX/QFX payloads so supplier RUTs inside <NAME>/<MEMO>
+    // tags are never mistaken for the account holder (matching `sniffFinancialFile`).
+    const isOfx =
+      /^OFXHEADER:/i.test(head) || /<OFX[\s>]/i.test(cleaned) || /<STMTTRN>/i.test(cleaned);
+    if (!isOfx) {
+      const lines = splitNonEmptyLines(cleaned);
+      const header = locateBankCsvHeader(lines);
+      if (header) {
+        candidates.push(
+          ...findBankHeadingHolderRuts(lines.slice(0, header.headerIdx), input.expectedEntityRut),
+        );
+      } else {
+        candidates.push(...findLabeledHolderRuts(lines.slice(0, Math.min(lines.length, 15))));
+      }
+    }
   }
   return resolveCrossRutMismatch(candidates, input.expectedEntityRut).crossRutMismatch;
 }

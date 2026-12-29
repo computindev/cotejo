@@ -973,5 +973,38 @@ describe('sniffFinancialFile — precedence, fail-closed rejections and cross-RU
         }),
       ).toBeNull();
     });
+
+    it('never treats supplier RUTs inside OFX/QFX <NAME>/<MEMO> tags as the account holder', () => {
+      const ofxWithSupplierRut = [
+        'OFXHEADER:100',
+        'DATA:OFXSGML',
+        '<OFX>',
+        '<BANKMSGSRSV1><STMTTRNRS><STMTRS><BANKTRANLIST>',
+        '<STMTTRN>',
+        '<TRNTYPE>DEBIT</TRNTYPE>',
+        '<DTPOSTED>20261123</DTPOSTED>',
+        '<TRNAMT>-500000</TRNAMT>',
+        '<FITID>TX-OFX-1</FITID>',
+        `<NAME>Proveedor ${OTHER_COMPANY_RUT}</NAME>`,
+        `<MEMO>Pago factura RUT ${OTHER_COMPANY_RUT}</MEMO>`,
+        '</STMTTRN>',
+        '</BANKTRANLIST></STMTRS></STMTTRNRS></BANKMSGSRSV1>',
+        '</OFX>',
+      ].join('\n');
+      expect(
+        detectBankStatementEntityMismatch({
+          filename: 'cartola.ofx',
+          contentText: ofxWithSupplierRut,
+          expectedEntityRut: EXPECTED_ENTITY_RUT,
+        }),
+      ).toBeNull();
+      expect(
+        sniffFinancialFile({
+          filename: 'cartola.ofx',
+          contentText: ofxWithSupplierRut,
+          expectedEntityRut: EXPECTED_ENTITY_RUT,
+        }).crossRutMismatch,
+      ).toBeNull();
+    });
   });
 });

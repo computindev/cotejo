@@ -12,7 +12,9 @@ import {
   ingestBankStatementAndReconcile,
   ingestObligation,
   linkCreditNoteToObligation,
+  listPendingBankOutflows,
   listReconciliationStatus,
+  loadSemaforo,
   queryObligationAsOf,
   recordCessionEvidence,
   recordDecision,
@@ -765,5 +767,100 @@ describe('PostgreSQL 17 Control #2 Bank Reconciliation & FORCE RLS Integration',
     expect(dupAssessment.result).toBe('exception');
     expect(dupAssessment.reasonCode).toBe('DUPLICATE_PAYMENT_DETECTED');
     expect(dupAssessment.invalidatesPriorDecisionIds).toEqual([priorDecisionId]);
+  });
+
+  it('wires company CL_RUT from tax_identifiers into bank statement matching, pending outflows, and Semaforo holds', async () => {
+    const scopeA2 = { tenantId: tenantA, legalEntityId: entityA2 };
+    const companyRut = '76111222-8';
+    const supplierRut = '76086428-5';
+
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+      [tenantA, entityA2, crypto.randomUUID(), companyRut],
+    );
+
+    const oblUnique = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: supplierRut,
+      folio: '2001',
+      documentType: 'dte_33',
+      amountClp: 850_000,
+      issuedAt: new Date('2026-11-01T12:00:00Z'),
+      effectiveAt: new Date('2026-11-01T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-company-rut-2001-${tenantA}`,
+    });
+    const oblAmb1 = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: supplierRut,
+      folio: '2002',
+      documentType: 'dte_33',
+      amountClp: 400_000,
+      issuedAt: new Date('2026-11-02T12:00:00Z'),
+      effectiveAt: new Date('2026-11-02T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-company-rut-2002-${tenantA}`,
+    });
+    const oblAmb2 = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: supplierRut,
+      folio: '2003',
+      documentType: 'dte_33',
+      amountClp: 400_000,
+      issuedAt: new Date('2026-11-03T12:00:00Z'),
+      effectiveAt: new Date('2026-11-03T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-company-rut-2003-${tenantA}`,
+    });
+
+    const now = new Date();
+    const ingestRes = await ingestBankStatementAndReconcile(runtimePool, scopeA2, {
+      status: 'complete',
+      payloadSha256: `bank-company-rut-${tenantA}`,
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      transactions: [
+        {
+          id: 'tx-sender-in-desc-exact',
+          fitId: `FIT-SENDER-EXACT-${tenantA}`,
+          direction: 'outflow',
+          amountClp: 850_000,
+          postedAt: new Date('2026-11-04T15:00:00Z'),
+          counterpartyRut: supplierRut,
+          description: 'TEF origen 76.111.222-8 Pago Factura 2001',
+        },
+        {
+          id: 'tx-sender-in-desc-ambig',
+          fitId: `FIT-SENDER-AMBIG-${tenantA}`,
+          direction: 'outflow',
+          amountClp: 400_000,
+          postedAt: new Date('2026-11-04T16:00:00Z'),
+          counterpartyRut: supplierRut,
+          description: 'TEF origen 76.111.222-8 pago sin referencia',
+        },
+      ],
+    });
+
+    expect(ingestRes.matchedCount).toBe(1);
+    expect(ingestRes.ambiguousTransactions).toMatchObject([
+      {
+        transactionId: 'tx-sender-in-desc-ambig',
+        candidateObligationIds: [oblAmb1.obligationId, oblAmb2.obligationId].sort(),
+        reason: 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
+      },
+    ]);
+    const exactAss = ingestRes.assessments.find((a) => a.obligationId === oblUnique.obligationId);
+    expect(exactAss?.assessment.result).toBe('clean');
+    expect(exactAss?.assessment.reasonCode).toBe('RECONCILED_EXACT');
+
+    const pending = await listPendingBankOutflows(runtimePool, scopeA2);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]!.candidateObligationIds).toEqual(
+      [oblAmb1.obligationId, oblAmb2.obligationId].sort(),
+    );
+
+    const semaforo = await loadSemaforo(runtimePool, scopeA2, { limit: 10 });
+    const byId = new Map(semaforo.items.map((item) => [item.obligationId, item]));
+    expect(byId.get(oblUnique.obligationId)?.readiness.state).toBe('pagada');
+    expect(byId.get(oblAmb1.obligationId)?.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
+    expect(byId.get(oblAmb2.obligationId)?.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
   });
 });

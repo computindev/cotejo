@@ -110,6 +110,57 @@ describe('Feature 6: Control #2 — Bank Reconciliation, Duplicate Payments & Pa
     expect(batch.ambiguous).toMatchObject([{ candidateObligationIds: ['exempt', 'obl-1042'] }]);
   });
 
+  it('emits an ambiguity entry when a single exact-amount candidate is blocked by a folio collision (different amounts)', () => {
+    const exempt = {
+      ...baseObligation,
+      id: 'exempt-diff-amount',
+      documentType: 'dte_34' as const,
+      amountClp: 2_000_000,
+    };
+    const tx = makeOutflow({
+      id: 'tx-amount-only',
+      amountClp: baseObligation.amountClp,
+      matchedObligationId: null,
+      referenceFolio: null,
+      description: 'TEF pago proveedor sin folio',
+    });
+    const batch = matchBankTransactionsToObligations({
+      obligations: [baseObligation, exempt],
+      asOfRecordedAt: T1,
+      bankTransactions: [tx],
+    });
+    expect(batch.matches).toEqual([]);
+    expect(batch.unmatchedTransactionIds).toEqual([]);
+    expect(batch.ambiguous).toEqual([
+      {
+        transactionId: 'tx-amount-only',
+        candidateObligationIds: ['exempt-diff-amount', baseObligation.id],
+        reason: 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
+      },
+    ]);
+  });
+
+  it('matches a bank row with supplier counterpartyRut and company sender RUT in description when companyRut is provided', () => {
+    const companyRut = '76.111.222-8';
+    const tx = makeOutflow({
+      id: 'tx-with-sender-rut',
+      amountClp: baseObligation.amountClp,
+      counterpartyRut: '76086428-5',
+      description: `TEF origen ${companyRut} Pago Factura 1042`,
+      referenceFolio: null,
+      matchedObligationId: null,
+    });
+    const withCompany = matchBankTransactionsToObligations({
+      companyRut,
+      obligations: [baseObligation],
+      asOfRecordedAt: T1,
+      bankTransactions: [tx],
+    });
+    expect(withCompany.matches).toMatchObject([
+      { transactionId: 'tx-with-sender-rut', obligationId: baseObligation.id, matchStrategy: 'folio_and_rut' },
+    ]);
+  });
+
   it('preserves a confirmedAllocation in findBankPaymentHolds even when another DTE shares the same supplier/folio without a review entry', () => {
     const second = { ...baseObligation, id: 'exempt', documentType: 'dte_34' as const };
     const confirmedTx = makeOutflow({

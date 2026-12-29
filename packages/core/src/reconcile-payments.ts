@@ -979,6 +979,18 @@ export function matchBankTransactionsToObligations(
   const indexedObligations = indexPayables(input);
   const collisions = ambiguousFolioTargets(input.obligations, asOfRecordedAt);
   const obligationById = new Map(indexedObligations.map((item) => [item.obligation.id, item]));
+  const siblingsByCollisionKey = new Map<string, string[]>();
+  for (const item of indexedObligations) {
+    if (!collisions.has(item.obligation.id)) continue;
+    const key = `${item.normalizedRut}:${item.normalizedFolio}`;
+    const list = siblingsByCollisionKey.get(key) ?? [];
+    list.push(item.obligation.id);
+    siblingsByCollisionKey.set(key, list);
+  }
+  const collisionGroupOf = (item: (typeof indexedObligations)[number]): string[] => {
+    const key = `${item.normalizedRut}:${item.normalizedFolio}`;
+    return siblingsByCollisionKey.get(key) ?? [item.obligation.id];
+  };
 
   const sortedTransactions = [...bankTransactions].sort((a, b) =>
     compareByTimeThenId(a, b, (x) => x.postedAt.getTime()),
@@ -998,15 +1010,24 @@ export function matchBankTransactionsToObligations(
     // Pass 0: preserve valid explicit link
     if (tx.matchedObligationId) {
       const explicitTarget = obligationById.get(tx.matchedObligationId);
-      if (explicitTarget && (tx.confirmedAllocation || !collisions.has(explicitTarget.obligation.id))) {
-        matches.push({
+      if (explicitTarget) {
+        if (tx.confirmedAllocation || !collisions.has(explicitTarget.obligation.id)) {
+          matches.push({
+            transactionId: tx.id,
+            obligationId: explicitTarget.obligation.id,
+            matchStrategy: 'explicit_link',
+            matchedAmountClp: tx.amountClp,
+            obligationNetPayableClp: explicitTarget.netPayableClp,
+          });
+          linkedTransactions.push({ ...tx, matchedObligationId: explicitTarget.obligation.id });
+          continue;
+        }
+        ambiguous.push({
           transactionId: tx.id,
-          obligationId: explicitTarget.obligation.id,
-          matchStrategy: 'explicit_link',
-          matchedAmountClp: tx.amountClp,
-          obligationNetPayableClp: explicitTarget.netPayableClp,
+          candidateObligationIds: collisionGroupOf(explicitTarget),
+          reason: 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
         });
-        linkedTransactions.push({ ...tx, matchedObligationId: explicitTarget.obligation.id });
+        linkedTransactions.push({ ...tx, matchedObligationId: null });
         continue;
       }
     }
@@ -1035,10 +1056,17 @@ export function matchBankTransactionsToObligations(
         continue;
       }
 
-      if (folioCandidates.length > 1) {
+      if (
+        folioCandidates.length > 1 ||
+        (folioCandidates.length === 1 && collisions.has(folioCandidates[0]!.obligation.id))
+      ) {
+        const candidateObligationIds =
+          folioCandidates.length > 1
+            ? folioCandidates.map((c) => c.obligation.id)
+            : collisionGroupOf(folioCandidates[0]!);
         ambiguous.push({
           transactionId: tx.id,
-          candidateObligationIds: folioCandidates.map((c) => c.obligation.id),
+          candidateObligationIds,
           reason: 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
         });
         linkedTransactions.push({ ...tx, matchedObligationId: null });
@@ -1070,11 +1098,21 @@ export function matchBankTransactionsToObligations(
         continue;
       }
 
-      if (amountCandidates.length > 1) {
+      if (
+        amountCandidates.length > 1 ||
+        (amountCandidates.length === 1 && collisions.has(amountCandidates[0]!.obligation.id))
+      ) {
+        const candidateObligationIds =
+          amountCandidates.length > 1
+            ? amountCandidates.map((c) => c.obligation.id)
+            : collisionGroupOf(amountCandidates[0]!);
         ambiguous.push({
           transactionId: tx.id,
-          candidateObligationIds: amountCandidates.map((c) => c.obligation.id),
-          reason: 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
+          candidateObligationIds,
+          reason:
+            amountCandidates.length > 1
+              ? 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT'
+              : 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
         });
         linkedTransactions.push({ ...tx, matchedObligationId: null });
         continue;

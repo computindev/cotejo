@@ -8,7 +8,7 @@
     "dev": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run --exclude test/**/*.integration.test.ts --passWithNoTests",
-    "test:integration": "vitest run --maxWorkers=2 --testTimeout=60000 test/server-e2e.integration.test.ts test/auth-sessions.integration.test.ts test/reconciliation-e2e.integration.test.ts test/duplicate-e2e.integration.test.ts test/audit-bundle-e2e.integration.test.ts test/claim-window-e2e.integration.test.ts test/gate0-hardening.integration.test.ts test/vault-routes.integration.test.ts test/m8-hardening.integration.test.ts test/m9-payment-batches-and-bulk.integration.test.ts test/m10-normie-ux.integration.test.ts test/scoped-permissions-e2e.integration.test.ts test/approval-version-binding-e2e.integration.test.ts test/resumable-investigation-rls.integration.test.ts"
+    "test:integration": "vitest run --maxWorkers=2 --testTimeout=60000 test/server-e2e.integration.test.ts test/auth-sessions.integration.test.ts test/reconciliation-e2e.integration.test.ts test/duplicate-e2e.integration.test.ts test/audit-bundle-e2e.integration.test.ts test/claim-window-e2e.integration.test.ts test/gate0-hardening.integration.test.ts test/vault-routes.integration.test.ts test/m8-hardening.integration.test.ts test/m9-payment-batches-and-bulk.integration.test.ts test/m10-normie-ux.integration.test.ts test/scoped-permissions-e2e.integration.test.ts test/approval-version-binding-e2e.integration.test.ts test/resumable-investigation-rls.integration.test.ts test/full-batch-export-revalidation-e2e.integration.test.ts"
   },
   "dependencies": {
     "@cotejo/adapters": "workspace:*",

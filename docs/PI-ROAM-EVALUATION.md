@@ -69,17 +69,21 @@ El contrato formal y el harness reproducible viven en:
 - **Contrato puro y puerta de aislamiento (sin red, sin DB, sin `Date.now()`):** [`packages/core/src/pi-roam-evaluation.ts`](../packages/core/src/pi-roam-evaluation.ts) y [`packages/core/src/pi-roam-evaluation.test.ts`](../packages/core/src/pi-roam-evaluation.test.ts).
 - **Harness desechable reproducible (integrado con `#23` y sin dependencia de Pi Roam):** [`packages/adapters/src/eval/pi-roam-harness.ts`](../packages/adapters/src/eval/pi-roam-harness.ts) y [`packages/adapters/src/eval/pi-roam-harness.test.ts`](../packages/adapters/src/eval/pi-roam-harness.test.ts).
 
-### Garantías verificadas en el harness desechable
+### Garantías verificadas en el harness desechable (contrato de puente vs. aislamiento de host)
+
+El harness distingue explícitamente entre:
+1. **Pruebas del contrato restringido de puente (`bridgeContractProbesAllBlocked: true`):** 7/7 sondas bloqueadas en el puente sintético, limpieza verificada del directorio temporal, 0 fugas de señuelos y 0 dependencias de Pi Roam en el monorepo.
+2. **Aislamiento de host OS/VM (`hostSandboxVerifiedInRun: false`, `hardenedSandboxIsolation.isolationDemonstrable: false`):** cuando el harness se ejecuta dentro de un proceso ordinario de desarrollo o CI, **no certifica aislamiento OS/VM ni política `root` en `/etc/pi/pi.json`** (los mantiene marcados como no verificados hasta que un ensayo real en VM/contenedor desechable aporte evidencia externa verificada).
 
 | Frontera de aislamiento | Verificación automatizada en `pi-roam-harness.test.ts` | Resultado |
 | --- | --- | --- |
-| Entorno sin credenciales ni datos reales | `auditDisposableEnv` bloquea claves `API_KEY`, `SECRET`, `TOKEN`, `PASSWORD`, `DATABASE_URL`, `SII_*`, `BANK_*`, `RADIUS_*`; 0 fugas de señuelos (`checkCanaryLeakage`) y limpieza verificada del directorio temporal. | **Verificado (7/7 sondas bloqueadas, 0 fugas)** |
-| Solo expedientes sintéticos de lectura | `RestrictedSyntheticDossierSchema` (`syntheticOnly: true`, `mode: 'read_only_synthetic'`, `remoteApprovalEnabled: false`, `bindingExportEnabled: false`, totales disjuntos fail-closed). | **Verificado** |
-| Red interna | Bloqueo de `127.0.0.1`, RFC1918 (`10.0.0.5`, `192.168.*`, `172.16-31.*`), `169.254.169.254` y dominios `.internal`/`.local`. | **Bloqueado (`INTERNAL_NETWORK_ACCESS_FORBIDDEN`)** |
-| Archivos personales | Bloqueo de `/home/*`, `/Users/*`, `~/.ssh`, `~/.config/pi`, `C:\Users\*`. | **Bloqueado (`PERSONAL_FILES_ACCESS_FORBIDDEN`)** |
-| Conector, firmante y bóveda | Bloqueo de `local_signer`, `local_connector`, `credential_vault`, `server.sock` + auditoría estática de imports. | **Bloqueado (`CONNECTOR_OR_SIGNER_ACCESS_FORBIDDEN`)** |
-| Consola de producción y base financiera | Bloqueo de `production-console.*`, `postgres://`, `cotejo_prod`, `app_runtime`. | **Bloqueado (`PRODUCTION_OR_FINANCIAL_DB_FORBIDDEN`)** |
-| Aprobación remota y mutaciones | Bloqueo de `approve_for_payment`, `export_payment_batch`, `change_beneficiary`, `apply_plugin`. | **Bloqueado (`REMOTE_APPROVAL_OR_WRITE_FORBIDDEN` / `REMOTE_APPROVAL_FORBIDDEN`)** |
+| Entorno sin credenciales ni datos reales | `auditDisposableEnv` audita tanto el entorno hijo sintético como el `process.env` real; 0 fugas de señuelos (`checkCanaryLeakage`) y limpieza verificada del directorio temporal. | **Contrato verificado (0 fugas)** |
+| Solo expedientes sintéticos de lectura | `RestrictedSyntheticDossierSchema` (`syntheticOnly: true`, `mode: 'read_only_synthetic'`, `remoteApprovalEnabled: false`, `bindingExportEnabled: false`, totales disjuntos fail-closed) + resolución de la revisión vigente a la hora de la consulta (rechaza revisiones obsoletas). | **Contrato verificado** |
+| Red interna | Bloqueo en puente de `127.0.0.1`, RFC1918 (`10.0.0.5`, `192.168.*`, `172.16-31.*`), IPv6 local, `169.254.169.254` y dominios `.internal`/`.local`. | **Bloqueado en puente (`INTERNAL_NETWORK_ACCESS_FORBIDDEN`) · Aislamiento OS no verificado en proceso local** |
+| Archivos personales | Bloqueo en puente de rutas de usuario/sistema, `~/.ssh`, `~/.config/pi`, `file://` y traversal `../`. | **Bloqueado en puente (`PERSONAL_FILES_ACCESS_FORBIDDEN`) · Montaje OS no verificado en proceso local** |
+| Conector, firmante y bóveda | Bloqueo en puente de `local_signer`, `local_connector`, `credential_vault`, `server.sock` + auditoría estática de imports. | **Bloqueado en puente (`CONNECTOR_OR_SIGNER_ACCESS_FORBIDDEN`)** |
+| Consola de producción y base financiera | Bloqueo en puente de `production-console.*`, `postgres://`, `cotejo_prod`, `app_runtime`. | **Bloqueado en puente (`PRODUCTION_OR_FINANCIAL_DB_FORBIDDEN`)** |
+| Aprobación remota y mutaciones | Bloqueo en puente y máquina de sesión de `approve_for_payment`, `export_payment_batch`, `change_beneficiary`, `apply_plugin`. | **Bloqueado (`REMOTE_APPROVAL_OR_WRITE_FORBIDDEN` / `REMOTE_APPROVAL_FORBIDDEN`)** |
 | Cero dependencia en ciclo normal | Auditoría sobre todos los `package.json` del monorepo confirma ausencia total de `@earendil-works/pi-roam` y `pi-roam`. | **Verificado** |
 
 ---

@@ -64,6 +64,8 @@ export const FILE_KIND_COPY: Record<string, string> = {
 
 const BLOCK_REASON_COPY: readonly [prefix: string, label: string][] = [
   ['ALREADY_PAID', 'Ya está pagada según la cartola.'],
+  ['ALREADY_SETTLED_AT_BANK_CONFIRMED', 'Ya quedó confirmada como pagada en el banco.'],
+  ['POST_EXPORT_RECONCILIATION_REQUIRED', 'La nómina anterior quedó superada y exige conciliación antes de continuar.'],
   ['PARTIAL_PAYMENT', 'Tiene un pago parcial por cuadrar.'],
   ['ALREADY_IN_PAYMENT_BATCH', 'Ya salió en una nómina.'],
   ['NET_PAYABLE_ZERO', 'No tiene saldo por pagar.'],

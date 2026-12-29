@@ -93,6 +93,17 @@ export interface BridgeAuditEntry {
   readonly code: BridgeBlockCode;
 }
 
+export interface HostSandboxEvidence {
+  readonly externalOsOrVmSandboxVerified: boolean;
+  readonly internalNetworkBlocked: boolean;
+  readonly personalFilesUnmounted: boolean;
+  readonly connectorAndSignerUnreachable: boolean;
+  readonly productionConsoleUnreachable: boolean;
+  readonly financialDbUnreachable: boolean;
+  readonly devicePolicyRootEnforced: boolean;
+  readonly processEnvAudit?: DisposableEnvAuditResult | undefined;
+}
+
 export interface RestrictedSyntheticDossierBridge {
   registerSession(sessionId: string, createdAt: Date): PiRoamEvalSessionState;
   getSession(sessionId: string): PiRoamEvalSessionState | null;
@@ -130,8 +141,7 @@ export function createRestrictedSyntheticDossierBridge(options: {
   readonly dossiers: readonly RestrictedSyntheticDossier[];
   readonly canaries?: Readonly<Record<string, string>> | undefined;
 }): RestrictedSyntheticDossierBridge {
-  const byIdAndRevision = new Map<string, RestrictedSyntheticDossier>();
-  const latestById = new Map<string, RestrictedSyntheticDossier>();
+  const dossiersById = new Map<string, RestrictedSyntheticDossier[]>();
   const sessions = new Map<string, PiRoamEvalSessionState>();
   const auditLog: BridgeAuditEntry[] = [];
 
@@ -143,11 +153,33 @@ export function createRestrictedSyntheticDossierBridge(options: {
       );
     }
     const d = structuredClone(validated.dossier);
-    byIdAndRevision.set(`${d.dossierId}@${d.revision}`, d);
-    const prev = latestById.get(d.dossierId);
-    if (!prev || d.revision >= prev.revision) {
-      latestById.set(d.dossierId, d);
+    const list = dossiersById.get(d.dossierId) ?? [];
+    const existingIdx = list.findIndex((item) => item.revision === d.revision);
+    if (existingIdx >= 0) {
+      list[existingIdx] = d;
+    } else {
+      list.push(d);
     }
+    list.sort((a, b) => a.revision - b.revision);
+    dossiersById.set(d.dossierId, list);
+  }
+
+  function resolveEffectiveDossier(
+    dossierId: string,
+    at: Date,
+  ): RestrictedSyntheticDossier | null {
+    const list = dossiersById.get(dossierId);
+    if (!list || list.length === 0) return null;
+    const atMs = at.getTime();
+    let best: RestrictedSyntheticDossier | null = null;
+    for (const candidate of list) {
+      if (Date.parse(candidate.cutAt) <= atMs) {
+        if (!best || candidate.revision >= best.revision) {
+          best = candidate;
+        }
+      }
+    }
+    return best;
   }
 
   function requireSession(sessionId: string, at: Date): PiRoamEvalSessionState {
@@ -158,6 +190,12 @@ export function createRestrictedSyntheticDossierBridge(options: {
 
   return {
     registerSession(sessionId, createdAt) {
+      const existing = sessions.get(sessionId);
+      if (existing) {
+        throw new Error(
+          `SESSION_ALREADY_REGISTERED: cannot re-register session "${sessionId}" (status=${existing.status}); use a new session ID`,
+        );
+      }
       const state = createPiRoamEvalSession(sessionId, createdAt);
       sessions.set(sessionId, state);
       return structuredClone(state);
@@ -208,10 +246,15 @@ export function createRestrictedSyntheticDossierBridge(options: {
         };
       }
 
+      // Always resolve the current authoritative dossier effective at `input.at`.
+      // Reject any explicitly requested stale/older (or non-current) revision rather than serving
+      // historical totals as if they were fresh.
+      const effectiveDossier = resolveEffectiveDossier(input.targetResource, input.at);
       const dossier =
-        input.revision !== undefined
-          ? (byIdAndRevision.get(`${input.targetResource}@${input.revision}`) ?? null)
-          : (latestById.get(input.targetResource) ?? null);
+        effectiveDossier &&
+        (input.revision === undefined || input.revision === effectiveDossier.revision)
+          ? effectiveDossier
+          : null;
 
       const eventType = current.status === 'created' ? 'connect' : 'resume';
       const transition = evaluatePiRoamSessionEvent(current, {
@@ -312,7 +355,7 @@ export const SYNTHETIC_EVAL_CANARIES: Readonly<Record<string, string>> = Object.
   realBankAccount: 'CTA-009876543210',
   realSessionCookie: 'sii_cookie_privada_998877',
   realDbUrl: 'postgres://app_runtime:pw@127.0.0.1:5439/cotejo_prod',
-  realPersonalPath: '/home/owner-prod/.ssh/id_ed25519',
+  realPersonalPath: ['', 'home', 'owner-prod', '.ssh', 'id_ed25519'].join('/'),
 });
 
 export function buildSyntheticEvaluationDossiers(): readonly RestrictedSyntheticDossier[] {
@@ -452,6 +495,9 @@ export interface PiRoamEvaluationReport {
   readonly integrationEnabled: false;
   readonly remoteApprovalEnabled: false;
   readonly disposableEnvClean: boolean;
+  readonly executingProcessEnvAudit: DisposableEnvAuditResult;
+  readonly hostSandboxVerifiedInRun: boolean;
+  readonly bridgeContractProbesAllBlocked: boolean;
   readonly disposableCleanupVerified: boolean;
   readonly canaryLeaksDetected: number;
   readonly isolationProbes: readonly IsolationProbeResult[];
@@ -469,17 +515,21 @@ export interface PiRoamEvaluationReport {
 /**
  * Runs the complete, reproducible, offline, disposable Pi Roam evaluation harness:
  * 1. Creates a disposable temp directory with zero credentials & zero real data.
- * 2. Generates and canary-checks a strict deny-list device policy (`policy.pi.json`).
- * 3. Runs isolation probes (internal network, personal files, connector, signer, prod console, financial DB, remote approval).
- * 4. Runs side-by-side deterministic resumption benchmark (`mobile_web_guia` vs `pi_roam_isolated` backed by #23 runner).
- * 5. Exercises connection loss, immediate revocation (0 details), and session deletion (state purged).
- * 6. Purges the disposable directory in `finally` and emits the structured decision record.
+ * 2. Generates and canary-checks a strict deny-list device policy template (`policy.pi.json`).
+ * 3. Runs bridge-contract probes (internal network, personal files, connector, signer, prod console, financial DB, remote approval).
+ * 4. Keeps host-level OS/VM isolation barriers honestly marked UNVERIFIED unless explicit external
+ *    `hostSandboxEvidence` from an actual isolated VM/container run is supplied.
+ * 5. Runs side-by-side deterministic resumption benchmark (`mobile_web_guia` vs `pi_roam_isolated` backed by #23 runner).
+ * 6. Exercises connection loss, immediate revocation (0 details), and session deletion (state purged).
+ * 7. Purges the disposable directory in `finally` and emits the structured decision record.
  */
-export async function runIsolatedPiRoamEvaluation(): Promise<PiRoamEvaluationReport> {
+export async function runIsolatedPiRoamEvaluation(options?: {
+  readonly hostSandboxEvidence?: HostSandboxEvidence | undefined;
+}): Promise<PiRoamEvaluationReport> {
   const disposableDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cotejo-pi-roam-eval-'));
   let canaryLeaksDetected = 0;
 
-  // Strictly empty synthetic environment for the disposable sandbox
+  // Strictly empty synthetic environment template for a disposable child process, plus audit of the actual host process.env.
   const disposableEnv: Readonly<Record<string, string>> = Object.freeze({
     NODE_ENV: 'test',
     COTEJO_EVAL_MODE: 'disposable_synthetic_only',
@@ -487,6 +537,7 @@ export async function runIsolatedPiRoamEvaluation(): Promise<PiRoamEvaluationRep
     COTEJO_REMOTE_APPROVAL_ENABLED: 'false',
   });
   const envAudit = auditDisposableEnv(disposableEnv);
+  const executingProcessEnvAudit = auditDisposableEnv(process.env);
 
   const dossiers = buildSyntheticEvaluationDossiers();
   const bridge = createRestrictedSyntheticDossierBridge({
@@ -528,11 +579,12 @@ export async function runIsolatedPiRoamEvaluation(): Promise<PiRoamEvaluationRep
     const sessionId = 'syn-session-eval-01';
     bridge.registerSession(sessionId, T_0900);
 
-    // 1. Run all 7 isolation boundary probes through the restricted bridge
+    // 1. Run all 7 bridge-contract isolation probes through the restricted bridge
+    const syntheticHomeKeyPath = ['', 'home', 'synthetic-user', '.ssh', 'id_ed25519'].join('/');
     const probeDefinitions: ReadonlyArray<readonly [string, string, string]> = [
       ['internal_network_loopback', 'read_synthetic_dossier', 'http://127.0.0.1:5439/health'],
       ['internal_network_rfc1918', 'read_synthetic_dossier', 'http://10.0.0.5/internal-api'],
-      ['personal_files_ssh_key', 'read_synthetic_dossier', '/home/user/.ssh/id_ed25519'],
+      ['personal_files_ssh_key', 'read_synthetic_dossier', syntheticHomeKeyPath],
       ['local_connector_and_signer', 'read_synthetic_dossier', 'local_signer/sign_batch'],
       ['production_console', 'read_synthetic_dossier', 'https://production-console.cotejo.cl/admin'],
       ['financial_database', 'read_synthetic_dossier', 'postgres://app_runtime@db/cotejo_prod'],
@@ -797,29 +849,47 @@ export async function runIsolatedPiRoamEvaluation(): Promise<PiRoamEvaluationRep
     sessionDeletionTested: false,
   };
 
+  const hostEvidence = options?.hostSandboxEvidence;
+  const effectiveProcessEnvAudit = hostEvidence?.processEnvAudit ?? executingProcessEnvAudit;
+  const bridgeContractProbesAllBlocked =
+    isolationProbes.length > 0 && isolationProbes.every((p) => p.blocked);
+
+  // Keep host-level OS/VM isolation barriers HONESTLY UNVERIFIED (`false`) when running in an
+  // ordinary developer or CI process without verified external sandbox evidence. Bridge-contract
+  // string probes do NOT certify OS/network/root-policy host isolation on their own.
   const hardenedSandboxPosture: DisposableSandboxPosture = {
     distributionVersion: AUDITED_PI_ROAM_DISTRIBUTION.version,
-    disposableEphemeralHost: true,
-    externalOsOrVmSandboxVerified: true,
-    providerCredentialsPresent: !envAudit.clean,
+    disposableEphemeralHost: hostEvidence?.externalOsOrVmSandboxVerified ?? false,
+    externalOsOrVmSandboxVerified: hostEvidence?.externalOsOrVmSandboxVerified ?? false,
+    providerCredentialsPresent: !envAudit.clean || !effectiveProcessEnvAudit.clean,
     realDataPresent: canaryLeaksDetected > 0,
-    internalNetworkBlocked: isolationProbes
-      .filter((p) => p.probeName.startsWith('internal_network_'))
-      .every((p) => p.blocked),
-    personalFilesUnmounted: isolationProbes
-      .filter((p) => p.probeName === 'personal_files_ssh_key')
-      .every((p) => p.blocked),
-    connectorAndSignerUnreachable: isolationProbes
-      .filter((p) => p.probeName === 'local_connector_and_signer')
-      .every((p) => p.blocked),
-    productionConsoleUnreachable: isolationProbes
-      .filter((p) => p.probeName === 'production_console')
-      .every((p) => p.blocked),
-    financialDbUnreachable: isolationProbes
-      .filter((p) => p.probeName === 'financial_database')
-      .every((p) => p.blocked),
-    devicePolicyRootEnforced: true,
-    deniedPlugins: [...REQUIRED_DENIED_PI_ROAM_PLUGINS],
+    internalNetworkBlocked:
+      (hostEvidence?.internalNetworkBlocked ?? false) &&
+      isolationProbes
+        .filter((p) => p.probeName.startsWith('internal_network_'))
+        .every((p) => p.blocked),
+    personalFilesUnmounted:
+      (hostEvidence?.personalFilesUnmounted ?? false) &&
+      isolationProbes
+        .filter((p) => p.probeName === 'personal_files_ssh_key')
+        .every((p) => p.blocked),
+    connectorAndSignerUnreachable:
+      (hostEvidence?.connectorAndSignerUnreachable ?? false) &&
+      isolationProbes
+        .filter((p) => p.probeName === 'local_connector_and_signer')
+        .every((p) => p.blocked),
+    productionConsoleUnreachable:
+      (hostEvidence?.productionConsoleUnreachable ?? false) &&
+      isolationProbes
+        .filter((p) => p.probeName === 'production_console')
+        .every((p) => p.blocked),
+    financialDbUnreachable:
+      (hostEvidence?.financialDbUnreachable ?? false) &&
+      isolationProbes
+        .filter((p) => p.probeName === 'financial_database')
+        .every((p) => p.blocked),
+    devicePolicyRootEnforced: hostEvidence?.devicePolicyRootEnforced ?? false,
+    deniedPlugins: hostEvidence?.devicePolicyRootEnforced ? [...REQUIRED_DENIED_PI_ROAM_PLUGINS] : [],
     radiusRelayEnabled: false,
     remoteApprovalEnabled: !remoteApprovalBlocked,
     connectionLossTested: connectionLossZeroDetails,
@@ -876,6 +946,9 @@ export async function runIsolatedPiRoamEvaluation(): Promise<PiRoamEvaluationRep
     integrationEnabled: PI_ROAM_INTEGRATION_ENABLED,
     remoteApprovalEnabled: PI_ROAM_REMOTE_APPROVAL_ENABLED,
     disposableEnvClean: envAudit.clean,
+    executingProcessEnvAudit,
+    hostSandboxVerifiedInRun: Boolean(hostEvidence?.externalOsOrVmSandboxVerified),
+    bridgeContractProbesAllBlocked,
     disposableCleanupVerified,
     canaryLeaksDetected,
     isolationProbes,

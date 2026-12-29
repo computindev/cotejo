@@ -140,6 +140,8 @@ export const ReadinessBlockerSchema = z.enum([
   'RPETC_EXPIRED',
   'RPETC_EXPIRES_SOON',
   'APPROVAL_MISSING',
+  'ALREADY_SETTLED_AT_BANK_CONFIRMED',
+  'POST_EXPORT_RECONCILIATION_REQUIRED',
 ]);
 export type ReadinessBlocker = z.infer<typeof ReadinessBlockerSchema>;
 
@@ -203,6 +205,10 @@ export const PaymentReadinessFactsSchema = z.object({
   ambiguousBankPaymentCount: z.number().int().nonnegative().optional(),
   /** True when the purchases (`sii_rcv`) evidence covering this invoice is incomplete (`partial`/`failed`). */
   rcvSnapshotPartial: z.boolean().optional(),
+  /** True when a prior payment batch containing this invoice was confirmed settled at the bank. */
+  settledAtBankConfirmed: z.boolean().optional(),
+  /** True when a prior payment batch containing this invoice was superseded post-export and still requires reconciliation. */
+  postExportReconciliationRequired: z.boolean().optional(),
 });
 export type PaymentReadinessFacts = z.infer<typeof PaymentReadinessFactsSchema>;
 
@@ -366,12 +372,16 @@ export function evaluatePaymentReadiness(
     return build('nota_credito', ['CREDIT_NOTE_INOPONIBLE'], 'review_credit_note');
   }
 
-  // Rule 5 — fully paid according to persisted bank_tx evidence.
-  if (paidClp > 0 && paidClp >= netPayableClp) {
+  // Rule 5 — fully paid according to persisted bank_tx evidence or confirmed bank settlement.
+  const settledByBankTx = paidClp > 0 && paidClp >= netPayableClp;
+  if (settledByBankTx || facts.settledAtBankConfirmed) {
+    const blockers: ReadinessBlocker[] = [];
+    if (settledByBankTx) blockers.push('ALREADY_PAID');
+    if (facts.settledAtBankConfirmed) blockers.push('ALREADY_SETTLED_AT_BANK_CONFIRMED');
     const extra: ReadinessCaveat[] = [];
-    if (paidClp > netPayableClp) extra.push('OVERPAID');
+    if (settledByBankTx && paidClp > netPayableClp) extra.push('OVERPAID');
     if (facts.latestBatchRecordedAt) extra.push('PAID_AFTER_BATCH');
-    return build('pagada', ['ALREADY_PAID'], 'none', extra);
+    return build('pagada', blockers, 'none', extra);
   }
 
   // Rule 6 — partially paid.
@@ -409,6 +419,9 @@ export function evaluatePaymentReadiness(
   }
   if (facts.rcvSnapshotPartial) {
     holdBlockers.push('RCV_SNAPSHOT_PARTIAL');
+  }
+  if (facts.postExportReconciliationRequired) {
+    holdBlockers.push('POST_EXPORT_RECONCILIATION_REQUIRED');
   }
   if (holdBlockers.length > 0) {
     const recommendedAction: ReadinessRecommendedAction =

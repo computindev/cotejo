@@ -202,6 +202,37 @@ describe('evaluatePaymentReadiness — 13-rule precedence', () => {
     );
     expect(reapproved).toMatchObject({ light: 'verde', state: 'lista', exportable: true });
     expect(reapproved.caveats).toContain('REAPPROVED_AFTER_BATCH');
+
+    // Post-export lifecycle vetoes override re-approval after export
+    const unreconciled = evaluatePaymentReadiness(
+      facts({
+        latestBatchRecordedAt: batchAt,
+        latestDecision: decision('approve_for_payment', 'active', new Date(batchAt.getTime() + 1000)),
+        postExportReconciliationRequired: true,
+      }),
+      NOW,
+    );
+    expect(unreconciled).toMatchObject({
+      light: 'amarillo',
+      state: 'retenida',
+      exportable: false,
+      blockers: ['POST_EXPORT_RECONCILIATION_REQUIRED'],
+    });
+
+    const bankSettled = evaluatePaymentReadiness(
+      facts({
+        latestBatchRecordedAt: batchAt,
+        latestDecision: decision('approve_for_payment', 'active', new Date(batchAt.getTime() + 1000)),
+        settledAtBankConfirmed: true,
+      }),
+      NOW,
+    );
+    expect(bankSettled).toMatchObject({
+      light: 'gris',
+      state: 'pagada',
+      exportable: false,
+      blockers: ['ALREADY_SETTLED_AT_BANK_CONFIRMED'],
+    });
   });
 
   it('rule 9: active hold/redirect/escalate or blocking claim-window exception -> amarillo/retenida', () => {

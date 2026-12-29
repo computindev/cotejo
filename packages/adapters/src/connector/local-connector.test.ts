@@ -739,4 +739,149 @@ describe('Local connector egress boundary, mid-execution revocation and zero-sec
       expect(retiredRes.fallbackChannel).toBe('manual_file_upload');
     }
   });
+
+  it('blocks status and download if policy period is narrowed after task creation or task scope is unknown', () => {
+    const clock = createFakeClock('2026-12-01T12:00:00.000Z');
+    const keyRing = createLocalConnectorKeyRing({ deviceId: 'device-local-01' });
+    const signer = createSimulatedRestrictedSigner(makeSignerPosture());
+    const originalGrant = makeGrant({
+      allowedPeriodFrom: '2026-11-01',
+      allowedPeriodTo: '2026-11-30',
+    });
+    let currentGrant = makeGrant({
+      allowedPeriodFrom: '2026-11-01',
+      allowedPeriodTo: '2026-11-30',
+    });
+    const transport = createSimulatedTransport();
+    const connector = createLocalRpetcConnector({
+      keyRing,
+      signer,
+      policyStore: makePolicyStore(originalGrant, () => currentGrant),
+      transport,
+      clock: clock.now,
+      rpetcAccessResolver: () => makeRpetcAccess(),
+    });
+
+    // Polling an unknown task without an established period binding MUST be rejected fail-closed!
+    const unknownTask = connector.executeCommand({
+      operation: 'get_report_status',
+      grantId: 'grant-conn-001',
+      environment: 'certification',
+      debtorRut: '76000001-9',
+      actorRut: '11111111-1',
+      taskId: 'rpetc-task-untracked-9999',
+    });
+    expect(unknownTask.ok).toBe(false);
+    if (!unknownTask.ok) {
+      expect(unknownTask.code).toBe('TASK_SCOPE_UNKNOWN');
+    }
+    expect(transport.requests).toHaveLength(0);
+
+    // Create task for Nov 1-15 and poll status once while allowed.
+    expect(
+      connector.executeCommand({
+        operation: 'create_debtor_report',
+        grantId: 'grant-conn-001',
+        environment: 'certification',
+        debtorRut: '76000001-9',
+        actorRut: '11111111-1',
+        periodFrom: '2026-11-01',
+        periodTo: '2026-11-15',
+        idempotencyKey: 'conn-period-bind-01',
+      }).ok,
+    ).toBe(true);
+    expect(
+      connector.executeCommand({
+        operation: 'get_report_status',
+        grantId: 'grant-conn-001',
+        environment: 'certification',
+        debtorRut: '76000001-9',
+        actorRut: '11111111-1',
+        taskId: 'rpetc-task-sim-0001',
+      }).ok,
+    ).toBe(true);
+    expect(connector.getEphemeralCacheStats().downloadTokenCount).toBe(1);
+
+    // Narrow current policy to Nov 16-30 -> BOTH status and download for the Nov 1-15 task MUST fail
+    // closed with PERIOD_OUT_OF_AUTHORIZED_INTERVAL and evict its download token!
+    const reqsBeforeNarrow = transport.requests.length;
+    currentGrant = makeGrant({
+      allowedPeriodFrom: '2026-11-16',
+      allowedPeriodTo: '2026-11-30',
+    });
+
+    const narrowedStatus = connector.executeCommand({
+      operation: 'get_report_status',
+      grantId: 'grant-conn-001',
+      environment: 'certification',
+      debtorRut: '76000001-9',
+      actorRut: '11111111-1',
+      taskId: 'rpetc-task-sim-0001',
+    });
+    expect(narrowedStatus.ok).toBe(false);
+    if (!narrowedStatus.ok) {
+      expect(narrowedStatus.code).toBe('PERIOD_OUT_OF_AUTHORIZED_INTERVAL');
+    }
+
+    const narrowedDownload = connector.executeCommand({
+      operation: 'download_report',
+      grantId: 'grant-conn-001',
+      environment: 'certification',
+      debtorRut: '76000001-9',
+      actorRut: '11111111-1',
+      taskId: 'rpetc-task-sim-0001',
+    });
+    expect(narrowedDownload.ok).toBe(false);
+    if (!narrowedDownload.ok) {
+      expect(narrowedDownload.code).toBe('PERIOD_OUT_OF_AUTHORIZED_INTERVAL');
+    }
+    expect(transport.requests.length).toBe(reqsBeforeNarrow);
+    expect(connector.getEphemeralCacheStats().downloadTokenCount).toBe(0);
+  });
+
+  it('rejects a resolved RPETC access context belonging to a different debtor, actor, grant, or certificate', () => {
+    const clock = createFakeClock('2026-12-01T12:00:00.000Z');
+    const keyRing = createLocalConnectorKeyRing({ deviceId: 'device-local-01' });
+    const signer = createSimulatedRestrictedSigner(makeSignerPosture());
+    const grant = makeGrant();
+    const transport = createSimulatedTransport();
+
+    // Resolver returns an internally valid RPETC context, but for a DIFFERENT debtor & grant!
+    const mismatchedAccess = makeRpetcAccess({
+      debtorEntity: {
+        legalEntityId: 'entity-debtor-other-99',
+        debtorRut: '76000002-7',
+      },
+      permission: {
+        ...makeRpetcAccess().permission,
+        grantId: 'grant-other-999',
+        debtorRut: '76000002-7',
+      },
+    });
+
+    const connector = createLocalRpetcConnector({
+      keyRing,
+      signer,
+      policyStore: makePolicyStore(grant, () => grant),
+      transport,
+      clock: clock.now,
+      rpetcAccessResolver: () => mismatchedAccess,
+    });
+
+    const res = connector.executeCommand({
+      operation: 'create_debtor_report',
+      grantId: 'grant-conn-001',
+      environment: 'certification',
+      debtorRut: '76000001-9',
+      actorRut: '11111111-1',
+      periodFrom: '2026-11-01',
+      periodTo: '2026-11-15',
+      idempotencyKey: 'conn-wrong-ctx-01',
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe('RPETC_ACCESS_BLOCKED');
+    }
+    expect(transport.requests).toHaveLength(0);
+  });
 });

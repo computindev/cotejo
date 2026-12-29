@@ -9,6 +9,7 @@ import {
   RPETC_CONTRACT_VERSION,
   RPETC_ENVIRONMENTS,
   RPETC_MAX_REPORT_WINDOW_DAYS,
+  RpetcAccessContextSchema,
   RpetcEnvironmentSchema,
   calendarDaysInclusive,
   evaluateRpetcAccessReadiness,
@@ -682,6 +683,7 @@ export type LocalConnectorBlockCode =
   | 'DEBTOR_MISMATCH'
   | 'ACTOR_MISMATCH'
   | 'PERIOD_OUT_OF_AUTHORIZED_INTERVAL'
+  | 'TASK_SCOPE_UNKNOWN'
   | 'EXPORTABLE_KEY_REJECTED'
   | 'UNMAINTAINED_SIGNER_LIBRARY'
   | 'UNTRUSTED_SIGNER_INTERFACE'
@@ -875,6 +877,19 @@ interface EphemeralSessionEntry {
   readonly certificateSerialHash: string;
 }
 
+export const LocalConnectorTaskScopeBindingSchema = z
+  .object({
+    grantId: OpaqueIdSchema,
+    taskId: OpaqueIdSchema,
+    environment: RpetcEnvironmentSchema,
+    actorRut: NormalizedRutSchema,
+    debtorRut: NormalizedRutSchema,
+    periodFrom: IsoCalendarDateSchema,
+    periodTo: IsoCalendarDateSchema,
+  })
+  .strict();
+export type LocalConnectorTaskScopeBinding = z.infer<typeof LocalConnectorTaskScopeBindingSchema>;
+
 export interface LocalRpetcConnectorOptions {
   readonly keyRing: LocalConnectorKeyRing;
   readonly signer: RestrictedLocalSigner;
@@ -883,6 +898,8 @@ export interface LocalRpetcConnectorOptions {
   readonly clock: () => Date;
   readonly rpetcAccessResolver: (grantId: string) => RpetcAccessContext | null;
   readonly persistentStore?: LocalConnectorPersistentFileStore;
+  /** Optional verified task-to-period bindings restored from local state across restart. */
+  readonly initialTaskBindings?: readonly LocalConnectorTaskScopeBinding[];
 }
 
 export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
@@ -896,6 +913,11 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
   // Strictly in-memory ephemeral token cache (NEVER persisted, ZERO refresh tokens retained).
   const ephemeralSessions = new Map<string, EphemeralSessionEntry>();
   const ephemeralDownloadTokens = new Map<string, { readonly token: string; readonly expiresAtMs: number }>();
+  const taskBindings = new Map<string, LocalConnectorTaskScopeBinding>();
+  for (const rawBinding of options.initialTaskBindings ?? []) {
+    const parsedBinding = LocalConnectorTaskScopeBindingSchema.parse(rawBinding);
+    taskBindings.set(`${parsedBinding.grantId}:${parsedBinding.taskId}`, parsedBinding);
+  }
   const auditEvents: LocalConnectorAuditEvent[] = [];
 
   function recordAudit(event: LocalConnectorAuditEvent): LocalConnectorAuditEvent {
@@ -1198,20 +1220,21 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
 
     const catalogEntry = LOCAL_CONNECTOR_CATALOG[params.environment][params.operation];
 
-    // Cross-check #7 RPETC access readiness for debtor report operations.
+    // Cross-check #7 RPETC access readiness AND verify resolved context matches the connector grant.
     if (
       params.operation === 'create_debtor_report' ||
       params.operation === 'get_report_status' ||
       params.operation === 'download_report'
     ) {
       const rpetcAccess = rpetcAccessResolver(params.grantId);
+      const parsedAccess = RpetcAccessContextSchema.safeParse(rpetcAccess);
       const gate = evaluateRpetcAccessReadiness(
         rpetcAccess,
         params.environment,
         params.operation,
         now,
       );
-      if (!gate.allowed) {
+      if (!gate.allowed || !parsedAccess.success) {
         wipeGrantMemory(params.grantId);
         return {
           ok: false,
@@ -1222,6 +1245,28 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
             'RPETC_ACCESS_BLOCKED',
             `RPETC v1 access readiness blocked: ${gate.blockers.join(', ')}`,
             gate.blockers.includes('AUTOMATIC_CHANNEL_DISABLED') ? 'manual_file_upload' : null,
+          ),
+        };
+      }
+      const ctx = parsedAccess.data;
+      const identityMismatch =
+        ctx.permission.grantId !== currentPolicy.grantId ||
+        ctx.permission.environment !== currentPolicy.environment ||
+        ctx.debtorEntity.legalEntityId !== currentPolicy.legalEntityId ||
+        ctx.debtorEntity.debtorRut !== currentPolicy.debtorRut ||
+        ctx.certificateActor.actorRut !== currentPolicy.actorRut ||
+        ctx.certificateActor.certificateSerialHash !== currentPolicy.certificateSerialHash ||
+        ctx.certificateActor.certificateEnvironment !== currentPolicy.environment;
+      if (identityMismatch) {
+        wipeGrantMemory(params.grantId);
+        return {
+          ok: false,
+          failure: makeBlocked(
+            params.operation,
+            params.environment,
+            params.grantId,
+            'RPETC_ACCESS_BLOCKED',
+            'Resolved RPETC access context does not match authorized connector grant identities',
           ),
         };
       }
@@ -1492,35 +1537,74 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
 
     const cmd = parsedCmd.data;
 
-    // Revalidate BEFORE obtaining/reusing session token.
+    // Resolve bound authorized period for status/download tasks.
+    let boundPeriod: { readonly periodFrom: string; readonly periodTo: string } | undefined;
+    let missingOrMismatchedTaskBinding = false;
+    if (cmd.operation === 'create_debtor_report') {
+      boundPeriod = { periodFrom: cmd.periodFrom, periodTo: cmd.periodTo };
+    } else {
+      const binding = taskBindings.get(`${cmd.grantId}:${cmd.taskId}`);
+      if (
+        !binding ||
+        binding.environment !== cmd.environment ||
+        binding.actorRut !== cmd.actorRut ||
+        binding.debtorRut !== cmd.debtorRut
+      ) {
+        missingOrMismatchedTaskBinding = true;
+      } else {
+        boundPeriod = { periodFrom: binding.periodFrom, periodTo: binding.periodTo };
+      }
+    }
+
+    // Revalidate BEFORE obtaining/reusing session token (always validates bound period when known).
     const preGate = revalidateAtEgressBoundary({
       operation: cmd.operation,
       grantId: cmd.grantId,
       environment: cmd.environment,
       actorRut: cmd.actorRut,
       debtorRut: cmd.debtorRut,
-      ...(cmd.operation === 'create_debtor_report'
-        ? { periodFrom: cmd.periodFrom, periodTo: cmd.periodTo }
-        : {}),
+      ...(boundPeriod ? { periodFrom: boundPeriod.periodFrom, periodTo: boundPeriod.periodTo } : {}),
     });
-    if (!preGate.ok) return preGate.failure;
+    if (!preGate.ok) {
+      if (cmd.operation !== 'create_debtor_report') {
+        ephemeralDownloadTokens.delete(`${cmd.grantId}:${cmd.taskId}`);
+      }
+      return preGate.failure;
+    }
+
+    // Fail-closed if status/download references a task whose authorized period cannot be established.
+    if (missingOrMismatchedTaskBinding) {
+      if (cmd.operation !== 'create_debtor_report') {
+        ephemeralDownloadTokens.delete(`${cmd.grantId}:${cmd.taskId}`);
+      }
+      return makeBlocked(
+        cmd.operation,
+        cmd.environment,
+        cmd.grantId,
+        'TASK_SCOPE_UNKNOWN',
+        'Task has no verified grant/period binding in connector state; refusing status or download',
+      );
+    }
 
     // Acquire/reuse ephemeral in-memory session token via official seed + restricted signer.
     const session = ensureEphemeralSession(preGate.grant);
     if (!session.ok) return session.failure;
 
-    // Revalidate AGAIN right at the egress boundary (catches revocation during auth exchange!).
+    // Revalidate AGAIN right at the egress boundary (catches revocation or period narrowing during auth!).
     const egressGate = revalidateAtEgressBoundary({
       operation: cmd.operation,
       grantId: cmd.grantId,
       environment: cmd.environment,
       actorRut: cmd.actorRut,
       debtorRut: cmd.debtorRut,
-      ...(cmd.operation === 'create_debtor_report'
-        ? { periodFrom: cmd.periodFrom, periodTo: cmd.periodTo }
-        : {}),
+      ...(boundPeriod ? { periodFrom: boundPeriod.periodFrom, periodTo: boundPeriod.periodTo } : {}),
     });
-    if (!egressGate.ok) return egressGate.failure;
+    if (!egressGate.ok) {
+      if (cmd.operation !== 'create_debtor_report') {
+        ephemeralDownloadTokens.delete(`${cmd.grantId}:${cmd.taskId}`);
+      }
+      return egressGate.failure;
+    }
 
     let resolvedPath = egressGate.catalogEntry.fixedPathTemplate;
     let body: Record<string, unknown> | undefined;
@@ -1568,7 +1652,28 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
 
     // Scrub/internalize ephemeral downloadToken on status response — NEVER expose in output!
     let sanitizedData: Record<string, unknown>;
-    if (cmd.operation === 'get_report_status') {
+    if (cmd.operation === 'create_debtor_report') {
+      const {
+        downloadToken: _dt,
+        sessionToken: _st,
+        refreshToken: _rt,
+        refresh_token: _r2,
+        ...safeFields
+      } = httpRes.payload;
+      if (typeof httpRes.payload.taskId === 'string' && httpRes.payload.taskId.length > 0) {
+        const binding = LocalConnectorTaskScopeBindingSchema.parse({
+          grantId: cmd.grantId,
+          taskId: httpRes.payload.taskId,
+          environment: cmd.environment,
+          actorRut: cmd.actorRut,
+          debtorRut: cmd.debtorRut,
+          periodFrom: cmd.periodFrom,
+          periodTo: cmd.periodTo,
+        });
+        taskBindings.set(`${binding.grantId}:${binding.taskId}`, binding);
+      }
+      sanitizedData = safeFields;
+    } else if (cmd.operation === 'get_report_status') {
       const { downloadToken, sessionToken: _st, refreshToken: _rt, ...safeFields } = httpRes.payload;
       if (typeof downloadToken === 'string' && downloadToken.length > 0) {
         ephemeralDownloadTokens.set(`${cmd.grantId}:${cmd.taskId}`, {

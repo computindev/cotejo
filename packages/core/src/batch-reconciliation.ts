@@ -650,12 +650,29 @@ export function matchStatementMovementsToBatchesAndObligations(
   }
 
   const proposals: ProposedStatementAllocation[] = [];
+  // Deterministic same-day priority order:
+  //   0 = explicit-folio outflows (unambiguous settlements first)
+  //   1 = explicit grouped-batch outflows (e.g. `Pago nomina`)
+  //   2 = plain folio-less outflows (evaluated against post-settlement balances)
+  //   3 = inflows (returns/rejections always after same-day outflows)
+  const movementPriority = (m: StatementMovementRecord): number => {
+    if (m.direction !== 'outflow') return 3;
+    const hasFolio = Boolean(
+      normalizeFolioPure(m.referenceFolio) ?? extractFolioFromMemo(m.description),
+    );
+    if (hasFolio) return 0;
+    if (m.movementKind === 'grouped_payment_outflow' || GROUPED_BATCH_RE.test(m.description)) {
+      return 1;
+    }
+    return 2;
+  };
   const sortedMovements = [...input.newMovements]
     .filter((m) => !allocatedMovementIds.has(m.id))
     .sort(
       (a, b) =>
         a.postedAt.getTime() - b.postedAt.getTime() ||
-        (a.direction === 'outflow' ? 0 : 1) - (b.direction === 'outflow' ? 0 : 1) ||
+        movementPriority(a) - movementPriority(b) ||
+        a.fitId.localeCompare(b.fitId) ||
         a.id.localeCompare(b.id),
     );
 

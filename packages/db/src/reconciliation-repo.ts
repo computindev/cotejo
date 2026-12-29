@@ -964,13 +964,13 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
       ORDER BY recorded_at ASC, id ASC`,
     [cutoff],
   );
-  const snapRes = await client.query<SnapshotRow>(
-    `SELECT id, source, status, effective_at, recorded_at, valid_until
+  const snapRes = await client.query<SnapshotRow & { account_key: string | null }>(
+    `SELECT id, source, status, account_key, effective_at, recorded_at, valid_until
        FROM source_snapshots
       WHERE source = 'bank_feed'
         AND currency = 'CLP'
         AND recorded_at <= $1
-      ORDER BY recorded_at DESC, id ASC`,
+      ORDER BY recorded_at DESC, id DESC`,
     [cutoff],
   );
   const decRes = await client.query<PriorDecisionRow>(
@@ -1026,13 +1026,39 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
     effectiveAt: e.effective_at,
     recordedAt: e.recorded_at,
   }));
-  const bankSnapshots: SourceSnapshot[] = snapRes.rows.map((s) => ({
+  // Aggregate per-account latest CLP bank snapshot completeness/expiry onto the newest snapshot
+  // passed to `evaluateReconciliationControl` so a `complete` upload for CLP account B NEVER
+  // clears an incomplete/partial/expired statement on CLP account A.
+  const latestPerClpAccount = new Map<string, SnapshotRow & { account_key: string | null }>();
+  for (const s of snapRes.rows) {
+    const acct = s.account_key?.trim() || 'default';
+    if (!latestPerClpAccount.has(acct)) {
+      latestPerClpAccount.set(acct, s);
+    }
+  }
+  const latestAccountRows = Array.from(latestPerClpAccount.values());
+  const aggregatedBankStatus: SourceCoverageStatus | null =
+    latestAccountRows.length === 0
+      ? null
+      : latestAccountRows.some((r) => r.status === 'failed')
+        ? 'failed'
+        : latestAccountRows.some((r) => r.status === 'partial')
+          ? 'partial'
+          : 'complete';
+  const earliestAccountValidUntil: Date | null =
+    latestAccountRows.length === 0
+      ? null
+      : latestAccountRows.reduce(
+          (min, r) => (r.valid_until.getTime() < min.getTime() ? r.valid_until : min),
+          latestAccountRows[0]!.valid_until,
+        );
+  const bankSnapshots: SourceSnapshot[] = snapRes.rows.map((s, idx) => ({
     id: s.id,
     source: s.source,
-    status: s.status,
+    status: idx === 0 && aggregatedBankStatus ? aggregatedBankStatus : s.status,
     effectiveAt: s.effective_at,
     recordedAt: s.recorded_at,
-    validUntil: s.valid_until,
+    validUntil: idx === 0 && earliestAccountValidUntil ? earliestAccountValidUntil : s.valid_until,
   }));
 
   const validSnapshotIds = new Set<string>([
@@ -2160,23 +2186,37 @@ async function queryReconciliationItemsInTx(
     valid_until: Date;
     recorded_at: Date;
   }>(
-    `SELECT id, status, effective_at, valid_until, recorded_at
+    `SELECT DISTINCT ON (COALESCE(NULLIF(btrim(account_key), ''), 'default'))
+        id, status, effective_at, valid_until, recorded_at
        FROM source_snapshots
       WHERE source = 'bank_feed'
         AND currency = 'CLP'
-      ORDER BY recorded_at DESC
-      LIMIT 1`,
+      ORDER BY COALESCE(NULLIF(btrim(account_key), ''), 'default'), recorded_at DESC, id DESC`,
   );
 
-  const latestBankSnapshot: LatestBankSnapshotSummary | null = snapRes.rows[0]
-    ? {
-        id: snapRes.rows[0].id,
-        status: snapRes.rows[0].status,
-        effectiveAt: snapRes.rows[0].effective_at,
-        validUntil: snapRes.rows[0].valid_until,
-        recordedAt: snapRes.rows[0].recorded_at,
-      }
-    : null;
+  let latestBankSnapshot: LatestBankSnapshotSummary | null = null;
+  if (snapRes.rows.length > 0) {
+    const bankRows = [...snapRes.rows].sort(
+      (a, b) => b.recorded_at.getTime() - a.recorded_at.getTime() || b.id.localeCompare(a.id),
+    );
+    const latest = bankRows[0]!;
+    const status: SourceCoverageStatus = bankRows.some((r) => r.status === 'failed')
+      ? 'failed'
+      : bankRows.some((r) => r.status === 'partial')
+        ? 'partial'
+        : 'complete';
+    const earliestValidUntil = bankRows.reduce(
+      (min, r) => (r.valid_until.getTime() < min.getTime() ? r.valid_until : min),
+      latest.valid_until,
+    );
+    latestBankSnapshot = {
+      id: latest.id,
+      status,
+      effectiveAt: latest.effective_at,
+      validUntil: earliestValidUntil,
+      recordedAt: latest.recorded_at,
+    };
+  }
 
   const oblRes = obligationIdFilter
     ? await client.query<ObligationRow>(

@@ -1794,5 +1794,92 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     };
     expect(assignPendJson.assessment.result).toBe('clean');
     expect(assignPendJson.assessment.reasonCode).not.toBe('DUPLICATE_PAYMENT_DETECTED');
+
+    // Regression (Codex P2): With TWO CLP accounts (`cta-clp-01` partial + `cta-clp-02` complete),
+    // uploading a `complete` statement for account B MUST NOT clear account A's `partial` blocker
+    // in `/api/semaforo` or `/api/reconciliation`!
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus1};Comision cuenta CLP A parcial;100;0;OP-CLPA-PART-1;`,
+            ].join('\n'),
+            accountKey: 'cta-clp-01',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'partial',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus1};Comision cuenta CLP B completa;100;0;OP-CLPB-COMP-1;`,
+            ].join('\n'),
+            accountKey: 'cta-clp-02',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const semAfterClpB = (await (
+      await app.request('/api/semaforo', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      coverage: { bank_feed: { status: string; fresh: boolean } | null };
+    };
+    expect(semAfterClpB.coverage.bank_feed?.status).toBe('partial');
+    expect(semAfterClpB.coverage.bank_feed?.fresh).toBe(false);
+
+    const reconAfterClpB = (await (
+      await app.request('/api/reconciliation', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      latestBankSnapshot: { status: string } | null;
+    };
+    expect(reconAfterClpB.latestBankSnapshot?.status).toBe('partial');
+
+    // Completing `cta-clp-01` restores aggregated CLP coverage to `complete`
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus1};Comision cuenta CLP A completa;100;0;OP-CLPA-COMP-2;`,
+            ].join('\n'),
+            accountKey: 'cta-clp-01',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const semAfterBothClpComplete = (await (
+      await app.request('/api/semaforo', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      coverage: { bank_feed: { status: string; fresh: boolean } | null };
+    };
+    expect(semAfterBothClpComplete.coverage.bank_feed?.status).toBe('complete');
+    expect(semAfterBothClpComplete.coverage.bank_feed?.fresh).toBe(true);
   });
 });

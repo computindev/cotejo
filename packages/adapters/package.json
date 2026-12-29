@@ -13,6 +13,10 @@
       "types": "./src/rpetc/index.ts",
       "default": "./src/rpetc/index.ts"
     },
+    "./catalog": {
+      "types": "./src/catalog/index.ts",
+      "default": "./src/catalog/index.ts"
+    },
     "./live": {
       "types": "./src/live/index.ts",
       "default": "./src/live/index.ts"

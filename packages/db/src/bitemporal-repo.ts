@@ -16,6 +16,7 @@ import {
   evaluateBoundDecisionsStatusInTx,
   invalidateActiveApprovalBindingsInTx,
 } from './approval-binding-repo.js';
+import { rematchBatchStatementMovementsInTx } from './batch-reconciliation-repo.js';
 import { markExportedBatchesSupersededInTx } from './batch-revalidation-repo.js';
 import { loadReadinessFactsInTx } from './readiness-repo.js';
 import { rematchPendingBankOutflowsInTx } from './reconciliation-repo.js';
@@ -357,6 +358,7 @@ export async function ingestObligation(
       }
 
       await rematchPendingBankOutflowsInTx(client, scope, recordedAt);
+      await rematchBatchStatementMovementsInTx(client, scope, recordedAt);
 
       return {
         obligationId,
@@ -2891,6 +2893,7 @@ export async function ingestObligationsBatchAtomic(
       });
 
       await rematchPendingBankOutflowsInTx(client, scope, evaluatedAt);
+      await rematchBatchStatementMovementsInTx(client, scope, evaluatedAt);
 
       const duplicateCount = results.filter((r) => r.isDuplicate).length;
 

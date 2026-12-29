@@ -63,6 +63,7 @@ import {
   type StepUpAuthVerifier,
 } from './auth.js';
 import { registerBatchRoutes } from './batch-routes.js';
+import { registerBatchReconciliationRoutes } from './batch-reconciliation-routes.js';
 import { jsonCsrfGuard } from './csrf.js';
 import {
   decisionFailure,
@@ -1364,6 +1365,7 @@ export function createCotejoApp(options: CreateServerOptions) {
   registerUploadRoutes(app, { pool });
   registerSemaforoRoutes(app, { pool });
   registerBatchRoutes(app, { pool });
+  registerBatchReconciliationRoutes(app, { pool });
   registerPermissionRoutes(app, { pool });
   registerMulticompanyRoutes(app, {
     pool,

@@ -1,8 +1,11 @@
 import crypto from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
+import { evaluateReconciliationControl, type BankTransactionInput } from '@cotejo/core';
 import {
+  applyConfirmedRefundOffsetsToBankTxInputs,
   assertRuntimeRole,
+  coalesceVerifiedInstallmentOutflows,
   createPool,
   evaluateAndPersistCession,
   getObligationReconciliation,
@@ -588,4 +591,179 @@ describe('PostgreSQL 17 Control #2 Bank Reconciliation & FORCE RLS Integration',
     );
     expect(stateInv2.decisions[0]?.status).toBe('superseded_by_recheck');
   }, 20_000);
+
+  it('checks duplicate amounts using original pre-refund debits before partial-refund offsets when coalescing installments', () => {
+    const oblId = crypto.randomUUID();
+    const snapId = crypto.randomUUID();
+    const t0 = new Date('2026-11-01T12:00:00Z');
+    const t1 = new Date('2026-11-02T12:00:00Z');
+    const t2 = new Date('2026-11-03T12:00:00Z');
+    const validUntil = new Date('2026-11-10T12:00:00Z');
+
+    const obligation = {
+      id: oblId,
+      issuerRut: '76111222-8',
+      folio: '9401',
+      documentType: 'dte_33' as const,
+      amountClp: 100_000,
+      issuedAt: t0,
+      effectiveAt: t0,
+      recordedAt: t0,
+    };
+    const snapshots = [
+      {
+        id: snapId,
+        source: 'bank_feed' as const,
+        status: 'complete' as const,
+        effectiveAt: t2,
+        recordedAt: t2,
+        validUntil,
+      },
+    ];
+
+    // Case 1 (Codex P2): distinct 60k + 40k installments within 7 days, plus a 20k partial refund
+    // reducing 60k -> 40k. Original debit amounts (60k vs 40k) differ, so they MUST coalesce to
+    // 80k and NOT trigger phantom `DUPLICATE_PAYMENT_DETECTED`!
+    const distinctRaw: BankTransactionInput[] = [
+      {
+        id: 'ev-inst-60',
+        sourceSnapshotId: snapId,
+        fitId: 'OP-INST-60',
+        direction: 'outflow',
+        amountClp: 60_000,
+        postedAt: t1,
+        recordedAt: t1,
+        counterpartyRut: '76111222-8',
+        counterpartyName: 'Proveedor Sintetico',
+        description: 'Abono 1 Factura 9401',
+        referenceFolio: '9401',
+        matchedObligationId: oblId,
+        reversed: false,
+      },
+      {
+        id: 'ev-inst-40',
+        sourceSnapshotId: snapId,
+        fitId: 'OP-INST-40',
+        direction: 'outflow',
+        amountClp: 40_000,
+        postedAt: t2,
+        recordedAt: t2,
+        counterpartyRut: '76111222-8',
+        counterpartyName: 'Proveedor Sintetico',
+        description: 'Abono 2 Factura 9401',
+        referenceFolio: '9401',
+        matchedObligationId: oblId,
+        reversed: false,
+      },
+    ];
+
+    const distinctAdjusted = applyConfirmedRefundOffsetsToBankTxInputs(distinctRaw, {
+      reversedAmountByEvidenceId: new Map([['ev-inst-60', 20_000]]),
+    });
+    const distinctCoalesced = coalesceVerifiedInstallmentOutflows(
+      distinctAdjusted,
+      new Map([[oblId, 100_000]]),
+      new Set([oblId]),
+    );
+    expect(distinctCoalesced).toHaveLength(1);
+    expect(distinctCoalesced[0]!.amountClp).toBe(80_000);
+
+    const priorDecisionId = crypto.randomUUID();
+    const priorDecisions = [
+      {
+        id: priorDecisionId,
+        assessmentId: crypto.randomUUID(),
+        assessmentResult: 'clean' as const,
+        action: 'approve_for_payment' as const,
+        status: 'active' as const,
+        recordedAt: t0,
+      },
+    ];
+
+    const distinctAssessment = evaluateReconciliationControl({
+      obligation,
+      asOfRecordedAt: t2,
+      evaluatedAt: t2,
+      snapshots,
+      bankTransactions: distinctCoalesced,
+      creditNotes: [],
+      cessions: [],
+      priorDecisions,
+    });
+    expect(distinctAssessment.reasonCode).toBe('UNDERPAYMENT_OR_PARTIAL_PAYMENT');
+    expect(distinctAssessment.reasonCode).not.toBe('DUPLICATE_PAYMENT_DETECTED');
+    expect(distinctAssessment.totalPaidClp).toBe(80_000);
+
+    // Case 1b: with a 3rd distinct 20k installment completing full 100k settlement after the
+    // 20k partial refund on the 60k debit -> coalesces cleanly to 100k (`clean`, zero approval
+    // supersession, zero phantom `DUPLICATE_PAYMENT_DETECTED`).
+    const fullDistinctAdjusted = applyConfirmedRefundOffsetsToBankTxInputs(
+      [
+        ...distinctRaw,
+        {
+          ...distinctRaw[1]!,
+          id: 'ev-inst-20',
+          fitId: 'OP-INST-20',
+          amountClp: 20_000,
+        },
+      ],
+      { reversedAmountByEvidenceId: new Map([['ev-inst-60', 20_000]]) },
+    );
+    const fullDistinctCoalesced = coalesceVerifiedInstallmentOutflows(
+      fullDistinctAdjusted,
+      new Map([[oblId, 100_000]]),
+      new Set([oblId]),
+    );
+    expect(fullDistinctCoalesced).toHaveLength(1);
+    expect(fullDistinctCoalesced[0]!.amountClp).toBe(100_000);
+    const fullDistinctAssessment = evaluateReconciliationControl({
+      obligation,
+      asOfRecordedAt: t2,
+      evaluatedAt: t2,
+      snapshots,
+      bankTransactions: fullDistinctCoalesced,
+      creditNotes: [],
+      cessions: [],
+      priorDecisions,
+    });
+    expect(fullDistinctAssessment.result).toBe('clean');
+    expect(fullDistinctAssessment.invalidatesPriorDecisionIds).toEqual([]);
+
+    // Case 2 (inverse safety check): genuine duplicate 60k + 60k debits within 7 days where a
+    // 20k partial refund reduces the first 60k -> 40k (projected 40k + 60k = 100k <= netPayable).
+    // Original debit amounts (60k vs 60k) ARE identical, so they MUST NOT coalesce and Control #2
+    // MUST still flag `DUPLICATE_PAYMENT_DETECTED` and invalidate active approvals!
+    const dupRaw: BankTransactionInput[] = [
+      distinctRaw[0]!,
+      {
+        ...distinctRaw[1]!,
+        id: 'ev-dup-60',
+        fitId: 'OP-DUP-60',
+        amountClp: 60_000,
+      },
+    ];
+    const dupAdjusted = applyConfirmedRefundOffsetsToBankTxInputs(dupRaw, {
+      reversedAmountByEvidenceId: new Map([['ev-inst-60', 20_000]]),
+    });
+    const dupCoalesced = coalesceVerifiedInstallmentOutflows(
+      dupAdjusted,
+      new Map([[oblId, 100_000]]),
+      new Set([oblId]),
+    );
+    expect(dupCoalesced).toHaveLength(2);
+
+    const dupAssessment = evaluateReconciliationControl({
+      obligation,
+      asOfRecordedAt: t2,
+      evaluatedAt: t2,
+      snapshots,
+      bankTransactions: dupCoalesced,
+      creditNotes: [],
+      cessions: [],
+      priorDecisions,
+    });
+    expect(dupAssessment.result).toBe('exception');
+    expect(dupAssessment.reasonCode).toBe('DUPLICATE_PAYMENT_DETECTED');
+    expect(dupAssessment.invalidatesPriorDecisionIds).toEqual([priorDecisionId]);
+  });
 });

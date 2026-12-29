@@ -33,6 +33,10 @@ import {
   findUnreconciledSupersededBatchesForObligationsInTx,
   resolveEntityRutInTx,
 } from './batch-revalidation-repo.js';
+import {
+  countUnresolvedBatchAmbiguitiesByObligationInTx,
+  loadConfirmedRefundsByObligationInTx,
+} from './batch-reconciliation-repo.js';
 import { loadPendingBankOutflowsInTx } from './reconciliation-repo.js';
 
 /**
@@ -239,8 +243,30 @@ export async function loadReadinessFactsInTx(
       WHERE tenant_id = $1
         AND legal_entity_id = $2
         AND source = ANY($3::text[])
+        AND source <> 'bank_feed'
       ORDER BY source, recorded_at DESC, id DESC`,
     [scope.tenantId, scope.legalEntityId, COVERAGE_SOURCES],
+  );
+  // Aggregate the latest CLP `bank_feed` snapshot per account so uploading a `complete`
+  // statement for CLP account B NEVER clears an incomplete/partial/expired statement on
+  // CLP account A.
+  const bankByAccountRes = await client.query<{
+    id: string;
+    status: SourceCoverageStatus;
+    effective_at: Date;
+    recorded_at: Date;
+    valid_until: Date;
+    recorded_by: string | null;
+  }>(
+    `SELECT DISTINCT ON (COALESCE(NULLIF(btrim(account_key), ''), 'default'))
+        id, status, effective_at, recorded_at, valid_until, recorded_by
+       FROM source_snapshots
+      WHERE tenant_id = $1
+        AND legal_entity_id = $2
+        AND source = 'bank_feed'
+        AND currency = 'CLP'
+      ORDER BY COALESCE(NULLIF(btrim(account_key), ''), 'default'), recorded_at DESC, id DESC`,
+    [scope.tenantId, scope.legalEntityId],
   );
   const coverage: SourceCoverageSummary = { sii_rcv: null, sii_rpetc: null, bank_feed: null };
   for (const row of snapRes.rows) {
@@ -252,6 +278,32 @@ export async function loadReadinessFactsInTx(
       validUntil: row.valid_until,
       recordedBy: row.recorded_by,
       fresh: row.status === 'complete' && row.valid_until.getTime() > evaluatedAt.getTime(),
+    };
+  }
+  if (bankByAccountRes.rows.length > 0) {
+    const bankRows = [...bankByAccountRes.rows].sort(
+      (a, b) => b.recorded_at.getTime() - a.recorded_at.getTime() || b.id.localeCompare(a.id),
+    );
+    const latest = bankRows[0]!;
+    const status: SourceCoverageStatus = bankRows.some((r) => r.status === 'failed')
+      ? 'failed'
+      : bankRows.some((r) => r.status === 'partial')
+        ? 'partial'
+        : 'complete';
+    const earliestValidUntil = bankRows.reduce(
+      (min, r) => (r.valid_until.getTime() < min.getTime() ? r.valid_until : min),
+      latest.valid_until,
+    );
+    coverage.bank_feed = {
+      snapshotId: latest.id,
+      status,
+      effectiveAt: latest.effective_at,
+      recordedAt: latest.recorded_at,
+      validUntil: earliestValidUntil,
+      recordedBy: latest.recorded_by,
+      fresh: bankRows.every(
+        (r) => r.status === 'complete' && r.valid_until.getTime() > evaluatedAt.getTime(),
+      ),
     };
   }
 
@@ -542,6 +594,17 @@ export async function loadReadinessFactsInTx(
     }
   }
 
+  // Also include unresolved `ambiguous_hold` allocations from batch-statement reconciliation
+  // so repeat payment export & approval stay blocked while any ambiguity remains open.
+  const batchAmbiguities = await countUnresolvedBatchAmbiguitiesByObligationInTx(client, scope, ids);
+  for (const [oblId, count] of batchAmbiguities.entries()) {
+    ambiguousCountByObl.set(oblId, (ambiguousCountByObl.get(oblId) ?? 0) + count);
+  }
+
+  // Subtract confirmed refunds/rejections recorded in `reconciliation_allocations`
+  // so refunded/rejected invoices do not stay stuck as `pagada`.
+  const confirmedRefundsByObl = await loadConfirmedRefundsByObligationInTx(client, scope, ids);
+
   // Bank statement (`bank_feed`) completeness:
   // When an entity has uploaded a bank statement whose latest snapshot is partial/failed,
   // hold payable obligations until a complete statement replaces it.
@@ -605,7 +668,13 @@ export async function loadReadinessFactsInTx(
     sourcesByAssessment.set(row.assessment_id, list);
   }
   const cnById = new Map(cnRes.rows.map((r) => [r.obligation_id, toSafeInt(r.total_clp)]));
-  const bankById = new Map(bankRes.rows.map((r) => [r.obligation_id, toSafeInt(r.total_clp)]));
+  const bankById = new Map(
+    bankRes.rows.map((r) => {
+      const grossBankPaid = toSafeInt(r.total_clp);
+      const refunded = confirmedRefundsByObl.get(r.obligation_id) ?? 0;
+      return [r.obligation_id, Math.max(0, grossBankPaid - refunded)] as const;
+    }),
+  );
   const cesById = new Map(cesRes.rows.map((r) => [r.obligation_id, r]));
   const decById = new Map(decRes.rows.map((r) => [r.obligation_id, r]));
   const boundStatusByDecId = await evaluateBoundDecisionsStatusInTx(

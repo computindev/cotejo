@@ -1,11 +1,17 @@
 import type { Hono, MiddlewareHandler } from 'hono';
-import type { EntityAccessCapability } from '@cotejo/core';
+import type { EntityAccessCapability, EntityInvitationRole } from '@cotejo/core';
 import type { TenantScope } from '@cotejo/db';
 
 export interface SessionContext {
   actorId: string;
   userId?: string;
   role?: string;
+  /**
+   * When present (caller is operating under one or more currently valid entity invitations),
+   * preserves the exact set of valid roles (including incomparable roles like
+   * `document_contributor` + `analyst`) computed live against DB `clock_timestamp()`.
+   */
+  effectiveRoles?: readonly EntityInvitationRole[];
   /**
    * When present (caller is operating under an entity invitation), restricts
    * operations to the invitation's effective capabilities even if the underlying
@@ -87,7 +93,10 @@ export function requireRoles(
   return async (c, next) => {
     const session = c.get('session');
     const currentRole = session?.role ?? 'unknown';
-    if (!allowed.has(currentRole)) {
+    const roleAuthorized = session?.effectiveRoles
+      ? session.effectiveRoles.some((r) => allowed.has(r))
+      : allowed.has(currentRole);
+    if (!roleAuthorized) {
       return c.json(
         { error: 'FORBIDDEN_ROLE', requiredRoles: [...allowedRoles], currentRole },
         403,

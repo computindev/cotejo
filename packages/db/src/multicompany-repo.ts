@@ -134,6 +134,16 @@ function mapLatestEventStatus(
   return 'active';
 }
 
+const ROLE_AUTHORITY_RANK: Readonly<Record<EntityInvitationRole, number>> = Object.freeze({
+  viewer: 1,
+  document_contributor: 2,
+  analyst: 3,
+  controller: 4,
+  cfo: 5,
+  admin: 6,
+  owner: 7,
+});
+
 function validateInvitationCapabilitiesForRole(
   role: EntityInvitationRole,
   requested?: readonly EntityAccessCapability[],
@@ -547,6 +557,10 @@ export async function evaluateUserEntityInvitation(
 ): Promise<{
   invitation: EntityInvitationRecord;
   evaluation: EntityInvitationEvaluation;
+  /** Highest-ranked currently valid role across active invitations (null when denied). */
+  effectiveRole: EntityInvitationRole | null;
+  /** Full set of currently valid roles across active invitations (preserves incomparable roles like document_contributor + analyst). */
+  effectiveRoles: EntityInvitationRole[];
   evaluatedAt: Date;
 } | null> {
   return withTenantTx(
@@ -633,9 +647,10 @@ export async function evaluateUserEntityInvitation(
       });
 
       // When a user holds multiple currently valid invitations on the same entity (e.g. from
-      // two firms), combine their allowed effective capabilities and mobile fields across all
-      // currently valid invitations so adding a narrower second firm never shadows the first,
-      // and revoking a broader firm immediately drops its extra capabilities.
+      // two firms), combine their allowed effective capabilities, mobile fields, and roles
+      // across all currently valid invitations so:
+      // 1) expired higher-privilege invitations (e.g. short-lived admin) immediately lose authority,
+      // 2) incomparable roles (e.g. document_contributor + analyst) remain simultaneously usable.
       const allowedMatches = evaluated.filter((e) => e.evaluation.allowed);
       if (allowedMatches.length > 0) {
         const unionCaps = Array.from(
@@ -644,7 +659,14 @@ export async function evaluateUserEntityInvitation(
         const unionFields = Array.from(
           new Set(allowedMatches.flatMap((m) => m.evaluation.allowedMobileFields)),
         );
-        const primary = allowedMatches[0]!;
+        const sortedByRank = [...allowedMatches].sort(
+          (a, b) =>
+            ROLE_AUTHORITY_RANK[b.invitation.role] - ROLE_AUTHORITY_RANK[a.invitation.role],
+        );
+        const primary = sortedByRank[0]!;
+        const effectiveRoles = Array.from(
+          new Set(sortedByRank.map((m) => m.invitation.role)),
+        );
         return {
           invitation: primary.invitation,
           evaluation: {
@@ -653,11 +675,18 @@ export async function evaluateUserEntityInvitation(
             effectiveCapabilities: unionCaps,
             allowedMobileFields: unionFields,
           },
+          effectiveRole: primary.invitation.role,
+          effectiveRoles,
           evaluatedAt,
         };
       }
       const activeMatch = evaluated.find((e) => e.invitation.status === 'active');
-      return activeMatch ?? evaluated[0]!;
+      const fallback = activeMatch ?? evaluated[0]!;
+      return {
+        ...fallback,
+        effectiveRole: null,
+        effectiveRoles: [],
+      };
     },
     { readOnly: true },
   );

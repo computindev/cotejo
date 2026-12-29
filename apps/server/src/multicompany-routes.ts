@@ -166,14 +166,14 @@ async function reconcileMembershipWithActiveInvitations(
 }> {
   const remaining = await listEntityInvitations(pool, scope, { inviteeUserId: userId });
   const nowMs = Date.now();
-  const active = remaining.filter(
-    (inv) =>
-      inv.status === 'active' &&
-      inv.validFrom.getTime() <= nowMs &&
-      inv.validUntil.getTime() > nowMs,
+  // Retain membership for BOTH currently active AND future-dated non-expired invitations
+  // (future-dated invitations remain fail-closed blocked by `evaluateUserEntityInvitation`
+  // until `clock_timestamp() >= valid_from`, then become usable automatically without another mutation).
+  const nonExpiredActive = remaining.filter(
+    (inv) => inv.status === 'active' && inv.validUntil.getTime() > nowMs,
   );
 
-  if (active.length === 0) {
+  if (nonExpiredActive.length === 0) {
     const removed = await deleteTenantMembership(authPool, userId, scope);
     const revokedKeys = await revokeUserMcpApiKeysForScope(authPool, scope, userId);
     return {
@@ -183,8 +183,10 @@ async function reconcileMembershipWithActiveInvitations(
     };
   }
 
-  active.sort((a, b) => ROLE_AUTHORITY_RANK[b.role] - ROLE_AUTHORITY_RANK[a.role]);
-  const reconciledRole = active[0]!.role;
+  const currentlyValid = nonExpiredActive.filter((inv) => inv.validFrom.getTime() <= nowMs);
+  const roleSource = currentlyValid.length > 0 ? currentlyValid : nonExpiredActive;
+  roleSource.sort((a, b) => ROLE_AUTHORITY_RANK[b.role] - ROLE_AUTHORITY_RANK[a.role]);
+  const reconciledRole = roleSource[0]!.role;
   const userExists = await authPool.query<{ id: string }>(
     `SELECT id FROM "user" WHERE id = $1 LIMIT 1`,
     [userId],
@@ -458,6 +460,7 @@ export function registerMulticompanyRoutes(
       let firmId: string | null = null;
       let firmName: string | null = null;
       let invitationValidUntil: string | null = null;
+      let effectiveRole: EntityInvitationRole = candidate.role;
       let capabilities = capabilitiesForRole(candidate.role);
       let allowedMobileFields =
         roleHasCapability(candidate.role, 'approve') || roleHasCapability(candidate.role, 'review')
@@ -471,12 +474,13 @@ export function registerMulticompanyRoutes(
         });
         if (invCheck) {
           if (!invCheck.evaluation.allowed) {
-            // Revoked, removed, or expired entity disappears completely from portfolio!
+            // Revoked, removed, future-dated, or expired entity disappears from portfolio!
             continue;
           }
           firmId = invCheck.invitation.firmId;
           firmName = invCheck.invitation.firmName;
           invitationValidUntil = invCheck.invitation.validUntil.toISOString();
+          effectiveRole = invCheck.effectiveRole ?? candidate.role;
           capabilities = invCheck.evaluation.effectiveCapabilities;
           allowedMobileFields = invCheck.evaluation.allowedMobileFields;
         }
@@ -504,7 +508,7 @@ export function registerMulticompanyRoutes(
         isActive:
           candidate.tenantId === session.scope.tenantId &&
           candidate.legalEntityId === session.scope.legalEntityId,
-        role: candidate.role,
+        role: effectiveRole,
         capabilities,
         allowedMobileFields,
         firmId,

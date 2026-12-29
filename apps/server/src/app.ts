@@ -19,6 +19,7 @@ import {
   RuleDefinitionSchema,
   RuleModeSchema,
   type EntityAccessCapability,
+  type EntityInvitationRole,
 } from '@cotejo/core';
 import {
   assignUnmatchedBankOutflow,
@@ -291,7 +292,12 @@ export function createCotejoApp(options: CreateServerOptions) {
     session: SessionContext,
     req: Request,
   ): Promise<
-    | { ok: true; effectiveCapabilities?: readonly EntityAccessCapability[] }
+    | {
+        ok: true;
+        effectiveCapabilities?: readonly EntityAccessCapability[];
+        effectiveRole?: EntityInvitationRole;
+        effectiveRoles?: readonly EntityInvitationRole[];
+      }
     | { ok: false; status: 403 | 409; body: Record<string, unknown> }
   > {
     const expectedEntityHeader = req.headers.get('x-cotejo-expected-entity')?.trim();
@@ -335,6 +341,10 @@ export function createCotejoApp(options: CreateServerOptions) {
       });
       if (invCheck) {
         if (!invCheck.evaluation.allowed) {
+          const isNotYetValid =
+            invCheck.evaluation.blockers.includes('INVITATION_NOT_YET_VALID') &&
+            !invCheck.evaluation.blockers.includes('INVITATION_REVOKED') &&
+            !invCheck.evaluation.blockers.includes('INVITATION_REMOVED');
           const isExpired =
             invCheck.evaluation.blockers.includes('INVITATION_EXPIRED') &&
             !invCheck.evaluation.blockers.includes('INVITATION_REVOKED') &&
@@ -343,7 +353,11 @@ export function createCotejoApp(options: CreateServerOptions) {
             ok: false,
             status: 403,
             body: {
-              error: isExpired ? 'INVITATION_EXPIRED' : 'INVITATION_REVOKED',
+              error: isNotYetValid
+                ? 'INVITATION_NOT_YET_VALID'
+                : isExpired
+                  ? 'INVITATION_EXPIRED'
+                  : 'INVITATION_REVOKED',
               blockers: invCheck.evaluation.blockers,
             },
           };
@@ -351,6 +365,8 @@ export function createCotejoApp(options: CreateServerOptions) {
         return {
           ok: true,
           effectiveCapabilities: invCheck.evaluation.effectiveCapabilities,
+          ...(invCheck.effectiveRole ? { effectiveRole: invCheck.effectiveRole } : {}),
+          effectiveRoles: invCheck.effectiveRoles,
         };
       }
     }
@@ -449,6 +465,8 @@ export function createCotejoApp(options: CreateServerOptions) {
       }
       c.set('session', {
         ...normalizedBearerSession,
+        ...(bearerGuard.effectiveRole ? { role: bearerGuard.effectiveRole } : {}),
+        ...(bearerGuard.effectiveRoles ? { effectiveRoles: bearerGuard.effectiveRoles } : {}),
         ...(bearerGuard.effectiveCapabilities
           ? { capabilities: bearerGuard.effectiveCapabilities }
           : {}),
@@ -472,6 +490,8 @@ export function createCotejoApp(options: CreateServerOptions) {
       }
       c.set('session', {
         ...normalizedSession,
+        ...(guard.effectiveRole ? { role: guard.effectiveRole } : {}),
+        ...(guard.effectiveRoles ? { effectiveRoles: guard.effectiveRoles } : {}),
         ...(guard.effectiveCapabilities ? { capabilities: guard.effectiveCapabilities } : {}),
       });
       await next();
@@ -506,6 +526,8 @@ export function createCotejoApp(options: CreateServerOptions) {
 
     c.set('session', {
       ...humanSession,
+      ...(guard.effectiveRole ? { role: guard.effectiveRole } : {}),
+      ...(guard.effectiveRoles ? { effectiveRoles: guard.effectiveRoles } : {}),
       ...(guard.effectiveCapabilities ? { capabilities: guard.effectiveCapabilities } : {}),
     });
     await next();
@@ -515,7 +537,9 @@ export function createCotejoApp(options: CreateServerOptions) {
   // Better-auth local PG17 sessions, multi-RUT switching & scoped MCP API keys
   // -------------------------------------------------------------------------
   if (auth && authPool) {
-    const filterValidMemberships = async <T extends { tenantId: string; legalEntityId: string }>(
+    const filterValidMemberships = async <
+      T extends { tenantId: string; legalEntityId: string; role: EntityInvitationRole },
+    >(
       userId: string,
       memberships: T[],
     ): Promise<T[]> => {
@@ -526,8 +550,13 @@ export function createCotejoApp(options: CreateServerOptions) {
           { tenantId: m.tenantId, legalEntityId: m.legalEntityId },
           { userId, requiredCapability: 'read' },
         );
-        if (!invCheck || invCheck.evaluation.allowed) {
+        if (!invCheck) {
           valid.push(m);
+        } else if (invCheck.evaluation.allowed) {
+          valid.push({
+            ...m,
+            role: invCheck.effectiveRole ?? m.role,
+          });
         }
       }
       return valid;

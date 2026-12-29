@@ -1132,5 +1132,135 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     expect((await contributor1.agent.req('GET', '/api/multicompany/mobile-summary')).status).toBe(
       403,
     );
+
+    // Regression (Codex round 3):
+    // (A) Simultaneous incomparable roles (document_contributor + analyst) preserve BOTH upload & review capabilities!
+    const dualContrib = await owner1.agent.req('POST', '/api/multicompany/invitations', {
+      firmId: 'firm-docs',
+      firmName: 'Estudio Documental',
+      inviteeUserId: contributor1Id,
+      inviteeEmail: contributor1Email,
+      role: 'document_contributor',
+      capabilities: ['read', 'contribute_documents'],
+      validFrom,
+      validUntil,
+    });
+    expect(dualContrib.status).toBe(201);
+    const dualAnalyst = await owner1.agent.req('POST', '/api/multicompany/invitations', {
+      firmId: 'firm-review',
+      firmName: 'Estudio Revisión',
+      inviteeUserId: contributor1Id,
+      inviteeEmail: contributor1Email,
+      role: 'analyst',
+      capabilities: ['read', 'review'],
+      validFrom,
+      validUntil,
+    });
+    expect(dualAnalyst.status).toBe(201);
+
+    // Contributor+Analyst can BOTH upload documents AND create review templates/notices, but CANNOT approve!
+    expect(
+      (
+        await contributor1.agent.req('POST', '/api/uploads/preview', {
+          filename: 'both-roles.csv',
+          contentBase64: Buffer.from('Tipo Doc;RUT Proveedor;Folio\n', 'utf8').toString('base64'),
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      (
+        await contributor1.agent.req('POST', '/api/multicompany/external-notices/preview', {
+          eventCategory: 'pending_review',
+          urgency: 'medium',
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await contributor1.agent.req('POST', '/api/decisions', {
+          obligationId: obl1ReadyId,
+          expectedAssessmentId: obl1ReadyAssessId,
+          action: 'hold_payment',
+          idempotencyKey: `dual-no-approve-${suffix}`,
+          rationale: 'No debe aprobar',
+        })
+      ).status,
+    ).toBe(403);
+
+    // (B) Expired short-lived admin invitation + active controller invitation immediately recomputes
+    // live role to `controller`, blocking `INVITATION_ADMIN_ROLES` on `/api/multicompany/invitations`!
+    const expAdminUser = await signUpAndSignIn(`exp-admin-${suffix}@norte.test`, 'Temp Admin');
+    const pastFrom = new Date(Date.now() - 120_000).toISOString();
+    const pastUntil = new Date(Date.now() - 60_000).toISOString();
+    // Seed an already-expired admin invitation + a currently valid controller invitation,
+    // and set membership to stale 'admin' to prove request-time recomputation blocks stale admin authority.
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-temp-admin',
+          firmName: 'Estudio Admin Temporal',
+          inviteeUserId: expAdminUser.userId,
+          inviteeEmail: `exp-admin-${suffix}@norte.test`,
+          role: 'admin',
+          validFrom: pastFrom,
+          validUntil: pastUntil,
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-long-ctrl',
+          firmName: 'Estudio Controller',
+          inviteeUserId: expAdminUser.userId,
+          inviteeEmail: `exp-admin-${suffix}@norte.test`,
+          role: 'controller',
+          validFrom,
+          validUntil,
+        })
+      ).status,
+    ).toBe(201);
+    // Simulate stale 'admin' left in tenant_memberships after the admin invitation expired
+    await upsertTenantMembership(authPool, {
+      userId: expAdminUser.userId,
+      tenantId: tenantFirm1,
+      legalEntityId: entity1,
+      role: 'admin',
+    });
+    // Live role recomputation drops expired 'admin' to 'controller': mobile summary works, invitation admin returns 403!
+    expect((await expAdminUser.agent.req('GET', '/api/multicompany/mobile-summary')).status).toBe(
+      200,
+    );
+    const staleAdminAttempt = await expAdminUser.agent.req('GET', '/api/multicompany/invitations');
+    expect(staleAdminAttempt.status).toBe(403);
+    expect(staleAdminAttempt.json.error).toBe('FORBIDDEN_ROLE');
+
+    // (C) Future-dated invitation preserves membership for automatic activation at validFrom
+    // while failing closed with 403 INVITATION_NOT_YET_VALID beforehand!
+    const futureUser = await signUpAndSignIn(`future-${suffix}@norte.test`, 'Invitado Futuro');
+    const futureFrom = new Date(Date.now() + 3_600_000).toISOString();
+    const futureUntil = new Date(Date.now() + 86_400_000).toISOString();
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-future',
+          firmName: 'Estudio Futuro',
+          inviteeUserId: futureUser.userId,
+          inviteeEmail: `future-${suffix}@norte.test`,
+          role: 'viewer',
+          validFrom: futureFrom,
+          validUntil: futureUntil,
+        })
+      ).status,
+    ).toBe(201);
+    // Membership row exists so activation works automatically once validFrom arrives,
+    // while requests before validFrom fail closed with 403 INVITATION_NOT_YET_VALID!
+    const futureBlocked = await futureUser.agent.req('GET', '/api/multicompany/mobile-summary');
+    expect(futureBlocked.status).toBe(403);
+    expect(futureBlocked.json.error).toBe('INVITATION_NOT_YET_VALID');
+    const futureSession = await futureUser.agent.req('GET', '/api/session');
+    expect(futureSession.status).toBe(200);
+    expect(futureSession.json.activeScope).toBeNull();
+    expect((futureSession.json.memberships as unknown[]).length).toBe(0);
   });
 });

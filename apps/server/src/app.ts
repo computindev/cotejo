@@ -62,6 +62,7 @@ import {
 } from './http.js';
 import { commitBankStatement, commitRcv, commitRpetc } from './ingest-service.js';
 import { registerCopilotRoutes, type AssistantLlmConfig } from './copilot-routes.js';
+import { registerPermissionRoutes } from './permission-routes.js';
 import { registerReviewRoutes } from './review-routes.js';
 import { registerSemaforoRoutes } from './semaforo-routes.js';
 import { httpTelemetryMiddleware, type TelemetrySink } from './telemetry.js';
@@ -991,6 +992,7 @@ export function createCotejoApp(options: CreateServerOptions) {
   registerUploadRoutes(app, { pool });
   registerSemaforoRoutes(app, { pool });
   registerBatchRoutes(app, { pool });
+  registerPermissionRoutes(app, { pool });
   registerReviewRoutes(app, {
     pool,
     webBaseUrl,

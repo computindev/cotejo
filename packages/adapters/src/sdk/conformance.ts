@@ -73,9 +73,14 @@ export interface ErpIntegratorDriver {
 export function createErpAndinoIntegrator(config: {
   readonly operatorId: string;
   readonly trustedAuthorities: OperatorAuthorityRegistry;
+  readonly activationSecret?: string;
 }): ErpIntegratorDriver {
+  if (config.activationSecret !== undefined && config.activationSecret.length < 16) {
+    throw new Error('INVALID_ACTIVATION_SECRET: expected secret of at least 16 characters');
+  }
   const integratorId = 'erp-andino-tabular-v1';
   const pinnedAuthorities = structuredClone(config.trustedAuthorities);
+  const pinnedActivationSecret = config.activationSecret;
 
   return {
     integratorId,
@@ -174,7 +179,10 @@ export function createErpAndinoIntegrator(config: {
       return evaluateDeclarativeCashflowTemplate(
         structuredClone(template),
         structuredClone(evaluationInput),
-        syntheticDryRunReceipt !== undefined ? { syntheticDryRunReceipt } : undefined,
+        {
+          ...(syntheticDryRunReceipt !== undefined ? { syntheticDryRunReceipt } : {}),
+          ...(pinnedActivationSecret !== undefined ? { activationSecret: pinnedActivationSecret } : {}),
+        },
       );
     },
   };
@@ -189,9 +197,14 @@ export function createErpAndinoIntegrator(config: {
 export function createErpPacificoIntegrator(config: {
   readonly operatorId: string;
   readonly trustedAuthorities: OperatorAuthorityRegistry;
+  readonly activationSecret?: string;
 }): ErpIntegratorDriver {
+  if (config.activationSecret !== undefined && config.activationSecret.length < 16) {
+    throw new Error('INVALID_ACTIVATION_SECRET: expected secret of at least 16 characters');
+  }
   const integratorId = 'erp-pacifico-voucher-v1';
   const pinnedAuthorities = structuredClone(config.trustedAuthorities);
+  const pinnedActivationSecret = config.activationSecret;
 
   return {
     integratorId,
@@ -290,7 +303,10 @@ export function createErpPacificoIntegrator(config: {
       return evaluateDeclarativeCashflowTemplate(
         structuredClone(template),
         structuredClone(evaluationInput),
-        syntheticDryRunReceipt !== undefined ? { syntheticDryRunReceipt } : undefined,
+        {
+          ...(syntheticDryRunReceipt !== undefined ? { syntheticDryRunReceipt } : {}),
+          ...(pinnedActivationSecret !== undefined ? { activationSecret: pinnedActivationSecret } : {}),
+        },
       );
     },
   };
@@ -310,6 +326,7 @@ export interface DualIntegratorConformanceInput {
   readonly cashflowInput: CashflowDelayEvaluationInput;
   readonly receiptRequest: OpenReceiptVerifyRequest;
   readonly evaluatedAt: string;
+  readonly activationSecret?: string;
 }
 
 export interface DualIntegratorConformanceReport {
@@ -417,6 +434,7 @@ export function runDualIntegratorConformance(
     cashflowInput,
     receiptRequest,
     evaluatedAt,
+    activationSecret,
   } = input;
 
   // 1. Evaluate open control on Source ERP & Destination ERP (with explicit destination auth)
@@ -477,13 +495,16 @@ export function runDualIntegratorConformance(
     CASHFLOW_DELAY_7D_TEMPLATE_V1,
     { ...cashflowInput, datasetKind: 'synthetic' },
     evaluatedAt,
+    activationSecret !== undefined ? { activationSecret } : undefined,
   );
+  // After synthetic activation, verify BOTH drivers succeed on production-labeled evaluation
+  // with the authentic activation receipt and produce identical canonical output digests
   const srcTpl = sourceIntegrator.evaluateTemplate({
     authorization: sourceAuthorization,
     tenantId: controlRequest.obligation.tenantId,
     legalEntityId: controlRequest.obligation.legalEntityId,
     template: CASHFLOW_DELAY_7D_TEMPLATE_V1,
-    evaluationInput: { ...cashflowInput, datasetKind: 'synthetic' },
+    evaluationInput: { ...cashflowInput, datasetKind: 'production' },
     syntheticDryRunReceipt: syntheticActivation.ok ? syntheticActivation.receipt : null,
     evaluatedAt,
   });
@@ -492,7 +513,7 @@ export function runDualIntegratorConformance(
     tenantId: controlRequest.obligation.tenantId,
     legalEntityId: controlRequest.obligation.legalEntityId,
     template: CASHFLOW_DELAY_7D_TEMPLATE_V1,
-    evaluationInput: { ...cashflowInput, datasetKind: 'synthetic' },
+    evaluationInput: { ...cashflowInput, datasetKind: 'production' },
     syntheticDryRunReceipt: syntheticActivation.ok ? syntheticActivation.receipt : null,
     evaluatedAt,
   });

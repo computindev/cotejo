@@ -529,13 +529,16 @@ describe('dual independent ERP conformance, operator portability, destination re
       ],
     };
 
+    const SHARED_ACTIVATION_SECRET = 'synthetic-shared-activation-secret-2026';
     const erpAndino = createErpAndinoIntegrator({
       operatorId: 'operator-andino@synthetic.example',
       trustedAuthorities,
+      activationSecret: SHARED_ACTIVATION_SECRET,
     });
     const erpPacifico = createErpPacificoIntegrator({
       operatorId: 'operator-pacifico@synthetic.example',
       trustedAuthorities,
+      activationSecret: SHARED_ACTIVATION_SECRET,
     });
 
     const sourceAuth = createOperatorAuthorizationToken({
@@ -662,6 +665,7 @@ describe('dual independent ERP conformance, operator portability, destination re
       },
       receiptRequest: buildReceiptFixture(),
       evaluatedAt: '2026-04-10T15:15:00.000Z',
+      activationSecret: SHARED_ACTIVATION_SECRET,
     });
 
     expect(report.passed).toBe(true);
@@ -785,11 +789,53 @@ describe('dual independent ERP conformance, operator portability, destination re
       },
       receiptRequest: buildReceiptFixture(),
       evaluatedAt: '2026-04-10T15:15:00.000Z',
+      activationSecret: SHARED_ACTIVATION_SECRET,
     });
     expect(rogueReport.safety.arbitraryCodeRejected).toBe(false);
     expect(rogueReport.passed).toBe(false);
     expect(rogueReport.thirdPartyCatalogOpen).toBe(false);
     expect(rogueReport.blockingReasons).toContain('ARBITRARY_CODE_GUARD_FAILED');
+
+    // A driver that ALWAYS rejects production evaluation even with a valid activation receipt
+    // MUST fail conformance and keep the third-party catalog closed
+    const brokenProductionDriver = {
+      ...erpPacifico,
+      evaluateTemplate(params: Parameters<typeof erpPacifico.evaluateTemplate>[0]) {
+        if (params.evaluationInput.datasetKind === 'production') {
+          return {
+            ok: false as const,
+            code: 'SYNTHETIC_ACTIVATION_REQUIRED',
+            message: 'Always blocks production',
+          };
+        }
+        return erpPacifico.evaluateTemplate(params);
+      },
+    };
+    const brokenProdReport = runDualIntegratorConformance({
+      sourceIntegrator: erpAndino,
+      destinationIntegrator: brokenProductionDriver,
+      sourceAuthorization: sourceAuth,
+      destinationAuthorization: destinationAuth,
+      foreignEntityAuthorization: foreignEntityAuth,
+      controlRequest,
+      cashflowInput: {
+        datasetKind: 'synthetic',
+        asOfDate: '2026-04-10',
+        observedSnapshotId: SYNTHETIC_SNAPSHOT_ID,
+        observedAt: '2026-04-10T14:00:00.000Z',
+        observedBankBalanceClp: 4_000_000,
+        projectedInflowClp: 5_000_000,
+        scheduledOutflowClp: 7_000_000,
+        delayDays: 7,
+      },
+      receiptRequest: buildReceiptFixture(),
+      evaluatedAt: '2026-04-10T15:15:00.000Z',
+      activationSecret: SHARED_ACTIVATION_SECRET,
+    });
+    expect(brokenProdReport.passed).toBe(false);
+    expect(brokenProdReport.thirdPartyCatalogOpen).toBe(false);
+    expect(brokenProdReport.parity.templateCanonicalDigestMatched).toBe(false);
+    expect(brokenProdReport.blockingReasons).toContain('TEMPLATE_PORTABILITY_DIVERGENCE');
   });
 
   it('keeps the third-party catalog strictly CLOSED when portability, isolation, or destination reauthorization fails', () => {

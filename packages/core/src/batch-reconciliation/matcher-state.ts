@@ -119,6 +119,7 @@ export interface MatcherContext {
   resolveBatchIdForMovement: (obligationId: string, postedAt: Date) => string | null;
   proposals: ProposedStatementAllocation[];
   sortedMovements: StatementMovementRecord[];
+  advanceExistingAllocationsUpTo: (mov: StatementMovementRecord) => void;
   isChronologicallyEligibleForReturn: (o: OblIndexEntry, returnPostedAt: Date) => boolean;
   maybeEmitExpandedHold: (
     mov: StatementMovementRecord,
@@ -193,30 +194,19 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
     if (alloc.batchId && alloc.allocationKind === 'grouped_payment_split') {
       allocatedBatchIds.add(alloc.batchId);
     }
-    if (!alloc.obligationId) continue;
-    const list = runningAllocsByObl.get(alloc.obligationId) ?? [];
-    list.push(alloc);
-    runningAllocsByObl.set(alloc.obligationId, list);
   }
 
   const reversedByAllocId = new Map<string, number>();
   const oblIndex = payableObligations.map((obl) => {
     const cn = cnByObl.get(obl.id) ?? 0;
     const netPayableClp = Math.max(0, obl.amountClp - cn);
-    const eff = computeEffectiveAllocationTotals(
-      runningAllocsByObl.get(obl.id) ?? [],
-      postedAtById,
-    );
-    for (const [allocId, revAmt] of Object.entries(eff.reversedAmountByAllocationId)) {
-      reversedByAllocId.set(allocId, (reversedByAllocId.get(allocId) ?? 0) + revAmt);
-    }
     return {
       obligation: obl,
       rut: normalizeRutPure(obl.issuerRut),
       folio: normalizeFolioPure(obl.folio),
       netPayableClp,
-      netPaidClp: eff.netPaidClp,
-      remainingClp: Math.max(0, netPayableClp - eff.netPaidClp),
+      netPaidClp: 0,
+      remainingClp: netPayableClp,
     };
   });
   const oblById = new Map(oblIndex.map((x) => [x.obligation.id, x]));
@@ -312,6 +302,8 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
   };
 
   let syntheticAllocSeq = 0;
+  const proposedOblIdByAllocId = new Map<string, string>();
+  const proposedAllocRecords: Array<{ alloc: RunningAlloc; isGroupedSplit: boolean }> = [];
   const applyProposalToOblIndex = (
     prop: ProposedStatementAllocation,
     mov: StatementMovementRecord,
@@ -321,8 +313,7 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
     if (!target) return null;
     syntheticAllocSeq += 1;
     const allocId = `proposal:${syntheticAllocSeq}:${mov.id}`;
-    const list = runningAllocsByObl.get(prop.obligationId) ?? [];
-    list.push({
+    const runningAlloc: RunningAlloc = {
       id: allocId,
       movementId: prop.movementId,
       batchId: prop.batchId,
@@ -331,7 +322,14 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
       allocatedAmountClp: prop.allocatedAmountClp,
       recordedAt: mov.recordedAt,
       effectiveAt: mov.postedAt,
+    };
+    proposedOblIdByAllocId.set(allocId, prop.obligationId);
+    proposedAllocRecords.push({
+      alloc: runningAlloc,
+      isGroupedSplit: prop.allocationKind === 'grouped_payment_split',
     });
+    const list = runningAllocsByObl.get(prop.obligationId) ?? [];
+    list.push(runningAlloc);
     runningAllocsByObl.set(prop.obligationId, list);
     const eff = computeEffectiveAllocationTotals(list, postedAtById);
     target.netPaidClp = eff.netPaidClp;
@@ -382,8 +380,90 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
   const resolveBatchIdForMovement = (obligationId: string, postedAt: Date): string | null =>
     resolveBatchForMovement(obligationId, postedAt)?.batchId ?? null;
 
-  {
-    const existingGroupedByMov = new Map<
+  const proposals: ProposedStatementAllocation[] = [];
+  // Deterministic same-day priority order (independent of whether a movement is held or fresh
+  // so Pass-1 and Pass-2 place every movement at the exact same point in the timeline):
+  //   0 = explicit-folio outflows (unambiguous settlements first)
+  //   1 = explicit grouped-batch outflows (e.g. `Pago nomina`)
+  //   2 = plain folio-less outflows (evaluated against post-settlement balances)
+  //   3 = inflows (returns/rejections always after same-day outflows)
+  const movementPriority = (m: StatementMovementRecord): number => {
+    if (m.direction !== 'outflow') return 3;
+    const hasFolio = Boolean(
+      normalizeFolioPure(m.referenceFolio) ?? extractFolioFromMemo(m.description),
+    );
+    if (hasFolio) return 0;
+    if (m.movementKind === 'grouped_payment_outflow' || GROUPED_BATCH_RE.test(m.description)) {
+      return 1;
+    }
+    return 2;
+  };
+  interface TimelineKey {
+    timeMs: number;
+    priority: number;
+    fitId: string;
+    id: string;
+  }
+  const compareTimelineKeys = (a: TimelineKey, b: TimelineKey): number =>
+    a.timeMs - b.timeMs ||
+    a.priority - b.priority ||
+    a.fitId.localeCompare(b.fitId) ||
+    a.id.localeCompare(b.id);
+  const movementTimelineKey = (m: StatementMovementRecord): TimelineKey => ({
+    timeMs: m.postedAt.getTime(),
+    priority: movementPriority(m),
+    fitId: m.fitId,
+    id: m.id,
+  });
+
+  const newMovementsById = new Map(input.newMovements.map((m) => [m.id, m]));
+  const isReversalAllocation = (alloc: PersistedAllocationRecord): boolean =>
+    alloc.allocationKind === 'refund_return' ||
+    alloc.allocationKind === 'confirmed_rejection' ||
+    (alloc.allocationKind === 'human_resolution' &&
+      (alloc.resolutionType === 'assign_refund' || alloc.resolutionType === 'confirm_rejection'));
+
+  interface ReimportedAllocEntry {
+    key: TimelineKey;
+    sourceSnapshotId: string;
+    isReversal: boolean;
+    alloc: RunningAlloc;
+    movementId: string | null;
+    rawAlloc: PersistedAllocationRecord;
+  }
+
+  const baseAllocs: Array<{ alloc: RunningAlloc; rawAlloc: PersistedAllocationRecord }> = [];
+  const reimportedAllocs: ReimportedAllocEntry[] = [];
+
+  for (const alloc of input.existingAllocations) {
+    if (!alloc.obligationId) continue;
+    const matchedMov = alloc.movementId ? newMovementsById.get(alloc.movementId) : undefined;
+    if (!matchedMov) {
+      baseAllocs.push({ alloc, rawAlloc: alloc });
+      continue;
+    }
+    const key = movementTimelineKey(matchedMov);
+    reimportedAllocs.push({
+      key,
+      sourceSnapshotId: matchedMov.sourceSnapshotId,
+      isReversal: isReversalAllocation(alloc),
+      alloc: { ...alloc, effectiveAt: new Date(key.timeMs) },
+      movementId: matchedMov.id,
+      rawAlloc: alloc,
+    });
+  }
+
+  const applyAllocCollection = (
+    entries: ReadonlyArray<{ alloc: RunningAlloc; rawAlloc: PersistedAllocationRecord }>,
+    extraProposed: ReadonlyArray<{ alloc: RunningAlloc; isGroupedSplit: boolean }>,
+  ): void => {
+    runningAllocsByObl.clear();
+    reversedByAllocId.clear();
+    groupedPaymentMovements.length = 0;
+    splitAllocsByBatch.clear();
+    returnedBatchIds.clear();
+
+    const groupedByMov = new Map<
       string,
       {
         postedAtMs: number;
@@ -395,62 +475,109 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
         }>;
       }
     >();
-    for (const alloc of input.existingAllocations) {
+    const touchedOblIds = new Set<string>();
+
+    const recordOne = (
+      alloc: RunningAlloc,
+      obligationId: string,
+      isGroupedSplit: boolean,
+    ): void => {
+      const list = runningAllocsByObl.get(obligationId) ?? [];
+      list.push(alloc);
+      runningAllocsByObl.set(obligationId, list);
+      touchedOblIds.add(obligationId);
+
       if (alloc.batchId && alloc.allocationKind === 'grouped_payment_split') {
-        const list = splitAllocsByBatch.get(alloc.batchId) ?? [];
-        list.push({ id: alloc.id, allocatedAmountClp: alloc.allocatedAmountClp });
-        splitAllocsByBatch.set(alloc.batchId, list);
+        const bList = splitAllocsByBatch.get(alloc.batchId) ?? [];
+        bList.push({ id: alloc.id, allocatedAmountClp: alloc.allocatedAmountClp });
+        splitAllocsByBatch.set(alloc.batchId, bList);
       }
-      if (!alloc.movementId || !alloc.obligationId) continue;
+      if (isGroupedSplit && alloc.movementId) {
+        const postedAtMs =
+          alloc.effectiveAt?.getTime() ??
+          postedAtById.get(alloc.movementId)?.getTime() ??
+          alloc.recordedAt.getTime();
+        const existing = groupedByMov.get(alloc.movementId) ?? { postedAtMs, items: [] };
+        existing.items.push({
+          allocId: alloc.id,
+          obligationId,
+          allocatedAmountClp: alloc.allocatedAmountClp,
+          batchId: alloc.batchId,
+        });
+        groupedByMov.set(alloc.movementId, existing);
+      }
+    };
+
+    for (const { alloc, rawAlloc } of entries) {
+      if (!rawAlloc.obligationId) continue;
       const isGroupedSplit =
-        alloc.allocationKind === 'grouped_payment_split' ||
-        (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'assign_obligations');
-      if (!isGroupedSplit) continue;
-      const existing = existingGroupedByMov.get(alloc.movementId) ?? {
-        postedAtMs: postedAtById.get(alloc.movementId)?.getTime() ?? alloc.recordedAt.getTime(),
-        items: [],
-      };
-      existing.items.push({
-        allocId: alloc.id,
-        obligationId: alloc.obligationId,
-        allocatedAmountClp: alloc.allocatedAmountClp,
-        batchId: alloc.batchId,
-      });
-      existingGroupedByMov.set(alloc.movementId, existing);
+        rawAlloc.allocationKind === 'grouped_payment_split' ||
+        (rawAlloc.allocationKind === 'human_resolution' &&
+          rawAlloc.resolutionType === 'assign_obligations');
+      recordOne(alloc, rawAlloc.obligationId, isGroupedSplit);
     }
-    for (const [movId, g] of existingGroupedByMov.entries()) {
+
+    // Track obligation ID for proposed allocations via `proposedOblIdByAllocId`
+    for (const p of extraProposed) {
+      const oblId = proposedOblIdByAllocId.get(p.alloc.id);
+      if (!oblId) continue;
+      recordOne(p.alloc, oblId, p.isGroupedSplit);
+    }
+
+    for (const entry of oblIndex) {
+      if (!touchedOblIds.has(entry.obligation.id)) {
+        entry.netPaidClp = 0;
+        entry.remainingClp = entry.netPayableClp;
+        continue;
+      }
+      const list = runningAllocsByObl.get(entry.obligation.id) ?? [];
+      const eff = computeEffectiveAllocationTotals(list, postedAtById);
+      entry.netPaidClp = eff.netPaidClp;
+      entry.remainingClp = Math.max(0, entry.netPayableClp - eff.netPaidClp);
+      for (const a of list) {
+        reversedByAllocId.set(a.id, eff.reversedAmountByAllocationId[a.id] ?? 0);
+      }
+    }
+    for (const [movId, g] of groupedByMov.entries()) {
       registerGroupedPaymentMovement(movId, g.postedAtMs, g.items);
     }
     refreshGroupedReturnStates();
+  };
+
+  // Initialize upfront state for the fast path (Pass 1 / no re-imported allocations).
+  if (reimportedAllocs.length === 0) {
+    applyAllocCollection(baseAllocs, proposedAllocRecords);
   }
 
-  const proposals: ProposedStatementAllocation[] = [];
-  // Deterministic same-day priority order:
-  //   0 = explicit-folio outflows (unambiguous settlements first)
-  //   1 = explicit grouped-batch outflows (e.g. `Pago nomina`)
-  //   2 = plain folio-less outflows (evaluated against post-settlement balances)
-  //   3 = inflows (returns/rejections always after same-day outflows)
-  const movementPriority = (m: StatementMovementRecord): number => {
-    if (m.direction !== 'outflow') return 3;
-    if (activeHoldByMovementId.has(m.id)) return 2;
-    const hasFolio = Boolean(
-      normalizeFolioPure(m.referenceFolio) ?? extractFolioFromMemo(m.description),
-    );
-    if (hasFolio) return 0;
-    if (m.movementKind === 'grouped_payment_outflow' || GROUPED_BATCH_RE.test(m.description)) {
-      return 1;
+  let lastVisibilitySignature: string | null = null;
+  let lastProposedCount = -1;
+  const advanceExistingAllocationsUpTo = (mov: StatementMovementRecord): void => {
+    if (reimportedAllocs.length === 0) return;
+    const movKey = movementTimelineKey(mov);
+    const visibleReimported: Array<{ alloc: RunningAlloc; rawAlloc: PersistedAllocationRecord }> =
+      [];
+    let sig = '';
+    for (let i = 0; i < reimportedAllocs.length; i += 1) {
+      const r = reimportedAllocs[i]!;
+      const shouldHide =
+        compareTimelineKeys(r.key, movKey) > 0 &&
+        (r.sourceSnapshotId === mov.sourceSnapshotId || r.isReversal);
+      if (!shouldHide) {
+        visibleReimported.push({ alloc: r.alloc, rawAlloc: r.rawAlloc });
+        sig += `${i},`;
+      }
     }
-    return 2;
+    if (sig === lastVisibilitySignature && proposedAllocRecords.length === lastProposedCount) {
+      return;
+    }
+    lastVisibilitySignature = sig;
+    lastProposedCount = proposedAllocRecords.length;
+    applyAllocCollection([...baseAllocs, ...visibleReimported], proposedAllocRecords);
   };
+
   const sortedMovements = [...input.newMovements]
     .filter((m) => !allocatedMovementIds.has(m.id))
-    .sort(
-      (a, b) =>
-        a.postedAt.getTime() - b.postedAt.getTime() ||
-        movementPriority(a) - movementPriority(b) ||
-        a.fitId.localeCompare(b.fitId) ||
-        a.id.localeCompare(b.id),
-    );
+    .sort((a, b) => compareTimelineKeys(movementTimelineKey(a), movementTimelineKey(b)));
 
   const isChronologicallyEligibleForReturn = (
     o: (typeof oblIndex)[number],
@@ -472,7 +599,8 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
       if (earliestPaymentMs === null || t < earliestPaymentMs) earliestPaymentMs = t;
     }
     if (o.netPaidClp > 0 && earliestPaymentMs !== null) {
-      return returnMs >= earliestPaymentMs - 2 * MS_PER_DAY;
+      // A folio-less return/rejection must NEVER reverse a payment posted strictly after it.
+      return returnMs >= earliestPaymentMs;
     }
     const batches = batchesByObl.get(o.obligation.id);
     if (batches && batches.length > 0) {
@@ -536,6 +664,7 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
     resolveBatchIdForMovement,
     proposals,
     sortedMovements,
+    advanceExistingAllocationsUpTo,
     isChronologicallyEligibleForReturn,
     maybeEmitExpandedHold,
   };

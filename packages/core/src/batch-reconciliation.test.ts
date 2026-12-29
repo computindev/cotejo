@@ -3814,6 +3814,181 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
       expect(d.mayRepeatPayment).toBe(false);
     }
   });
+
+  it('keeps Pass-2 idempotent (no hold expansion) when a later same-day rejection reopens a paid sibling invoice (PR #63 Finding 1)', () => {
+    const oblA = makeObligation({ id: 'obl-f1-a', folio: '9951', issuerRut: '76111222-8', amountClp: 100_000, issuedAt: T0 });
+    const oblB = makeObligation({ id: 'obl-f1-b', folio: '9952', issuerRut: '76111222-8', amountClp: 100_000, issuedAt: T0 });
+
+    const movPayA = makeMovement({
+      id: 'mov-f1-pay-a',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9951',
+      description: 'TEF Factura 9951',
+      postedAt: T1,
+      recordedAt: T2,
+    });
+    const movPartial = makeMovement({
+      id: 'mov-f1-partial',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: null,
+      description: 'Transferencia proveedor sin folio',
+      postedAt: T1,
+      recordedAt: T2,
+    });
+    const movRejA = makeMovement({
+      id: 'mov-f1-rej-a',
+      direction: 'inflow',
+      movementKind: 'bank_rejection_notice',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9951',
+      description: 'Rechazo TEF Factura 9951',
+      postedAt: T1,
+      recordedAt: T2,
+    });
+
+    const movements = [movPayA, movPartial, movRejA];
+    const props1 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: movements,
+    });
+
+    const partialHold = props1.filter((p) => p.movementId === 'mov-f1-partial');
+    expect(partialHold).toHaveLength(1);
+    expect(partialHold[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(partialHold[0]!.candidateObligationIds).toEqual(['obl-f1-b']);
+
+    const allocs1 = toPersisted(props1, T2);
+    const props2 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: allocs1,
+      newMovements: movements,
+    });
+    expect(props2).toHaveLength(0);
+  });
+
+  it('never matches an unbatched folio-less rejection posted 1-2 days before an explicit-folio payment on Pass 2 or later import (PR #63 Finding 2)', () => {
+    const day1 = new Date('2026-06-02T10:00:00Z');
+    const day3 = new Date('2026-06-04T10:00:00Z');
+    const obl = makeObligation({ id: 'obl-f2', folio: '9953', issuerRut: '76111222-8', amountClp: 100_000, issuedAt: T0 });
+
+    const movRejEarly = makeMovement({
+      id: 'mov-f2-rej',
+      direction: 'inflow',
+      movementKind: 'bank_rejection_notice',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: null,
+      description: 'Rechazo TEF proveedor sin folio',
+      postedAt: day1,
+      recordedAt: T3,
+    });
+    const movPayLater = makeMovement({
+      id: 'mov-f2-pay',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9953',
+      description: 'TEF Factura 9953',
+      postedAt: day3,
+      recordedAt: T3,
+    });
+
+    // Pass 1: rejection is strictly before payment -> skipped; payment matches
+    const props1 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movRejEarly, movPayLater],
+    });
+    expect(props1).toHaveLength(1);
+    expect(props1[0]!.movementId).toBe('mov-f2-pay');
+    expect(props1[0]!.allocationKind).toBe('payment_match');
+
+    // Pass 2: re-import identical statement -> 0 new proposals (never emits confirmed_rejection)
+    const allocs1 = toPersisted(props1, T3);
+    const props2 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: allocs1,
+      newMovements: [movRejEarly, movPayLater],
+    });
+    expect(props2).toHaveLength(0);
+
+    // Separate later import of ONLY the earlier rejection with payment already persisted -> STILL 0 proposals!
+    const propsSeparate = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: allocs1,
+      newMovements: [movRejEarly],
+      movementPostedAtById: new Map([['mov-f2-pay', day3]]),
+    });
+    expect(propsSeparate).toHaveLength(0);
+  });
+
+  it('keeps Pass-2 idempotent (no fresh ambiguous_hold) when a later rejection reopens a paid sole invoice after an earlier folio-less partial outflow (PR #63 Finding 3)', () => {
+    const oblA = makeObligation({ id: 'obl-f3-a', folio: '9954', issuerRut: '76111222-8', amountClp: 100_000, issuedAt: T0 });
+
+    const movPayA = makeMovement({
+      id: 'mov-f3-pay-a',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9954',
+      description: 'TEF Factura 9954',
+      postedAt: T1,
+      recordedAt: T3,
+    });
+    const movPartial = makeMovement({
+      id: 'mov-f3-partial',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: null,
+      description: 'Transferencia proveedor sin folio',
+      postedAt: T1,
+      recordedAt: T3,
+    });
+    const movRejLater = makeMovement({
+      id: 'mov-f3-rej-a',
+      direction: 'inflow',
+      movementKind: 'bank_rejection_notice',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9954',
+      description: 'Rechazo TEF Factura 9954',
+      postedAt: T2,
+      recordedAt: T3,
+    });
+
+    const movements = [movPayA, movPartial, movRejLater];
+    const props1 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: movements,
+    });
+    expect(props1.filter((p) => p.movementId === 'mov-f3-partial')).toHaveLength(0);
+    expect(props1.map((p) => p.movementId)).toEqual(['mov-f3-pay-a', 'mov-f3-rej-a']);
+
+    const allocs1 = toPersisted(props1, T3);
+    const props2 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: allocs1,
+      newMovements: movements,
+    });
+    expect(props2).toHaveLength(0);
+  });
 });
 
 describe('Property-based invariants for batch-reconciliation (fast-check)', () => {
@@ -3924,10 +4099,9 @@ describe('Property-based invariants for batch-reconciliation (fast-check)', () =
           const target = obligations[m.targetIdx]!;
           const net = Math.max(1_000, target.amountClp - (cnByObl.get(target.id) ?? 0));
           const isInflow = m.kind === 'refund_return' || m.kind === 'rejection';
-          // Keep outflows on days 1..5 and inflows on days 6..15 so inflows follow outflows chronologically.
-          // (Re-importing an unbatched rejection posted 1-2d *before* a payment exposes a pre-existing
-          // two-pass grace-window ordering discrepancy, tracked separately outside this pure refactor.)
-          const effectiveDayOffset = isInflow ? 6 + (m.dayOffset % 10) : 1 + (m.dayOffset % 5);
+          // Allow arbitrary chronological ordering (including same-day outflows+inflows and
+          // inflows posted 1-2d before payments) to enforce strict Pass-1 -> Pass-2 fixed point.
+          const effectiveDayOffset = m.dayOffset;
           const amountClp =
             m.kind === 'payment_partial'
               ? Math.max(1, Math.min(net - 1, Math.floor(net / 2) + (m.amountDelta % 1000)))
@@ -4011,80 +4185,29 @@ describe('Property-based invariants for batch-reconciliation (fast-check)', () =
           evaluatedAt: evalAt,
         });
 
-        // Re-importing identical statements NEVER emits new payment/refund/rejection allocations;
-        // if a later refund/rejection reopened an obligation after an earlier folio-less outflow
-        // or hold was evaluated in Pass 1, the only allowed emission on Pass 2 is a conservative
-        // `ambiguous_hold` (never a financial allocation), reaching an exact fixed point on Pass 3.
-        for (const prop of proposals2) {
-          expect(prop.allocationKind).toBe('ambiguous_hold');
-          expect(prop.obligationId).toBeNull();
-          expect(prop.batchId).toBeNull();
-        }
-        expect(eval2.dossiers.map((d) => ({
+        // Strict Pass-1 -> Pass-2 fixed-point invariant: re-importing identical statements
+        // emits ZERO new proposals (no financial allocations, no hold expansion, no fresh holds)
+        // and leaves every dossier and control total 100% identical.
+        expect(proposals2).toHaveLength(0);
+        const dossierSummary = (d: (typeof eval1.dossiers)[number]) => ({
           id: d.obligationId,
+          status: d.status,
+          reasonCode: d.reasonCode,
           grossPaidClp: d.grossPaidClp,
           refundedClp: d.refundedClp,
           netPaidClp: d.netPaidClp,
           remainingBalanceClp: d.remainingBalanceClp,
-          paymentInstructionsEmitted: d.paymentInstructionsEmitted,
-        }))).toEqual(
-          eval1.dossiers.map((d) => ({
-            id: d.obligationId,
-            grossPaidClp: d.grossPaidClp,
-            refundedClp: d.refundedClp,
-            netPaidClp: d.netPaidClp,
-            remainingBalanceClp: d.remainingBalanceClp,
-            paymentInstructionsEmitted: d.paymentInstructionsEmitted,
-          })),
-        );
-        for (let i = 0; i < eval1.dossiers.length; i += 1) {
-          // Safety monotonicity: re-import can NEVER loosen mayRepeatPayment from false -> true
-          if (!eval1.dossiers[i]!.mayRepeatPayment) {
-            expect(eval2.dossiers[i]!.mayRepeatPayment).toBe(false);
-          }
-          expect(eval2.dossiers[i]!.paymentInstructionsEmitted).toBe(0);
-        }
-
-        // Fixed-point check (Pass 3): zero new proposals and 100% identical statuses/balances
-        const proposals3 = matchStatementMovementsToBatchesAndObligations({
-          obligations,
-          creditNotes,
-          exportedBatches,
-          existingAllocations: allocs2,
-          newMovements: movements,
-        });
-        const eval3 = evaluateBatchReconciliationDossiers({
-          obligations,
-          creditNotes,
-          exportedBatches,
-          snapshots: [snap],
-          movements,
-          allocations: allocs2,
-          evaluatedAt: evalAt,
-        });
-        expect(proposals3).toHaveLength(0);
-        expect(eval3.dossiers.map((d) => ({
-          id: d.obligationId,
-          status: d.status,
-          remainingBalanceClp: d.remainingBalanceClp,
-          netPaidClp: d.netPaidClp,
           mayRepeatPayment: d.mayRepeatPayment,
+          unresolvedAmbiguityIds: d.unresolvedAmbiguityIds,
           paymentInstructionsEmitted: d.paymentInstructionsEmitted,
-        }))).toEqual(
-          eval2.dossiers.map((d) => ({
-            id: d.obligationId,
-            status: d.status,
-            remainingBalanceClp: d.remainingBalanceClp,
-            netPaidClp: d.netPaidClp,
-            mayRepeatPayment: d.mayRepeatPayment,
-            paymentInstructionsEmitted: d.paymentInstructionsEmitted,
-          })),
-        );
+        });
+        expect(eval2.dossiers.map(dossierSummary)).toEqual(eval1.dossiers.map(dossierSummary));
+        expect(eval2.controlTotalsByAccount).toEqual(eval1.controlTotalsByAccount);
         for (const ct of eval2.controlTotalsByAccount) {
           expect(ct.paymentInstructionsEmitted).toBe(0);
         }
       }),
-      { numRuns: 150 },
+      { numRuns: 300 },
     );
   });
 

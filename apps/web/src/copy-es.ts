@@ -10,6 +10,14 @@ export const LIGHT_COPY: Record<ReadinessLight, { icon: string; label: string; h
   gris: { icon: '⚪', label: 'Sin pago pendiente', hint: 'Pagadas, en nómina o sin saldo' },
 };
 
+export const CONTROL_COPY = {
+  cession: 'Cesión',
+  creditNotes: 'N. crédito',
+  bank: 'Banco',
+  duplicate: 'Duplicado',
+  approval: 'Aprobación',
+} as const;
+
 /** This state depends on neither the cessions files nor complete statements: the rest may be ceded or already paid. */
 const PARTIAL_PAYMENT =
   'La cartola muestra un pago por menos del total. Cotejo no aprueba el saldo. Antes de pagar la diferencia, revisa las cartolas anteriores, porque puede haber otro pago, y confirma con el proveedor cuánto falta. Revisa también en el SII que la factura no esté cedida.';
@@ -158,6 +166,8 @@ export function formatDay(day: string): string {
 export interface SourceStatus {
   ok: boolean;
   text: string;
+  /** When the first of these files expires; only while `ok`. */
+  validUntil?: string;
 }
 
 /** Cessions need one file per month, so their status depends on every needed month. */
@@ -172,13 +182,19 @@ export function describeSource(
       return { ok: false, text: missing === 1 ? 'falta 1 mes' : `faltan ${missing} meses` };
     }
     const firstToExpire = rpetcPeriods.flatMap((p) => p.validUntil ?? []).sort()[0];
-    return { ok: true, text: firstToExpire ? `al día hasta ${formatWhen(firstToExpire)}` : 'al día' };
+    return firstToExpire
+      ? { ok: true, text: `al día hasta ${formatWhen(firstToExpire)}`, validUntil: firstToExpire }
+      : { ok: true, text: 'al día' };
   }
   const snapshot = coverage[source];
   if (!snapshot) return { ok: false, text: 'falta subir' };
   if (snapshot.status !== 'complete') return { ok: false, text: 'incompleto' };
   if (!snapshot.fresh) return { ok: false, text: 'vencido' };
-  return { ok: true, text: `al día hasta ${formatWhen(snapshot.validUntil)}` };
+  return {
+    ok: true,
+    text: `al día hasta ${formatWhen(snapshot.validUntil)}`,
+    validUntil: snapshot.validUntil,
+  };
 }
 
 export function invoiceCount(n: number): string {

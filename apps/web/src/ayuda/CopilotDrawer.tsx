@@ -176,7 +176,7 @@ export function CopilotDrawer({ request, onClose, onInspect }: CopilotDrawerProp
           Preguntar
         </button>
       </form>
-      <a href="/agentes" className="muted-text">
+      <a href="/configuracion/asistente" className="muted-text">
         Conectar otro asistente (Claude, Cursor)
       </a>
     </aside>

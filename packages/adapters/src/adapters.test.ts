@@ -8,6 +8,7 @@ import {
   parseSiiRcvCsv,
   parseSiiRpetcCsv,
   parseSiiRpetcXml,
+  sniffFinancialFile,
 } from './index.js';
 
 describe('Chilean RUT utilities', () => {
@@ -94,12 +95,24 @@ describe('SII RCV CSV parser', () => {
       amountClp: 250_000,
       documentType: 'other',
     });
-    // 3 skipped rows (decimal dot, decimal comma, invalid Feb 31) + 1 unknown doc type warning
+    // Decimal dot, decimal comma, invalid Feb 31 are unread; row 6 warns on unknown doc type 99
+    expect(res.notRead.map((r) => r.row)).toEqual([3, 4, 5]);
     expect(res.warnings).toHaveLength(4);
     expect(res.warnings.some((w) => w.includes('1500000.00'))).toBe(true);
     expect(res.warnings.some((w) => w.includes('1.234,50'))).toBe(true);
     expect(res.warnings.some((w) => w.includes('31/02/2026'))).toBe(true);
     expect(res.warnings.some((w) => w.includes('unknown SII document type'))).toBe(true);
+
+    // Fail-closed: an otherwise valid file with unknown numeric docType 99 still downgrades to partial
+    const unknownOnlyCsv = [
+      'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+      '99;76.086.428-5;Unknown Type;4006;03/11/2026;250000',
+    ].join('\n');
+    const sniffed = sniffFinancialFile({ filename: 'compras.csv', contentText: unknownOnlyCsv });
+    expect(sniffed.kind).toBe('sii_rcv_csv');
+    expect(sniffed.recordCount).toBe(1);
+    expect(sniffed.willDowngradeToPartial).toBe(true);
+    expect(sniffed.warnings.some((w) => w.includes('unknown SII document type'))).toBe(true);
   });
 });
 

@@ -104,10 +104,10 @@ describe('Cotejo Control #2 Bank Statement Reconciliation E2E + MCP Integration 
     const rcvCsv = [
       'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
       '33;76.086.428-5;Logistica Austral SpA;8001;01/11/2026;4500000',
-      '33;76.555.444-3;Maestranza Central Ltda;8002;01/11/2026;1000000',
-      '61;76.555.444-3;Maestranza Central Ltda;6802;02/11/2026;300000',
-      '33;77.234.567-6;Servicios Cordillera SpA;8003;01/11/2026;2000000',
-      '61;77.234.567-6;Servicios Cordillera SpA;6803;02/11/2026;500000',
+      '33;76.555.444-6;Maestranza Central Ltda;8002;01/11/2026;1000000',
+      '61;76.555.444-6;Maestranza Central Ltda;6802;02/11/2026;300000',
+      '33;77.234.567-4;Servicios Cordillera SpA;8003;01/11/2026;2000000',
+      '61;77.234.567-4;Servicios Cordillera SpA;6803;02/11/2026;500000',
       '33;77.890.123-4;Transportes Pacifico S.A.;8004;01/11/2026;1500000',
       '33;76.086.428-5;Logistica Austral SpA;8005;03/11/2026;3200000',
     ].join('\n');
@@ -216,8 +216,8 @@ describe('Cotejo Control #2 Bank Statement Reconciliation E2E + MCP Integration 
     const completeCsv = [
       'Fecha;Descripcion;Cargo;Abono;RUT;Folio;ID Operacion',
       '04/11/2026;TEF Logistica Austral Folio 8001;4.500.000;;76.086.428-5;8001;OP-8001-EXACT',
-      '04/11/2026;TEF Maestranza Neto Folio 8002;700.000;;76.555.444-3;8002;OP-8002-NET',
-      '04/11/2026;TEF Cordillera Bruto Folio 8003;2.000.000;;77.234.567-6;8003;OP-8003-GROSS',
+      '04/11/2026;TEF Maestranza Neto Folio 8002;700.000;;76.555.444-6;8002;OP-8002-NET',
+      '04/11/2026;TEF Cordillera Bruto Folio 8003;2.000.000;;77.234.567-4;8003;OP-8003-GROSS',
       '04/11/2026;TEF Pacifico Pago 1 Folio 8004;1.500.000;;77.890.123-4;8004;OP-8004-DUP-1',
       '05/11/2026;TEF Pacifico Pago 2 Folio 8004;1.500.000;;77.890.123-4;8004;OP-8004-DUP-2',
     ].join('\n');

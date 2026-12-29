@@ -8,12 +8,22 @@ import {
 import { detectChileanBankProfile, type ChileanBankProfileId } from './bank-profiles.js';
 import { normalizeHeader, splitCsvLine, detectDelimiter, splitNonEmptyLines } from './csv-utils.js';
 import {
+  describeNotRead,
   locateBankCsvHeader,
   parseBankStatementCsv,
   parseBankStatementOfx,
+  readingWarnings,
+  notReadText,
+  STARTS_WITH_DATE,
+  type BankRowNotRead,
   type BankStatementParseResult,
 } from './bank-statement-parser.js';
-import { classifyRcvHeaders, parseSiiRcvCsv } from './sii-rcv-parser.js';
+import {
+  classifyRcvHeaders,
+  MAX_STORED_CREDIT_NOTES,
+  parseSiiRcvCsv,
+  type RcvParseResult,
+} from './sii-rcv-parser.js';
 import { parseSiiRpetcCsv, parseSiiRpetcXml, type RpetcParseResult } from './sii-rpetc-parser.js';
 import { isValidRut, normalizeRut } from './rut.js';
 
@@ -54,10 +64,12 @@ export type SniffReasonCode =
   | 'RCV_CLAIMED_INVOICES_NOT_PAYABLE'
   | 'RCV_MISSING_REQUIRED_COLUMNS'
   | 'RCV_EMPTY'
+  | 'RCV_CREDIT_NOTE_UNREADABLE'
   | 'RPETC_QUERY_MISSING'
   | 'RPETC_NOT_DEBTOR_QUERY'
   | 'RPETC_PARTIAL_FILTER'
   | 'RPETC_UNCONFIRMED_LAYOUT'
+  | 'HOLDER_RUT_CONFLICT'
   | 'PARSE_FAILED'
   | 'UNRECOGNIZED_FORMAT';
 
@@ -77,7 +89,7 @@ export interface SniffedFinancialFile {
   /** `xlsx` when the payload was an Excel workbook whose first sheet was converted to CSV. */
   container: 'text' | 'xlsx' | 'binary';
   reasonCode: SniffReasonCode | null;
-  /** Actionable Spanish guidance (null when the file is fully recognised and clean). */
+  /** Actionable Spanish guidance. Without a `reasonCode` it is a notice: the file can still be loaded. */
   guidance: string | null;
   filename: string | null;
   byteLength: number;
@@ -96,11 +108,18 @@ export interface SniffedFinancialFile {
   warnings: string[];
   willDowngradeToPartial: boolean;
   sampleRows: SniffedSampleRow[];
-  /** Days a cessions file covers (inclusive, `YYYY-MM-DD`), read from the file itself. */
+  /** Days a cessions file or bank statement covers (inclusive, `YYYY-MM-DD`), read from the file itself. */
   coveredPeriod: { from: string; to: string } | null;
-  /** Holder/company RUT explicitly declared by the file (preamble, filename, receptor tags). */
+  /**
+   * Holder/company RUT explicitly declared by the file (preamble, filename, receptor tags).
+   * Null when it declares several and no expected company can settle it.
+   */
   detectedHolderRut: string | null;
   crossRutMismatch: { expectedRut: string; detectedRut: string } | null;
+  /** Bank statements only: what was read, and everything in the file that was not. */
+  bank: BankStatementParseResult | null;
+  /** Purchases only: the same. Any unread part may be a lost credit note. */
+  purchases: RcvParseResult | null;
 }
 
 const GUIDANCE = {
@@ -132,6 +151,10 @@ const GUIDANCE = {
     'Este archivo de cesiones tiene filtros parciales (por ejemplo cedente, cesionario o folio) y no acredita cobertura completa. Repite la consulta en el SII sin filtros opcionales.',
   RPETC_UNCONFIRMED_LAYOUT:
     'Este archivo tiene línea de consulta pero no el formato oficial de columnas del SII TXT. Descárgalo nuevamente desde el SII sin modificarlo.',
+  HOLDER_RUT_CONFLICT:
+    'Este archivo nombra a más de una empresa, en su nombre o en su contenido. Descárgalo de nuevo para una sola empresa y no le cambies el nombre.',
+  OTHER_SHEETS:
+    'Este Excel tiene más de una hoja y Cotejo solo lee la primera. Guárdalo con una sola hoja, o descárgalo de nuevo del SII, y súbelo otra vez.',
   PARSE_FAILED:
     'Reconocimos el tipo de archivo pero no pudimos leer sus columnas. Descárgalo nuevamente sin modificar los encabezados.',
   UNRECOGNIZED_FORMAT:
@@ -139,7 +162,6 @@ const GUIDANCE = {
 } as const;
 
 const RPETC_XML_ROOT_RE = /<(?:[a-z0-9_.-]+:)?(?:AEC|EnvioAEC|Cesiones|DTECedido|Cesion)(?=[\s/>])/i;
-const DEDUP_WARNING_RE = /duplicate (?:bank operation ID|FITID) .+ deduplicated$/i;
 const MAX_SAMPLE_ROWS = 5;
 
 function sha256Hex(data: Uint8Array | string): string {
@@ -178,11 +200,11 @@ function findValidRuts(text: string): string[] {
   return found;
 }
 
-/** Labeled holder RUTs in preamble lines: "RUT: 76.086.428-5", "Rut Titular; 076086428-5". */
+/** Labeled holder RUTs in preamble lines, also in separate cells: "RUT: 76.086.428-5", "Rut Titular:;076086428-5". */
 function findLabeledHolderRuts(lines: readonly string[]): string[] {
   const found: string[] = [];
   const re =
-    /\b(?:r\.?u\.?t\.?)(?:\s+(?:del\s+)?(?:titular|empresa|cliente|contribuyente|receptor))?\s*[:;#,-]?\s*"?(0*\d{1,2}\.?\d{3}\.?\d{3}-?[\dkK])\b/gi;
+    /\b(?:r\.?u\.?t\.?)(?:\s+(?:del\s+)?(?:titular|empresa|cliente|contribuyente|receptor))?[\s:;#,"-]*(0*\d{1,2}\.?\d{3}\.?\d{3}-?[\dkK])\b/gi;
   for (const line of lines) {
     for (const m of line.matchAll(re)) {
       if (isValidRut(m[1]!)) found.push(normalizeRut(m[1]!));
@@ -191,26 +213,35 @@ function findLabeledHolderRuts(lines: readonly string[]): string[] {
   return found;
 }
 
-/** "10/12/2026", "2026-12-10" or "10/12" at the start of a line; a RUT or account number is not one. */
-const STARTS_WITH_DATE =
-  /^[\s;,"]*(?:\d{4}[/.-]\d{1,2}[/.-]\d{1,2}|\d{1,2}[/.-]\d{1,2}(?:[/.-]\d{2,4})?)(?![\d/.-])/;
-
-/**
- * Extracts holder RUT candidates from bank CSV heading lines above the column header.
- * Banks often print the holder RUT without a "RUT:" label (including leading zeros such as `(076086428-5)`).
- * Dated lines above the columns are movements whose RUT belongs to a supplier, never the account holder.
- * If multiple heading RUTs appear and one matches `expectedEntityRut`, returns `[expectedRut]`.
- */
-function findBankHeadingHolderRuts(
+function extractBankHeadingHolderRuts(
   preamble: readonly string[],
-  expectedEntityRut: string | null | undefined,
+  expectedRut: string | null,
 ): string[] {
-  const expectedRut = safeNormalizeRut(expectedEntityRut ?? undefined);
+  // Banks print the holder without a label (including leading zeros such as `(076086428-5)`).
+  // A dated line is a movement, and its RUT belongs to a supplier, never the account holder.
   const heading = preamble.filter((line) => !STARTS_WITH_DATE.test(line));
   const named = [...findLabeledHolderRuts(heading), ...heading.flatMap(findValidRuts)];
   return expectedRut && named.includes(expectedRut) ? [expectedRut] : named;
 }
 
+/**
+ * Why a purchases file must not be loaded at all, or null. Any unread credit note (types 60, 61,
+ * 106, 112) in an unscoped file must fail closed: without the SII month scope, nobody can track
+ * which file supersedes or resolves the missing deduction.
+ */
+export function describeUnloadablePurchases({
+  creditNotes,
+  scope,
+}: Pick<RcvParseResult, 'creditNotes' | 'scope'>): string | null {
+  if (creditNotes.length > MAX_STORED_CREDIT_NOTES) {
+    return `Este archivo trae más de ${MAX_STORED_CREDIT_NOTES} notas de crédito que Cotejo no puede leer. No se cargó nada. No pagues completas las facturas de esos proveedores.`;
+  }
+  if (scope) return null;
+  const [note] = creditNotes;
+  return note
+    ? `La fila ${note.row} es una nota de crédito (tipo ${note.type}${note.folio ? `, folio ${note.folio}` : ''}) y no la pudimos leer. No se cargó nada. No pagues completas las facturas de ese proveedor hasta cargarla. Descarga de nuevo las compras de ese mes desde el SII y súbelas en Cargar archivos sin cambiarles el nombre.`
+    : null;
+}
 interface CsvClassification {
   kind: 'sii_rpetc_csv' | 'sii_rcv_csv' | 'rcv_ventas' | 'bank_csv';
   headerIdx: number;
@@ -308,11 +339,6 @@ function rpetcExtra(parsed: RpetcParseResult): Partial<SniffedFinancialFile> {
   };
 }
 
-function computeWillDowngrade(recordCount: number, warnings: readonly string[]): boolean {
-  const nonDedup = warnings.filter((w) => !DEDUP_WARNING_RE.test(w));
-  return nonDedup.length > 0 || (recordCount === 0 && warnings.length > 0);
-}
-
 function safeNormalizeRut(raw: string | undefined): string | null {
   if (!raw || !isValidRut(raw)) return null;
   return normalizeRut(raw);
@@ -326,17 +352,23 @@ export interface EntityRutMismatch {
 function resolveCrossRutMismatch(
   holderCandidates: readonly string[],
   expectedEntityRut: string | null | undefined,
-): { detectedHolderRut: string | null; crossRutMismatch: EntityRutMismatch | null } {
+): {
+  detectedHolderRut: string | null;
+  crossRutMismatch: EntityRutMismatch | null;
+  conflict: boolean;
+  holders: string[];
+} {
   const expectedRut = safeNormalizeRut(expectedEntityRut ?? undefined);
-  const detectedHolderRut =
-    (expectedRut ? holderCandidates.find((r) => r !== expectedRut) : undefined) ??
-    holderCandidates[0] ??
-    null;
+  const holders = [...new Set(holderCandidates)];
+  const conflict = !expectedRut && holders.length > 1;
+  const detectedHolderRut = conflict
+    ? null
+    : ((expectedRut ? holders.find((r) => r !== expectedRut) : undefined) ?? holders[0] ?? null);
   const crossRutMismatch =
     expectedRut && detectedHolderRut && detectedHolderRut !== expectedRut
       ? { expectedRut, detectedRut: detectedHolderRut }
       : null;
-  return { detectedHolderRut, crossRutMismatch };
+  return { detectedHolderRut, crossRutMismatch, conflict, holders };
 }
 
 /**
@@ -348,6 +380,7 @@ export function detectBankStatementEntityMismatch(input: {
   filename?: string | undefined;
   expectedEntityRut: string | null | undefined;
 }): EntityRutMismatch | null {
+  const expectedRut = safeNormalizeRut(input.expectedEntityRut ?? undefined);
   const candidates: string[] = [];
   if (input.filename) candidates.push(...findValidRuts(input.filename));
   if (input.contentText) {
@@ -361,15 +394,13 @@ export function detectBankStatementEntityMismatch(input: {
       const lines = splitNonEmptyLines(cleaned);
       const header = locateBankCsvHeader(lines);
       if (header) {
-        candidates.push(
-          ...findBankHeadingHolderRuts(lines.slice(0, header.headerIdx), input.expectedEntityRut),
-        );
+        candidates.push(...extractBankHeadingHolderRuts(lines.slice(0, header.headerIdx), expectedRut));
       } else {
         candidates.push(...findLabeledHolderRuts(lines.slice(0, Math.min(lines.length, 15))));
       }
     }
   }
-  return resolveCrossRutMismatch(candidates, input.expectedEntityRut).crossRutMismatch;
+  return resolveCrossRutMismatch(candidates, expectedRut).crossRutMismatch;
 }
 
 /**
@@ -413,6 +444,8 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
     coveredPeriod: null,
     detectedHolderRut: null,
     crossRutMismatch: null,
+    bank: null,
+    purchases: null,
   };
 
   const reject = (
@@ -446,7 +479,9 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
     if (!/^[A-Za-z0-9+/_-]*={0,2}$/.test(b64) || b64.length % 4 === 1) {
       return reject('unsupported', 'INVALID_BASE64', GUIDANCE.INVALID_BASE64);
     }
-    bytes = new Uint8Array(Buffer.from(b64, b64.includes('-') || b64.includes('_') ? 'base64url' : 'base64'));
+    bytes = new Uint8Array(
+      Buffer.from(b64, b64.includes('-') || b64.includes('_') ? 'base64url' : 'base64'),
+    );
   } else if (input.contentText !== undefined) {
     textFromInput = input.contentText;
     bytes = new TextEncoder().encode(input.contentText);
@@ -468,11 +503,16 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
   // ---- 2. Binary magic bytes. ----
   let text: string;
   const xlsxWarnings: string[] = [];
+  let otherSheets: BankRowNotRead[] = [];
   if (startsWithBytes(bytes, [0x1f, 0x8b])) {
-    return reject('unsupported', 'GZIP_NOT_SUPPORTED', GUIDANCE.GZIP_NOT_SUPPORTED, { container: 'binary' });
+    return reject('unsupported', 'GZIP_NOT_SUPPORTED', GUIDANCE.GZIP_NOT_SUPPORTED, {
+      container: 'binary',
+    });
   }
   if (startsWithBytes(bytes, [0x25, 0x50, 0x44, 0x46])) {
-    return reject('unsupported', 'PDF_NOT_SUPPORTED', GUIDANCE.PDF_NOT_SUPPORTED, { container: 'binary' });
+    return reject('unsupported', 'PDF_NOT_SUPPORTED', GUIDANCE.PDF_NOT_SUPPORTED, {
+      container: 'binary',
+    });
   }
   if (startsWithBytes(bytes, [0xd0, 0xcf, 0x11, 0xe0])) {
     return reject('unsupported', 'XLS_LEGACY_NOT_SUPPORTED', GUIDANCE.XLS_LEGACY_NOT_SUPPORTED, {
@@ -487,6 +527,21 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
       base.xlsxSheetName = sheet.sheetName;
       base.encoding = 'utf-8';
       xlsxWarnings.push(...sheet.warnings);
+      otherSheets = sheet.otherSheets.map(({ position, name, rows }) => ({
+        place: 'hoja',
+        row: position,
+        text: notReadText(
+          rows?.length
+            ? `${name} (${rows.length} ${rows.length === 1 ? 'fila' : 'filas'}): ${rows.slice(0, 3).join(' / ')}`
+            : name,
+        ),
+        reason: !rows
+          ? 'no se pudo abrir'
+          : rows.length > 0
+            ? 'Cotejo solo lee la primera hoja'
+            : 'está vacía',
+        needsAnswer: rows?.length !== 0,
+      }));
     } catch (err) {
       const code = err instanceof XlsxExtractionError ? err.code : 'XLSX_INVALID_ZIP';
       const detail = err instanceof Error ? err.message : String(err);
@@ -518,8 +573,11 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
   const headLower = head.slice(0, 2048).toLowerCase();
 
   // ---- 3. HTML. ----
-  if (/^(?:<\?xml[^>]*>\s*)?<!doctype\s+html/.test(headLower) || /^<html[\s>]/.test(headLower) ||
-      (/^<(?:head|body)[\s>]/.test(headLower))) {
+  if (
+    /^(?:<\?xml[^>]*>\s*)?<!doctype\s+html/.test(headLower) ||
+    /^<html[\s>]/.test(headLower) ||
+    /^<(?:head|body)[\s>]/.test(headLower)
+  ) {
     return reject('unsupported', 'HTML_NOT_SUPPORTED', GUIDANCE.HTML_NOT_SUPPORTED);
   }
 
@@ -540,36 +598,68 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
     sampleRows: SniffedSampleRow[],
     extra: Partial<SniffedFinancialFile> = {},
   ): SniffedFinancialFile => {
-    const warnings = [
-      ...xlsxWarnings.map((w) => (w.startsWith('XLSX_') ? w : `XLSX: ${w}`)),
-      ...(base.hadReplacementChars
-        ? ['ENCODING_REPLACEMENT_CHARS: el archivo contiene caracteres ilegibles; revisa la codificación']
-        : []),
-      ...parserWarnings,
-    ];
-    const { detectedHolderRut, crossRutMismatch } = resolveCrossRutMismatch(
+    const warnings = extra.bank
+      ? extra.bank.warnings
+      : extra.purchases
+        ? extra.purchases.warnings
+        : [
+            ...xlsxWarnings.map((w) => (w.startsWith('XLSX_') ? w : `XLSX: ${w}`)),
+            ...otherSheets.map(describeNotRead),
+            ...(base.hadReplacementChars
+              ? [
+                  'ENCODING_REPLACEMENT_CHARS: el archivo contiene caracteres ilegibles; revisa la codificación',
+                ]
+              : []),
+            ...parserWarnings,
+          ];
+    const { detectedHolderRut, crossRutMismatch, conflict, holders } = resolveCrossRutMismatch(
       holderCandidates,
       expectedRut,
     );
+    const reasonCode = extra.reasonCode ?? (conflict ? 'HOLDER_RUT_CONFLICT' : null);
     return {
       ...base,
       ...extra,
+      reasonCode,
+      guidance:
+        reasonCode === 'HOLDER_RUT_CONFLICT'
+          ? `${GUIDANCE.HOLDER_RUT_CONFLICT} (RUT ${holders.join(', ')})`
+          : (extra.guidance ?? (!extra.bank && otherSheets.length > 0 ? GUIDANCE.OTHER_SHEETS : null)),
       kind,
       recordCount,
       warnings,
       parsedPayloadSha256: parsedSha,
       sampleRows,
       willDowngradeToPartial:
-        computeWillDowngrade(recordCount, warnings) || crossRutMismatch !== null || (extra.reasonCode ?? null) !== null,
+        warnings.length > 0 || crossRutMismatch !== null || reasonCode !== null,
       detectedHolderRut,
       crossRutMismatch,
     };
   };
 
+  const finalizeBank = (
+    kind: 'bank_csv' | 'bank_ofx',
+    parsed: BankStatementParseResult,
+    extra: Partial<SniffedFinancialFile> = {},
+  ) => {
+    // What the Excel reader could not read counts too.
+    const problems = [
+      ...xlsxWarnings.map((w) => `No pudimos leer una parte del Excel (${w})`),
+      ...parsed.problems,
+    ];
+    const notRead = [...otherSheets, ...parsed.notRead];
+    const bank = { ...parsed, problems, notRead, warnings: readingWarnings({ problems, notRead }) };
+    const { period } = bank;
+    return finalize(kind, bank.transactions.length, [], bank.payloadSha256, bankSampleRows(bank), {
+      ...extra,
+      bank,
+      coveredPeriod: period && { from: period.from, to: period.to },
+    });
+  };
+
   // ---- 5. OFX. ----
-  if (/^OFXHEADER:/i.test(head) || /<OFX[\s>]/i.test(text) || /<STMTTRN>/i.test(text)) {
-    const parsed = parseBankStatementOfx(text);
-    return finalize('bank_ofx', parsed.transactions.length, parsed.warnings, parsed.payloadSha256, bankSampleRows(parsed));
+  if (/^OFXHEADER:/i.test(head) || /<OFX[\s>]/i.test(text) || /<STMTTRN[\s>]/i.test(text)) {
+    return finalizeBank('bank_ofx', parseBankStatementOfx(text));
   }
 
   // ---- 6. RPETC XML. ----
@@ -580,7 +670,14 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
         if (rut) holderCandidates.push(rut);
       }
       const parsed = parseSiiRpetcXml(text);
-      return finalize('sii_rpetc_xml', parsed.cessions.length, parsed.warnings, parsed.payloadSha256, rpetcSampleRows(parsed), rpetcExtra(parsed));
+      return finalize(
+        'sii_rpetc_xml',
+        parsed.cessions.length,
+        parsed.warnings,
+        parsed.payloadSha256,
+        rpetcSampleRows(parsed),
+        rpetcExtra(parsed),
+      );
     }
     return reject('unknown', 'UNRECOGNIZED_FORMAT', GUIDANCE.UNRECOGNIZED_FORMAT);
   }
@@ -596,7 +693,7 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
   }
   const preamble = lines.slice(0, csv.headerIdx);
   if (csv.kind === 'bank_csv') {
-    holderCandidates.push(...findBankHeadingHolderRuts(preamble, input.expectedEntityRut));
+    holderCandidates.push(...extractBankHeadingHolderRuts(preamble, expectedRut));
   } else {
     holderCandidates.push(...findLabeledHolderRuts(preamble));
   }
@@ -606,7 +703,9 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
   }
 
   if (csv.kind === 'sii_rpetc_csv') {
-    const receptorCol = csv.headers.findIndex((h) => h === 'rut_receptor' || h === 'rut_deudor' || h === 'deudor');
+    const receptorCol = csv.headers.findIndex(
+      (h) => h === 'rut_receptor' || h === 'rut_deudor' || h === 'deudor',
+    );
     const parsed = parseSiiRpetcCsv(text);
     // Asked as assignor or assignee, DEUDOR holds other companies.
     if (receptorCol >= 0 && (!parsed.query || parsed.query.role === 'DEUDOR')) {
@@ -618,11 +717,41 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
       }
     }
     if (parsed.query) holderCandidates.push(parsed.query.holderRut);
-    return finalize('sii_rpetc_csv', parsed.cessions.length, parsed.warnings, parsed.payloadSha256, rpetcSampleRows(parsed), rpetcExtra(parsed));
+    return finalize(
+      'sii_rpetc_csv',
+      parsed.cessions.length,
+      parsed.warnings,
+      parsed.payloadSha256,
+      rpetcSampleRows(parsed),
+      rpetcExtra(parsed),
+    );
   }
 
   if (csv.kind === 'sii_rcv_csv') {
     const parsed = parseSiiRcvCsv(text, { filename: filename ?? undefined });
+    const part = (reason: string, detail: string): BankRowNotRead => ({
+      place: base.container === 'xlsx' ? 'hoja' : 'fila',
+      row: 1,
+      text: detail,
+      reason,
+      needsAnswer: true,
+    });
+    const notRead = [
+      ...xlsxWarnings.map((w) => part('no pudimos leer una parte del Excel', w)),
+      ...otherSheets,
+      ...(base.hadReplacementChars ? [part('el archivo tiene letras ilegibles', '')] : []),
+      ...parsed.notRead,
+    ];
+    const purchases: RcvParseResult = {
+      ...parsed,
+      notRead,
+      warnings: parsed.error
+        ? parsed.warnings
+        : [...new Set([...notRead.map(describeNotRead), ...parsed.warnings])],
+      // Its other sheets are part of what the person answers about.
+      contentSha256: base.container === 'xlsx' ? base.payloadSha256 : parsed.contentSha256,
+    };
+    const unreadable = describeUnloadablePurchases(purchases);
     const sample = parsed.rows.slice(0, MAX_SAMPLE_ROWS).map((r) =>
       sanitizeRow({
         issuerRut: r.issuerRut,
@@ -635,8 +764,13 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
     );
     const extra: Partial<SniffedFinancialFile> = parsed.error
       ? { reasonCode: parsed.error.code, guidance: parsed.error.guidanceEs }
-      : {};
-    return finalize('sii_rcv_csv', parsed.rows.length, parsed.warnings, parsed.payloadSha256, sample, extra);
+      : unreadable
+        ? { reasonCode: 'RCV_CREDIT_NOTE_UNREADABLE', guidance: unreadable }
+        : {};
+    return finalize('sii_rcv_csv', parsed.rows.length, purchases.warnings, parsed.payloadSha256, sample, {
+      ...extra,
+      purchases,
+    });
   }
 
   // bank_csv
@@ -646,14 +780,24 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
     bankProfileName: profile.displayName,
   };
   try {
-    const parsed = parseBankStatementCsv(text, { profileId: profile.profileId });
-    return finalize('bank_csv', parsed.transactions.length, parsed.warnings, parsed.payloadSha256, bankSampleRows(parsed), profileExtra);
+    return finalizeBank(
+      'bank_csv',
+      parseBankStatementCsv(text, { profileId: profile.profileId }),
+      profileExtra,
+    );
   } catch (err) {
-    return finalize('bank_csv', 0, [`PARSE_FAILED: ${err instanceof Error ? err.message : String(err)}`], null, [], {
-      ...profileExtra,
-      reasonCode: 'PARSE_FAILED',
-      guidance: GUIDANCE.PARSE_FAILED,
-    });
+    return finalize(
+      'bank_csv',
+      0,
+      [`PARSE_FAILED: ${err instanceof Error ? err.message : String(err)}`],
+      null,
+      [],
+      {
+        ...profileExtra,
+        reasonCode: 'PARSE_FAILED',
+        guidance: GUIDANCE.PARSE_FAILED,
+      },
+    );
   }
 }
 

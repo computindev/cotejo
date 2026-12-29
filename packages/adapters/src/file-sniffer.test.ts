@@ -274,8 +274,10 @@ describe('extractXlsxFirstSheetToCsv — zero-dep OOXML reader with fail-closed 
     expect(res.xlsxSheetName).toBe('Movimientos');
     expect(res.bankProfileId).toBe('banco_chile');
     expect(res.recordCount).toBe(2);
-    expect(res.warnings).toEqual([]);
-    expect(res.willDowngradeToPartial).toBe(false);
+    // Case H: the second sheet is never ignored. It may be another account.
+    expect(res.warnings).toEqual(['Hoja 2: Cotejo solo lee la primera hoja']);
+    expect(res.bank!.notRead[0]).toMatchObject({ place: 'hoja', row: 2, text: 'Otra (1 fila): NO', needsAnswer: true });
+    expect(res.willDowngradeToPartial).toBe(true);
     expect(res.sampleRows[0]).toMatchObject({ amountClp: 8900000, referenceFolio: '5050', direction: 'outflow' });
   });
 
@@ -542,7 +544,7 @@ describe('Chilean bank profiles, footers and amount hardening', () => {
     }
 
     const parsed = parseBankStatementCsv(fixtures.banco_chile.join('\n'));
-    expect(parsed.footerRowsSkipped).toBe(2);
+    expect(parsed.notRead.map((r) => [r.row, r.needsAnswer])).toEqual([[5, false], [6, false]]);
     expect(parsed.bankProfile?.profileId).toBe('banco_chile');
   });
 
@@ -564,7 +566,7 @@ describe('Chilean bank profiles, footers and amount hardening', () => {
     expect(res.bankProfileId).toBe('generic_csv');
     expect(res.recordCount).toBe(1);
     expect(res.warnings).toHaveLength(2);
-    expect(res.warnings[1]).toMatch(/irregular thousands grouping/);
+    expect(res.warnings[1]).toBe('Fila 4: el monto no se entiende');
     expect(res.willDowngradeToPartial).toBe(true);
   });
 
@@ -583,11 +585,19 @@ describe('Chilean bank profiles, footers and amount hardening', () => {
       ['A3', 2_501],
     ]);
     expect(parsed.warnings).toHaveLength(1);
-    expect(parsed.warnings[0]).toMatch(/OFX_AMBIGUOUS_AMOUNT/);
+    expect(parsed.warnings[0]).toBe('Movimiento 1: el monto no se entiende');
 
     const res = sniffFinancialFile({ contentText: ofx });
     expect(res.kind).toBe('bank_ofx');
     expect(res.recordCount).toBe(2);
+    expect(res.willDowngradeToPartial).toBe(true);
+  });
+
+  it('never previews indistinguishable repeated operation IDs as complete', () => {
+    const line = '03/11/2026;Pago;1.000;;1001';
+    const res = sniffFinancialFile({ contentText: ['Fecha;Descripcion;Cargo;Abono;ID Operacion', line, line].join('\n') });
+    expect(res.recordCount).toBe(1);
+    expect(res.warnings).toHaveLength(1);
     expect(res.willDowngradeToPartial).toBe(true);
   });
 
@@ -614,7 +624,416 @@ describe('Chilean bank profiles, footers and amount hardening', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 5. Precedence, rejections and cross-RUT
+// 5. Realistic statement layouts: a new bank format is one more row
+// ---------------------------------------------------------------------------
+
+interface StatementLayout {
+  name: string;
+  /** Lines of a text file, or the cells of an Excel sheet. */
+  file: readonly string[] | readonly (readonly FixtureCell[])[];
+  /** Account numbers without leading zeros or separators; '' = the file does not state it. */
+  accounts: string[];
+  period: { from: string; to: string; declared: boolean } | null;
+  /** Direction, amount and counterparty RUT: for an outflow, who was paid. */
+  movements: ['outflow' | 'inflow', number, string | null][];
+  /** Rows listed as not read, by place and number. `?` = the person must say it is not a payment. */
+  unread?: string[];
+  /** Any warning makes the statement partial, unless the person answers for its row. */
+  warnings?: RegExp[];
+}
+
+const SUPPLIER = '76.543.210-3';
+const SUPPLIER_RUT = '76543210-3';
+const PAID: StatementLayout['movements'] = [['outflow', 500_000, SUPPLIER_RUT]];
+const DEC_2 = { from: '2026-12-02', to: '2026-12-02', declared: false };
+const COLUMNS = 'Fecha;Descripción;Cargo;Abono;RUT;Saldo';
+const PAYMENT = `02/12/2026;TEF Proveedor;500.000;;${SUPPLIER};1.000.000`;
+
+/** The same statement with another account line above its columns. */
+const accountLine = (line: string, accounts = ['1234567809']): StatementLayout => ({
+  name: `account line "${line}"`, file: [line, COLUMNS, PAYMENT], accounts, period: DEC_2, movements: PAID,
+});
+/** The same statement with one more row. */
+const extraRow = (name: string, row: string, extra: Partial<StatementLayout> = {}): StatementLayout => ({
+  name, file: ['Cuenta: 1111', COLUMNS, PAYMENT, row], accounts: ['1111'], period: DEC_2, movements: PAID, ...extra,
+});
+/** Not read, and only a person can say that it is not a payment. */
+const ASK = { unread: ['fila 4?'], warnings: [/^Fila 4: /] };
+/** One amount column plus a type. */
+const typed = (name: string, rows: string[], extra: Partial<StatementLayout>): StatementLayout => ({
+  name, file: ['Cuenta: 1111', 'Fecha;Descripción;Monto;Tipo', ...rows], accounts: ['1111'], period: DEC_2, movements: [], ...extra,
+});
+
+const trn = (day: string, amount = '-500000') =>
+  `<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>${day}<TRNAMT>${amount}<FITID>${day}<NAME>Proveedor RUT ${SUPPLIER}</STMTTRN>`;
+const ofxAccount = (account: string, from: string, to: string, body = '') =>
+  `<STMTRS><BANKACCTFROM>${account && `<ACCTID>${account}`}</BANKACCTFROM><BANKTRANLIST><DTSTART>${from}<DTEND>${to}${body}</BANKTRANLIST></STMTRS>`;
+const DECEMBER = { from: '2026-12-01', to: '2026-12-10', declared: true };
+
+const LAYOUTS: StatementLayout[] = [
+  {
+    name: 'Banco de Chile Excel, label and account in separate cells',
+    file: [
+      ['Banco de Chile'],
+      ['Cartola Histórica'],
+      ['Cuenta:', '00-123-45678-09'],
+      ['RUT:', '76.086.428-5'],
+      ['Desde:', '01/12/2026', 'Hasta:', '15/12/2026'],
+      [],
+      ['Fecha', 'Descripción', 'Canal o Sucursal', 'Cargos (CLP)', 'Abonos (CLP)', 'Saldo (CLP)'],
+      [{ date: serial(2026, 12, 1) }, 'SALDO INICIAL', null, null, null, 9_000_000],
+      [{ date: serial(2026, 12, 2) }, `TEF A PROVEEDOR ${SUPPLIER}`, 'Internet', 500_000, null, 8_500_000],
+      [{ date: serial(2026, 12, 3) }, 'Abono cliente', 'Internet', null, 200_000, 8_700_000],
+      ['Total cargos', null, null, 500_000],
+      ['Infórmese sobre la garantía estatal de los depósitos en su banco o en www.cmfchile.cl'],
+    ],
+    accounts: ['1234567809'],
+    period: { from: '2026-12-01', to: '2026-12-15', declared: true },
+    movements: [...PAID, ['inflow', 200_000, null]],
+    unread: ['hoja 2?', 'fila 8', 'fila 11', 'fila 12'], warnings: [/^Hoja 2: /],
+  },
+  {
+    name: 'Banco de Chile CSV with preamble',
+    file: [
+      'Banco de Chile;Cartola Histórica', 'Cuenta Corriente N°:;00-123-45678-09', 'Moneda:;CLP',
+      'Fecha;Descripción;Canal o Sucursal;Cargos (CLP);Abonos (CLP);Saldo (CLP)',
+      `02/12/2026;TEF A PROVEEDOR ${SUPPLIER};Internet;500.000;;1.000.000`,
+      'Saldo final;;;;;1.000.000',
+    ],
+    accounts: ['1234567809'], period: DEC_2, movements: PAID, unread: ['fila 6'],
+  },
+  ...[
+    'Cuenta: 00-123-45678-09', 'Cuenta:;00-123-45678-09', '"Cuenta:";"00-123-45678-09"', 'N° de Cuenta:;00-123-45678-09',
+    'Número de cuenta: 00-123-45678-09', 'Cuenta Corriente;N°;00-123-45678-09', 'Cuenta Corriente Nro.: 00-123-45678-09',
+    'Cuenta Corriente Moneda Nacional:;00-123-45678-09', 'Cta. Cte. N°:;00-123-45678-09',
+  ].map((line) => accountLine(line)),
+  accountLine('Banco de Chile', ['']),
+  accountLine('Cuenta:;02/12/2026', ['']),
+  {
+    ...accountLine('Cuenta Corriente: 00 123 45678 09 01/12/2026 al 02/12/2026'),
+    period: { from: '2026-12-01', to: '2026-12-02', declared: true },
+  },
+  accountLine('Cuenta:;00-123-45678-09;9.000.000'),
+  accountLine('Saldo Cuenta Corriente:;9.000.000', ['']),
+  {
+    name: 'two RUT columns: both are returned and none is chosen',
+    file: [
+      'Cuenta: 1111', 'Fecha;Descripción;Cargo;Abono;Rut Origen;Rut Destinatario',
+      `02/12/2026;TEF;500.000;;76.086.428-5;${SUPPLIER}`, `02/12/2026;TEF;;300.000;${SUPPLIER};76.086.428-5`,
+    ],
+    accounts: ['1111'], period: DEC_2, movements: [['outflow', 500_000, null], ['inflow', 300_000, null]],
+  },
+  {
+    name: 'the origin RUT is never the payee, and with another in the text none is chosen',
+    file: [
+      'Cuenta: 1111', 'Fecha;Descripción;Cargo;Abono;Rut Origen', '02/12/2026;TEF;400.000;;76.086.428-5',
+      `02/12/2026;TEF ${SUPPLIER};500.000;;76.086.428-5`,
+    ],
+    accounts: ['1111'], period: DEC_2, movements: [['outflow', 400_000, null], ['outflow', 500_000, null]],
+  },
+  {
+    name: 'one unsigned amount plus its type, with accents',
+    file: [
+      'Cuenta: 1111', 'Fecha;Descripción;Monto;Tipo;RUT', `02/12/2026;TEF;500.000;Débito;${SUPPLIER}`,
+      '02/12/2026;Abono;200.000;Crédito;', '02/12/2026;Comisión;0;Débito;',
+    ],
+    accounts: ['1111'], period: DEC_2, movements: [...PAID, ['inflow', 200_000, null]],
+    unread: ['fila 5?'], warnings: [/^Fila 5: /],
+  },
+  ...['Transferencia', '', 'C', 'Abono a proveedor', 'Pago recibido'].map((type): StatementLayout => ({
+    name: `unsigned Monto with unknown direction: "${type}"`,
+    file: ['Cuenta: 1111', 'Fecha;Descripción;Monto;Tipo', `02/12/2026;TEF;500.000;${type}`],
+    accounts: ['1111'], period: null, movements: [], unread: ['fila 3?'], warnings: [/Fila 3.*cargos y abonos/],
+  })),
+  {
+    name: 'unsigned C and D mean credit and debit, regardless of order',
+    file: ['Cuenta: 1111', 'Fecha;Descripción;Monto;Tipo', '02/12/2026;TEF;900;C', '02/12/2026;TEF;300;D'],
+    accounts: ['1111'], period: DEC_2, movements: [['inflow', 900, null], ['outflow', 300, null]],
+  },
+  {
+    name: 'unsigned C and A mean cargo and abono',
+    file: ['Cuenta: 1111', 'Fecha;Descripción;Monto;Tipo', '02/12/2026;TEF;900;A', '02/12/2026;TEF;300;C'],
+    accounts: ['1111'], period: DEC_2, movements: [['inflow', 900, null], ['outflow', 300, null]],
+  },
+  {
+    name: 'unsigned C stays unknown with both A and D',
+    file: ['Cuenta: 1111', 'Fecha;Descripción;Monto;Tipo', '02/12/2026;TEF;900;A', '02/12/2026;TEF;300;C', '02/12/2026;TEF;100;D'],
+    accounts: ['1111'], period: DEC_2, movements: [['inflow', 900, null], ['outflow', 100, null]],
+    unread: ['fila 4?'], warnings: [/Fila 4.*cargos y abonos/],
+  },
+  {
+    name: 'a negative amount whose code means credit is a conflict',
+    file: ['Cuenta: 1111', 'Fecha;Descripción;Monto;Tipo', '02/12/2026;TEF;-900;C', '02/12/2026;TEF;-300;D'],
+    accounts: ['1111'], period: DEC_2, movements: [['outflow', 300, null]], unread: ['fila 3?'], warnings: [/^Fila 3: /],
+  },
+  {
+    name: 'a later negative amount establishes signs for unrecognized movement types',
+    file: ['Cuenta: 1111', 'Fecha;Descripción;Monto;Tipo', '02/12/2026;TEF;900;Transferencia', '02/12/2026;TEF;-300;Transferencia'],
+    accounts: ['1111'], period: DEC_2, movements: [['inflow', 900, null], ['outflow', 300, null]],
+  },
+  {
+    name: 'one signed amount without a type',
+    file: ['Cuenta: 1111', 'Fecha,Descripción,Monto,RUT', `2026-12-02,TEF,-500000,${SUPPLIER}`, '2026-12-02,Abono,200000,'],
+    accounts: ['1111'], period: DEC_2, movements: [...PAID, ['inflow', 200_000, null]],
+  },
+  ...[
+    '10/12/2026;TRANSF ANDES;1.000.000', '2026-12-10;TRANSF ANDES;1.000.000', '"10-12-2026";"TRANSF ANDES";"1.000.000"',
+    ';10/12/2026;TRANSF ANDES;1.000.000', '10/12/2026,TRANSF ANDES,1000000', '10/12;TRANSF ANDES;1.000.000',
+  ].map((line): StatementLayout => ({
+    name: `a dated line above the columns: ${line}`,
+    file: ['Cuenta: 1111', line, COLUMNS, PAYMENT],
+    accounts: ['1111'], period: DEC_2, movements: PAID, unread: ['fila 2?'], warnings: [/^Fila 2: .*títulos/],
+  })),
+  {
+    name: 'a dated Excel row above the columns',
+    file: [
+      ['Cuenta:', '1111'], [{ date: serial(2026, 12, 10) }, 'TRANSF ANDES', 1_000_000],
+      ['Fecha', 'Descripción', 'Cargo', 'RUT'], [{ date: serial(2026, 12, 2) }, 'TEF', 500_000, SUPPLIER],
+    ],
+    accounts: ['1111'], period: DEC_2, movements: PAID, unread: ['hoja 2?', 'fila 2?'], warnings: [/^Hoja 2: /, /^Fila 2: /],
+  },
+  { name: 'only the header (no period declared -> partial)', file: [COLUMNS], accounts: [''], period: null, movements: [], warnings: [/no transaction rows/i] },
+  {
+    name: 'no movements, said in the first column (with declared period -> complete)',
+    file: ['Cuenta: 1111', 'Cartola del 01/12/2026 al 10/12/2026', COLUMNS, 'Sin movimientos en el período'],
+    accounts: ['1111'], period: DECEMBER, movements: [], unread: ['fila 4'],
+  },
+  extraRow('opening balance with a date', '01/12/2026;SALDO INICIAL;;;;1.500.000', { unread: ['fila 4'] }),
+  extraRow('balance on a day', 'Saldo al 15/12/2026;;;;;1.500.000', { unread: ['fila 4'] }),
+  extraRow('closing balance', ';Saldo final;;;;1.000.000', { unread: ['fila 4'] }),
+  extraRow('legal note', 'Infórmese sobre la garantía estatal de los depósitos;;;;;', { unread: ['fila 4'] }),
+  extraRow('totals that match what was read', 'Totales;;500.000;0;;', { unread: ['fila 4'] }),
+  extraRow('the same header again, on a second page', COLUMNS, { unread: ['fila 4'] }),
+  extraRow('a legal note that mentions a date and a cargo', 'Los cargos se informan en su fecha contable;;;;;', { unread: ['fila 4'] }),
+  extraRow('only a broken amount', ';;ERROR;;;', ASK),
+  extraRow('only a description, maybe the rest of a payment', ';TEF Proveedor;;;;', ASK),
+  extraRow('totals that do not match what was read', 'Totales;;900.000;0;;', ASK),
+  extraRow('a payee called Total', ';Total Seguros;500.000;;;', ASK),
+  extraRow('a balance that names an invoice', '03/12/2026;Saldo factura 202;;;;', ASK),
+  extraRow('zero amounts', '03/12/2026;Comisión sin costo;0;0;;1.000.000', ASK),
+  extraRow('case 05c: blank cargo beside a zero abono', '03/12/2026;TEF factura 202;;0;;', ASK),
+  extraRow('no movements, with a date', '03/12/2026;Sin movimientos;;;;1.000.000', ASK),
+  extraRow('legal note with numbers', 'Consultas al 600 000 0000, Ley N° 20.009;;;;;', ASK),
+  extraRow('case E: a payment inside one text cell', 'TRASPASO A ANDES 11/12/2026 1.500.000;;;;;', ASK),
+  extraRow('case 05a: no date and the text of a summary', ';Línea de crédito, pago factura 202;500.000;;;', ASK),
+  extraRow('case 05b: no date and no amount', 'sin fecha;TEF factura 202;ERROR;;;', ASK),
+  extraRow('an abono with a minus sign', '03/12/2026;TEF;;-500.000;;', ASK),
+  extraRow('cargo and abono at once', '03/12/2026;TEF;500.000;500.000;;', ASK),
+  extraRow('more cells than columns', '03/12/2026;TEF;Andes;500.000;;;;1', ASK),
+  {
+    name: 'another table with other columns: its rows cannot be trusted, whatever the person says',
+    file: ['Cuenta: 1111', COLUMNS, PAYMENT, 'Fecha;Descripción;Abono;Cargo;RUT;Saldo'],
+    accounts: ['1111'], period: DEC_2, movements: PAID, unread: ['fila 4?'], warnings: [/^Fila 4: empieza otra tabla/],
+  },
+  {
+    name: 'a RUT in a column that Cotejo does not use is not an amount',
+    file: ['Cuenta: 1111', 'Fecha;Descripción;Cargo;Identificador', '02/12/2026;TEF;300;76.543.210-3'],
+    accounts: ['1111'], period: DEC_2, movements: [['outflow', 300, null]],
+  },
+  {
+    name: 'case F: a cheque column beside the other cargos',
+    file: ['Cuenta: 1111', 'Fecha;Descripcion;Cheques;Otros Cargos;Depositos', '02/12/2026;CHEQUE 1234;1.500.000;0;0',
+      '02/12/2026;CHEQUE 1235;700.000;300;0', '02/12/2026;Comisión;0;900;0'],
+    accounts: ['1111'], period: DEC_2, movements: [['outflow', 900, null]],
+    unread: ['fila 3?', 'fila 4?'], warnings: [/^Fila 3: /, /^Fila 4: .*"Cheques"/],
+  },
+  {
+    name: 'case 05d: a signed amount beside a blank cargo',
+    file: ['Cuenta: 1111', 'Fecha;Descripción;Cargo;Monto', '02/12/2026;TEF factura 202;;-500.000', '02/12/2026;Luz;300;-300'],
+    accounts: ['1111'], period: DEC_2, movements: [['outflow', 300, null]], unread: ['fila 3?'], warnings: [/^Fila 3: /],
+  },
+  typed('case 06a: a positive D beside negative rows', ['02/12/2026;TEF factura 202;500.000;D', '02/12/2026;Gastos;-100;D'], {
+    movements: [['outflow', 100, null]], unread: ['fila 3?'], warnings: [/^Fila 3: /],
+  }),
+  typed('a positive amount called a payment, beside negative rows', ['02/12/2026;TEF factura 202;500.000;Pago a proveedor', '02/12/2026;Gastos;-100;Cargo'], {
+    movements: [['outflow', 100, null]], unread: ['fila 3?'], warnings: [/^Fila 3: /],
+  }),
+  typed('case 06b: a negative amount called Abono', ['02/12/2026;TEF;-500.000;Abono', '02/12/2026;Gastos;-100;Cargo'], {
+    movements: [['outflow', 100, null]], unread: ['fila 3?'], warnings: [/^Fila 3: /],
+  }),
+  ...['-', 'S/I', '76.543.210-9', '0-0'].map((rut) =>
+    extraRow(`a payment whose RUT is "${rut}" has no RUT`, `02/12/2026;TEF;400.000;;${rut};`, {
+      movements: [...PAID, ['outflow', 400_000, null]],
+    })),
+  ...[
+    `99/12/2026;TEF;400.000;;${SUPPLIER};`, 'sin fecha;TEF;400.000;;;', ';TEF;400.000;;;', '03/12/2026;TEF;4x0;;;',
+    '03/12/2026;TEF;;;;', '31/02/2026;Total Seguros SpA;400.000;;;', ';;400.000;;;', 'TEF Proveedor;400.000;;;;',
+    '99/12/2026;Línea de crédito, pago;400.000;;;', '2 dic 2026;TEF Proveedor;;;;', `;TEF Proveedor;;;${SUPPLIER};`,
+    'TEF Proveedor por $400.000;;;;;',
+    '03/12/2026;Total Seguros SpA;;;;', '03/12/2026;Línea de crédito, pago;;;;',
+  ].map((row) => extraRow(`unreadable, and it may be a payment: ${row}`, row, ASK)),
+  {
+    name: 'an unreadable row still names its account',
+    file: ['Fecha;Cargo;Cuenta', '02/12/2026;1.000;1111', '99/12/2026;2.000;2222'],
+    accounts: ['1111', '2222'], period: DEC_2, movements: [['outflow', 1_000, null]],
+    unread: ['fila 3?'], warnings: [/^Fila 3: /],
+  },
+  {
+    name: 'case 12: an unreadable row without an account, in a file that states them',
+    file: ['Fecha;Cargo;Cuenta', '02/12/2026;1.000;1111', '02/12/2026;ERROR;'],
+    accounts: ['1111'], period: DEC_2, movements: [['outflow', 1_000, null]], unread: ['fila 3?'], warnings: [/^Fila 3: /],
+  },
+  {
+    name: 'case 07: an OFX tag with a space, and a pending movement',
+    file: [`<OFX>${ofxAccount('1111', '20261201', '20261210', `${trn('20261202').replace('<STMTTRN>', '<STMTTRN >')}<STMTTRNP><TRNAMT>-900</STMTTRNP>`)}</OFX>`],
+    accounts: ['1111'], period: DECEMBER, movements: PAID, unread: ['movimiento 2?'], warnings: [/^Movimiento 2: /],
+  },
+  ...['XFER', 'OTHER', 'ATM'].map((type): StatementLayout => ({
+    name: `case G: a positive OFX ${type} beside a positive DEBIT`,
+    file: [`<OFX>${ofxAccount('1111', '20261201', '20261210', trn('20261202', '500000') + trn('20261203', '700000').replace('DEBIT', type))}</OFX>`],
+    accounts: ['1111'], period: DECEMBER, movements: PAID, unread: ['movimiento 2?'], warnings: [/^Movimiento 2: /],
+  })),
+  {
+    name: 'an OFX sign against its type',
+    file: [`<OFX>${ofxAccount('1111', '20261201', '20261210', trn('20261202') + trn('20261203', '700000') + trn('20261204').replace('DEBIT', 'CREDIT'))}</OFX>`],
+    accounts: ['1111'], period: DECEMBER, movements: PAID,
+    unread: ['movimiento 2?', 'movimiento 3?'], warnings: [/^Movimiento 2: /, /^Movimiento 3: /],
+  },
+  {
+    name: 'OFX with two accounts, one without movements',
+    file: [`<OFX>${ofxAccount('0001111', '20261115', '20261210', trn('20261202') + trn('20261203', '0.00'))}${ofxAccount('2222', '20261201', '20261215')}</OFX>`],
+    accounts: ['1111', '2222'], period: DECEMBER, movements: PAID, unread: ['movimiento 2?'], warnings: [/^Movimiento 2: /],
+  },
+  {
+    name: 'OFX without an account',
+    file: [`<OFX>${ofxAccount('', '20261201', '20261210', trn('20261202'))}</OFX>`],
+    accounts: [''], period: DECEMBER, movements: PAID,
+  },
+  {
+    name: 'OFX cut inside a payment',
+    file: ['<OFX><STMTRS><ACCTID>1111<BANKTRANLIST><DTSTART>20261201<DTEND>20261210<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261205<TRNAMT>-50'],
+    accounts: ['1111'], period: DECEMBER, movements: [], unread: ['movimiento 1?'], warnings: [/incompleto/, /^Movimiento 1: /],
+  },
+  {
+    name: 'OFX cut between payments',
+    file: [`<OFX><STMTRS><ACCTID>1111<BANKTRANLIST><DTSTART>20261201<DTEND>20261210${trn('20261202')}`],
+    accounts: ['1111'], period: DECEMBER, movements: PAID, warnings: [/incompleto/],
+  },
+  {
+    name: 'OFX with an unclosed payment before a good one',
+    file: [`<OFX>${ofxAccount('1111', '20261201', '20261210', `<STMTTRN><DTPOSTED>20261205<TRNAMT>-7000<BANKACCTTO><ACCTID>9999</BANKACCTTO>${trn('20261202')}`)}</OFX>`],
+    accounts: ['1111'], period: DECEMBER, movements: PAID, unread: ['movimiento 1?'], warnings: [/incompleto/, /^Movimiento 1: /],
+  },
+  {
+    name: 'OFX with an unclosed payment between two accounts',
+    file: [`<OFX>${ofxAccount('1111', '20261201', '20261210', `${trn('20261202')}<STMTTRN><TRNAMT>-7000<BANKACCTTO><ACCTID>9999</BANKACCTTO>${trn('20261203')}<STMTTRN><TRNAMT>-1`)}${ofxAccount('2222', '20261201', '20261210', trn('20261204'))}</OFX>`],
+    accounts: ['1111', '2222'], period: DECEMBER, movements: [...PAID, ...PAID, ...PAID],
+    unread: ['movimiento 2?', 'movimiento 4?'], warnings: [/incompleto/, /^Movimiento 2: /, /^Movimiento 4: /],
+  },
+  {
+    name: 'OFX whose accounts share no day',
+    file: [`<OFX>${ofxAccount('1111', '20261101', '20261105', trn('20261103'))}${ofxAccount('2222', '20261201', '20261210', trn('20261202'))}</OFX>`],
+    accounts: ['1111', '2222'], period: null, movements: [...PAID, ...PAID], warnings: [/ningún día en común/],
+  },
+  {
+    name: 'OFX with two accounts and only one period: the person has to say the days',
+    file: [`<OFX>${ofxAccount('1111', '20261101', '20261105', trn('20261103'))}${ofxAccount('2222', '', '', trn('20261202'))}</OFX>`],
+    accounts: ['1111', '2222'], period: null, movements: [...PAID, ...PAID],
+  },
+];
+
+describe('bank statement layouts', () => {
+  it.each(LAYOUTS)('$name', ({ file, accounts, period, movements, unread = [], warnings = [] }) => {
+    const isText = (rows: StatementLayout['file']): rows is readonly string[] => typeof rows[0] === 'string';
+    const res = sniffFinancialFile({
+      bytes: isText(file) ? new TextEncoder().encode(file.join('\n')) : buildXlsx(file),
+      expectedEntityRut: EXPECTED_ENTITY_RUT,
+    });
+    expect(res.kind).toMatch(/^bank_/);
+    const parsed = (res.kind === 'bank_ofx' ? parseBankStatementOfx : parseBankStatementCsv)(res.decodedText!);
+    const keys = accounts.map((a) => a && crypto.createHash('sha256').update(a).digest('hex'));
+    expect({
+      accounts: parsed.accountKey.split(','),
+      period: parsed.period,
+      movements: parsed.transactions.map((tx) => [tx.direction, tx.amountClp, tx.counterpartyRut]),
+      unread: res.bank!.notRead.map((r) => `${r.place} ${r.row}${r.needsAnswer ? '?' : ''}`),
+      warnings: res.warnings,
+    }).toEqual({ accounts: keys.sort(), period, movements, unread, warnings: warnings.map((w) => expect.stringMatching(w)) });
+    expect(res.bank!.notRead.every((r) => r.text !== '' && r.reason !== '')).toBe(true);
+    expect(res).toMatchObject({ reasonCode: null, willDowngradeToPartial: warnings.length > 0 });
+  });
+});
+
+describe('other sheets of an Excel statement', () => {
+  const second = (xml: string) => {
+    const xlsx = buildXlsx([['Cuenta:', '1111'], ['Fecha', 'Cargo']], { extraEntries: [{ name: 'xl/worksheets/sheet2.xml', data: xml }] });
+    return sniffFinancialFile({ bytes: xlsx }).bank!.notRead[0]!;
+  };
+  const PREFIXED =
+    '<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetData><x:row r="1"><x:c r="A1"><x:v>500000</x:v></x:c></x:row></x:sheetData></x:worksheet>';
+
+  it.each([
+    ['namespace-prefixed XML', PREFIXED],
+    ['a prefix only inside its data', PREFIXED.replaceAll('x:sheetData', 'sheetData')],
+    ['a chart sheet', '<chartsheet><drawing r:id="rId1"/></chartsheet>'],
+    ['XML that is cut', '<worksheet><sheetData><row r="1"><c r="A1"><v>500000</v></c>'],
+    ['a formula that was never calculated', '<worksheet><sheetData><row r="1"><c r="A1"><f>B1</f></c></row></sheetData></worksheet>'],
+    ['a text that is missing', '<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>999</v></c></row></sheetData></worksheet>'],
+  ])('never calls a sheet empty when it cannot be interpreted: %s', (_name, xml) => {
+    expect(second(xml)).toEqual({ place: 'hoja', row: 2, text: 'Otra', reason: 'no se pudo abrir', needsAnswer: true });
+  });
+
+  it.each([
+    ['no rows', '<worksheet><sheetData/></worksheet>'],
+    ['only formatted cells', '<worksheet><sheetData><row r="1" spans="1:2"><c r="A1" s="1"/><c r="B1"></c></row></sheetData></worksheet>'],
+  ])('asks nothing about an empty sheet: %s', (_name, xml) => {
+    expect(second(xml)).toMatchObject({ reason: 'está vacía', needsAnswer: false });
+  });
+
+  it('refuses a first sheet that it cannot interpret, instead of calling the file empty', () => {
+    const res = sniffFinancialFile({ bytes: buildXlsx([], { sheetXmlOverride: PREFIXED }) });
+    expect(res).toMatchObject({ kind: 'unsupported', reasonCode: 'XLSX_UNREADABLE', willDowngradeToPartial: true });
+  });
+
+  it('says how many rows are not shown', () => {
+    const rows = Array.from({ length: 5 }, (_, i) => `<row r="${i + 1}"><c r="A${i + 1}" t="inlineStr"><is><t>Pago ${i + 1}</t></is></c></row>`);
+    const sheet = `<worksheet><sheetData>${rows.join('')}</sheetData></worksheet>`;
+    const xlsx = buildXlsx([['Cuenta:', '1111'], ['Fecha', 'Cargo']], { extraEntries: [{ name: 'xl/worksheets/sheet2.xml', data: sheet }] });
+    expect(sniffFinancialFile({ bytes: xlsx }).bank!.notRead[0]!.text).toBe('Otra (5 filas): Pago 1 / Pago 2 / Pago 3');
+  });
+});
+
+describe('other sheets of an SII Excel', () => {
+  const cells = (...lines: string[]) => lines.map((line) => line.split(';'));
+  const PURCHASES = cells(
+    'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Recepcion;Monto Total',
+    '33;76.086.428-5;Logistica Austral SpA;5050;01/11/2026;02/11/2026;8900000',
+  );
+  const CESSIONS = cells(
+    `DATOS_CONSULTA;RUT=${EXPECTED_ENTITY_RUT};TIPO_CONSULTA=DEUDOR;DESDE_DDMMAAAA=01112026;HASTA_DDMMAAAA=30112026`,
+    'VENDEDOR;ESTADO_CESION;DEUDOR;TIPO_DOC;FOLIO_DOC;CESIONARIO;RZ_CESIONARIO;FCH_CESION',
+  );
+
+  it.each([
+    ['purchases', 'sii_rcv_csv', PURCHASES],
+    ['cessions', 'sii_rpetc_csv', CESSIONS],
+  ] as const)('a second sheet makes %s partial and says what to do', (_name, kind, rows) => {
+    for (const [data, reason] of [
+      [undefined, 'Cotejo solo lee la primera hoja'],
+      ['<x:worksheet/>', 'no se pudo abrir'],
+      ['<worksheet><sheetData/></worksheet>', 'está vacía'],
+    ] as const) {
+      const extraEntries = data ? [{ name: 'xl/worksheets/sheet2.xml', data }] : [];
+      const res = sniffFinancialFile({ bytes: buildXlsx(rows, { extraEntries }), expectedEntityRut: EXPECTED_ENTITY_RUT });
+      expect(res).toMatchObject({
+        kind, reasonCode: null, warnings: [`Hoja 2: ${reason}`], willDowngradeToPartial: true,
+        guidance: expect.stringContaining('una sola hoja'),
+      });
+    }
+  });
+});
+
+describe('bank statement encoding', () => {
+  it('case 14: unreadable letters are a problem of the file, in any row', () => {
+    const file = ['Fecha;Descripción;Car\uFFFDo;Abono', '02/12/2026;TEF;500.000;0'].join('\n');
+    const res = sniffFinancialFile({ contentText: file });
+    expect(res.bank!.problems).toEqual([expect.stringContaining('letras ilegibles')]);
+    expect(res.willDowngradeToPartial).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 6. Precedence, rejections and cross-RUT
 // ---------------------------------------------------------------------------
 
 describe('sniffFinancialFile — precedence, fail-closed rejections and cross-RUT', () => {
@@ -669,6 +1088,13 @@ describe('sniffFinancialFile — precedence, fail-closed rejections and cross-RU
     expect(mismatch.crossRutMismatch).toEqual({ expectedRut: EXPECTED_ENTITY_RUT, detectedRut: OTHER_COMPANY_RUT });
     expect(mismatch.willDowngradeToPartial).toBe(true);
 
+    for (const label of ['RUT:;', '"Rut Titular:";"']) {
+      const separateCells = sniffFinancialFile({
+        contentText: csv.replace('RUT Empresa: ', label), expectedEntityRut: EXPECTED_ENTITY_RUT,
+      });
+      expect(separateCells.crossRutMismatch?.detectedRut, label).toBe(OTHER_COMPANY_RUT);
+    }
+
     // Data-row RUTs (counterparties) never count as the holder.
     const ok = sniffFinancialFile({
       contentText: csv.replace(`RUT Empresa: ${OTHER_COMPANY_RUT}`, `RUT Empresa: ${EXPECTED_ENTITY_RUT}`),
@@ -691,6 +1117,99 @@ describe('sniffFinancialFile — precedence, fail-closed rejections and cross-RU
 
     // Without an expected RUT, nothing is flagged.
     expect(sniffFinancialFile({ contentText: csv }).crossRutMismatch).toBeNull();
+  });
+
+  describe('Banco de Chile "Cartola Emitida": text with an .xls name', () => {
+    const statement = (holder: string) => new TextEncoder().encode([
+      `EMPRESA EJEMPLO SpA                         ${holder} cta:000012345678`,
+      'Fecha;Detalle Movimiento;Cheque o Cargo;Deposito o Abono;Saldo;Docto. Nro.;Trn;Caja;Sucursal',
+      '23/11/2026;PAGO:PROVEEDOR EJEMPLO             ;+0000003640;00000000000;+0000000031965;00000000000;0000000000;0000000000;OF. CENTRO',
+      `24/11/2026;TRASPASO A:${OTHER_COMPANY_RUT}          ;+0000001965;00000000000;+0000000030000;00000000000;0000000000;0000000000;OF. CENTRO`,
+      '25/11/2026;DEPOSITO EN EFECTIVO               ;00000000000;+0000020000;+0000000050000;00000000000;0000000000;0000000000;OF. CENTRO',
+      '',
+    ].join('\r\n'));
+    const read = (holder: string, expectedEntityRut?: string) => sniffFinancialFile({
+      filename: 'cartola.xls', bytes: statement(holder), ...(expectedEntityRut ? { expectedEntityRut } : {}),
+    });
+
+    it('is read whole: directions, balance, account and holder', () => {
+      const res = read(`(0${EXPECTED_ENTITY_RUT})`, EXPECTED_ENTITY_RUT);
+      expect(res).toMatchObject({
+        kind: 'bank_csv', reasonCode: null, warnings: [], willDowngradeToPartial: false,
+        detectedHolderRut: EXPECTED_ENTITY_RUT, crossRutMismatch: null,
+      });
+      expect(res.bank!.transactions.map((tx) => [tx.direction, tx.amountClp])).toEqual([['outflow', 3640], ['outflow', 1965], ['inflow', 20_000]]);
+      expect(res.bank).toMatchObject({ notRead: [], problems: [], accountKey: crypto.createHash('sha256').update('12345678').digest('hex') });
+    });
+
+    it('is refused for another company, and accepted if one of several RUTs is the active one', () => {
+      expect(read(`(0${OTHER_COMPANY_RUT})`, EXPECTED_ENTITY_RUT).crossRutMismatch).toEqual({
+        expectedRut: EXPECTED_ENTITY_RUT, detectedRut: OTHER_COMPANY_RUT,
+      });
+      expect(read(`(0${OTHER_COMPANY_RUT}) (0${EXPECTED_ENTITY_RUT})`, EXPECTED_ENTITY_RUT).crossRutMismatch).toBeNull();
+      expect(
+        detectBankStatementEntityMismatch({
+          contentText: new TextDecoder().decode(statement(`(0${OTHER_COMPANY_RUT})`)),
+          expectedEntityRut: EXPECTED_ENTITY_RUT,
+        }),
+      ).toEqual({ expectedRut: EXPECTED_ENTITY_RUT, detectedRut: OTHER_COMPANY_RUT });
+    });
+
+    it('ignores RUTs in movements, also above the columns, and no holder changes nothing', () => {
+      expect(read('', EXPECTED_ENTITY_RUT)).toMatchObject({ detectedHolderRut: null, crossRutMismatch: null });
+      const above = [`22/11/2026;PAGO RUT ${OTHER_COMPANY_RUT};100`, 'Fecha;Descripción;Cargo;Abono', '23/11/2026;TEF;100;'].join('\n');
+      expect(sniffFinancialFile({ contentText: above, expectedEntityRut: EXPECTED_ENTITY_RUT }).crossRutMismatch).toBeNull();
+    });
+  });
+
+  it('refuses an unloadable credit note when the purchases file has no SII scope, and accepts header-only monthly REGISTRO files', () => {
+    const unreadCn = [
+      'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+      `61;${OTHER_COMPANY_RUT};Proveedor SpA;701;bad-date;-500.000`,
+    ].join('\n');
+    expect(sniffFinancialFile({ filename: 'compras.csv', contentText: unreadCn })).toMatchObject({
+      kind: 'sii_rcv_csv',
+      reasonCode: 'RCV_CREDIT_NOTE_UNREADABLE',
+      willDowngradeToPartial: true,
+    });
+
+    // All unread credit note types (60, 106, 112) also fail closed when the file has no SII scope.
+    for (const type of ['60', '106', '112'] as const) {
+      const unsupportedCn = [
+        'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+        `${type};${OTHER_COMPANY_RUT};Proveedor SpA;705;01/11/2026;500.000`,
+      ].join('\n');
+      expect(sniffFinancialFile({ filename: 'compras.csv', contentText: unsupportedCn })).toMatchObject({
+        kind: 'sii_rcv_csv',
+        reasonCode: 'RCV_CREDIT_NOTE_UNREADABLE',
+        guidance: expect.stringContaining(`tipo ${type}`),
+        willDowngradeToPartial: true,
+      });
+    }
+
+    // With original SII filename scope, it loads as partial (tracking the unread credit note).
+    const scopedName = `RCV_COMPRA_REGISTRO_${EXPECTED_ENTITY_RUT}_202611.csv`;
+    const scoped = sniffFinancialFile({ filename: scopedName, contentText: unreadCn, expectedEntityRut: EXPECTED_ENTITY_RUT });
+    expect(scoped).toMatchObject({ kind: 'sii_rcv_csv', reasonCode: null, willDowngradeToPartial: true });
+    expect(scoped.purchases?.creditNotes).toHaveLength(1);
+    expect(scoped.purchases?.creditNotes[0]).toMatchObject({ type: '61', folio: '701', amountClp: 500_000 });
+
+    // Negative DTE 61 amount parses cleanly as positive deduction amount.
+    const validNegCn = [
+      'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+      `61;${OTHER_COMPANY_RUT};Proveedor SpA;702;01/11/2026;-$300.000`,
+    ].join('\n');
+    expect(parseSiiRcvCsv(validNegCn, { filename: scopedName }).rows).toMatchObject([
+      { documentType: 'dte_61', folio: '702', amountClp: 300_000 },
+    ]);
+
+    // Header-only monthly REGISTRO file is valid with 0 rows.
+    const headerOnly = 'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total\n';
+    expect(parseSiiRcvCsv(headerOnly, { filename: scopedName })).toMatchObject({
+      rows: [],
+      warnings: [],
+      scope: { section: 'REGISTRO', month: '202611', documentType: null },
+    });
   });
 
   it('sanitizes preview rows (formula prefixes, control chars) and caps them at 5', () => {

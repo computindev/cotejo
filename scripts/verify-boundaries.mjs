@@ -16,6 +16,13 @@
  * 4. Weak-test audit across all *.test.ts / *.test.tsx files:
  *    - FORBID .skip( and .only(
  *    - Flag any test file with zero expect( calls
+ * 5. packages/adapters/src/** (excluding live/**, broker/**, and *.test.ts):
+ *    - FORBID importing: http, https, net, tls, node:http, node:https, node:net, node:tls
+ *    - FORBID calling fetch(...)
+ * 6. packages/adapters/src/{catalog,cycles,open-sync,revenue-cashflow,rpetc,sdk,shared}/** (excluding *.test.ts):
+ *    - FORBID non-deterministic wall-clock calls: Date.now() and new Date() with empty args
+ * 7. Informational soft-cap monolith audit (non-blocking):
+ *    - Reports non-test runtime .ts/.tsx files under packages/ and apps/ exceeding 1,000 LOC
  */
 
 import fs from 'node:fs';
@@ -136,6 +143,12 @@ function lineNumberAt(text, index) {
   return line;
 }
 
+function countLines(text) {
+  if (text.length === 0) return 0;
+  const lines = text.split(/\r?\n/).length;
+  return text.endsWith('\n') ? lines - 1 : lines;
+}
+
 /**
  * Extracts all ESM/CJS/dynamic import specifiers with their 1-indexed line numbers.
  */
@@ -200,7 +213,16 @@ function report(filePath, line, rule, detail) {
 // ---------------------------------------------------------------------------
 // 1. packages/core/src/** (excluding *.test.ts)
 // ---------------------------------------------------------------------------
-const CORE_FORBIDDEN_IMPORTS = ['pg', '@cotejo/db', 'hono', 'node:fs', 'node:http', 'fs', 'http'];
+const CORE_FORBIDDEN_IMPORTS = [
+  'pg',
+  '@cotejo/db',
+  '@cotejo/adapters',
+  'hono',
+  'node:fs',
+  'node:http',
+  'fs',
+  'http',
+];
 const coreFiles = walkFiles(
   path.join(REPO_ROOT, 'packages/core/src'),
   (_full, name) => /\.(?:ts|tsx|js|mjs)$/.test(name) && !/\.test\.(?:ts|tsx|js|mjs)$/.test(name),
@@ -252,6 +274,7 @@ const WEB_FORBIDDEN_IMPORTS = [
   '@cotejo/db',
   '@cotejo/server',
   '@cotejo/mcp',
+  '@cotejo/adapters/shared',
 ];
 const webFiles = walkFiles(
   path.join(REPO_ROOT, 'apps/web/src'),
@@ -369,8 +392,137 @@ for (const file of testFiles) {
 }
 
 // ---------------------------------------------------------------------------
+// 5. Adapter network isolation: packages/adapters/src/**
+//    (excluding live/**, broker/**, and *.test.*)
+// ---------------------------------------------------------------------------
+const ADAPTER_FORBIDDEN_NETWORK_IMPORTS = [
+  'http',
+  'https',
+  'net',
+  'tls',
+  'node:http',
+  'node:https',
+  'node:net',
+  'node:tls',
+];
+const ADAPTERS_SRC_DIR = path.join(REPO_ROOT, 'packages/adapters/src');
+const adapterNetworkFiles = walkFiles(ADAPTERS_SRC_DIR, (fullPath, name) => {
+  if (!/\.(?:ts|tsx|js|mjs)$/.test(name) || /\.test\.(?:ts|tsx|js|mjs)$/.test(name)) {
+    return false;
+  }
+  const relPosix = path.relative(ADAPTERS_SRC_DIR, fullPath).split(path.sep).join('/');
+  return !relPosix.startsWith('live/') && !relPosix.startsWith('broker/');
+});
+
+for (const file of adapterNetworkFiles) {
+  const raw = fs.readFileSync(file, 'utf8');
+  const noComments = stripComments(raw);
+  const codeOnly = stripComments(raw, { maskStrings: true });
+
+  for (const imp of extractImports(noComments)) {
+    const hit = matchesForbiddenPackage(imp.specifier, ADAPTER_FORBIDDEN_NETWORK_IMPORTS);
+    if (hit) {
+      report(
+        file,
+        imp.line,
+        'ADAPTER_FORBIDDEN_NETWORK_IMPORT',
+        `Offline adapters cannot import '${imp.specifier}' (forbidden network module: ${hit}). Place live egress under packages/adapters/src/live/ or broker/.`,
+      );
+    }
+  }
+
+  for (const match of codeOnly.matchAll(/\bfetch\s*\(/g)) {
+    report(
+      file,
+      lineNumberAt(codeOnly, match.index),
+      'ADAPTER_FORBIDDEN_FETCH',
+      'fetch(...) is forbidden in offline adapters. Place live network calls under packages/adapters/src/live/ or broker/.',
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Deterministic adapter wall-clock isolation:
+//    packages/adapters/src/{catalog,cycles,open-sync,revenue-cashflow,rpetc,sdk,shared}/**
+//    (excluding *.test.*)
+// ---------------------------------------------------------------------------
+const DETERMINISTIC_ADAPTER_DIRS = [
+  'catalog',
+  'cycles',
+  'open-sync',
+  'revenue-cashflow',
+  'rpetc',
+  'sdk',
+  'shared',
+];
+const deterministicAdapterFiles = DETERMINISTIC_ADAPTER_DIRS.flatMap((subdir) =>
+  walkFiles(
+    path.join(ADAPTERS_SRC_DIR, subdir),
+    (_full, name) => /\.(?:ts|tsx|js|mjs)$/.test(name) && !/\.test\.(?:ts|tsx|js|mjs)$/.test(name),
+  ),
+);
+
+for (const file of deterministicAdapterFiles) {
+  const raw = fs.readFileSync(file, 'utf8');
+  const codeOnly = stripComments(raw, { maskStrings: true });
+
+  for (const match of codeOnly.matchAll(/\bDate\.now\s*\(/g)) {
+    report(
+      file,
+      lineNumberAt(codeOnly, match.index),
+      'ADAPTER_WALL_CLOCK',
+      'Date.now() is forbidden in deterministic adapter modules; pass timestamps explicitly as arguments.',
+    );
+  }
+
+  for (const match of codeOnly.matchAll(/\bnew\s+Date\s*\(\s*\)/g)) {
+    report(
+      file,
+      lineNumberAt(codeOnly, match.index),
+      'ADAPTER_WALL_CLOCK',
+      'new Date() with empty args is forbidden in deterministic adapter modules; pass timestamps explicitly as arguments.',
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Informational soft-cap monolith audit (non-blocking)
+// ---------------------------------------------------------------------------
+const MONOLITH_SOFT_CAP_LINES = 1000;
+const runtimeTsFiles = [
+  ...walkFiles(
+    path.join(REPO_ROOT, 'packages'),
+    (_full, name) => /\.tsx?$/.test(name) && !name.endsWith('.d.ts') && !/\.test\.tsx?$/.test(name),
+  ),
+  ...walkFiles(
+    path.join(REPO_ROOT, 'apps'),
+    (_full, name) => /\.tsx?$/.test(name) && !name.endsWith('.d.ts') && !/\.test\.tsx?$/.test(name),
+  ),
+];
+
+const overSoftCap = [];
+for (const file of runtimeTsFiles) {
+  const raw = fs.readFileSync(file, 'utf8');
+  const lines = countLines(raw);
+  if (lines > MONOLITH_SOFT_CAP_LINES) {
+    overSoftCap.push({ file: path.relative(REPO_ROOT, file), lines });
+  }
+}
+overSoftCap.sort((a, b) => b.lines - a.lines || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+
+// ---------------------------------------------------------------------------
 // Report
 // ---------------------------------------------------------------------------
+if (overSoftCap.length > 0) {
+  const top5 = overSoftCap
+    .slice(0, 5)
+    .map((entry) => `${entry.file} (${entry.lines})`)
+    .join(', ');
+  console.warn(
+    `[verify:boundaries] INFO — ${overSoftCap.length} runtime file(s) exceed ${MONOLITH_SOFT_CAP_LINES}-line soft cap (top 5: ${top5})`,
+  );
+}
+
 if (violations.length > 0) {
   console.error(`\n[verify:boundaries] FAILED with ${violations.length} violation(s):\n`);
   for (const v of violations) {
@@ -381,5 +533,5 @@ if (violations.length > 0) {
 }
 
 console.log(
-  `[verify:boundaries] OK — checked ${coreFiles.length} core file(s), ${webFiles.length} web file(s), ${mcpFiles.length} MCP file(s) (tools: ${discoveredMcpTools.join(', ') || 'none'}), and ${testFiles.length} test file(s). Zero violations.`,
+  `[verify:boundaries] OK — checked ${coreFiles.length} core file(s), ${webFiles.length} web file(s), ${mcpFiles.length} MCP file(s) (tools: ${discoveredMcpTools.join(', ') || 'none'}), ${adapterNetworkFiles.length} adapter network-isolated file(s), ${deterministicAdapterFiles.length} deterministic adapter file(s), and ${testFiles.length} test file(s). Zero violations.`,
 );

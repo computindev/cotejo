@@ -67,6 +67,9 @@ jobs:
       - name: Verify RPETC Homologation Gate, Parallel Observation & Pause/Fallback (Offline)
         run: pnpm verify:rpetc-homologation
 
+      - name: Verify Omitted Revenue & 13-Week Cash-Flow (Offline, Zero-Model)
+        run: pnpm verify:omitted-revenue-13w
+
       - name: Compare self-hosted and limited-sync artifacts
         run: pnpm build:limited-sync && pnpm verify:profiles
 

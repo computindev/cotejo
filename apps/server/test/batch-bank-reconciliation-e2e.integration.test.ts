@@ -2169,4 +2169,405 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     expect(d9304.netPaidClp).toBe(0);
     expect(d9304.status).not.toBe('paid');
   });
+
+  it('proves cross-path parity between legacy /api/ingest/bank-statement and batch /api/reconciliation/statements/import: split installments are order-invariant, same-FITID dedups across paths without colliding with USD, pending outflow assignment updates both readiness and dossiers, and batch Control #2 honors per-account CLP partial coverage', async () => {
+    const MS_PER_DAY = 24 * 60 * 60 * 1000;
+    const now = new Date();
+    const dMinus10 = fmtClDate(new Date(now.getTime() - 10 * MS_PER_DAY));
+    const dMinus4 = fmtClDate(new Date(now.getTime() - 4 * MS_PER_DAY));
+    const dMinus2 = fmtClDate(new Date(now.getTime() - 2 * MS_PER_DAY));
+    const dMinus1 = fmtClDate(new Date(now.getTime() - 1 * MS_PER_DAY));
+    const windowStart = new Date(now.getTime() - 15 * MS_PER_DAY).toISOString();
+    const windowEnd = new Date(now.getTime() + MS_PER_DAY).toISOString();
+
+    function fmtClDate(d: Date) {
+      return `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${d.getUTCFullYear()}`;
+    }
+
+    const SUP_ORDER_1 = '76311111-3';
+    const SUP_ORDER_2 = '76322222-5';
+    const SUP_DEDUP = '76333333-7';
+    const SUP_ASSIGN = '76344444-9';
+
+    const rcvRes = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUP_ORDER_1};Proveedor Parity Uno SpA;9501;${dMinus10};100000`,
+          `33;${SUP_ORDER_2};Proveedor Parity Dos SpA;9502;${dMinus10};100000`,
+          `33;${SUP_DEDUP};Proveedor Parity Dedup SpA;9503;${dMinus10};100000`,
+          `33;${SUP_ASSIGN};Proveedor Parity Assign SpA;9504;${dMinus10};100000`,
+        ].join('\n'),
+      }),
+    });
+    expect(rcvRes.status).toBe(200);
+    const byFolio = new Map(
+      ((await rcvRes.json()) as { results: Array<{ obligationId: string; folio: string }> }).results.map(
+        (r) => [r.folio, r.obligationId],
+      ),
+    );
+    const oblOrder1 = byFolio.get('9501')!;
+    const oblOrder2 = byFolio.get('9502')!;
+    const oblDedup = byFolio.get('9503')!;
+    const oblAssign = byFolio.get('9504')!;
+
+    // 1. Order 1: Legacy 40k -> Batch 60k on oblOrder1 (9501)
+    expect(
+      (
+        await app.request('/api/ingest/bank-statement', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            format: 'csv',
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus4};TEF Factura 9501 cuota 1 legacy;40000;0;OP-PARITY-9501-40;${SUP_ORDER_1}`,
+            ].join('\n'),
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus1};TEF Factura 9501 cuota 2 batch;60000;0;OP-PARITY-9501-60;${SUP_ORDER_1}`,
+            ].join('\n'),
+            accountKey: 'cta-parity-1',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 2. Order 2: Batch 60k -> Legacy 40k on oblOrder2 (9502)
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus4};TEF Factura 9502 cuota 1 batch;60000;0;OP-PARITY-9502-60;${SUP_ORDER_2}`,
+            ].join('\n'),
+            accountKey: 'cta-parity-1',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await app.request('/api/ingest/bank-statement', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            format: 'csv',
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus1};TEF Factura 9502 cuota 2 legacy;40000;0;OP-PARITY-9502-40;${SUP_ORDER_2}`,
+            ].join('\n'),
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 3. Same-FITID cross-path dedup (CLP legacy + CLP batch) + non-collision with USD FITID
+    expect(
+      (
+        await app.request('/api/ingest/bank-statement', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            format: 'csv',
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus2};TEF Factura 9503 pago unico;100000;0;OP-PARITY-DUP-1;${SUP_DEDUP}`,
+            ].join('\n'),
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const dedupBatchRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${dMinus2};TEF Factura 9503 pago unico;100000;0;OP-PARITY-DUP-1;${SUP_DEDUP}`,
+        ].join('\n'),
+        accountKey: 'cta-parity-1',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(dedupBatchRes.status).toBe(200);
+
+    const usdRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${dMinus1};USD wire same FITID unrelated;100000;0;OP-PARITY-DUP-1;`,
+        ].join('\n'),
+        accountKey: 'cta-parity-usd',
+        currency: 'USD',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(usdRes.status).toBe(200);
+    expect(((await usdRes.json()) as { autoAllocationsCount: number }).autoAllocationsCount).toBe(0);
+
+    // 4. Pending legacy outflow assignment re-projects both readiness and batch dossiers
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus4};TEF Factura 9504 cuota 1;40000;0;OP-PARITY-9504-40;${SUP_ASSIGN}`,
+            ].join('\n'),
+            accountKey: 'cta-parity-1',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    expect(
+      (
+        await app.request('/api/ingest/bank-statement', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            format: 'csv',
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus1};Transferencia sin folio;60000;0;OP-PARITY-9504-PEND-60;${SUP_ASSIGN}`,
+            ].join('\n'),
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const pendingJson = (await (
+      await app.request('/api/reconciliation/pending-outflows', {
+        headers: { authorization: 'Bearer cfo-a' },
+      })
+    ).json()) as { items: Array<{ id: string; fitId: string }> };
+    const pend9504 = pendingJson.items.find((p) => p.fitId === 'OP-PARITY-9504-PEND-60')!;
+    expect(pend9504).toBeDefined();
+
+    const assignRes = await app.request(
+      `/api/reconciliation/pending-outflows/${pend9504.id}/assign`,
+      {
+        method: 'POST',
+        headers: authA,
+        body: JSON.stringify({ obligationId: oblAssign }),
+      },
+    );
+    expect(assignRes.status).toBe(201);
+    const assignJson = (await assignRes.json()) as {
+      assessment: { result: string; reasonCode: string; totalPaidClp: number; remainingBalanceClp: number };
+    };
+    expect(assignJson.assessment.result).toBe('clean');
+    expect(assignJson.assessment.totalPaidClp).toBe(100_000);
+    expect(assignJson.assessment.remainingBalanceClp).toBe(0);
+
+    // Assert cross-path parity across /api/reconciliation, /api/reconciliation/batches, and /api/semaforo
+    const [reconRes, batchesRes, semRes] = await Promise.all([
+      app.request('/api/reconciliation?limit=500', { headers: { authorization: 'Bearer cfo-a' } }),
+      app.request('/api/reconciliation/batches', { headers: { authorization: 'Bearer cfo-a' } }),
+      app.request('/api/semaforo?limit=500', { headers: { authorization: 'Bearer cfo-a' } }),
+    ]);
+    const reconItems = new Map(
+      ((await reconRes.json()) as {
+        items: Array<{
+          obligationId: string;
+          latestAssessment: { result: string; reasonCode: string } | null;
+        }>;
+      }).items.map((i) => [i.obligationId, i]),
+    );
+    const dossiers = new Map(
+      ((await batchesRes.json()) as {
+        dossiers: Array<{
+          obligationId: string;
+          status: string;
+          netPaidClp: number;
+          remainingBalanceClp: number;
+        }>;
+      }).dossiers.map((d) => [d.obligationId, d]),
+    );
+    const semItems = new Map(
+      ((await semRes.json()) as {
+        items: Array<{
+          obligationId: string;
+          readiness: { light: string; state: string; exportable: boolean };
+        }>;
+      }).items.map((i) => [i.obligationId, i]),
+    );
+
+    for (const oblId of [oblOrder1, oblOrder2, oblDedup, oblAssign]) {
+      expect(reconItems.get(oblId)?.latestAssessment?.result).toBe('clean');
+      expect(reconItems.get(oblId)?.latestAssessment?.reasonCode).toBe('RECONCILED_EXACT');
+      expect(dossiers.get(oblId)?.status).toBe('paid');
+      expect(dossiers.get(oblId)?.netPaidClp).toBe(100_000);
+      expect(dossiers.get(oblId)?.remainingBalanceClp).toBe(0);
+      expect(semItems.get(oblId)?.readiness.light).toBe('gris');
+      expect(semItems.get(oblId)?.readiness.state).toBe('pagada');
+      expect(semItems.get(oblId)?.readiness.exportable).toBe(false);
+    }
+
+    // 5. Batch Control #2 re-evaluation MUST honor per-account CLP partial completeness
+    //    (account A partial + account B complete -> Control #2 MUST be missing_evidence, NEVER clean!)
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus1};Comision cuenta parity A parcial;50;0;OP-PARITY-PART-A;`,
+            ].join('\n'),
+            accountKey: 'cta-parity-a',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'partial',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Import complete statement for account B touching oblOrder1 via re-evaluation
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus1};Comision cuenta parity B completa;50;0;OP-PARITY-COMP-B;`,
+            ].join('\n'),
+            accountKey: 'cta-parity-b',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Import a fresh movement touching oblOrder1 via batch to force Control #2 re-evaluation on it
+    const reevalPartialRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${dMinus1};TEF Factura 9501 cuota 2 batch;60000;0;OP-PARITY-9501-60;${SUP_ORDER_1}`,
+        ].join('\n'),
+        accountKey: 'cta-parity-1',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(reevalPartialRes.status).toBe(200);
+    const reconAfterPartial = (await (
+      await app.request('/api/reconciliation?limit=500', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      latestBankSnapshot: { status: string } | null;
+      items: Array<{
+        obligationId: string;
+        latestAssessment: { result: string; reasonCode: string } | null;
+      }>;
+    };
+    expect(reconAfterPartial.latestBankSnapshot?.status).toBe('partial');
+
+    // Verify batch re-evaluation on an affected obligation NEVER returns false clean while cta-parity-a is partial
+    const oblPartialCheck = (
+      (await (
+        await app.request('/api/ingest/rcv', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            csv: [
+              'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+              `33;${SUP_ORDER_1};Proveedor Parity Uno SpA;9505;${dMinus10};75000`,
+            ].join('\n'),
+          }),
+        })
+      ).json()) as { results: Array<{ obligationId: string; folio: string }> }
+    ).results.find((r) => r.folio === '9505')!.obligationId;
+
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus1};TEF Factura 9505 pago completo en cta B;75000;0;OP-PARITY-9505-75;${SUP_ORDER_1}`,
+            ].join('\n'),
+            accountKey: 'cta-parity-b',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const recon9505 = (
+      (await (
+        await app.request('/api/reconciliation?limit=500', {
+          headers: { authorization: 'Bearer cfo-a' },
+        })
+      ).json()) as {
+        items: Array<{
+          obligationId: string;
+          latestAssessment: { result: string; reasonCode: string } | null;
+        }>;
+      }
+    ).items.find((i) => i.obligationId === oblPartialCheck)!;
+    expect(recon9505.latestAssessment?.result).toBe('missing_evidence');
+    expect(recon9505.latestAssessment?.reasonCode).toBe('BANK_SNAPSHOT_INCOMPLETE');
+  });
 });

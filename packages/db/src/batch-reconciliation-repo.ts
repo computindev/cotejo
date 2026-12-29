@@ -3,49 +3,36 @@ import type pg from 'pg';
 import {
   classifyBankMovementKind,
   evaluateBatchReconciliationDossiers,
-  evaluateReconciliationControl,
   matchStatementMovementsToBatchesAndObligations,
   type AccountCurrencyControlTotals,
   type BankMovementKind,
-  type BankTransactionInput,
-  type CessionEvidence,
   type CreditNoteAdjustment,
   type DocumentType,
   type ExportedBatchForReconciliation,
   type Obligation,
   type ObligationReconciliationDossier,
   type PersistedAllocationRecord,
-  type PriorDecision,
   type ReconciliationAllocationKind,
   type ReconciliationMatchRule,
   type ReconciliationResolutionType,
   type SourceCoverageStatus,
-  type SourceSnapshot,
   type StatementMovementRecord,
   type StatementScopeSnapshot,
 } from '@cotejo/core';
-import { invalidateActiveApprovalBindingsInTx } from './approval-binding-repo.js';
 import { RECORDED_BY_MAX_LENGTH, normalizeOptionalText } from './bitemporal-repo.js';
 import { withTenantTx, type TenantScope } from './client.js';
 import {
-  applyConfirmedRefundOffsetsToBankTxInputs,
-  BANK_RECONCILIATION_CONTROL_KEY,
-  coalesceVerifiedInstallmentOutflows,
-  isSyntheticFitId,
-  loadEffectiveRefundAttributionInTx,
+  buildCombinedLegacyEvidenceProjection,
+  buildMovementDedupKey,
   loadEffectiveRefundOffsetsInTx,
-  loadInstallmentBackedObligationIdsInTx,
+  matchMovementIdentityToEvidence,
+  mirrorBankTxEvidenceInTx,
+  normalizeAccountKey,
+  normalizeCurrencyCode,
+  reevaluateControl2ForObligationsInTx,
   type BankTxEvidencePayload,
   type IngestBankTransactionRecord,
-} from './reconciliation-repo.js';
-
-const SUPERSEDING_RECONCILIATION_REASONS: ReadonlySet<string> = new Set([
-  'DUPLICATE_PAYMENT_DETECTED',
-  'OVERPAYMENT_IGNORING_CREDIT_NOTE',
-  'OVERPAYMENT_DETECTED',
-  'CREDIT_NOTE_INOPONIBLE_POST_CESSION',
-  'CREDIT_NOTE_EXCEEDS_OBLIGATION',
-]);
+} from './bank-evidence-projection.js';
 
 export interface ImportBatchReconciliationStatementInput {
   accountKey?: string | undefined;
@@ -108,20 +95,6 @@ export interface BatchReconciliationOverview {
 async function dbNow(client: pg.PoolClient): Promise<Date> {
   const res = await client.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
   return res.rows[0]!.ts;
-}
-
-function buildMovementDedupKey(
-  tx: IngestBankTransactionRecord,
-  occurrenceIndex: number,
-): string {
-  const fitId = (tx.fitId ?? tx.id).trim();
-  if (!isSyntheticFitId(fitId) && fitId.length > 0) {
-    return `fitId:${fitId}`;
-  }
-  if (tx.rawHash && tx.rawHash.trim().length > 0) {
-    return `rawHash:${tx.rawHash.trim()}#${occurrenceIndex}`;
-  }
-  return `id:${tx.id}`;
 }
 
 async function loadLedgerStateInTx(
@@ -413,111 +386,32 @@ async function loadLedgerStateInTx(
     [cutoff],
   );
 
-  const movByIdForDedup = new Map(movements.map((m) => [m.id, m]));
-  const legacyEvByObl = new Map<string, typeof legacyEvRes.rows>();
-  for (const ev of legacyEvRes.rows) {
-    const list = legacyEvByObl.get(ev.obligation_id) ?? [];
-    list.push(ev);
-    legacyEvByObl.set(ev.obligation_id, list);
-  }
-  const representedEvidenceIds = new Set<string>();
-  for (const a of allocations) {
-    if (!a.obligationId || !a.movementId) continue;
-    const isPay =
-      a.allocationKind === 'payment_match' ||
-      a.allocationKind === 'grouped_payment_split' ||
-      (a.allocationKind === 'human_resolution' && a.resolutionType === 'assign_obligations');
-    if (!isPay) continue;
-    const mov = movByIdForDedup.get(a.movementId);
-    if (!mov || (mov.currency || 'CLP').toUpperCase() !== 'CLP') continue;
-    const oblEvs = legacyEvByObl.get(a.obligationId);
-    if (!oblEvs || oblEvs.length === 0) continue;
-
-    const meta = movementMetaById.get(mov.id);
-    const movFit = mov.fitId.trim();
-    const movAcct = mov.accountKey.trim() || null;
-    const movHash = meta?.rawHash?.trim() || null;
-    const movOcc = meta?.occurrenceIndex ?? null;
-    const synthetic = isSyntheticFitId(movFit);
-
-    const matchesIdentity = (ev: (typeof oblEvs)[number]): boolean => {
-      if (representedEvidenceIds.has(ev.id)) return false;
-      const evAcct = ev.payload.accountKey?.trim() || null;
-      if (evAcct && movAcct && evAcct !== movAcct) return false;
-      if (synthetic && movHash && movOcc !== null) {
-        return (
-          (ev.payload.rawHash?.trim() || null) === movHash &&
-          (ev.payload.occurrenceIndex ?? 0) === movOcc
-        );
-      }
-      if (movFit.length > 0) {
-        return (ev.payload.fitId || ev.payload.txId || '').trim() === movFit;
-      }
-      return false;
-    };
-
-    const matchedEv =
-      oblEvs.find(
-        (ev) =>
-          matchesIdentity(ev) &&
-          movAcct !== null &&
-          (ev.payload.accountKey?.trim() || null) === movAcct,
-      ) ?? oblEvs.find(matchesIdentity);
-    if (matchedEv) {
-      representedEvidenceIds.add(matchedEv.id);
+  const movementsByIdForDedup = new Map<
+    string,
+    {
+      fitId: string;
+      accountKey: string | null;
+      currency: string | null;
+      rawHash: string | null;
+      occurrenceIndex: number | null;
     }
+  >();
+  for (const m of movements) {
+    const meta = movementMetaById.get(m.id);
+    movementsByIdForDedup.set(m.id, {
+      fitId: m.fitId,
+      accountKey: m.accountKey,
+      currency: m.currency,
+      rawHash: meta?.rawHash ?? null,
+      occurrenceIndex: meta?.occurrenceIndex ?? null,
+    });
   }
 
-  const legacyOpeningAllocations: PersistedAllocationRecord[] = [];
-  const legacyPostedAtById = new Map<string, Date>();
-  const legacyUnrepresentedEvidence: Array<{
-    evidenceId: string;
-    syntheticAllocId: string;
-    obligationId: string;
-    amountClp: number;
-    postedAt: Date;
-    accountKey: string | null;
-    fitId: string;
-    rawHash: string | null;
-    occurrenceIndex: number | null;
-  }> = [];
-  for (const ev of legacyEvRes.rows) {
-    if (representedEvidenceIds.has(ev.id)) continue;
-    const postedAt =
-      ev.payload.postedAt && !Number.isNaN(Date.parse(ev.payload.postedAt))
-        ? new Date(ev.payload.postedAt)
-        : ev.effective_at;
-    const syntheticMovId = `legacy-ev:${ev.id}`;
-    legacyPostedAtById.set(syntheticMovId, postedAt);
-    legacyUnrepresentedEvidence.push({
-      evidenceId: ev.id,
-      syntheticAllocId: syntheticMovId,
-      obligationId: ev.obligation_id,
-      amountClp: Number(ev.payload.amountClp),
-      postedAt,
-      accountKey: ev.payload.accountKey?.trim() || null,
-      fitId: (ev.payload.fitId || ev.payload.txId || '').trim(),
-      rawHash: ev.payload.rawHash?.trim() || null,
-      occurrenceIndex: ev.payload.occurrenceIndex ?? null,
-    });
-    legacyOpeningAllocations.push({
-      id: syntheticMovId,
-      movementId: syntheticMovId,
-      obligationId: ev.obligation_id,
-      batchId: null,
-      allocationKind: 'payment_match',
-      matchRule: 'unique_exact_net_amount_and_rut',
-      allocatedAmountClp: Number(ev.payload.amountClp),
-      candidateObligationIds: [ev.obligation_id],
-      ambiguityReason: null,
-      resolutionType: null,
-      causeCode: 'LEGACY_BANK_TX_OPENING_BALANCE',
-      rationale: null,
-      actorId: 'system',
-      supersedesAllocationId: null,
-      recordedAt: ev.recorded_at,
-    });
-  }
+  const {
+    legacyOpeningAllocations,
+    legacyPostedAtById,
+    legacyUnrepresentedEvidence,
+  } = buildCombinedLegacyEvidenceProjection(allocations, movementsByIdForDedup, legacyEvRes.rows);
 
   return {
     obligations,
@@ -651,438 +545,6 @@ function evaluateLedgerDossiers(
   });
 }
 
-/**
- * Re-evaluates Control #2 (`cl.bank.reconciliation`) for the affected obligations inside
- * the caller's serialized transaction, persisting immutable `assessments` + `assessment_evidence`
- * and superseding stale `approve_for_payment` decisions on payment conflicts without EVER
- * emitting payment instructions.
- */
-async function reevaluateAffectedControl2InTx(
-  client: pg.PoolClient,
-  scope: TenantScope,
-  now: Date,
-  affectedObligationIds: readonly string[],
-  actorId: string,
-): Promise<string[]> {
-  const uniqueIds = Array.from(new Set(affectedObligationIds)).sort();
-  if (uniqueIds.length === 0) return [];
-
-  const oblRes = await client.query<{
-    id: string;
-    issuer_rut: string;
-    folio: string;
-    document_type: DocumentType;
-    amount_clp: string;
-    issued_at: Date;
-    effective_at: Date;
-    recorded_at: Date;
-  }>(
-    `SELECT id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at, recorded_at
-       FROM obligations
-      WHERE id = ANY($1::uuid[])
-      ORDER BY id ASC`,
-    [uniqueIds],
-  );
-  const cnRes = await client.query<{
-    from_obligation_id: string;
-    to_obligation_id: string;
-    link_recorded_at: Date;
-    cn_folio: string;
-    cn_issuer_rut: string;
-    cn_amount_clp: string;
-    cn_issued_at: Date;
-    cn_effective_at: Date;
-    cn_recorded_at: Date;
-  }>(
-    `SELECT ol.from_obligation_id, ol.to_obligation_id, ol.recorded_at AS link_recorded_at,
-            cn.folio AS cn_folio, cn.issuer_rut AS cn_issuer_rut, cn.amount_clp AS cn_amount_clp,
-            cn.issued_at AS cn_issued_at, cn.effective_at AS cn_effective_at, cn.recorded_at AS cn_recorded_at
-       FROM obligation_links ol
-       JOIN obligations cn
-         ON cn.tenant_id = ol.tenant_id
-        AND cn.legal_entity_id = ol.legal_entity_id
-        AND cn.id = ol.from_obligation_id
-      WHERE ol.link_type = 'credit_note'
-        AND ol.to_obligation_id = ANY($1::uuid[])`,
-    [uniqueIds],
-  );
-  const cesRes = await client.query<{
-    id: string;
-    obligation_id: string;
-    source_snapshot_id: string;
-    payload: { cessionaireRut: string; cessionaireName: string };
-    effective_at: Date;
-    recorded_at: Date;
-  }>(
-    `SELECT id, obligation_id, source_snapshot_id, payload, effective_at, recorded_at
-       FROM evidence
-      WHERE kind = 'sii_rpetc_cession'
-        AND obligation_id = ANY($1::uuid[])`,
-    [uniqueIds],
-  );
-  const snapRes = await client.query<{
-    id: string;
-    source: SourceSnapshot['source'];
-    status: SourceSnapshot['status'];
-    effective_at: Date;
-    recorded_at: Date;
-    valid_until: Date;
-  }>(
-    `SELECT id, source, status, effective_at, recorded_at, valid_until
-       FROM source_snapshots
-      WHERE source = 'bank_feed'
-        AND currency = 'CLP'
-      ORDER BY recorded_at DESC, id ASC`,
-  );
-  const evRes = await client.query<{
-    id: string;
-    obligation_id: string;
-    source_snapshot_id: string;
-    payload: BankTxEvidencePayload;
-    effective_at: Date;
-    recorded_at: Date;
-  }>(
-    `SELECT id, obligation_id, source_snapshot_id, payload, effective_at, recorded_at
-       FROM evidence
-      WHERE kind = 'bank_tx'
-        AND obligation_id = ANY($1::uuid[])
-      ORDER BY effective_at ASC, recorded_at ASC, id ASC`,
-    [uniqueIds],
-  );
-  const decRes = await client.query<{
-    id: string;
-    obligation_id: string;
-    assessment_id: string;
-    assessment_result: PriorDecision['assessmentResult'];
-    action: PriorDecision['action'];
-    status: PriorDecision['status'];
-    recorded_at: Date;
-  }>(
-    `SELECT
-        d.id, d.obligation_id, d.assessment_id, a.result AS assessment_result,
-        d.action, latest_ev.status, d.recorded_at
-       FROM decisions d
-       JOIN assessments a
-         ON a.tenant_id = d.tenant_id
-        AND a.legal_entity_id = d.legal_entity_id
-        AND a.id = d.assessment_id
-       JOIN LATERAL (
-         SELECT de.status
-           FROM decision_events de
-          WHERE de.tenant_id = d.tenant_id
-            AND de.legal_entity_id = d.legal_entity_id
-            AND de.decision_id = d.id
-          ORDER BY de.recorded_at DESC, de.id DESC
-          LIMIT 1
-       ) latest_ev ON TRUE
-      WHERE d.obligation_id = ANY($1::uuid[])`,
-    [uniqueIds],
-  );
-  const refundAttribution = await loadEffectiveRefundAttributionInTx(client, {
-    obligationIds: uniqueIds,
-  });
-  const installmentBackedOblIds = await loadInstallmentBackedObligationIdsInTx(client, {
-    obligationIds: uniqueIds,
-  });
-
-  const snapshots: SourceSnapshot[] = snapRes.rows.map((r) => ({
-    id: r.id,
-    source: r.source,
-    status: r.status,
-    effectiveAt: r.effective_at,
-    recordedAt: r.recorded_at,
-    validUntil: r.valid_until,
-  }));
-  const validSnapshotIds = new Set([
-    ...snapshots.map((s) => s.id),
-    ...evRes.rows.map((e) => e.source_snapshot_id),
-    ...cesRes.rows.map((c) => c.source_snapshot_id),
-  ]);
-
-  const creditNotes: CreditNoteAdjustment[] = cnRes.rows.map((r) => ({
-    id: r.from_obligation_id,
-    obligationId: r.to_obligation_id,
-    folio: r.cn_folio,
-    issuerRut: r.cn_issuer_rut,
-    amountClp: Number(r.cn_amount_clp),
-    issuedAt: r.cn_issued_at,
-    effectiveAt: r.cn_effective_at,
-    recordedAt:
-      r.link_recorded_at.getTime() >= r.cn_recorded_at.getTime()
-        ? r.link_recorded_at
-        : r.cn_recorded_at,
-  }));
-
-  const cessions: CessionEvidence[] = cesRes.rows.map((r) => ({
-    id: r.id,
-    obligationId: r.obligation_id,
-    cessionaireRut: r.payload.cessionaireRut,
-    cessionaireName: r.payload.cessionaireName,
-    effectiveAt: r.effective_at,
-    recordedAt: r.recorded_at,
-    sourceSnapshotId: r.source_snapshot_id,
-  }));
-
-  // Apply confirmed refunds/rejections via the shared Control #2 projection helper
-  const rawBankTxInputs: BankTransactionInput[] = evRes.rows.map((r) => ({
-    id: r.id,
-    sourceSnapshotId: r.source_snapshot_id,
-    fitId: r.payload.fitId || r.payload.txId || r.id,
-    direction: r.payload.direction ?? 'outflow',
-    amountClp: Number(r.payload.amountClp),
-    postedAt:
-      r.payload.postedAt && !Number.isNaN(Date.parse(r.payload.postedAt))
-        ? new Date(r.payload.postedAt)
-        : r.effective_at,
-    recordedAt: r.recorded_at,
-    counterpartyRut: r.payload.counterpartyRut ?? null,
-    counterpartyName: r.payload.counterpartyName ?? '',
-    description: r.payload.description ?? '',
-    referenceFolio: r.payload.referenceFolio ?? null,
-    matchedObligationId: r.obligation_id,
-    reversed: Boolean(r.payload.reversed),
-  }));
-  const cnTotalByObl = new Map<string, number>();
-  for (const cn of creditNotes) {
-    cnTotalByObl.set(cn.obligationId, (cnTotalByObl.get(cn.obligationId) ?? 0) + cn.amountClp);
-  }
-  const netPayableByObl = new Map<string, number>();
-  for (const row of oblRes.rows) {
-    netPayableByObl.set(
-      row.id,
-      Math.max(0, Number(row.amount_clp) - (cnTotalByObl.get(row.id) ?? 0)),
-    );
-  }
-
-  const bankTxInputs = coalesceVerifiedInstallmentOutflows(
-    applyConfirmedRefundOffsetsToBankTxInputs(rawBankTxInputs, refundAttribution),
-    netPayableByObl,
-    installmentBackedOblIds,
-  );
-  const validEvidenceIds = new Set([
-    ...evRes.rows.map((e) => e.id),
-    ...cesRes.rows.map((c) => c.id),
-  ]);
-
-  const priorByObl = new Map<string, PriorDecision[]>();
-  for (const d of decRes.rows) {
-    const list = priorByObl.get(d.obligation_id) ?? [];
-    list.push({
-      id: d.id,
-      assessmentId: d.assessment_id,
-      assessmentResult: d.assessment_result,
-      action: d.action,
-      status: d.status,
-      recordedAt: d.recorded_at,
-    });
-    priorByObl.set(d.obligation_id, list);
-  }
-
-  const companyRutRes = await client.query<{ value: string }>(
-    `SELECT value
-       FROM tax_identifiers
-      WHERE tenant_id = $1
-        AND legal_entity_id = $2
-        AND scheme = 'CL_RUT'
-        AND recorded_at <= $3
-      ORDER BY recorded_at DESC, id DESC
-      LIMIT 1`,
-    [scope.tenantId, scope.legalEntityId, now],
-  );
-  const companyRut = companyRutRes.rows[0]?.value ?? null;
-
-  const reevaluated: string[] = [];
-  for (const row of oblRes.rows) {
-    const obligation: Obligation = {
-      id: row.id,
-      issuerRut: row.issuer_rut,
-      folio: row.folio,
-      documentType: row.document_type,
-      amountClp: Number(row.amount_clp),
-      issuedAt: row.issued_at,
-      effectiveAt: row.effective_at,
-      recordedAt: row.recorded_at,
-    };
-
-    const assessment = evaluateReconciliationControl({
-      companyRut,
-      obligation,
-      asOfRecordedAt: now,
-      evaluatedAt: now,
-      snapshots,
-      bankTransactions: bankTxInputs,
-      creditNotes,
-      cessions,
-      priorDecisions: priorByObl.get(obligation.id) ?? [],
-    });
-
-    const assessmentId = crypto.randomUUID();
-    await client.query(
-      `INSERT INTO assessments
-        (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at, recorded_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-      [
-        scope.tenantId,
-        scope.legalEntityId,
-        assessmentId,
-        obligation.id,
-        BANK_RECONCILIATION_CONTROL_KEY,
-        assessment.result,
-        assessment.reasonCode,
-        assessment.summary,
-        assessment.cleanValidUntil,
-        now,
-        now,
-      ],
-    );
-
-    const linkedSnaps = assessment.snapshotIds.filter((id) => validSnapshotIds.has(id));
-    const linkedEvs = assessment.evidenceIds.filter((id) => validEvidenceIds.has(id));
-    for (const sid of linkedSnaps) {
-      await client.query(
-        `INSERT INTO assessment_evidence
-          (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
-         VALUES ($1, $2, $3, $4, NULL)`,
-        [scope.tenantId, scope.legalEntityId, assessmentId, sid],
-      );
-    }
-    for (const eid of linkedEvs) {
-      await client.query(
-        `INSERT INTO assessment_evidence
-          (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
-         VALUES ($1, $2, $3, NULL, $4)`,
-        [scope.tenantId, scope.legalEntityId, assessmentId, eid],
-      );
-    }
-
-    if (
-      assessment.result === 'exception' &&
-      SUPERSEDING_RECONCILIATION_REASONS.has(assessment.reasonCode) &&
-      assessment.invalidatesPriorDecisionIds.length > 0
-    ) {
-      for (const decId of assessment.invalidatesPriorDecisionIds) {
-        await client.query(
-          `INSERT INTO decision_events
-            (tenant_id, legal_entity_id, id, decision_id, status, caused_by_assessment_id, reason, recorded_at)
-           VALUES ($1, $2, $3, $4, 'superseded_by_recheck', $5, $6, $7)`,
-          [
-            scope.tenantId,
-            scope.legalEntityId,
-            crypto.randomUUID(),
-            decId,
-            assessmentId,
-            `Auto-superseded by batch reconciliation control (${assessment.reasonCode})`,
-            now,
-          ],
-        );
-      }
-      await invalidateActiveApprovalBindingsInTx(client, scope, {
-        obligationId: obligation.id,
-        reasonCode: assessment.reasonCode,
-        changeCodes: ['EVIDENCE_CHANGED'],
-        causedByAssessmentId: assessmentId,
-        actorId,
-        now,
-      });
-    }
-
-    reevaluated.push(obligation.id);
-  }
-
-  return reevaluated;
-}
-
-/**
- * Mirrors an allocated outflow into `evidence` (`kind = 'bank_tx'`) using the EXACT same
- * movement identity (`fitId`, `rawHash`, `occurrenceIndex`) and deduplication semantics as
- * `ingestBankStatementAndReconcile` (`reconciliation-repo.ts`), so importing the same
- * statement through BOTH `/api/ingest/bank-statement` and `/api/reconciliation/statements/import`
- * never duplicates `bank_tx` evidence or produces phantom duplicate payments.
- */
-async function mirrorBankTxEvidenceInTx(
-  client: pg.PoolClient,
-  scope: TenantScope,
-  now: Date,
-  params: {
-    obligationId: string;
-    movement: StatementMovementRecord;
-    rawHash?: string | null | undefined;
-    occurrenceIndex?: number | null | undefined;
-    allocatedAmountClp: number;
-    matchStrategy: 'explicit_link' | 'folio_and_rut' | 'exact_net_amount_and_rut';
-    reversed?: boolean;
-  },
-): Promise<void> {
-  const fitId = params.movement.fitId.trim();
-  const accountKey = params.movement.accountKey.trim() || 'default';
-  const rawHash = params.rawHash?.trim() || null;
-  const occurrenceIndex = params.occurrenceIndex ?? null;
-  const synthetic = isSyntheticFitId(fitId);
-
-  // Scope dedup by `accountKey` while remaining compatible with legacy `/api/ingest/bank-statement`
-  // rows (which have `payload->>'accountKey' IS NULL`): same-account or legacy rows deduplicate,
-  // whereas distinct bank accounts sharing the same operation ID (e.g. `OP-1`) are preserved.
-  if (synthetic && rawHash && occurrenceIndex !== null) {
-    const existingByOcc = await client.query<{ id: string }>(
-      `SELECT id
-         FROM evidence
-        WHERE kind = 'bank_tx'
-          AND obligation_id = $1
-          AND payload->>'rawHash' = $2
-          AND COALESCE(payload->>'occurrenceIndex', '0') = $3
-          AND (payload->>'accountKey' IS NULL OR payload->>'accountKey' = $4)
-        LIMIT 1`,
-      [params.obligationId, rawHash, String(occurrenceIndex), accountKey],
-    );
-    if (existingByOcc.rows[0]) return;
-  } else {
-    const existingByFit = await client.query<{ id: string }>(
-      `SELECT id
-         FROM evidence
-        WHERE kind = 'bank_tx'
-          AND obligation_id = $1
-          AND (payload->>'fitId' = $2 OR payload->>'txId' = $2)
-          AND (payload->>'accountKey' IS NULL OR payload->>'accountKey' = $3)
-        LIMIT 1`,
-      [params.obligationId, fitId, accountKey],
-    );
-    if (existingByFit.rows[0]) return;
-  }
-
-  const payload: BankTxEvidencePayload = {
-    txId: fitId,
-    fitId,
-    accountKey,
-    ...(rawHash ? { rawHash } : {}),
-    ...(occurrenceIndex !== null ? { occurrenceIndex } : {}),
-    direction: params.movement.direction,
-    amountClp: params.allocatedAmountClp,
-    postedAt: params.movement.postedAt.toISOString(),
-    counterpartyRut: params.movement.counterpartyRut,
-    counterpartyName: params.movement.counterpartyName,
-    description: params.movement.description,
-    referenceFolio: params.movement.referenceFolio,
-    matchStrategy: params.matchStrategy,
-    ...(params.reversed ? { reversed: true } : {}),
-  };
-
-  await client.query(
-    `INSERT INTO evidence
-      (tenant_id, legal_entity_id, id, obligation_id, source_snapshot_id, kind, payload, effective_at, recorded_at)
-     VALUES ($1, $2, $3, $4, $5, 'bank_tx', $6::jsonb, $7, $8)`,
-    [
-      scope.tenantId,
-      scope.legalEntityId,
-      crypto.randomUUID(),
-      params.obligationId,
-      params.movement.sourceSnapshotId,
-      JSON.stringify(payload),
-      params.movement.postedAt,
-      now,
-    ],
-  );
-}
-
 async function reconcileUnallocatedAndHeldMovementsInTx(
   client: pg.PoolClient,
   scope: TenantScope,
@@ -1117,38 +579,45 @@ async function reconcileUnallocatedAndHeldMovementsInTx(
   const consumedLegacyEvIds = new Set<string>();
 
   if (ledgerBefore.legacyUnrepresentedEvidence.length > 0) {
+    const legacyCandidates = ledgerBefore.legacyUnrepresentedEvidence.map((ev) => ({
+      id: ev.evidenceId,
+      item: ev,
+      payload: {
+        txId: ev.fitId,
+        fitId: ev.fitId,
+        direction: 'outflow' as const,
+        amountClp: ev.amountClp,
+        postedAt: ev.postedAt.toISOString(),
+        counterpartyRut: null,
+        counterpartyName: '',
+        description: '',
+        referenceFolio: null,
+        matchStrategy: 'explicit_link' as const,
+        ...(ev.accountKey ? { accountKey: ev.accountKey } : {}),
+        ...(ev.rawHash ? { rawHash: ev.rawHash } : {}),
+        ...(ev.occurrenceIndex !== null ? { occurrenceIndex: ev.occurrenceIndex } : {}),
+      },
+    }));
+
     for (const mov of ledgerBefore.movements) {
-      if (
-        mov.direction !== 'outflow' ||
-        (mov.currency || 'CLP').toUpperCase() !== 'CLP' ||
-        alreadyAllocatedMovIds.has(mov.id)
-      ) {
+      if (mov.direction !== 'outflow' || alreadyAllocatedMovIds.has(mov.id)) {
         continue;
       }
       const meta = ledgerBefore.movementMetaById.get(mov.id);
-      const movFit = mov.fitId.trim();
-      const movAcct = mov.accountKey.trim() || null;
-      const movHash = meta?.rawHash?.trim() || null;
-      const movOcc = meta?.occurrenceIndex ?? null;
-      const synthetic = isSyntheticFitId(movFit);
-
-      const matchesLegacyEv = (
-        ev: (typeof ledgerBefore.legacyUnrepresentedEvidence)[number],
-      ): boolean => {
-        if (consumedLegacyEvIds.has(ev.evidenceId)) return false;
-        if (ev.amountClp !== mov.amountClp) return false;
-        if (ev.accountKey && movAcct && ev.accountKey !== movAcct) return false;
-        if (synthetic && movHash && movOcc !== null) {
-          return ev.rawHash === movHash && (ev.occurrenceIndex ?? 0) === movOcc;
-        }
-        return movFit.length > 0 && ev.fitId === movFit;
-      };
-
-      const matchedEv =
-        ledgerBefore.legacyUnrepresentedEvidence.find(
-          (ev) => matchesLegacyEv(ev) && movAcct !== null && ev.accountKey === movAcct,
-        ) ?? ledgerBefore.legacyUnrepresentedEvidence.find(matchesLegacyEv);
-      if (!matchedEv) continue;
+      const matchedCandidate = matchMovementIdentityToEvidence(
+        {
+          fitId: mov.fitId,
+          accountKey: mov.accountKey,
+          currency: mov.currency,
+          rawHash: meta?.rawHash ?? null,
+          occurrenceIndex: meta?.occurrenceIndex ?? null,
+          expectedAmountClp: mov.amountClp,
+        },
+        legacyCandidates,
+        consumedLegacyEvIds,
+      );
+      if (!matchedCandidate) continue;
+      const matchedEv = matchedCandidate.item;
 
       consumedLegacyEvIds.add(matchedEv.evidenceId);
       linkedLegacySyntheticIds.add(matchedEv.syntheticAllocId);
@@ -1326,7 +795,13 @@ export async function rematchBatchStatementMovementsInTx(
     await reconcileUnallocatedAndHeldMovementsInTx(client, scope, now, actorId);
 
   if (affectedObligationIds.size > 0) {
-    await reevaluateAffectedControl2InTx(client, scope, now, [...affectedObligationIds], actorId);
+    await reevaluateControl2ForObligationsInTx(
+      client,
+      scope,
+      now,
+      [...affectedObligationIds],
+      actorId,
+    );
   }
   return { autoAllocationsCount, ambiguousHoldsCount };
 }
@@ -1342,8 +817,8 @@ export async function importStatementForBatchReconciliation(
   scope: TenantScope,
   input: ImportBatchReconciliationStatementInput,
 ): Promise<ImportBatchReconciliationStatementResult> {
-  const accountKey = input.accountKey?.trim() || 'default';
-  const currency = (input.currency?.trim() || 'CLP').toUpperCase();
+  const accountKey = normalizeAccountKey(input.accountKey);
+  const currency = normalizeCurrencyCode(input.currency);
   const actorId = normalizeOptionalText(input.recordedBy, RECORDED_BY_MAX_LENGTH) ?? 'system';
 
   return withTenantTx(
@@ -1453,7 +928,7 @@ export async function importStatementForBatchReconciliation(
       for (const batch of ledgerBefore.exportedBatches) {
         for (const item of batch.items) affectedObligationIds.add(item.obligationId);
       }
-      const reevaluatedObligationIds = await reevaluateAffectedControl2InTx(
+      const reevaluatedObligationIds = await reevaluateControl2ForObligationsInTx(
         client,
         scope,
         now,
@@ -1811,7 +1286,7 @@ export async function resolveAmbiguousReconciliationMovement(
         }
       }
 
-      const reevaluatedObligationIds = await reevaluateAffectedControl2InTx(
+      const reevaluatedObligationIds = await reevaluateControl2ForObligationsInTx(
         client,
         scope,
         now,

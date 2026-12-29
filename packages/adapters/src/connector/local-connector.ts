@@ -392,18 +392,119 @@ export interface LocalConnectorKeyRing {
   retireDevice(): void;
 }
 
+export interface ProtectedKeyRingRecord {
+  readonly deviceId: string;
+  readonly devicePrivateKeyDer: Uint8Array;
+  readonly devicePublicKeyPem: string;
+  readonly versionCounter: number;
+  readonly activeVersion: string;
+  readonly storageKeys: Readonly<Record<string, Uint8Array>>;
+  readonly retired: boolean;
+}
+
+/**
+ * Abstraction for the OS/hardware protected key store (e.g. macOS Keychain,
+ * Linux Secret Service / TPM2 sealed store, Windows DPAPI). Restores versioned
+ * device & local-storage encryption keys across process restarts without ever
+ * exposing keys in plaintext config files or connector outputs.
+ */
+export interface LocalProtectedKeyStore {
+  load(deviceId: string): ProtectedKeyRingRecord | null;
+  save(record: ProtectedKeyRingRecord): void;
+}
+
+export function createSimulatedProtectedKeyStore(): LocalProtectedKeyStore {
+  const entries = new Map<string, ProtectedKeyRingRecord>();
+  return {
+    load(deviceId) {
+      const existing = entries.get(deviceId);
+      if (!existing) return null;
+      const clonedKeys: Record<string, Uint8Array> = {};
+      for (const [ver, bytes] of Object.entries(existing.storageKeys)) {
+        clonedKeys[ver] = Uint8Array.from(bytes);
+      }
+      return {
+        ...existing,
+        devicePrivateKeyDer: Uint8Array.from(existing.devicePrivateKeyDer),
+        storageKeys: clonedKeys,
+      };
+    },
+    save(record) {
+      const clonedKeys: Record<string, Uint8Array> = {};
+      for (const [ver, bytes] of Object.entries(record.storageKeys)) {
+        clonedKeys[ver] = Uint8Array.from(bytes);
+      }
+      entries.set(record.deviceId, {
+        ...record,
+        devicePrivateKeyDer: Uint8Array.from(record.devicePrivateKeyDer),
+        storageKeys: clonedKeys,
+      });
+    },
+  };
+}
+
 export function createLocalConnectorKeyRing(options: {
   readonly deviceId: string;
+  readonly protectedKeyStore?: LocalProtectedKeyStore;
 }): LocalConnectorKeyRing {
-  const { deviceId } = options;
-  const devicePair = crypto.generateKeyPairSync('ed25519');
-  const devicePublicKeyPem = devicePair.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const { deviceId, protectedKeyStore } = options;
+  const restored = protectedKeyStore?.load(deviceId) ?? null;
 
+  let devicePrivateKey: crypto.KeyObject;
+  let devicePublicKey: crypto.KeyObject;
+  let devicePublicKeyPem: string;
   const storageKeys = new Map<string, Buffer>();
-  let versionCounter = 1;
-  let activeVersion = `v${versionCounter}`;
-  storageKeys.set(activeVersion, crypto.randomBytes(32));
-  let retired = false;
+  let versionCounter: number;
+  let activeVersion: string;
+  let retired: boolean;
+
+  function saveState(): void {
+    if (!protectedKeyStore) return;
+    const serializedKeys: Record<string, Uint8Array> = {};
+    for (const [ver, buf] of storageKeys.entries()) {
+      serializedKeys[ver] = Uint8Array.from(buf);
+    }
+    const privDer = retired
+      ? new Uint8Array(0)
+      : Uint8Array.from(devicePrivateKey.export({ type: 'pkcs8', format: 'der' }));
+    protectedKeyStore.save({
+      deviceId,
+      devicePrivateKeyDer: privDer,
+      devicePublicKeyPem,
+      versionCounter,
+      activeVersion,
+      storageKeys: serializedKeys,
+      retired,
+    });
+  }
+
+  if (restored) {
+    devicePublicKeyPem = restored.devicePublicKeyPem;
+    devicePublicKey = crypto.createPublicKey(devicePublicKeyPem);
+    retired = restored.retired;
+    devicePrivateKey = retired
+      ? crypto.generateKeyPairSync('ed25519').privateKey
+      : crypto.createPrivateKey({
+          key: Buffer.from(restored.devicePrivateKeyDer),
+          format: 'der',
+          type: 'pkcs8',
+        });
+    versionCounter = restored.versionCounter;
+    activeVersion = restored.activeVersion;
+    for (const [ver, bytes] of Object.entries(restored.storageKeys)) {
+      storageKeys.set(ver, Buffer.from(bytes));
+    }
+  } else {
+    const devicePair = crypto.generateKeyPairSync('ed25519');
+    devicePrivateKey = devicePair.privateKey;
+    devicePublicKey = devicePair.publicKey;
+    devicePublicKeyPem = devicePublicKey.export({ type: 'spki', format: 'pem' }).toString();
+    versionCounter = 1;
+    activeVersion = `v${versionCounter}`;
+    storageKeys.set(activeVersion, crypto.randomBytes(32));
+    retired = false;
+    saveState();
+  }
 
   return {
     deviceId,
@@ -423,7 +524,7 @@ export function createLocalConnectorKeyRing(options: {
         return { ok: false, code: 'DEVICE_RETIRED' };
       }
       const canonical = Buffer.from(JSON.stringify(payload), 'utf8');
-      const sig = crypto.sign(null, canonical, devicePair.privateKey);
+      const sig = crypto.sign(null, canonical, devicePrivateKey);
       return { ok: true, signatureBase64: sig.toString('base64') };
     },
 
@@ -433,7 +534,7 @@ export function createLocalConnectorKeyRing(options: {
       return crypto.verify(
         null,
         canonical,
-        devicePair.publicKey,
+        devicePublicKey,
         Buffer.from(signatureBase64, 'base64'),
       );
     },
@@ -532,6 +633,7 @@ export function createLocalConnectorKeyRing(options: {
           storageKeys.delete(oldVer);
         }
       }
+      saveState();
       return activeVersion;
     },
 
@@ -541,6 +643,7 @@ export function createLocalConnectorKeyRing(options: {
         buf.fill(0);
       }
       storageKeys.clear();
+      saveState();
     },
   };
 }

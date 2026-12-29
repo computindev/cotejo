@@ -11,6 +11,7 @@ import {
   createFilePersistentBindingStore,
   createLocalConnectorKeyRing,
   createLocalRpetcConnector,
+  createSimulatedProtectedKeyStore,
   createSimulatedRestrictedSigner,
   detectPermissionWidening,
   evaluateLocalSignerPosture,
@@ -588,7 +589,11 @@ describe('Local connector egress boundary, mid-execution revocation and zero-sec
     const clock = createFakeClock('2026-12-01T12:00:00.000Z');
     const diskPath = makeTempFile('connector-binding.sealed.json');
     const persistentStore = createFilePersistentBindingStore(diskPath);
-    const keyRing = createLocalConnectorKeyRing({ deviceId: 'device-local-01' });
+    const protectedKeyStore = createSimulatedProtectedKeyStore();
+    const keyRing = createLocalConnectorKeyRing({
+      deviceId: 'device-local-01',
+      protectedKeyStore,
+    });
     const signer = createSimulatedRestrictedSigner(makeSignerPosture());
 
     const originalGrant = makeGrant({ validUntil: '2026-12-01T12:10:00.000Z' });
@@ -688,11 +693,38 @@ describe('Local connector egress boundary, mid-execution revocation and zero-sec
       refreshTokenCount: 0,
     });
 
-    // Simulated restart: new connector instance loading same disk store has ZERO cached tokens,
-    // and expiry on fake clock blocks execution cleanly!
+    // Simulated real process restart: construct a BRAND-NEW keyRing instance backed by the same
+    // protectedKeyStore, verify it restores v1 storage key to unseal the persisted disk binding,
+    // has ZERO cached ephemeral tokens, and enforces expiry on the fake clock!
+    const restartedKeyRing = createLocalConnectorKeyRing({
+      deviceId: 'device-local-01',
+      protectedKeyStore,
+    });
+    expect(restartedKeyRing.devicePublicKeyPem).toBe(keyRing.devicePublicKeyPem);
+    expect(restartedKeyRing.activeStorageKeyVersion).toBe('v1');
+    const loadedSealed = persistentStore.loadSealedBinding();
+    expect(loadedSealed?.keyVersion).toBe('v1');
+    const unsealedAfterRestart = restartedKeyRing.unsealPersistentRecord(
+      'local_storage_encryption',
+      {
+        protectionMode: 'contextual_aead_v1',
+        deviceId: 'device-local-01',
+        legalEntityId: originalGrant.legalEntityId,
+        actorRut: originalGrant.actorRut,
+        environment: originalGrant.environment,
+        recordKind: 'connector_binding',
+      },
+      loadedSealed!,
+    );
+    expect(unsealedAfterRestart.ok).toBe(true);
+    if (unsealedAfterRestart.ok) {
+      expect(unsealedAfterRestart.data.grantId).toBe(originalGrant.grantId);
+      expect(unsealedAfterRestart.data.debtorRut).toBe(originalGrant.debtorRut);
+    }
+
     const activeGrantForRestart = makeGrant({ validUntil: '2026-12-01T12:10:00.000Z' });
     const restartedConnector = createLocalRpetcConnector({
-      keyRing,
+      keyRing: restartedKeyRing,
       signer,
       policyStore: makePolicyStore(activeGrantForRestart, () => activeGrantForRestart),
       transport,
@@ -705,7 +737,6 @@ describe('Local connector egress boundary, mid-execution revocation and zero-sec
       downloadTokenCount: 0,
       refreshTokenCount: 0,
     });
-    expect(persistentStore.loadSealedBinding()?.keyVersion).toBe('v1');
 
     // Advance clock past validUntil -> PERMISSION_EXPIRED blocks next use!
     clock.advanceSeconds(601);
@@ -722,10 +753,24 @@ describe('Local connector egress boundary, mid-execution revocation and zero-sec
       expect(expiredRes.code).toBe('PERMISSION_EXPIRED');
     }
 
-    // Device retirement blocks all subsequent calls and offers manual_file_upload fallback.
+    // Device retirement persists in protectedKeyStore so even a newly reopened keyRing stays retired!
     restartedConnector.retireDevice();
+    const postRetireReopenedKeyRing = createLocalConnectorKeyRing({
+      deviceId: 'device-local-01',
+      protectedKeyStore,
+    });
+    expect(postRetireReopenedKeyRing.retired).toBe(true);
+    const postRetireConnector = createLocalRpetcConnector({
+      keyRing: postRetireReopenedKeyRing,
+      signer,
+      policyStore: makePolicyStore(activeGrantForRestart, () => activeGrantForRestart),
+      transport,
+      clock: clock.now,
+      rpetcAccessResolver: () => makeRpetcAccess(),
+      persistentStore,
+    });
     clock.setIso('2026-12-01T12:01:00.000Z');
-    const retiredRes = restartedConnector.executeCommand({
+    const retiredRes = postRetireConnector.executeCommand({
       operation: 'get_report_status',
       grantId: 'grant-conn-001',
       environment: 'certification',

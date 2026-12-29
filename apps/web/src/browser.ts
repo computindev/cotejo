@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 
 export function downloadText(text: string, filename: string, mimeType = 'text/csv') {
   const url = URL.createObjectURL(new Blob([text], { type: `${mimeType};charset=utf-8` }));
@@ -12,7 +12,7 @@ export function downloadText(text: string, filename: string, mimeType = 'text/cs
 }
 
 /** Raw bytes as base64, so the server can detect the encoding itself. */
-export function readFileAsBase64(file: File): Promise<string> {
+export function readFileAsBase64(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(reader.error ?? new Error('FILE_READ_FAILED'));
@@ -22,6 +22,16 @@ export function readFileAsBase64(file: File): Promise<string> {
     };
     reader.readAsDataURL(file);
   });
+}
+
+/** Banks still export Windows-1252, and reading it as UTF-8 loses letters. */
+export async function readFileAsText(file: Blob): Promise<string> {
+  const bytes = await file.arrayBuffer();
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    return new TextDecoder('windows-1252').decode(bytes);
+  }
 }
 
 export type CopyState = 'idle' | 'copied' | 'failed';
@@ -46,4 +56,17 @@ export function whatsappUrl(text: string): string {
 
 export function mailtoUrl(subject: string, body: string): string {
   return `mailto:?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+}
+
+const WIDE = '(min-width: 861px)';
+/** One menu at a time: the side panel on a computer, the bottom bar on a phone. */
+export function useWide(): boolean {
+  return useSyncExternalStore(
+    (notify) => {
+      const query = matchMedia(WIDE);
+      query.addEventListener('change', notify);
+      return () => query.removeEventListener('change', notify);
+    },
+    () => matchMedia(WIDE).matches,
+  );
 }

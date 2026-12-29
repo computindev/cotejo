@@ -646,12 +646,12 @@ describe('Policy Schemas & API Client', () => {
       expect(apiErr.status).toBe(409);
       expect(apiErr.code).toBe('POLICY_TRANSITION_DENIED');
       expect(apiErr.reason).toBe('CANNOT_SKIP_PROPOSE_STAGE');
-      expect(describePolicyReason(apiErr.reason!)).toContain('propose');
+      expect(describePolicyReason(apiErr.reason!)).toContain('proponer');
       return true;
     });
 
-    expect(describePolicyReason('INSUFFICIENT_SHADOW_MATCHES')).toContain('shadowMatches');
-    expect(describePolicyReason('ARCHIVED_RULE_IS_TERMINAL')).toContain('terminales');
+    expect(describePolicyReason('INSUFFICIENT_SHADOW_MATCHES')).toContain('acierto');
+    expect(describePolicyReason('ARCHIVED_RULE_IS_TERMINAL')).toContain('archivada');
   });
 });
 
@@ -1192,16 +1192,6 @@ describe('Control #2 Bank Reconciliation Schemas, Helpers & Client', () => {
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            count: 1,
-            latestBankSnapshot: null,
-            items: [makeReconciliationItem()],
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        ),
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
             snapshotId: 'snap-1',
             detectedFormat: 'csv',
             status: 'complete',
@@ -1229,15 +1219,8 @@ describe('Control #2 Bank Reconciliation Schemas, Helpers & Client', () => {
       );
     vi.stubGlobal('fetch', fetchMock);
 
-    await fetchReconciliation('exceptions');
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      1,
-      '/api/reconciliation?results=exception,missing_evidence',
-      { credentials: 'include' },
-    );
-
-    await fetchReconciliation('all');
-    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/reconciliation', {
+    await fetchReconciliation();
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/reconciliation', {
       credentials: 'include',
     });
 
@@ -1249,7 +1232,7 @@ describe('Control #2 Bank Reconciliation Schemas, Helpers & Client', () => {
     });
     expect(ingested.snapshotId).toBe('snap-1');
     expect(fetchMock).toHaveBeenNthCalledWith(
-      3,
+      2,
       '/api/ingest/bank-statement',
       expect.objectContaining({ method: 'POST', credentials: 'include' }),
     );
@@ -1260,7 +1243,7 @@ describe('Control #2 Bank Reconciliation Schemas, Helpers & Client', () => {
     });
     expect(linked.linkId).toBe('link-1');
     expect(fetchMock).toHaveBeenNthCalledWith(
-      4,
+      3,
       '/api/obligations/obl-4002/credit-notes',
       expect.objectContaining({
         method: 'POST',
@@ -1753,28 +1736,6 @@ describe('Control #3 Duplicates Schemas, Helpers & Client', () => {
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            count: 0,
-            windowDays: 7,
-            latestRcvSnapshot: null,
-            items: [],
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        ),
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            count: 0,
-            windowDays: 30,
-            latestRcvSnapshot: null,
-            items: [],
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        ),
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
             scannedCount: 5,
             windowDays: 14,
             exceptionCount: 2,
@@ -1796,27 +1757,13 @@ describe('Control #3 Duplicates Schemas, Helpers & Client', () => {
       );
     vi.stubGlobal('fetch', fetchMock);
 
-    await fetchDuplicates('exceptions');
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      1,
-      '/api/duplicates?results=exception,missing_evidence',
-      { credentials: 'include' },
-    );
-
-    await fetchDuplicates('exceptions', 14);
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      2,
-      '/api/duplicates?results=exception,missing_evidence&windowDays=14',
-      { credentials: 'include' },
-    );
-
-    await fetchDuplicates('all');
-    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/duplicates', {
+    await fetchDuplicates();
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/duplicates?windowDays=7&limit=500', {
       credentials: 'include',
     });
 
-    await fetchDuplicates('all', 30);
-    expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/duplicates?windowDays=30', {
+    await fetchDuplicates(14);
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/duplicates?windowDays=14&limit=500', {
       credentials: 'include',
     });
 
@@ -1824,7 +1771,7 @@ describe('Control #3 Duplicates Schemas, Helpers & Client', () => {
     expect(scanned.scannedCount).toBe(5);
     expect(scanned.exceptionCount).toBe(2);
     expect(fetchMock).toHaveBeenNthCalledWith(
-      5,
+      3,
       '/api/duplicates/scan',
       expect.objectContaining({
         method: 'POST',
@@ -2278,16 +2225,6 @@ describe('Control #4 Claim Window (Ley 19.983) Schemas, Helpers & Client', () =>
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            count: 0,
-            latestRcvSnapshot: null,
-            items: [],
-          }),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        ),
-      )
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
             scannedCount: 7,
             exceptionCount: 1,
             cleanCount: 5,
@@ -2323,16 +2260,9 @@ describe('Control #4 Claim Window (Ley 19.983) Schemas, Helpers & Client', () =>
       );
     vi.stubGlobal('fetch', fetchMock);
 
-    const exceptions = await fetchClaimWindow('exceptions');
-    expect(exceptions.count).toBe(1);
-    expect(fetchMock).toHaveBeenNthCalledWith(
-      1,
-      '/api/claim-window?results=exception,missing_evidence',
-      { credentials: 'include' },
-    );
-
-    await fetchClaimWindow('all');
-    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/claim-window', {
+    const claimWindow = await fetchClaimWindow();
+    expect(claimWindow.count).toBe(1);
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/claim-window?limit=500', {
       credentials: 'include',
     });
 
@@ -2340,7 +2270,7 @@ describe('Control #4 Claim Window (Ley 19.983) Schemas, Helpers & Client', () =>
     expect(scanned.scannedCount).toBe(7);
     expect(scanned.exceptionCount).toBe(1);
     expect(fetchMock).toHaveBeenNthCalledWith(
-      3,
+      2,
       '/api/claim-window/scan',
       expect.objectContaining({
         method: 'POST',
@@ -2351,7 +2281,7 @@ describe('Control #4 Claim Window (Ley 19.983) Schemas, Helpers & Client', () =>
 
     await scanClaimWindow();
     expect(fetchMock).toHaveBeenNthCalledWith(
-      4,
+      3,
       '/api/claim-window/scan',
       expect.objectContaining({
         method: 'POST',

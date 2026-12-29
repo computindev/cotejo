@@ -13,11 +13,16 @@ import {
   detectChileanBankProfile,
   type ChileanBankProfileId,
 } from './bank-profiles.js';
-import { detectBankStatementEntityMismatch, sniffFinancialFile } from './file-sniffer.js';
+import {
+  FILE_FORMAT_COMPATIBILITY_MATRIX,
+  SNIFFER_LIMITS,
+  detectBankStatementEntityMismatch,
+  sniffFinancialFile,
+} from './file-sniffer.js';
 import { parseBankStatementCsv, parseBankStatementOfx } from './bank-statement-parser.js';
 import { parseSiiRcvCsv } from './sii-rcv-parser.js';
 import { computeRutDv } from './rut.js';
-import { parseSiiRpetcCsv, rpetcQueryWindow } from './sii-rpetc-parser.js';
+import { parseSiiRpetcCsv, parseSiiRpetcXml, rpetcQueryWindow } from './sii-rpetc-parser.js';
 
 // ---------------------------------------------------------------------------
 // Test fixtures: minimal ZIP / XLSX writer (stored + deflate) using node:zlib only.
@@ -754,5 +759,133 @@ describe('sniffFinancialFile — precedence, fail-closed rejections and cross-RU
     expect(
       detectBankStatementEntityMismatch({ contentText: csv, expectedEntityRut: '77111222-6' }),
     ).toBeNull();
+  });
+
+  it('Issue #9: flags partial RPETC filters, unconfirmed layouts, unknown doc types, RCV doc-type mismatch, empty bank CSV, gzip, and row limits', () => {
+    const SII_TXT_HEADER =
+      'VENDEDOR;ESTADO_CESION;DEUDOR;MAIL_DEUDOR;TIPO_DOC;NOMBRE_DOC;FOLIO_DOC;FCH_EMIS_DTE;MNT_TOTAL;CEDENTE;RZ_CEDENTE;MAIL_CEDENTE;CESIONARIO;RZ_CESIONARIO;MAIL_CESIONARIO;FCH_CESION;MNT_CESION;FCH_VENCIMIENTO';
+    const syntheticRow = `66666666-6;Cesion Vigente;${EXPECTED_ENTITY_RUT};null;33;Factura Electronica;5050;2026-11-01;1000000;66666666-6;PROVEEDOR SINTETICO SPA;a@s.example;88888888-8;FACTORING SINTETICO SPA;b@s.example;2026-11-05 10:00;1000000;2026-12-05`;
+
+    // 1. Partial filters in DATOS_CONSULTA must prevent complete while preserving positive cessions.
+    for (const extraFilter of [
+      'CEDENTE=66666666-6',
+      'RUT_CEDENTE=66666666-6',
+      'CESIONARIO=88888888-8',
+      'FOLIO=5050',
+      'TIPO_DOC=33',
+      'ESTADO=VIGENTE',
+    ]) {
+      const txt = [
+        `DATOS_CONSULTA; RUT=${EXPECTED_ENTITY_RUT};TIPO_CONSULTA=DEUDOR;DESDE_DDMMAAAA=01112026;HASTA_DDMMAAAA=30112026;${extraFilter}`,
+        SII_TXT_HEADER,
+        syntheticRow,
+      ].join('\r\n');
+      const parsed = parseSiiRpetcCsv(txt);
+      expect(parsed.cessions).toHaveLength(1);
+      expect(parsed.query?.partialFilters).toEqual([extraFilter]);
+      expect(parsed.warnings.some((w) => w.startsWith('RPETC_PARTIAL_FILTER'))).toBe(true);
+
+      const sniffed = sniffFinancialFile({ contentText: txt, expectedEntityRut: EXPECTED_ENTITY_RUT });
+      expect(sniffed).toMatchObject({
+        kind: 'sii_rpetc_csv',
+        recordCount: 1,
+        reasonCode: 'RPETC_PARTIAL_FILTER',
+        willDowngradeToPartial: true,
+        coveredPeriod: null,
+      });
+    }
+
+    // 2. DATOS_CONSULTA paired with a non-official 6-column CSV layout -> RPETC_UNCONFIRMED_LAYOUT
+    const unconfirmedLayout = [
+      `DATOS_CONSULTA; RUT=${EXPECTED_ENTITY_RUT};TIPO_CONSULTA=DEUDOR;DESDE_DDMMAAAA=01112026;HASTA_DDMMAAAA=30112026`,
+      'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion',
+      '66666666-6;33;5050;88888888-8;Factoring Sintetico S.A.;01/11/2026',
+    ].join('\n');
+    expect(
+      sniffFinancialFile({ contentText: unconfirmedLayout, expectedEntityRut: EXPECTED_ENTITY_RUT }),
+    ).toMatchObject({
+      kind: 'sii_rpetc_csv',
+      reasonCode: 'RPETC_UNCONFIRMED_LAYOUT',
+      willDowngradeToPartial: true,
+      coveredPeriod: null,
+    });
+
+    // 3. Unknown TIPO_DOC in RPETC TXT and XML emits warning (never silent complete)
+    const unknownDocTxt = [
+      `DATOS_CONSULTA; RUT=${EXPECTED_ENTITY_RUT};TIPO_CONSULTA=DEUDOR;DESDE_DDMMAAAA=01112026;HASTA_DDMMAAAA=30112026`,
+      SII_TXT_HEADER,
+      syntheticRow.replace(';33;', ';99;'),
+    ].join('\r\n');
+    expect(parseSiiRpetcCsv(unknownDocTxt).warnings.some((w) => /unknown SII document type/i.test(w))).toBe(true);
+    expect(
+      sniffFinancialFile({ contentText: unknownDocTxt, expectedEntityRut: EXPECTED_ENTITY_RUT })
+        .willDowngradeToPartial,
+    ).toBe(true);
+
+    const unknownDocXml = `<?xml version="1.0" encoding="ISO-8859-1"?><AEC><Cesion><IdDTE><TipoDTE>99</TipoDTE><RUTEmisor>66666666-6</RUTEmisor><RUTReceptor>${EXPECTED_ENTITY_RUT}</RUTReceptor><Folio>5050</Folio></IdDTE><Cesionario><RUT>88888888-8</RUT><RazonSocial>Factoring Sintetico S.A.</RazonSocial></Cesionario><FchCesion>2026-11-01</FchCesion></Cesion></AEC>`;
+    expect(parseSiiRpetcXml(unknownDocXml).warnings.some((w) => /unknown SII document type/i.test(w))).toBe(true);
+
+    // 4. RCV filename document type disagreeing with Tipo Doc column emits warning (downgrades to partial)
+    const mismatchRcv = [
+      'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+      '34;66666666-6;Proveedor Sintetico SpA;5050;01/11/2026;1000000',
+    ].join('\n');
+    const parsedMismatch = parseSiiRcvCsv(mismatchRcv, {
+      filename: `RCV_COMPRA_REGISTRO_${EXPECTED_ENTITY_RUT}_202611_33.csv`,
+    });
+    expect(parsedMismatch.rows).toHaveLength(1);
+    expect(parsedMismatch.warnings.some((w) => /does not match filename type/i.test(w))).toBe(true);
+    expect(
+      sniffFinancialFile({
+        filename: `RCV_COMPRA_REGISTRO_${EXPECTED_ENTITY_RUT}_202611_33.csv`,
+        contentText: mismatchRcv,
+        expectedEntityRut: EXPECTED_ENTITY_RUT,
+      }).willDowngradeToPartial,
+    ).toBe(true);
+
+    // 5. Empty bank CSV (header + footer, 0 transactions) emits warning (degrades to partial)
+    const emptyBankCsv = [
+      'Banco de Chile;Cartola Histórica',
+      'Fecha;Descripción;Canal o Sucursal;Cargos (CLP);Abonos (CLP);Saldo (CLP)',
+      'Total cargos;;;0;;',
+    ].join('\n');
+    const parsedEmptyBank = parseBankStatementCsv(emptyBankCsv);
+    expect(parsedEmptyBank.transactions).toEqual([]);
+    expect(parsedEmptyBank.warnings.some((w) => /no transaction rows/i.test(w))).toBe(true);
+    expect(sniffFinancialFile({ contentText: emptyBankCsv })).toMatchObject({
+      kind: 'bank_csv',
+      recordCount: 0,
+      willDowngradeToPartial: true,
+    });
+
+    // 6. Gzip archive is rejected atomically with GZIP_NOT_SUPPORTED
+    const gzipBytes = zlib.gzipSync(Buffer.from('hello,world\n', 'utf8'));
+    expect(sniffFinancialFile({ filename: 'compras.csv.gz', bytes: gzipBytes })).toMatchObject({
+      kind: 'unsupported',
+      container: 'binary',
+      reasonCode: 'GZIP_NOT_SUPPORTED',
+      willDowngradeToPartial: true,
+    });
+
+    // 7. Text files exceeding SNIFFER_LIMITS.maxRows are rejected atomically with FILE_TOO_MANY_ROWS
+    const tooManyRows = `${'a\n'.repeat(SNIFFER_LIMITS.maxRows)}b\n`;
+    expect(sniffFinancialFile({ filename: 'huge.csv', contentText: tooManyRows })).toMatchObject({
+      kind: 'unsupported',
+      reasonCode: 'FILE_TOO_MANY_ROWS',
+      willDowngradeToPartial: true,
+    });
+
+    // 8. Public compatibility matrix marks zero formats as enabled for pilots before private corroboration
+    expect(FILE_FORMAT_COMPATIBILITY_MATRIX.length).toBeGreaterThanOrEqual(6);
+    expect(
+      FILE_FORMAT_COMPATIBILITY_MATRIX.every(
+        (entry) =>
+          entry.pilotStatus === 'uncorroborated_disabled' ||
+          entry.pilotStatus === 'rejected_atomically',
+      ),
+    ).toBe(true);
+    expect(
+      FILE_FORMAT_COMPATIBILITY_MATRIX.some((entry) => entry.id === 'sii_rpetc_txt_deudor_unfiltered'),
+    ).toBe(true);
   });
 });

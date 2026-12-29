@@ -422,11 +422,19 @@ export function parseSiiRcvCsv(
       }
       const issuerRut = normalizeRut(cells[colRut] ?? '');
       const folio = canonicalizeFolio(cells[colFolio] ?? '');
-      const rawTipo = fileDocType ?? (cells[colTipo] ?? '').trim();
+      const rawTipo = colTipo >= 0 ? (cells[colTipo] ?? '').trim() : (fileDocType ?? '');
       const documentType = mapSiiDocType(rawTipo);
       if (documentType === 'other') {
         warnings.push(
           `Row ${idx + 1}: unknown SII document type "${rawTipo}" mapped to "other"`,
+        );
+      } else if (
+        filenameMeta?.docType &&
+        colTipo >= 0 &&
+        mapSiiDocType(filenameMeta.docType) !== documentType
+      ) {
+        warnings.push(
+          `Row ${idx + 1}: document type "${rawTipo}" does not match filename type "${filenameMeta.docType}"`,
         );
       }
       const issuedAt = parseChileanDate(cells[colFecha] ?? '');

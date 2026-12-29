@@ -132,6 +132,9 @@ function findRpetcQueryProblem(parsed: RpetcParseResult, entityRut: string | nul
   if (!entityRut || parsed.query.holderRut !== normalizeRut(entityRut)) {
     return 'RPETC_ENTITY_UNVERIFIED: the file RUT does not match the active company';
   }
+  if (parsed.query.partialFilters && parsed.query.partialFilters.length > 0) {
+    return `RPETC_PARTIAL_FILTER: the file was queried with extra filters (${parsed.query.partialFilters.join(', ')})`;
+  }
   return null;
 }
 
@@ -144,21 +147,27 @@ export async function commitRpetc(
     effectiveAt: Date;
     validUntil: Date;
     recordedBy: string;
+    attestFreshDownload?: boolean;
   },
 ) {
   const { parsed } = input;
   const entity = await getEntityProfile(pool, scope);
   const problem = findRpetcQueryProblem(parsed, entity?.rut ?? null);
-  const warnings = problem ? [...parsed.warnings, problem] : parsed.warnings;
-  const status: SourceCoverageStatus =
+  const problemCode = problem?.split(':')[0] ?? '';
+  const warnings =
+    problem && (!problemCode || !parsed.warnings.some((w) => w.startsWith(problemCode)))
+      ? [...parsed.warnings, problem]
+      : [...parsed.warnings];
+  const requestedStatus: SourceCoverageStatus =
     input.status === 'complete' && warnings.length > 0 ? 'partial' : input.status;
 
   const batch = await recordRpetcBatchAtomic(pool, scope, {
-    status,
+    status: requestedStatus,
     effectiveAt: input.effectiveAt,
     validUntil: input.validUntil,
     payloadSha256: parsed.payloadSha256,
     recordedBy: input.recordedBy,
+    attestFreshDownload: input.attestFreshDownload ?? false,
     ...(parsed.query && !problem ? rpetcQueryWindow(parsed.query) : {}),
     cessions: parsed.cessions.map((ces) => ({
       issuerRut: ces.issuerRut,
@@ -172,6 +181,13 @@ export async function commitRpetc(
     // so no previously green invoice stays exportable while new evidence is applied.
     reevaluateAll: true,
   });
+
+  if (batch.reimportedFromEffectiveAt) {
+    warnings.push(
+      `RPETC_REIMPORTED_PAYLOAD: identical bytes were previously recorded for download ${batch.reimportedFromEffectiveAt.toISOString()}; re-importing an old file cannot renew coverage`,
+    );
+  }
+  const status = batch.effectiveStatus;
 
   const reevaluated = (batch.reevaluatedAll ?? batch.reevaluatedMatched ?? []).map((r) => ({
     obligationId: r.obligationId,

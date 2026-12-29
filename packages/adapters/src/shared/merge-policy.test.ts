@@ -148,6 +148,48 @@ describe('Fail-Closed PR Risk Tier Classifier (.github/merge-policy.json)', () =
     ]);
     expect(copyBlankOldPath.tier).toBe('high');
     expect(copyBlankOldPath.reasons[0]).toContain('INCOMPLETE_RENAME_OR_COPY_METADATA');
+
+    // Missing or invalid file modes MUST fail closed to high (never assume 100644)
+    const missingModesModify = classifyDiffEntries([
+      {
+        status: 'M',
+        path: 'docs/OMITTED-REVENUE-13W-CASHFLOW.md',
+      },
+    ]);
+    expect(missingModesModify.tier).toBe('high');
+    expect(missingModesModify.reasons[0]).toContain('INCOMPLETE_OR_INVALID_FILE_MODE');
+
+    const missingNewModeAdd = classifyDiffEntries([
+      {
+        status: 'A',
+        path: 'docs/OMITTED-REVENUE-13W-CASHFLOW.md',
+      },
+    ]);
+    expect(missingNewModeAdd.tier).toBe('high');
+    expect(missingNewModeAdd.reasons[0]).toContain('INCOMPLETE_OR_INVALID_FILE_MODE');
+
+    const invalidOctalMode = classifyDiffEntries([
+      {
+        status: 'M',
+        path: 'docs/OMITTED-REVENUE-13W-CASHFLOW.md',
+        oldMode: '100644',
+        newMode: 'invalid',
+      },
+    ]);
+    expect(invalidOctalMode.tier).toBe('high');
+    expect(invalidOctalMode.reasons[0]).toContain('INCOMPLETE_OR_INVALID_FILE_MODE');
+
+    // Gitlink/submodule mode (160000) MUST escalate to high
+    const gitlinkMode = classifyDiffEntries([
+      {
+        status: 'M',
+        path: 'docs/OMITTED-REVENUE-13W-CASHFLOW.md',
+        oldMode: '160000',
+        newMode: '160000',
+      },
+    ]);
+    expect(gitlinkMode.tier).toBe('high');
+    expect(gitlinkMode.reasons[0]).toContain('NON_REGULAR_FILE_MODE');
   });
 
   it('loads default classification policy strictly from the trusted base git ref and fails closed when absent', async () => {

@@ -891,16 +891,21 @@ export async function loadReadinessFactsInTx(
     const receivedMonth = row.sii_received_at
       ? row.sii_received_at.toISOString().slice(0, 7).replace('-', '')
       : null;
-    const scopedBucketsForObl = [
-      rcvBucketByKey.get(oblMonth),
-      ...(receivedMonth && receivedMonth !== oblMonth ? [rcvBucketByKey.get(receivedMonth)] : []),
-    ].filter((b): b is NonNullable<typeof b> => b !== undefined);
-    const rcvBucketsForObl =
-      scopedBucketsForObl.length > 0
-        ? scopedBucketsForObl
-        : unscopedRcvBucket
-          ? [unscopedRcvBucket]
-          : [];
+    // Resolve the RCV freshness bucket independently for each relevant month:
+    // if a month lacks a scoped monthly snapshot, fall back to `unscopedRcvBucket`
+    // for THAT month so uploading a closed historical month never masks an expired
+    // unscoped snapshot for another month (e.g. cross-month emitted vs received).
+    const relevantMonths =
+      receivedMonth && receivedMonth !== oblMonth ? [oblMonth, receivedMonth] : [oblMonth];
+    const rcvEntriesForObl = relevantMonths
+      .map((month) => ({
+        month,
+        bucket: rcvBucketByKey.get(month) ?? unscopedRcvBucket,
+      }))
+      .filter(
+        (entry): entry is { month: string; bucket: NonNullable<typeof unscopedRcvBucket> } =>
+          entry.bucket !== null,
+      );
     const rcvSnapshotPartial =
       row.document_type === 'dte_61' ? false : latestRcvPartial || rcvPartialOblIds.has(row.id);
     const bankSnapshotPartial = row.document_type === 'dte_61' ? false : latestBankPartial;
@@ -908,20 +913,22 @@ export async function loadReadinessFactsInTx(
       row.document_type !== 'dte_61' && latestBankExpired
         ? bankCoverageGap('BANK_STATEMENT_EXPIRED', coverage.bank_feed?.coveredPeriod ?? null)
         : undefined;
-    const expiredRcvBucketsForObl =
+    const expiredRcvEntriesForObl =
       row.document_type === 'dte_61'
         ? []
-        : rcvBucketsForObl.filter(
-            (b) => !b.isClosed && b.validUntil.getTime() <= evaluatedAt.getTime(),
+        : rcvEntriesForObl.filter(
+            ({ bucket }) => !bucket.isClosed && bucket.validUntil.getTime() <= evaluatedAt.getTime(),
           );
+    const expiredMonthsForObl = Array.from(
+      new Set(
+        expiredRcvEntriesForObl
+          .map(({ month, bucket }) => (bucket.monthKey !== 'unscoped' ? bucket.monthKey : month))
+          .filter((k) => k !== 'unscoped'),
+      ),
+    );
     const purchasesCoverage =
-      expiredRcvBucketsForObl.length > 0
-        ? purchasesCoverageGap(
-            [],
-            expiredRcvBucketsForObl
-              .map((b) => b.monthKey)
-              .filter((k) => k !== 'unscoped'),
-          )
+      expiredRcvEntriesForObl.length > 0
+        ? purchasesCoverageGap([], expiredMonthsForObl)
         : undefined;
     const facts: PaymentReadinessFacts = {
       obligationId: row.id,

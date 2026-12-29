@@ -924,5 +924,172 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
     });
     expect(okRenewed.status).toBe(200);
     expect(okRenewed.headers.get('content-type')).toContain('text/csv');
+
+    // 5. Cross-month invoice unscoped fallback per unmatched month (Codex Round 3 P1):
+    //    Invoice emitted in closed historical month (e.g. Oct) and received by SII in current month
+    //    (e.g. Dec), loaded via an EXPIRED unscoped RCV. Uploading a closed historical RCV for Oct
+    //    MUST NOT mask the expired unscoped fallback for Dec; export stays blocked (0 CSV bytes)
+    //    until Dec is covered by a fresh RCV!
+    const crossCo = await createSyntheticCompany('Cross-Month RCV Fallback SpA', '77.520.011-1');
+    const crossIssuedStr = toDdSlashMmSlashYyyy(closedMonthDate);
+    const crossReceivedStr = toDdSlashMmSlashYyyy(issuedRecent);
+    const crossRcvCsv = [
+      RCV_HEADER,
+      `33;${SUPPLIER_RUT};Proveedor Sintetico SpA;7980;${crossIssuedStr};${crossReceivedStr};610000`,
+    ].join('\r\n');
+
+    // Step 1: Expired unscoped RCV (`compras.csv` -> month_key = 'unscoped')
+    expect(
+      (await crossCo.guidedUpload('compras.csv', crossRcvCsv, { downloadedAt: expired26hAgo }))
+        .status,
+    ).toBe(200);
+
+    // Fresh contiguous RPETC covering from closedMonthDate through today
+    let cCursor = new Date(Date.UTC(closedMonthDate.getUTCFullYear(), closedMonthDate.getUTCMonth(), 1));
+    while (cCursor.getTime() <= now.getTime()) {
+      const cEnd = new Date(Date.UTC(cCursor.getUTCFullYear(), cCursor.getUTCMonth() + 1, 0));
+      const chunkTo = cEnd.getTime() < toDate.getTime() ? cEnd : toDate;
+      const chunkTxt = buildRpetcTxt({ holderRut: '77520011-1', from: cCursor, to: chunkTo });
+      expect(
+        (
+          await crossCo.guidedUpload(`cesiones-cm-${cCursor.toISOString().slice(0, 7)}.txt`, chunkTxt, {
+            downloadedAt: freshNow,
+            attestComplete: true,
+          })
+        ).status,
+      ).toBe(200);
+      cCursor = new Date(Date.UTC(cCursor.getUTCFullYear(), cCursor.getUTCMonth() + 1, 1));
+    }
+
+    // Step 2: Upload complete closed historical RCV ONLY for the emission month (`closedYyyyMm`)
+    expect(
+      (
+        await crossCo.guidedUpload(
+          `RCV_COMPRA_REGISTRO_77520011-1_${closedYyyyMm}.csv`,
+          buildRcvCsv('7981', 220_000, closedMonthDate),
+          { downloadedAt: downloaded48hAgo },
+        )
+      ).status,
+    ).toBe(200);
+
+    // Cross-month invoice 7980 MUST STILL be blocked because its received month (`currMonthYyyyMm`)
+    // has no scoped snapshot and independently falls back to the expired `unscoped` bucket!
+    const semCrossBlocked = await crossCo.semaforo();
+    const crossItemBlocked = semCrossBlocked.items.find((i) => i.folio === '7980')!;
+    expect(crossItemBlocked.readiness.exportable).toBe(false);
+    expect(crossItemBlocked.readiness.blockers).toContain('PURCHASES_MONTH_MISSING');
+    const blockedCrossExport = await crossCo.req('/api/export/payment-batch', {
+      body: { obligationIds: [crossItemBlocked.obligationId] },
+    });
+    expect(blockedCrossExport.status).toBe(409);
+    expect(blockedCrossExport.headers.get('content-disposition')).toBeNull();
+
+    // Step 3: Upload a genuinely fresh scoped RCV for the received month (`currMonthYyyyMm`) -> unblocks 7980!
+    const freshCurrMonthRcv = await crossCo.guidedUpload(
+      `RCV_COMPRA_REGISTRO_77520011-1_${currMonthYyyyMm}.csv`,
+      crossRcvCsv,
+      { downloadedAt: freshNow, attestFreshDownload: true },
+    );
+    expect(freshCurrMonthRcv.status).toBe(200);
+    expect(freshCurrMonthRcv.json.status).toBe('complete');
+    const semCrossOk = await crossCo.semaforo();
+    const crossItemOk = semCrossOk.items.find((i) => i.folio === '7980')!;
+    expect(crossItemOk.readiness.state).toBe('por_aprobar');
+    const crossOblId = await crossCo.approveFolio('7980');
+    const okCrossExport = await crossCo.req('/api/export/payment-batch', {
+      body: { obligationIds: [crossOblId] },
+    });
+    expect(okCrossExport.status).toBe(200);
+    expect(okCrossExport.headers.get('content-type')).toContain('text/csv');
+
+    // 6. Multi-account bank coverage persisted per individual account key (Codex Round 3 P2):
+    //    Uploading a multi-account bank statement persists distinct snapshots per constituent account
+    //    (NEVER a synthetic comma-joined key). When it expires, refreshing only 1 of 2 accounts
+    //    keeps BANK_STATEMENT_EXPIRED active (409, 0 CSV bytes), and refreshing the 2nd account
+    //    clears the blocker and enables CSV export!
+    const multiAcctCo = await createSyntheticCompany('Multi-Account Bank SpA', '77.520.012-K');
+    await multiAcctCo.guidedUpload(
+      `RCV_COMPRA_REGISTRO_77520012-K_${currMonthYyyyMm}.csv`,
+      buildRcvCsv('7990', 880_000, issuedRecent),
+      { downloadedAt: freshNow },
+    );
+    await multiAcctCo.guidedUpload(
+      'cesiones-ma.txt',
+      buildRpetcTxt({ holderRut: '77520012-K', from: fromDate, to: toDate }),
+      { downloadedAt: freshNow, attestComplete: true },
+    );
+    const multiOblId = await multiAcctCo.approveFolio('7990');
+
+    const day2YyyyMmDd = new Date(now.getTime() - 2 * DAY_MS).toISOString().slice(0, 10).replace(/-/g, '');
+    const day1YyyyMmDd = new Date(now.getTime() - 1 * DAY_MS).toISOString().slice(0, 10).replace(/-/g, '');
+    const multiAccountOfx = [
+      '<OFX>',
+      '<BANKMSGSRSV1>',
+      `<STMTTRNRS><STMTRS><CURDEF>CLP<BANKACCTFROM><ACCTID>11110001</BANKACCTFROM><BANKTRANLIST><DTSTART>${day2YyyyMmDd}000000[0:GMT]<DTEND>${day1YyyyMmDd}235959[0:GMT]<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>${day2YyyyMmDd}<TRNAMT>500000<FITID>MA-A1<MEMO>Abono Cta 1</STMTTRN></BANKTRANLIST></STMTRS></STMTTRNRS>`,
+      `<STMTTRNRS><STMTRS><CURDEF>CLP<BANKACCTFROM><ACCTID>22220002</BANKACCTFROM><BANKTRANLIST><DTSTART>${day2YyyyMmDd}000000[0:GMT]<DTEND>${day1YyyyMmDd}235959[0:GMT]<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>${day1YyyyMmDd}<TRNAMT>750000<FITID>MA-B1<MEMO>Abono Cta 2</STMTTRN></BANKTRANLIST></STMTRS></STMTTRNRS>`,
+      '</BANKMSGSRSV1>',
+      '</OFX>',
+    ].join('\n');
+
+    // Step 1: Expired multi-account OFX
+    const multiUpload = await multiAcctCo.guidedUpload('cartola-multi.ofx', multiAccountOfx, {
+      downloadedAt: expired26hAgo,
+    });
+    expect(multiUpload.status).toBe(200);
+    expect(multiUpload.json.status).toBe('complete');
+
+    // Confirm two individual account_key rows were persisted (zero comma-joined synthetic keys)
+    const persistedAcctKeys = await withTenantTx(runtimePool, multiAcctCo.scope, async (client) => {
+      const res = await client.query<{ account_key: string | null }>(
+        `SELECT account_key FROM source_snapshots WHERE source = 'bank_feed' ORDER BY account_key ASC`,
+      );
+      return res.rows.map((r) => r.account_key);
+    });
+    expect(persistedAcctKeys).toHaveLength(2);
+    expect(persistedAcctKeys.every((k) => typeof k === 'string' && !k.includes(','))).toBe(true);
+
+    const semMultiExpired = await multiAcctCo.semaforo();
+    expect(semMultiExpired.coverage.bank_feed?.fresh).toBe(false);
+    expect(semMultiExpired.items[0]!.readiness.blockers).toContain('BANK_STATEMENT_EXPIRED');
+
+    // Step 2: Refresh ONLY Account 1 (`11110001`) -> Account 2 is still expired -> export MUST stay blocked!
+    const acct1Csv = [
+      'Cuenta: 11110001',
+      BANK_HEADER,
+      `${toDdSlashMmSlashYyyy(new Date(now.getTime() - 1 * DAY_MS))};Abono Renovado Cta 1;;900.000;;REF-A1;OP-MA-A2`,
+    ].join('\r\n');
+    expect(
+      (await multiAcctCo.guidedUpload('cartola-cta1.csv', acct1Csv, { downloadedAt: freshNow }))
+        .status,
+    ).toBe(200);
+
+    const semOnlyOneRefreshed = await multiAcctCo.semaforo();
+    expect(semOnlyOneRefreshed.coverage.bank_feed?.fresh).toBe(false);
+    expect(semOnlyOneRefreshed.items[0]!.readiness.blockers).toContain('BANK_STATEMENT_EXPIRED');
+    const blockedPartialRefresh = await multiAcctCo.req('/api/export/payment-batch', {
+      body: { obligationIds: [multiOblId] },
+    });
+    expect(blockedPartialRefresh.status).toBe(409);
+    expect(blockedPartialRefresh.headers.get('content-disposition')).toBeNull();
+
+    // Step 3: Refresh Account 2 (`22220002`) -> BOTH constituent accounts are fresh -> export succeeds!
+    const acct2Csv = [
+      'Cuenta: 22220002',
+      BANK_HEADER,
+      `${toDdSlashMmSlashYyyy(new Date(now.getTime() - 1 * DAY_MS))};Abono Renovado Cta 2;;950.000;;REF-B1;OP-MA-B2`,
+    ].join('\r\n');
+    expect(
+      (await multiAcctCo.guidedUpload('cartola-cta2.csv', acct2Csv, { downloadedAt: freshNow }))
+        .status,
+    ).toBe(200);
+
+    const semBothRefreshed = await multiAcctCo.semaforo();
+    expect(semBothRefreshed.coverage.bank_feed?.fresh).toBe(true);
+    expect(semBothRefreshed.items[0]!.readiness.exportable).toBe(true);
+    const okMultiExport = await multiAcctCo.req('/api/export/payment-batch', {
+      body: { obligationIds: [multiOblId] },
+    });
+    expect(okMultiExport.status).toBe(200);
+    expect(okMultiExport.headers.get('content-type')).toContain('text/csv');
   });
 });

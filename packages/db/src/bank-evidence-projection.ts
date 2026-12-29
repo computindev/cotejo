@@ -65,6 +65,7 @@ export interface IngestBankTransactionRecord
   sourceSnapshotId?: string | undefined;
   recordedAt?: Date | undefined;
   rawHash?: string | undefined;
+  accountKey?: string | null | undefined;
 }
 
 export interface BankTxEvidenceRow {

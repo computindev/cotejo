@@ -288,6 +288,10 @@ export async function commitBankStatement(
     parsed.warnings.some((w) => !DEDUP_WARNING_RE.test(w)) ||
     (parsed.transactions.length === 0 && parsed.warnings.length > 0);
   const rawHashById = new Map(parsed.transactions.map((tx) => [tx.id, tx.rawHash]));
+  const accountKeyById = new Map(parsed.transactions.map((tx) => [tx.id, tx.accountKey ?? null]));
+  const accountKeys = parsed.accountKey
+    ? Array.from(new Set(parsed.accountKey.split(',').map((part) => part.trim() || null)))
+    : [null];
   const periodWindow = parsed.period
     ? computeDayRangeWindow(parsed.period.from, parsed.period.to)
     : null;
@@ -299,13 +303,18 @@ export async function commitBankStatement(
     transactions: toBankTransactionInputs(parsed.transactions, {
       sourceSnapshotId: 'pending',
       recordedAt: input.effectiveAt,
-    }).map((tx) => ({ ...tx, rawHash: rawHashById.get(tx.id) })),
+    }).map((tx) => ({
+      ...tx,
+      rawHash: rawHashById.get(tx.id),
+      accountKey: accountKeyById.get(tx.id) ?? null,
+    })),
     status: input.status === 'complete' && hasRealWarnings ? 'partial' : input.status,
     validUntil: cappedValidUntil,
     payloadSha256: parsed.payloadSha256,
     effectiveAt: input.effectiveAt,
     ...(periodWindow ?? {}),
-    accountKey: parsed.accountKey || null,
+    accountKey: accountKeys.length === 1 ? (accountKeys[0] ?? null) : null,
+    accountKeys,
     attestFreshDownload: input.attestFreshDownload ?? false,
     recordedBy: input.recordedBy,
   });

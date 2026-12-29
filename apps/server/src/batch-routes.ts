@@ -113,6 +113,7 @@ function describeBlocker(
       return `RECONCILIATION_BLOCKED:${blocker}`;
     case 'UNLINKED_CREDIT_NOTE':
     case 'AMBIGUOUS_BANK_PAYMENT':
+    case 'BANK_STATEMENT_PARTIAL':
     case 'RCV_SNAPSHOT_PARTIAL':
       return blocker;
     default:

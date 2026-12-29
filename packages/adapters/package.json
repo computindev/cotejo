@@ -33,6 +33,10 @@
       "types": "./src/eval/index.ts",
       "default": "./src/eval/index.ts"
     },
+    "./cycles": {
+      "types": "./src/cycles/index.ts",
+      "default": "./src/cycles/index.ts"
+    },
     "./live": {
       "types": "./src/live/index.ts",
       "default": "./src/live/index.ts"

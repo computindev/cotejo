@@ -1711,5 +1711,88 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     );
     expect(epsHold).toBeDefined();
     expect(epsHold!.ambiguityReason).toBe('MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT');
+
+    // Regression (Codex P2): 100k invoice gets 40k installment via batch reconciliation, then
+    // folio-less 60k installment via legacy `/api/ingest/bank-statement` (lands in pending outflows),
+    // and human assigns it via `/api/reconciliation/pending-outflows/:id/assign` -> Control #2
+    // MUST reproject and coalesce installments cleanly (no phantom `DUPLICATE_PAYMENT_DETECTED`)!
+    const SUPPLIER_F_RUT = '76888999-6';
+    const rcvAssignInst = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_F_RUT};Proveedor Zeta Sintetico S.A.;9111;${issueDateStr};100000`,
+        ].join('\n'),
+      }),
+    });
+    expect(rcvAssignInst.status).toBe(200);
+    const obl9111 = (
+      (await rcvAssignInst.json()) as { results: Array<{ obligationId: string; folio: string }> }
+    ).results.find((r) => r.folio === '9111')!.obligationId;
+
+    // 1) 40k installment via batch reconciliation
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus2};TEF Factura 9111 abono uno;40000;0;OP-9111-BATCH-40;${SUPPLIER_F_RUT}`,
+            ].join('\n'),
+            accountKey: 'cta-clp-01',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 2) Folio-less 60k installment via legacy `/api/ingest/bank-statement` -> pending outflow
+    expect(
+      (
+        await app.request('/api/ingest/bank-statement', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            format: 'csv',
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus1};Transferencia saldo proveedor sin referencia;60000;0;OP-9111-PEND-60;${SUPPLIER_F_RUT}`,
+            ].join('\n'),
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const pendingOutflowsJson = (await (
+      await app.request('/api/reconciliation/pending-outflows', {
+        headers: { authorization: 'Bearer cfo-a' },
+      })
+    ).json()) as { items: Array<{ id: string; fitId: string }> };
+    const pend60 = pendingOutflowsJson.items.find((p) => p.fitId === 'OP-9111-PEND-60')!;
+    expect(pend60).toBeDefined();
+
+    // 3) Human assigns the pending 60k outflow -> MUST evaluate `clean` (not `DUPLICATE_PAYMENT_DETECTED`)
+    const assignPendRes = await app.request(
+      `/api/reconciliation/pending-outflows/${pend60.id}/assign`,
+      {
+        method: 'POST',
+        headers: authA,
+        body: JSON.stringify({ obligationId: obl9111 }),
+      },
+    );
+    expect(assignPendRes.status).toBe(201);
+    const assignPendJson = (await assignPendRes.json()) as {
+      assessment: { result: string; reasonCode: string };
+    };
+    expect(assignPendJson.assessment.result).toBe('clean');
+    expect(assignPendJson.assessment.reasonCode).not.toBe('DUPLICATE_PAYMENT_DETECTED');
   });
 });

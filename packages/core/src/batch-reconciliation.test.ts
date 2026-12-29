@@ -2748,4 +2748,156 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(retProps[0]!.allocationKind).toBe('ambiguous_hold');
     expect(retProps[0]!.candidateObligationIds).toEqual(['obl-cri-a', 'obl-cri-b']);
   });
+
+  it('holds a folio-less 40-CLP outflow when A=100 was paid via 40+60 installments and open B=40 exists (possible duplicate installment)', () => {
+    const oblA = makeObligation({ id: 'obl-pi-a', folio: '9901', issuerRut: '76111222-8', amountClp: 100_000 });
+    const oblB = makeObligation({ id: 'obl-pi-b', folio: '9902', issuerRut: '76111222-8', amountClp: 40_000 });
+
+    const movA1 = makeMovement({
+      id: 'mov-pi-a1',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9901',
+      description: 'Abono Factura 9901',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movA2 = makeMovement({
+      id: 'mov-pi-a2',
+      amountClp: 60_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9901',
+      description: 'Saldo Factura 9901',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movDupOrB = makeMovement({
+      id: 'mov-pi-40',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin referencia',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movA1, movA2, movDupOrB],
+    });
+
+    const thirdProps = props.filter((p) => p.movementId === 'mov-pi-40');
+    expect(thirdProps).toHaveLength(1);
+    expect(thirdProps[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(thirdProps[0]!.candidateObligationIds).toEqual(['obl-pi-a', 'obl-pi-b']);
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [movA1, movA2, movDupOrB],
+      allocations: toPersisted(props, T2),
+      evaluatedAt: T2,
+    });
+    expect(evaluated.unresolvedAmbiguities).toHaveLength(1);
+    for (const d of evaluated.dossiers) {
+      expect(d.status).toBe('unknown');
+      expect(d.mayRepeatPayment).toBe(false);
+    }
+  });
+
+  it('holds a folio-less 40-CLP outflow when A=100 has an unreversed 40-CLP installment and open subset {B=15, C=25} sums to 40', () => {
+    const oblA = makeObligation({ id: 'obl-pis-a', folio: '9903', issuerRut: '76111222-8', amountClp: 100_000 });
+    const oblB = makeObligation({ id: 'obl-pis-b', folio: '9904', issuerRut: '76111222-8', amountClp: 15_000 });
+    const oblC = makeObligation({ id: 'obl-pis-c', folio: '9905', issuerRut: '76111222-8', amountClp: 25_000 });
+
+    const movA1 = makeMovement({
+      id: 'mov-pis-a1',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9903',
+      description: 'Abono Factura 9903',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movA2 = makeMovement({
+      id: 'mov-pis-a2',
+      amountClp: 60_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9903',
+      description: 'Saldo Factura 9903',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const mov40 = makeMovement({
+      id: 'mov-pis-40',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin referencia',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movA1, movA2, mov40],
+    });
+
+    const thirdProps = props.filter((p) => p.movementId === 'mov-pis-40');
+    expect(thirdProps).toHaveLength(1);
+    expect(thirdProps[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(thirdProps[0]!.candidateObligationIds).toEqual(['obl-pis-a', 'obl-pis-b', 'obl-pis-c']);
+  });
+
+  it('allocates B=40 cleanly when A=100 prior 40-CLP installment was already returned', () => {
+    const oblA = makeObligation({ id: 'obl-pir2-a', folio: '9906', issuerRut: '76111222-8', amountClp: 100_000 });
+    const oblB = makeObligation({ id: 'obl-pir2-b', folio: '9907', issuerRut: '76111222-8', amountClp: 40_000 });
+
+    const movA1 = makeMovement({
+      id: 'mov-pir2-a1',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9906',
+      description: 'Abono Factura 9906',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movA1Ret = makeMovement({
+      id: 'mov-pir2-a1-ret',
+      direction: 'inflow',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9906',
+      description: 'Devolucion Factura 9906',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+    const movB40 = makeMovement({
+      id: 'mov-pir2-b40',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin referencia',
+      postedAt: T3,
+      recordedAt: T3,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movA1, movA1Ret, movB40],
+    });
+
+    const bProps = props.filter((p) => p.movementId === 'mov-pir2-b40');
+    expect(bProps).toHaveLength(1);
+    expect(bProps[0]!.allocationKind).toBe('payment_match');
+    expect(bProps[0]!.obligationId).toBe('obl-pir2-b');
+  });
 });

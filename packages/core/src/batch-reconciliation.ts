@@ -1263,6 +1263,37 @@ export function matchStatementMovementsToBatchesAndObligations(
       (b) => !returnedBatchIds.has(b.batchId),
     );
 
+    // Obligations for the same supplier that already have an unreversed individual payment
+    // allocation matching `mov.amountClp` (e.g. A=100 paid via 40+60 installments when a new
+    // folio-less 40 outflow arrives and open B=40 or open subset {B=15, C=25} exists).
+    const matchingPriorInstallmentOblIds =
+      txRut && !txFolio
+        ? oblIndex
+            .filter((o) => {
+              if (o.rut !== txRut) return false;
+              const allocs = runningAllocsByObl.get(o.obligation.id) ?? [];
+              return allocs.some((a) => {
+                const isPaymentAlloc =
+                  a.allocationKind === 'payment_match' ||
+                  a.allocationKind === 'grouped_payment_split' ||
+                  (a.allocationKind === 'human_resolution' &&
+                    a.resolutionType === 'assign_obligations');
+                if (!isPaymentAlloc) return false;
+                if (Math.abs(a.allocatedAmountClp - mov.amountClp) > toleranceClp) return false;
+                const unreversed = a.allocatedAmountClp - (reversedByAllocId.get(a.id) ?? 0);
+                if (unreversed < mov.amountClp - toleranceClp) return false;
+                const effAt = (
+                  (a.movementId ? postedAtById.get(a.movementId) : undefined) ?? a.recordedAt
+                ).getTime();
+                const withinAllocWindow =
+                  mov.postedAt.getTime() >= effAt - prepaymentWindowMs &&
+                  mov.postedAt.getTime() <= effAt + matchWindowMs;
+                return isWithinDateWindow(mov.postedAt, o.obligation.issuedAt) || withinAllocWindow;
+              });
+            })
+            .map((o) => o.obligation.id)
+        : [];
+
     const collectCompetingSingleAndSubsetIds = (): string[] => {
       if (txRut) {
         const singleIds = oblIndex
@@ -1295,7 +1326,9 @@ export function matchStatementMovementsToBatchesAndObligations(
               : check.subsets.flatMap((s) => s.map((i) => i.obligationId));
           }
         }
-        return Array.from(new Set([...singleIds, ...subsetIds]));
+        return Array.from(
+          new Set([...singleIds, ...subsetIds, ...matchingPriorInstallmentOblIds]),
+        );
       }
       return oblIndex
         .filter(
@@ -1404,6 +1437,18 @@ export function matchStatementMovementsToBatchesAndObligations(
             ...matchingPriorGroupsForRule2.flatMap((g) => g.items.map((i) => i.obligationId)),
           ]),
         );
+      }
+      if (batchCandidates.length === 1 && matchingPriorInstallmentOblIds.length > 0) {
+        const batchItemIdsForInst = new Set(batchCandidates[0]!.items.map((i) => i.obligationId));
+        const competingInstForBatch = matchingPriorInstallmentOblIds.filter(
+          (id) => !batchItemIdsForInst.has(id),
+        );
+        if (competingInstForBatch.length > 0) {
+          hasCompetingSupplierSubset = true;
+          competingSupplierSubsetIds = Array.from(
+            new Set([...competingSupplierSubsetIds, ...competingInstForBatch]),
+          );
+        }
       }
 
       if (
@@ -1531,7 +1576,15 @@ export function matchStatementMovementsToBatchesAndObligations(
           competingSubsets.subsets.length > 0 ||
           (competingSubsets.searchTruncated && allOpenTotal >= mov.amountClp - toleranceClp);
 
-        if (matchingPriorSupplierGroups.length > 0 || hasOpenSubsetConflict) {
+        const competingPriorInstallmentIds = matchingPriorInstallmentOblIds.filter(
+          (id) => id !== target.obligation.id,
+        );
+
+        if (
+          matchingPriorSupplierGroups.length > 0 ||
+          competingPriorInstallmentIds.length > 0 ||
+          hasOpenSubsetConflict
+        ) {
           const openCompetingIds = competingSubsets.searchTruncated
             ? competingSubsets.eligibleObligationIds
             : competingSubsets.subsets.flatMap((s) => s.map((i) => i.obligationId));
@@ -1539,7 +1592,12 @@ export function matchStatementMovementsToBatchesAndObligations(
             g.items.map((i) => i.obligationId),
           );
           const candIds = Array.from(
-            new Set([target.obligation.id, ...priorGroupIds, ...openCompetingIds]),
+            new Set([
+              target.obligation.id,
+              ...priorGroupIds,
+              ...competingPriorInstallmentIds,
+              ...openCompetingIds,
+            ]),
           ).sort();
           proposals.push({
             movementId: mov.id,
@@ -1549,13 +1607,20 @@ export function matchStatementMovementsToBatchesAndObligations(
             matchRule: 'ambiguous_hold',
             allocatedAmountClp: mov.amountClp,
             candidateObligationIds: candIds,
-            ambiguityReason: 'MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT',
+            ambiguityReason:
+              competingPriorInstallmentIds.length > 0 &&
+              matchingPriorSupplierGroups.length === 0 &&
+              !hasOpenSubsetConflict
+                ? 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT'
+                : 'MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT',
             causeCode:
               matchingPriorSupplierGroups.length > 0
                 ? 'POSSIBLE_DUPLICATE_SUPPLIER_GROUPED_PAYMENT_REQUIRES_HUMAN_REVIEW'
-                : competingSubsets.searchTruncated
-                  ? 'SINGLE_OR_GROUPED_SUBSET_SEARCH_TRUNCATED_REQUIRES_HUMAN_REVIEW'
-                  : 'SINGLE_AND_GROUPED_SUBSET_BOTH_MATCH_REQUIRES_HUMAN_REVIEW',
+                : competingPriorInstallmentIds.length > 0
+                  ? 'POSSIBLE_DUPLICATE_INSTALLMENT_PAYMENT_REQUIRES_HUMAN_REVIEW'
+                  : competingSubsets.searchTruncated
+                    ? 'SINGLE_OR_GROUPED_SUBSET_SEARCH_TRUNCATED_REQUIRES_HUMAN_REVIEW'
+                    : 'SINGLE_AND_GROUPED_SUBSET_BOTH_MATCH_REQUIRES_HUMAN_REVIEW',
           });
           continue;
         }
@@ -1606,10 +1671,10 @@ export function matchStatementMovementsToBatchesAndObligations(
         )
         .map((o) => ({ obligationId: o.obligation.id, remainingClp: o.remainingClp }));
 
-      // If a distinct outflow matches a previously allocated supplier-grouped payment total,
-      // NEVER silently drop it (and never auto-guess if an open subset also matches): hold all
-      // involved obligations for human duplicate-payment review!
-      if (matchingPriorSupplierGroups.length > 0) {
+      // If a distinct outflow matches a previously allocated supplier-grouped payment OR an
+      // unreversed individual installment for this supplier, NEVER silently drop it (and never
+      // auto-guess if an open subset also matches): hold all involved obligations for review!
+      if (matchingPriorSupplierGroups.length > 0 || matchingPriorInstallmentOblIds.length > 0) {
         const subsetCheck =
           openSupplierObls.length >= 2
             ? findMatchingSubsets(openSupplierObls, mov.amountClp, toleranceClp)
@@ -1617,6 +1682,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         const candIds = Array.from(
           new Set([
             ...matchingPriorSupplierGroups.flatMap((g) => g.items.map((i) => i.obligationId)),
+            ...matchingPriorInstallmentOblIds,
             ...(subsetCheck.searchTruncated
               ? subsetCheck.eligibleObligationIds
               : subsetCheck.subsets.flatMap((s) => s.map((i) => i.obligationId))),
@@ -1630,8 +1696,16 @@ export function matchStatementMovementsToBatchesAndObligations(
           matchRule: 'ambiguous_hold',
           allocatedAmountClp: mov.amountClp,
           candidateObligationIds: candIds,
-          ambiguityReason: 'MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT',
-          causeCode: 'POSSIBLE_DUPLICATE_SUPPLIER_GROUPED_PAYMENT_REQUIRES_HUMAN_REVIEW',
+          ambiguityReason:
+            matchingPriorSupplierGroups.length > 0 ||
+            subsetCheck.subsets.length > 0 ||
+            subsetCheck.searchTruncated
+              ? 'MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT'
+              : 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
+          causeCode:
+            matchingPriorSupplierGroups.length > 0
+              ? 'POSSIBLE_DUPLICATE_SUPPLIER_GROUPED_PAYMENT_REQUIRES_HUMAN_REVIEW'
+              : 'POSSIBLE_DUPLICATE_INSTALLMENT_PAYMENT_REQUIRES_HUMAN_REVIEW',
         });
         continue;
       }

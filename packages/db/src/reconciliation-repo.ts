@@ -1550,7 +1550,8 @@ export async function rematchPendingBankOutflowsInTx(
     existingDedupByObligation.set(ev.obligation_id, keySet);
   }
   const persistedOccurrenceKeys = buildPersistedOccurrenceKeys(ctx.bankEvidenceRows);
-  const persistedBankTxInputs: BankTransactionInput[] = [...ctx.effectiveBankTxInputs];
+  const rawBankTxInputs: BankTransactionInput[] =
+    ctx.bankEvidenceRows.map(mapBankTxEvidenceToInput);
 
   let matchedCount = 0;
   const touchedObligationIds = new Set<string>();
@@ -1609,7 +1610,7 @@ export async function rematchPendingBankOutflowsInTx(
     if (occKey !== null) persistedOccurrenceKeys.add(occKey);
     ctx.validEvidenceIds.add(evidenceId);
     ctx.validSnapshotIds.add(row.sourceSnapshotId);
-    persistedBankTxInputs.push({
+    rawBankTxInputs.push({
       ...mapUnmatchedOutflowRowToInput(row),
       id: evidenceId,
       matchedObligationId: match.obligationId,
@@ -1620,6 +1621,17 @@ export async function rematchPendingBankOutflowsInTx(
   }
 
   if (touchedObligationIds.size > 0) {
+    const effectiveInstallmentBackedOblIds = await loadInstallmentBackedObligationIdsInTx(client, {
+      cutoff: now,
+    });
+    const effectiveRefundAttribution = await loadEffectiveRefundAttributionInTx(client, {
+      cutoff: now,
+    });
+    const persistedBankTxInputs: BankTransactionInput[] = coalesceVerifiedInstallmentOutflows(
+      applyConfirmedRefundOffsetsToBankTxInputs(rawBankTxInputs, effectiveRefundAttribution),
+      ctx.netPayableByObl,
+      effectiveInstallmentBackedOblIds,
+    );
     const matchedTxIds = new Set(matchResult.matches.map((m) => m.transactionId));
     const stillPendingInputs = pendingInputs.filter((tx) => !matchedTxIds.has(tx.id));
     const allBankTxForEval = [...persistedBankTxInputs, ...stillPendingInputs];
@@ -1718,8 +1730,8 @@ export async function assignUnmatchedBankOutflow(
 
       ctx.validEvidenceIds.add(evidenceId);
       ctx.validSnapshotIds.add(outflow.sourceSnapshotId);
-      const bankTxInputs = [
-        ...ctx.effectiveBankTxInputs,
+      const rawBankTxInputs: BankTransactionInput[] = [
+        ...ctx.bankEvidenceRows.map(mapBankTxEvidenceToInput),
         {
           ...mapUnmatchedOutflowRowToInput(outflow),
           id: evidenceId,
@@ -1727,6 +1739,22 @@ export async function assignUnmatchedBankOutflow(
           recordedAt: now,
         },
       ];
+      const effectiveInstallmentBackedOblIds = await loadInstallmentBackedObligationIdsInTx(
+        client,
+        { cutoff: now },
+      );
+      const effectiveRefundAttribution = await loadEffectiveRefundAttributionInTx(client, {
+        cutoff: now,
+      });
+      const persistedBankTxInputs: BankTransactionInput[] = coalesceVerifiedInstallmentOutflows(
+        applyConfirmedRefundOffsetsToBankTxInputs(rawBankTxInputs, effectiveRefundAttribution),
+        ctx.netPayableByObl,
+        effectiveInstallmentBackedOblIds,
+      );
+      const stillPendingInputs = pending
+        .filter((p) => p.id !== outflow.id)
+        .map(mapUnmatchedOutflowRowToInput);
+      const bankTxInputs = [...persistedBankTxInputs, ...stillPendingInputs];
 
       const assessment = evaluateReconciliationControl({
         obligation: targetObligation,

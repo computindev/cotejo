@@ -13,7 +13,12 @@ import {
   type RpetcEnvironmentAuthorizationProfile,
   type RpetcHolderAuthorization,
 } from './homologation-gate.js';
-import type { DossierPriorDecision } from './evidence-parity.js';
+import {
+  renderSyntheticRpetcPayload,
+  type DossierPriorDecision,
+  type SyntheticRpetcSegmentFacts,
+} from './evidence-parity.js';
+import { RpetcDebtorCessionRecordSchema } from './contract.js';
 
 function makeFullyConfirmedProfile(
   environment: 'certification' | 'production',
@@ -614,5 +619,161 @@ describe('RPETC Homologation Gate, Parallel Observation & Pause/Fallback (Issue 
     expect(narrowerSummary.materialDiscrepancyCount).toBeGreaterThan(0);
     expect(narrowerSummary.discrepancyCodes).toContain('CONTRAST_SCOPE_MISMATCH');
     expect(narrowerSummary.sourceCanBeEnabled).toBe(false);
+  });
+
+  it('preserves individual cessions for multi-cession documents and binds API sample actorRut to holder authorization', () => {
+    const cleanCertJsonObs = buildSyntheticHomologationContrastObservations({
+      apiFormat: 'api_json',
+      environment: 'certification',
+    });
+
+    // Regression 7a: API sample actorRut differs from holderAuthorization.actorRut -> ACTOR_MISMATCH
+    const mismatchedActorObs = cleanCertJsonObs.map((obs) => ({
+      ...obs,
+      apiDownloads: obs.apiDownloads.map((dl) => ({
+        ...dl,
+        metadata: { ...dl.metadata, actorRut: '22222222-2' },
+      })),
+    }));
+    const mismatchedActorSummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'), // actorRut: 11111111-1
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: mismatchedActorObs,
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(mismatchedActorSummary.materialDiscrepancyCount).toBe(mismatchedActorObs.length);
+    expect(mismatchedActorSummary.discrepancyCodes).toContain('ACTOR_MISMATCH');
+    expect(mismatchedActorSummary.sourceCanBeEnabled).toBe(false);
+
+    // Regression 7b: API sample missing metadata.actorRut -> ACTOR_MISMATCH
+    const missingActorObs = cleanCertJsonObs.map((obs) => ({
+      ...obs,
+      apiDownloads: obs.apiDownloads.map((dl) => {
+        const { actorRut: _omitted, ...restMeta } = dl.metadata;
+        return { ...dl, metadata: restMeta };
+      }),
+    }));
+    const missingActorSummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: missingActorObs,
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(missingActorSummary.discrepancyCodes).toContain('ACTOR_MISMATCH');
+    expect(missingActorSummary.sourceCanBeEnabled).toBe(false);
+
+    // Regression 8: Multiple cessions on the SAME document (issuerRut, documentType, folio)
+    // where the FIRST cession differs in amount/assignee or inscribedAt while the SECOND matches
+    // MUST be caught (not collapsed by document key).
+    const dateSemIdx = cleanCertJsonObs.findIndex((o) => o.dimension === 'date_semantics');
+    const baseObs = cleanCertJsonObs[dateSemIdx]!;
+    const makeRecord = (amountClp: number, inscribedAt: string) =>
+      RpetcDebtorCessionRecordSchema.parse({
+        issuerRut: '76086428-5',
+        debtorRut: '76111222-8',
+        documentType: 'dte_33',
+        folio: '7002',
+        amountClp,
+        cedentRut: '76086428-5',
+        cessionaireRut: '76000003-5',
+        cessionaireName: 'Factoring Demo S.A.',
+        dteIssuedOn: '2026-11-04',
+        cessionExecutedAt: '2026-11-09T12:00:00.000Z',
+        inscribedAt,
+        inscriptionStatus: 'inscribed',
+      });
+
+    const baseSeg: Omit<SyntheticRpetcSegmentFacts, 'records'> = {
+      segmentId: 'seg-hom-multi-cession',
+      periodFrom: '2026-11-01',
+      periodTo: '2026-11-25',
+      reportCutoffAt: '2026-11-25T16:00:00.000Z',
+      downloadedAt: '2026-11-25T16:01:00.000Z',
+      ingestedAt: '2026-11-25T16:02:00.000Z',
+    };
+    const recEarlierPortal = makeRecord(1_100_000, '2026-11-10T10:00:00.000Z');
+    const recLaterShared = makeRecord(2_300_000, '2026-11-12T14:30:00.000Z');
+    const recEarlierApiDiffAmount = makeRecord(1_150_000, '2026-11-10T10:00:00.000Z');
+    const recEarlierApiDiffDate = makeRecord(1_100_000, '2026-11-10T12:00:00.000Z');
+
+    const portalRendered = renderSyntheticRpetcPayload(
+      '76111222-8',
+      { ...baseSeg, records: [recEarlierPortal, recLaterShared] },
+      'portal_txt',
+    );
+    const makeMultiCessionObs = (apiRecords: typeof recEarlierPortal[]) => {
+      const apiRendered = renderSyntheticRpetcPayload(
+        '76111222-8',
+        { ...baseSeg, records: apiRecords },
+        'api_json',
+      );
+      return cleanCertJsonObs.map((obs, idx) =>
+        idx !== dateSemIdx
+          ? obs
+          : {
+              ...obs,
+              portalDownloads: [
+                {
+                  payload: portalRendered.payload,
+                  metadata: {
+                    ...baseObs.portalDownloads[0]!.metadata,
+                    declaredByteLength: portalRendered.declaredByteLength,
+                    declaredLineCount: portalRendered.declaredLineCount,
+                  },
+                },
+              ],
+              apiDownloads: [
+                {
+                  payload: apiRendered.payload,
+                  metadata: {
+                    ...baseObs.apiDownloads[0]!.metadata,
+                    declaredByteLength: apiRendered.declaredByteLength,
+                    declaredLineCount: apiRendered.declaredLineCount,
+                  },
+                },
+              ],
+            },
+      );
+    };
+
+    // 8a. Reordered identical multi-cession reports match cleanly (0 discrepancies)
+    const reorderedIdenticalSummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: makeMultiCessionObs([recLaterShared, recEarlierPortal]),
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(reorderedIdenticalSummary.materialDiscrepancyCount).toBe(0);
+    expect(reorderedIdenticalSummary.sourceCanBeEnabled).toBe(true);
+
+    // 8b. Differing earlier cession amount on same document MUST emit RECORD_CONTENT_MISMATCH
+    const diffAmountSummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: makeMultiCessionObs([recEarlierApiDiffAmount, recLaterShared]),
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(diffAmountSummary.discrepancyCodes).toEqual(['RECORD_CONTENT_MISMATCH']);
+    expect(diffAmountSummary.sourceCanBeEnabled).toBe(false);
+
+    // 8c. Differing earlier cession inscribedAt on same document MUST emit INSCRIPTION_DATE_MISMATCH
+    const diffDateSummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: makeMultiCessionObs([recEarlierApiDiffDate, recLaterShared]),
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(diffDateSummary.discrepancyCodes).toEqual(['INSCRIPTION_DATE_MISMATCH']);
+    expect(diffDateSummary.sourceCanBeEnabled).toBe(false);
   });
 });

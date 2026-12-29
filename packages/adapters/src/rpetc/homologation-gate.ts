@@ -338,6 +338,7 @@ export const HomologationDiscrepancyCodeSchema = z.enum([
   'CONTRAST_SCOPE_MISMATCH',
   'CHANNEL_OR_FORMAT_MISMATCH',
   'ENVIRONMENT_PROVENANCE_MISMATCH',
+  'ACTOR_MISMATCH',
   'FILTER_MISMATCH',
   'DOSSIER_SEGMENT_REJECTED',
   'API_TRANSPORT_ERROR',
@@ -606,26 +607,45 @@ function compareSegmentsAndVerdicts(
     if (p.records.length !== a.records.length) {
       codes.add('RECORD_COUNT_MISMATCH');
     } else {
-      const pMap = new Map(p.records.map((r) => [canonicalRecordKey(r), r]));
-      const aMap = new Map(a.records.map((r) => [canonicalRecordKey(r), r]));
-      for (const [key, pr] of pMap) {
-        const ar = aMap.get(key);
-        if (!ar) {
+      const buildMultisetByContent = (records: NormalizedRpetcSegment['records']) => {
+        const groups = new Map<string, (string | null)[]>();
+        for (const r of records) {
+          const sig = [
+            canonicalRecordKey(r),
+            String(r.amountClp),
+            r.cedentRut,
+            r.cessionaireRut,
+            r.dteIssuedOn,
+            r.cessionExecutedAt,
+            r.inscriptionStatus,
+          ].join('|');
+          const list = groups.get(sig);
+          if (list) list.push(r.inscribedAt);
+          else groups.set(sig, [r.inscribedAt]);
+        }
+        return groups;
+      };
+
+      const pGroups = buildMultisetByContent(p.records);
+      const aGroups = buildMultisetByContent(a.records);
+      if (pGroups.size !== aGroups.size) {
+        codes.add('RECORD_CONTENT_MISMATCH');
+      }
+      for (const [sig, pDates] of pGroups) {
+        const aDates = aGroups.get(sig);
+        if (!aDates || aDates.length !== pDates.length) {
           codes.add('RECORD_CONTENT_MISMATCH');
           continue;
         }
-        if (
-          pr.amountClp !== ar.amountClp ||
-          pr.cedentRut !== ar.cedentRut ||
-          pr.cessionaireRut !== ar.cessionaireRut ||
-          pr.dteIssuedOn !== ar.dteIssuedOn ||
-          pr.cessionExecutedAt !== ar.cessionExecutedAt ||
-          pr.inscriptionStatus !== ar.inscriptionStatus
-        ) {
-          codes.add('RECORD_CONTENT_MISMATCH');
-        }
-        if (pr.inscribedAt !== ar.inscribedAt) {
+        const sortedP = [...pDates].sort((x, y) => (x ?? '').localeCompare(y ?? ''));
+        const sortedA = [...aDates].sort((x, y) => (x ?? '').localeCompare(y ?? ''));
+        if (sortedP.some((val, idx) => val !== sortedA[idx])) {
           codes.add('INSCRIPTION_DATE_MISMATCH');
+        }
+      }
+      for (const sig of aGroups.keys()) {
+        if (!pGroups.has(sig)) {
+          codes.add('RECORD_CONTENT_MISMATCH');
         }
       }
     }
@@ -682,6 +702,7 @@ export function runControlledParallelObservation(input: {
   let holderAuthorizationValid = false;
   let holderIdentityAccredited = false;
   let authorizedDebtorRut: string | null = null;
+  let authorizedActorRut: string | null = null;
   let holderAuthorizationGrantedAt: string | null = null;
   let holderAuthorizationValidUntil: string | null = null;
   if (!input.holderAuthorization) {
@@ -689,6 +710,7 @@ export function runControlledParallelObservation(input: {
   } else {
     const auth = RpetcHolderAuthorizationSchema.parse(input.holderAuthorization);
     authorizedDebtorRut = auth.debtorRut;
+    authorizedActorRut = auth.actorRut;
     holderIdentityAccredited = auth.holderIdentityAccredited;
     holderAuthorizationGrantedAt = auth.grantedAt;
     holderAuthorizationValidUntil = auth.validUntil;
@@ -764,6 +786,13 @@ export function runControlledParallelObservation(input: {
           }
           if (dl.metadata.environment !== input.environmentProfile.environment) {
             obsCodes.add('ENVIRONMENT_PROVENANCE_MISMATCH');
+          }
+          const dlActorRut =
+            dl.metadata.actorRut && isValidRut(dl.metadata.actorRut)
+              ? normalizeRut(dl.metadata.actorRut)
+              : null;
+          if (!dlActorRut || (authorizedActorRut && dlActorRut !== authorizedActorRut)) {
+            obsCodes.add('ACTOR_MISMATCH');
           }
         }
 
@@ -857,6 +886,9 @@ export function runControlledParallelObservation(input: {
       }
       if (seg.environment !== input.environmentProfile.environment) {
         obsCodes.add('ENVIRONMENT_PROVENANCE_MISMATCH');
+      }
+      if (!seg.actorRut || (authorizedActorRut && seg.actorRut !== authorizedActorRut)) {
+        obsCodes.add('ACTOR_MISMATCH');
       }
     }
 

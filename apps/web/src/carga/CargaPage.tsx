@@ -128,6 +128,36 @@ function PeriodList({ periods }: { periods: readonly RpetcPeriod[] }) {
   );
 }
 
+export function buildUploadCommitPayload(input: {
+  filename: string;
+  contentBase64: string;
+  preview: {
+    tenantId: string;
+    legalEntityId: string;
+    requiresAttestation: boolean;
+    file: { payloadSha256: string; kind: string };
+  };
+  downloadedAt: string;
+  attested: boolean;
+}): Parameters<typeof commitUpload>[0] {
+  return {
+    filename: input.filename,
+    contentBase64: input.contentBase64,
+    expectedSha256: input.preview.file.payloadSha256,
+    expectedKind: input.preview.file.kind,
+    expectedTenantId: input.preview.tenantId,
+    expectedLegalEntityId: input.preview.legalEntityId,
+    ...(input.preview.requiresAttestation
+      ? {
+          downloadedAt: new Date(input.downloadedAt).toISOString(),
+          attestComplete: input.attested,
+        }
+      : input.attested
+        ? { attestFreshDownload: true }
+        : {}),
+  };
+}
+
 export function CargaPage({ onDone }: { onDone: () => void }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const nextId = useRef(0);
@@ -162,6 +192,7 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
       Number(b.preview.file.kind === 'sii_rcv_csv') - Number(a.preview.file.kind === 'sii_rcv_csv'),
   );
   const readyCessions = ready.filter(({ preview }) => preview.requiresAttestation);
+  const readyNonCessions = ready.filter(({ preview }) => !preview.requiresAttestation);
   const checking = previews.some((p) => p.isLoading);
 
   const loadAll = useMutation({
@@ -169,20 +200,15 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
       // One at a time, and one bad file does not stop the others.
       for (const { entry, contentBase64, preview } of ready) {
         try {
-          const committed = await commitUpload({
-            filename: entry.file.name,
-            contentBase64,
-            expectedSha256: preview.file.payloadSha256,
-            expectedKind: preview.file.kind,
-            expectedTenantId: preview.tenantId,
-            expectedLegalEntityId: preview.legalEntityId,
-            ...(preview.requiresAttestation
-              ? {
-                  downloadedAt: new Date(entry.downloadedAt).toISOString(),
-                  attestComplete: attested,
-                }
-              : {}),
-          });
+          const committed = await commitUpload(
+            buildUploadCommitPayload({
+              filename: entry.file.name,
+              contentBase64,
+              preview,
+              downloadedAt: entry.downloadedAt,
+              attested,
+            }),
+          );
           patchFile(entry.id, { committed, error: undefined });
         } catch (error) {
           patchFile(entry.id, { error });
@@ -282,19 +308,21 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
 
       {ready.length > 0 && (
         <section className="card" aria-label="Confirmar la carga">
-          {readyCessions.length > 0 && (
-            <>
-              <UiCheckbox
-                checked={attested}
-                onCheckedChange={setAttested}
-                label="Confirmo que los archivos de cesiones se descargaron del SII en la fecha indicada y que nadie los modificó"
-              />
-              {!attested && (
-                <p className="muted-text">
-                  Sin esta confirmación se guardan, pero ninguna factura pasa a verde.
-                </p>
-              )}
-            </>
+          <UiCheckbox
+            checked={attested}
+            onCheckedChange={setAttested}
+            label={
+              readyCessions.length > 0 && readyNonCessions.length > 0
+                ? 'Confirmo que estos archivos se descargaron recientemente del SII o del banco en la fecha indicada y que nadie los modificó'
+                : readyCessions.length > 0
+                  ? 'Confirmo que los archivos de cesiones se descargaron del SII en la fecha indicada y que nadie los modificó'
+                  : 'Confirmo que descargué recientemente estos archivos de compras o cartolas desde el SII o el banco (necesario solo para renovar un archivo idéntico ya vencido)'
+            }
+          />
+          {readyCessions.length > 0 && !attested && (
+            <p className="muted-text">
+              Sin esta confirmación se guardan, pero ninguna factura pasa a verde.
+            </p>
           )}
           <button
             type="button"

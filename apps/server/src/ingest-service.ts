@@ -18,10 +18,17 @@ import {
 } from '@cotejo/adapters';
 import {
   chileDayMs,
+  computeDayRangeWindow,
+  computeRcvMonthWindow,
+  formatCoveredPeriodFromWindow,
   isoDay,
   purchasesDeadlineMs,
   RcvReadingSchema,
   resolvePurchasesHold,
+  resolveSourceDownloadTime,
+  SOURCE_CLOCK_SKEW_MS,
+  SOURCE_SNAPSHOT_TTL_MS,
+  type DownloadTimestampOrigin,
   type RcvReading,
   type SourceCoverageStatus,
 } from '@cotejo/core';
@@ -37,8 +44,9 @@ import {
   type TenantScope,
 } from '@cotejo/db';
 
-export const SNAPSHOT_TTL_MS = 24 * 60 * 60 * 1000;
-export const RPETC_CLOCK_SKEW_MS = 5 * 60 * 1000;
+export const SNAPSHOT_TTL_MS = SOURCE_SNAPSHOT_TTL_MS;
+export const RPETC_CLOCK_SKEW_MS = SOURCE_CLOCK_SKEW_MS;
+export { resolveSourceDownloadTime };
 
 const DEDUP_WARNING_RE = /duplicate (?:bank operation ID|FITID) .+ deduplicated$/i;
 const nonNegInt = z.number().int().nonnegative();
@@ -221,18 +229,14 @@ export function resolveRpetcDownloadTime(
 ):
   | { ok: true; downloadedAt: Date }
   | { ok: false; error: 'RPETC_DOWNLOAD_TIME_REQUIRED' | 'RPETC_DOWNLOAD_TIME_IN_FUTURE' } {
-  if (!rawDownloadedAt) {
-    return { ok: false, error: 'RPETC_DOWNLOAD_TIME_REQUIRED' };
+  const resolved = resolveSourceDownloadTime('sii_rpetc', rawDownloadedAt, now);
+  if (!resolved.ok) {
+    return {
+      ok: false,
+      error: resolved.error as 'RPETC_DOWNLOAD_TIME_REQUIRED' | 'RPETC_DOWNLOAD_TIME_IN_FUTURE',
+    };
   }
-  const dt = new Date(rawDownloadedAt);
-  if (Number.isNaN(dt.getTime())) {
-    return { ok: false, error: 'RPETC_DOWNLOAD_TIME_REQUIRED' };
-  }
-  if (dt.getTime() > now.getTime() + RPETC_CLOCK_SKEW_MS) {
-    return { ok: false, error: 'RPETC_DOWNLOAD_TIME_IN_FUTURE' };
-  }
-  // Tolerated skew must not extend the 24h validity.
-  return { ok: true, downloadedAt: dt > now ? now : dt };
+  return { ok: true, downloadedAt: resolved.effectiveAt };
 }
 
 export async function commitRcv(
@@ -247,6 +251,10 @@ export async function commitRcv(
     downloadedAt?: string | undefined;
     notReadAreNotCreditNotes?: { sha256: string; notReadCount: number } | undefined;
     forcePartial?: boolean;
+    effectiveAt?: Date;
+    validUntil?: Date;
+    attestFreshDownload?: boolean;
+    downloadTimestampOrigin?: DownloadTimestampOrigin;
   },
 ) {
   const { parsed, source, notReadAreNotCreditNotes: answer } = input;
@@ -268,8 +276,8 @@ export async function commitRcv(
     }
   }
   const now = new Date();
-  let effectiveAt = now;
-  if (input.downloadedAt) {
+  let effectiveAt = input.effectiveAt ?? now;
+  if (!input.effectiveAt && input.downloadedAt) {
     const resolved = resolveRpetcDownloadTime(input.downloadedAt, now);
     if (!resolved.ok) {
       throw new UploadValidationError(
@@ -279,6 +287,11 @@ export async function commitRcv(
     }
     effectiveAt = resolved.downloadedAt;
   }
+  const maxValidUntil = new Date(effectiveAt.getTime() + SNAPSHOT_TTL_MS);
+  const requestedValidUntil =
+    input.validUntil && input.validUntil.getTime() < maxValidUntil.getTime()
+      ? input.validUntil
+      : maxValidUntil;
   const hasPurchasesReadingContract = input.downloadedAt !== undefined || answer !== undefined;
   const rcvReading = hasPurchasesReadingContract
     ? rcvReadingOf(
@@ -288,10 +301,14 @@ export async function commitRcv(
         input.downloadedAt ? effectiveAt : undefined,
       )
     : null;
-  const snapshotStatus: 'complete' | 'partial' =
+  const requestedStatus: 'complete' | 'partial' =
     input.forcePartial || (parsed.notRead.length > 0 && !answer) || parsed.warnings.length > 0
       ? 'partial'
       : 'complete';
+  const monthWindow =
+    parsed.scope?.section === 'REGISTRO' && parsed.scope.documentType === null
+      ? computeRcvMonthWindow(parsed.scope.month)
+      : null;
 
   const batch = await ingestObligationsBatchAtomic(pool, scope, {
     source,
@@ -308,11 +325,13 @@ export async function commitRcv(
       rawHash: row.rawHash,
     })),
     rcvSnapshot: {
-      status: snapshotStatus,
+      status: requestedStatus,
       effectiveAt,
-      validUntil: new Date(effectiveAt.getTime() + SNAPSHOT_TTL_MS),
+      validUntil: requestedValidUntil,
       payloadSha256: parsed.payloadSha256,
+      ...(monthWindow ?? {}),
       recordedBy: input.recordedBy,
+      attestFreshDownload: input.attestFreshDownload ?? false,
       rcvReading,
     },
   }).catch(refuseNotEmpty);
@@ -323,10 +342,38 @@ export async function commitRcv(
   await evaluateAndPersistDuplicates(pool, scope);
   await evaluateAndPersistClaimWindows(pool, scope);
 
+  const warnings = [...parsed.warnings];
+  if (batch.rcvReimportedFromEffectiveAt) {
+    warnings.push(
+      `RCV_REIMPORTED_PAYLOAD: identical bytes were previously recorded for download ${batch.rcvReimportedFromEffectiveAt.toISOString()}; re-importing an expired file cannot renew coverage`,
+    );
+  }
+  const finalEffectiveAt = batch.rcvEffectiveAt ?? effectiveAt;
+  const finalValidUntil = batch.rcvValidUntil ?? requestedValidUntil;
+  const snapshotStatus = batch.rcvEffectiveStatus ?? requestedStatus;
+  const finalRcvReading =
+    rcvReading && rcvReading.downloadedAt
+      ? { ...rcvReading, downloadedAt: finalEffectiveAt.toISOString() }
+      : rcvReading;
+
   return {
+    snapshotId: batch.rcvSnapshotId,
     snapshotStatus,
-    validUntil: rcvReading ? untilOf(rcvReading) : null,
-    purchasesHold: rcvReading ? holdOf(rcvReading) : null,
+    effectiveAt: finalEffectiveAt,
+    validUntil: finalValidUntil,
+    purchasesValidUntil: finalRcvReading ? untilOf(finalRcvReading) : null,
+    purchasesHold: finalRcvReading ? holdOf(finalRcvReading) : null,
+    recordedAt: batch.recordedAt,
+    coveredPeriod: monthWindow
+      ? formatCoveredPeriodFromWindow('sii_rcv', {
+          effectiveAt: finalEffectiveAt,
+          ...monthWindow,
+        })
+      : null,
+    downloadTimestampOrigin:
+      input.downloadTimestampOrigin ??
+      (input.effectiveAt || input.downloadedAt ? 'attested_download' : 'server_received_fallback'),
+    warnings,
     results: batch.results.map((item) => ({
       obligationId: item.obligationId,
       folio: item.folio,
@@ -378,6 +425,7 @@ export async function commitRpetc(
   const requestedStatus: SourceCoverageStatus =
     input.status === 'complete' && warnings.length > 0 ? 'partial' : input.status;
 
+  const window = parsed.query && !problem ? rpetcQueryWindow(parsed.query) : null;
   const batch = await recordRpetcBatchAtomic(pool, scope, {
     status: requestedStatus,
     effectiveAt: input.effectiveAt,
@@ -385,7 +433,7 @@ export async function commitRpetc(
     payloadSha256: parsed.payloadSha256,
     recordedBy: input.recordedBy,
     attestFreshDownload: input.attestFreshDownload ?? false,
-    ...(parsed.query && !problem ? rpetcQueryWindow(parsed.query) : {}),
+    ...(window ?? {}),
     cessions: parsed.cessions.map((ces) => ({
       issuerRut: ces.issuerRut,
       documentType: ces.documentType,
@@ -412,7 +460,21 @@ export async function commitRpetc(
     supersededDecisionIds: r.supersededDecisionIds,
   }));
 
-  return { batch, status, warnings, reevaluated };
+  return {
+    batch,
+    status,
+    effectiveAt: batch.effectiveAt,
+    validUntil: batch.effectiveValidUntil,
+    coveredPeriod: window
+      ? formatCoveredPeriodFromWindow('sii_rpetc', {
+          effectiveAt: batch.effectiveAt,
+          ...window,
+        })
+      : null,
+    downloadTimestampOrigin: 'attested_download' as DownloadTimestampOrigin,
+    warnings,
+    reevaluated,
+  };
 }
 
 export async function commitBankStatement(
@@ -427,6 +489,8 @@ export async function commitBankStatement(
     effectiveAt: Date;
     validUntil: Date;
     recordedBy: string;
+    attestFreshDownload?: boolean;
+    downloadTimestampOrigin?: DownloadTimestampOrigin;
     periodFrom?: string | undefined;
     periodTo?: string | undefined;
     confirmedReading?: z.infer<typeof BankReadingSchema> | undefined;
@@ -477,10 +541,10 @@ export async function commitBankStatement(
     throw new UploadValidationError('BANK_PERIOD_AFTER_DOWNLOAD', 400);
   }
 
-  let resolvedAccountKey: string | null = parsed.accountKey || null;
+  let resolvedAccountKeys: Array<string | null>;
   if (input.account) {
     if ('unnumbered' in input.account) {
-      resolvedAccountKey = '';
+      resolvedAccountKeys = [''];
     } else {
       const key = accountKey(input.account.number);
       if (key === undefined) {
@@ -494,8 +558,12 @@ export async function commitBankStatement(
           400,
         );
       }
-      resolvedAccountKey = key;
+      resolvedAccountKeys = [key];
     }
+  } else {
+    resolvedAccountKeys = parsed.accountKey
+      ? Array.from(new Set(parsed.accountKey.split(',').map((part) => part.trim() || null)))
+      : [null];
   }
 
   const hasUnreadRows = parsed.notRead.length > 0 && !input.notReadAreNotPayments;
@@ -504,28 +572,59 @@ export async function commitBankStatement(
     parsed.warnings.some((w) => !DEDUP_WARNING_RE.test(w)) ||
     (parsed.transactions.length === 0 && parsed.warnings.length > 0);
   const rawHashById = new Map(parsed.transactions.map((tx) => [tx.id, tx.rawHash]));
+  const accountKeyById = new Map(parsed.transactions.map((tx) => [tx.id, tx.accountKey ?? null]));
   const rutsById = new Map(parsed.transactions.map((tx) => [tx.id, tx.ruts]));
   const foliosById = new Map(parsed.transactions.map((tx) => [tx.id, tx.folios]));
   const invoiceFoliosById = new Map(parsed.transactions.map((tx) => [tx.id, tx.invoiceFolios]));
+  const periodWindow = from && to ? computeDayRangeWindow(from, to) : null;
+  const maxValidUntil = new Date(input.effectiveAt.getTime() + SNAPSHOT_TTL_MS);
+  const cappedValidUntil =
+    input.validUntil.getTime() < maxValidUntil.getTime() ? input.validUntil : maxValidUntil;
 
-  return ingestBankStatementAndReconcile(pool, scope, {
+  const reconciled = await ingestBankStatementAndReconcile(pool, scope, {
     transactions: toBankTransactionInputs(parsed.transactions, {
       sourceSnapshotId: 'pending',
       recordedAt: input.effectiveAt,
     }).map((tx) => ({
       ...tx,
       rawHash: rawHashById.get(tx.id),
+      accountKey:
+        resolvedAccountKeys.length === 1
+          ? (resolvedAccountKeys[0] ?? null)
+          : (accountKeyById.get(tx.id) ?? null),
       ...(rutsById.get(tx.id) ? { ruts: rutsById.get(tx.id) } : {}),
       ...(foliosById.get(tx.id) ? { folios: foliosById.get(tx.id) } : {}),
       ...(invoiceFoliosById.get(tx.id) ? { invoiceFolios: invoiceFoliosById.get(tx.id) } : {}),
     })),
     status: input.status === 'complete' && hasRealWarnings ? 'partial' : input.status,
-    validUntil: input.validUntil,
+    validUntil: cappedValidUntil,
     payloadSha256: parsed.payloadSha256,
     effectiveAt: input.effectiveAt,
     windowStart: hasBankConfirmation && from ? new Date(`${from}T00:00:00.000Z`) : null,
     windowEnd: hasBankConfirmation && to ? new Date(`${to}T23:59:59.999Z`) : null,
-    accountKey: resolvedAccountKey,
+    accountKey: resolvedAccountKeys.length === 1 ? (resolvedAccountKeys[0] ?? null) : null,
+    accountKeys: resolvedAccountKeys,
+    attestFreshDownload: input.attestFreshDownload ?? false,
     recordedBy: input.recordedBy,
   });
+
+  const warnings = [...parsed.warnings];
+  if (reconciled.reimportedFromEffectiveAt) {
+    warnings.push(
+      `BANK_REIMPORTED_PAYLOAD: identical bytes were previously recorded for download ${reconciled.reimportedFromEffectiveAt.toISOString()}; re-importing an expired file cannot renew coverage`,
+    );
+  }
+
+  return {
+    ...reconciled,
+    warnings,
+    coveredPeriod: periodWindow
+      ? formatCoveredPeriodFromWindow('bank_feed', {
+          effectiveAt: reconciled.effectiveAt,
+          ...periodWindow,
+        })
+      : null,
+    downloadTimestampOrigin:
+      input.downloadTimestampOrigin ?? ('server_received_fallback' as DownloadTimestampOrigin),
+  };
 }

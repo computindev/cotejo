@@ -26,6 +26,18 @@ import {
 } from './sii-rcv-parser.js';
 import { parseSiiRpetcCsv, parseSiiRpetcXml, type RpetcParseResult } from './sii-rpetc-parser.js';
 import { isValidRut, normalizeRut } from './rut.js';
+import { FILE_FORMAT_MAX_BYTES } from './file-format-matrix.js';
+export {
+  FILE_FORMAT_COMPATIBILITY_MATRIX,
+  FILE_FORMAT_MATRIX_END_MARKER,
+  FILE_FORMAT_MATRIX_START_MARKER,
+  extractFileFormatMatrixBlock,
+  renderFileFormatCompatibilityMarkdown,
+  type FileFormatCompatibilityEntry,
+  type FileFormatControlSufficiency,
+  type FileFormatPilotCorroboration,
+  type FileFormatSourceBucket,
+} from './file-format-matrix.js';
 
 /**
  * Canonical, structure-based (never filename-trusting) financial file sniffer shared by
@@ -36,7 +48,7 @@ import { isValidRut, normalizeRut } from './rut.js';
  * `unknown` with actionable Spanish guidance, and `willDowngradeToPartial: true`.
  */
 
-export const SNIFFER_MAX_BYTES = 5 * 1024 * 1024;
+export const SNIFFER_MAX_BYTES = FILE_FORMAT_MAX_BYTES;
 export const SNIFFER_MAX_ROWS = 50_000;
 
 export type SniffedFileKind =
@@ -807,75 +819,3 @@ export const SNIFFER_LIMITS = {
   maxRows: SNIFFER_MAX_ROWS,
   xlsx: XLSX_LIMITS,
 } as const;
-
-export interface FileFormatCompatibilityEntry {
-  id: string;
-  sourceBucket: 'sii_rcv' | 'sii_rpetc' | 'bank_feed' | 'rejected';
-  format: string;
-  canEnableClean: boolean;
-  pilotStatus: 'uncorroborated_disabled' | 'rejected_atomically';
-  maxBytes: number;
-  notes: string;
-}
-
-/**
- * Machine-readable public compatibility matrix (mirrored in `docs/FILE-COVERAGE-COMPATIBILITY.md`).
- * Every SII/bank format remains `uncorroborated_disabled` for pilot use until corroborated
- * privately against an authorized export from the source.
- */
-export const FILE_FORMAT_COMPATIBILITY_MATRIX: readonly FileFormatCompatibilityEntry[] = [
-  {
-    id: 'sii_rcv_registro_csv',
-    sourceBucket: 'sii_rcv',
-    format: 'SII RCV Compras REGISTRO CSV (con Tipo Doc o sufijo _33/_34/_61/_56)',
-    canEnableClean: false,
-    pilotStatus: 'uncorroborated_disabled',
-    maxBytes: SNIFFER_MAX_BYTES,
-    notes: 'Solo sección REGISTRO sin Fecha Reclamo; filas descartadas degradan a partial y retienen facturas.',
-  },
-  {
-    id: 'sii_rcv_non_registro_or_claimed',
-    sourceBucket: 'rejected',
-    format: 'SII RCV RECLAMADO / PENDIENTE / NO_INCLUIR / filas con Fecha Reclamo / Ventas',
-    canEnableClean: false,
-    pilotStatus: 'rejected_atomically',
-    maxBytes: SNIFFER_MAX_BYTES,
-    notes: 'Descartado atómicamente (0 escrituras): RCV_NON_REGISTRO_SECTION, RCV_CLAIMED_INVOICES_NOT_PAYABLE o RCV_VENTAS_NOT_SUPPORTED.',
-  },
-  {
-    id: 'sii_rpetc_txt_deudor_unfiltered',
-    sourceBucket: 'sii_rpetc',
-    format: 'SII RPETC TXT Consulta de Cesiones en Período (18 columnas, DATOS_CONSULTA DEUDOR sin filtros)',
-    canEnableClean: true,
-    pilotStatus: 'uncorroborated_disabled',
-    maxBytes: SNIFFER_MAX_BYTES,
-    notes: 'Requiere RUT empresa, rol DEUDOR, fechas contiguas emisión→corte, frescura <=24h y sin filtros parciales. Pendiente corroboración privada de descarga oficial y semántica de 0 filas.',
-  },
-  {
-    id: 'sii_rpetc_filtered_or_other_role_or_xml',
-    sourceBucket: 'sii_rpetc',
-    format: 'SII RPETC TXT con filtros parciales / CEDENTE / CESIONARIO / sin DATOS_CONSULTA / XML AEC',
-    canEnableClean: false,
-    pilotStatus: 'uncorroborated_disabled',
-    maxBytes: SNIFFER_MAX_BYTES,
-    notes: 'Rechazado en carga guiada; por API se registra como partial (cesiones positivas bloquean, nunca habilitan verde).',
-  },
-  {
-    id: 'bank_statement_csv_xlsx_ofx',
-    sourceBucket: 'bank_feed',
-    format: 'Cartola bancaria chilena CSV / XLSX (primera hoja) / OFX-QFX',
-    canEnableClean: false,
-    pilotStatus: 'uncorroborated_disabled',
-    maxBytes: SNIFFER_MAX_BYTES,
-    notes: 'Valida RUT titular (422 si difiere), deduplica solapamientos, re-matchea egresos previos y retiene pagos ambiguos.',
-  },
-  {
-    id: 'unsupported_containers',
-    sourceBucket: 'rejected',
-    format: 'GZIP (.gz), PDF, XLS legado, HTML, JSON, ZIP no-XLSX, >5 MB o >50.000 líneas',
-    canEnableClean: false,
-    pilotStatus: 'rejected_atomically',
-    maxBytes: SNIFFER_MAX_BYTES,
-    notes: 'Descartado atómicamente antes de escribir en base de datos.',
-  },
-] as const;

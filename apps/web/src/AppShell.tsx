@@ -28,6 +28,7 @@ import { MulticompanyPanel } from './multiempresa/MulticompanyPanel';
 import { BatchHistory } from './pagos/BatchHistory';
 import { SemaforoHome } from './pagos/SemaforoHome';
 import { isDark, saveTheme } from './theme';
+import { UiSelect } from './ui/controls';
 
 type NavItem = readonly [view: AppView, label: string, phoneLabel?: string];
 
@@ -375,28 +376,21 @@ export function AppShell({
   const company = (
     <section className="company" aria-label="Sesión y empresa activa">
       {memberships.length > 1 ? (
-        <select
-          className="select"
+        <UiSelect
+          ariaLabel="Cambiar entidad legal activa"
           value={scopeKey}
           disabled={switchMutation.isPending}
-          aria-label="Cambiar entidad legal activa"
-          onChange={(e) => {
+          onValueChange={(nextKey) => {
             const chosen = memberships.find(
-              (m) => `${m.tenantId}:${m.legalEntityId}` === e.target.value,
+              (m) => `${m.tenantId}:${m.legalEntityId}` === nextKey,
             );
             if (chosen) switchMutation.mutate(chosen);
           }}
-        >
-          {memberships.map((m) => (
-            <option
-              key={`${m.tenantId}:${m.legalEntityId}`}
-              value={`${m.tenantId}:${m.legalEntityId}`}
-            >
-              {m.legalName}
-              {m.rut ? ` (${m.rut})` : ''}
-            </option>
-          ))}
-        </select>
+          options={memberships.map((m) => ({
+            value: `${m.tenantId}:${m.legalEntityId}`,
+            label: `${m.legalName}${m.rut ? ` (${m.rut})` : ''}`,
+          }))}
+        />
       ) : (
         <>
           <b className="break-word">{companyName}</b>

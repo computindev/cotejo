@@ -1450,5 +1450,21 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     );
     expect(deltaHold).toBeDefined();
     expect(deltaHold!.ambiguityReason).toBe('MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT');
+
+    // Regression (PR Lens): invalid currency format (violating SQL CHECK `^[A-Z]{2,5}$`)
+    // MUST be rejected at validation time with HTTP 400 (never 500)!
+    for (const badCurrency of ['USD-1', 'CL123', 'TOOLONG', 'X']) {
+      const badCurRes = await app.request('/api/reconciliation/statements/import', {
+        method: 'POST',
+        headers: authA,
+        body: JSON.stringify({
+          content: 'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte\n01/06/2026;Test;100;0;OP-BAD-CUR;',
+          accountKey: 'cta-clp-01',
+          currency: badCurrency,
+          status: 'complete',
+        }),
+      });
+      expect(badCurRes.status).toBe(400);
+    }
   });
 });

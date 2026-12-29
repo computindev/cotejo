@@ -34,9 +34,9 @@ const ImportBatchStatementBodySchema = z
     currency: z
       .string()
       .trim()
-      .min(3)
-      .max(12)
-      .regex(/^[A-Za-z0-9_-]+$/)
+      .min(2)
+      .max(5)
+      .regex(/^[A-Za-z]{2,5}$/)
       .default('CLP'),
     windowStart: z.string().datetime({ offset: true }).optional(),
     windowEnd: z.string().datetime({ offset: true }).optional(),

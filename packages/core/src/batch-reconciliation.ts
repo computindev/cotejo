@@ -502,11 +502,7 @@ export function matchStatementMovementsToBatchesAndObligations(
     const batches = batchesByObl.get(obligationId);
     if (!batches || batches.length === 0) return null;
     const cutoffMs = postedAt.getTime() + 24 * 60 * 60 * 1000;
-    const compatible = batches.find((b) => b.recordedAt.getTime() <= cutoffMs);
-    if (compatible) return compatible;
-    // If postedAt precedes every batch (e.g., date-only CSV on a recent export), link to the
-    // earliest attempt rather than a newer retry.
-    return batches[batches.length - 1]!;
+    return batches.find((b) => b.recordedAt.getTime() <= cutoffMs) ?? null;
   };
   const resolveBatchIdForMovement = (obligationId: string, postedAt: Date): string | null =>
     resolveBatchForMovement(obligationId, postedAt)?.batchId ?? null;
@@ -789,11 +785,28 @@ export function matchStatementMovementsToBatchesAndObligations(
         const target = candidates[0]!;
         const matchedBatch = resolveBatchForMovement(target.obligation.id, mov.postedAt);
         const requiredAttemptClp = matchedBatch ? matchedBatch.netAmountClp : target.netPayableClp;
+        const hasOnlyFutureBatches =
+          batchesByObl.has(target.obligation.id) && matchedBatch === null;
 
-        // Fail-closed on partial or inconsistent rejection notices: a 40-CLP rejection against a
-        // 100-CLP exported obligation MUST be held for human review rather than confirming the
-        // entire exported attempt as rejected and authorizing a repeat payment!
-        if (isExplicitRejection && Math.abs(mov.amountClp - requiredAttemptClp) > toleranceClp) {
+        // Fail-closed on pre-export rejections (posted >24h before every recorded export) AND
+        // partial/inconsistent rejection notices: hold for human review rather than attaching
+        // historical evidence to a future attempt or authorizing a repeat payment!
+        if (isExplicitRejection && hasOnlyFutureBatches) {
+          proposals.push({
+            movementId: mov.id,
+            obligationId: null,
+            batchId: null,
+            allocationKind: 'ambiguous_hold',
+            matchRule: 'ambiguous_hold',
+            allocatedAmountClp: mov.amountClp,
+            candidateObligationIds: [target.obligation.id],
+            ambiguityReason: 'MULTIPLE_OUTFLOWS_MATCH_REFUND',
+            causeCode: 'PRE_EXPORT_REJECTION_REQUIRES_HUMAN_REVIEW',
+          });
+        } else if (
+          isExplicitRejection &&
+          Math.abs(mov.amountClp - requiredAttemptClp) > toleranceClp
+        ) {
           proposals.push({
             movementId: mov.id,
             obligationId: null,

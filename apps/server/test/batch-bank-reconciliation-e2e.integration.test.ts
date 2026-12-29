@@ -206,6 +206,7 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     const fmtClDate = (d: Date) =>
       `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${d.getUTCFullYear()}`;
     const issueDateStr = fmtClDate(issuedDate);
+    const todayDateStr = fmtClDate(now);
     const earlierIssueDateStr = fmtClDate(earlierIssuedDate);
     const windowStart = new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000).toISOString();
     const windowEnd = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
@@ -371,12 +372,12 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     //    - ambiguous outflow 250,000 CLP for SUPPLIER_A_RUT (no folio -> matches obl5 & obl6 -> ambiguous_hold!)
     const fullStatementCsv = [
       'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
-      `${issueDateStr};Pago nomina agrupada lote 1;800000;0;OP-GRP-1;`,
-      `${issueDateStr};Abono 1 Factura 9003;300000;0;OP-AB1-9003;${SUPPLIER_C_RUT}`,
-      `${issueDateStr};Abono 2 saldo Factura 9003;500000;0;OP-AB2-9003;${SUPPLIER_C_RUT}`,
-      `${issueDateStr};TEF Factura 9004;450000;0;OP-PAY-9004;${SUPPLIER_B_RUT}`,
-      `${issueDateStr};Devolucion por rechazo cuenta destino cerrada Factura 9004;0;450000;OP-REJ-9004;${SUPPLIER_B_RUT}`,
-      `${issueDateStr};Transferencia proveedor sin folio;250000;0;OP-AMB-A;${SUPPLIER_A_RUT}`,
+      `${todayDateStr};Pago nomina agrupada lote 1;800000;0;OP-GRP-1;`,
+      `${todayDateStr};Abono 1 Factura 9003;300000;0;OP-AB1-9003;${SUPPLIER_C_RUT}`,
+      `${todayDateStr};Abono 2 saldo Factura 9003;500000;0;OP-AB2-9003;${SUPPLIER_C_RUT}`,
+      `${todayDateStr};TEF Factura 9004;450000;0;OP-PAY-9004;${SUPPLIER_B_RUT}`,
+      `${todayDateStr};Devolucion por rechazo cuenta destino cerrada Factura 9004;0;450000;OP-REJ-9004;${SUPPLIER_B_RUT}`,
+      `${todayDateStr};Transferencia proveedor sin folio;250000;0;OP-AMB-A;${SUPPLIER_A_RUT}`,
     ].join('\n');
 
     const batchesBeforeImport = await app.request('/api/payment-batches', {

@@ -1449,9 +1449,7 @@ export async function resolveAmbiguousReconciliationMovement(
           const batches = batchesByObl.get(obligationId);
           if (!batches || batches.length === 0) return null;
           const cutoffMs = movement.postedAt.getTime() + 24 * 60 * 60 * 1000;
-          const compatible = batches.find((b) => b.recordedAt.getTime() <= cutoffMs);
-          if (compatible) return compatible.batchId;
-          return batches[batches.length - 1]!.batchId;
+          return batches.find((b) => b.recordedAt.getTime() <= cutoffMs)?.batchId ?? null;
         };
 
         for (const alloc of input.allocations) {

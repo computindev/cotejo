@@ -2181,4 +2181,91 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
       'obl-pb-d',
     ]);
   });
+
+  it('does not attach a pre-export rejection (June 3) to a future payment attempt (June 8) and keeps mayRepeatPayment false', () => {
+    const tJune3 = new Date('2026-06-03T10:00:00Z');
+    const tJune8 = new Date('2026-06-08T10:00:00Z');
+    const tJune9 = new Date('2026-06-09T10:00:00Z');
+
+    const obl = makeObligation({
+      id: 'obl-pre-exp',
+      folio: '9821',
+      issuerRut: '76111222-8',
+      amountClp: 100_000,
+      issuedAt: T0,
+      effectiveAt: T0,
+      recordedAt: T0,
+    });
+    const futureBatch: ExportedBatchForReconciliation = {
+      batchId: 'batch-june8',
+      totalAmountClp: 100_000,
+      recordedAt: tJune8,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-pre-exp', netAmountClp: 100_000 }],
+    };
+    const preExportRejMov = makeMovement({
+      id: 'mov-june3-rej',
+      direction: 'inflow',
+      movementKind: 'bank_rejection_notice',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9821',
+      description: 'Rechazo historico Factura 9821',
+      postedAt: tJune3,
+      recordedAt: tJune9,
+    });
+
+    // 1. Matcher MUST hold pre-export rejection for review (NEVER attach to June 8 batch!)
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [futureBatch],
+      existingAllocations: [],
+      newMovements: [preExportRejMov],
+    });
+    expect(props).toHaveLength(1);
+    expect(props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[0]!.causeCode).toBe('PRE_EXPORT_REJECTION_REQUIRES_HUMAN_REVIEW');
+    expect(props[0]!.candidateObligationIds).toEqual(['obl-pre-exp']);
+
+    // 2. Even if human-confirmed as `confirm_rejection` (with batchId = null), dossier MUST
+    // keep June 8 batch as `unknown` with `mayRepeatPayment: false`!
+    const humanConfirmPreExport: PersistedAllocationRecord[] = [
+      {
+        id: 'alloc-pre-exp-hr',
+        movementId: 'mov-june3-rej',
+        obligationId: 'obl-pre-exp',
+        batchId: null,
+        allocationKind: 'human_resolution',
+        matchRule: 'human_assigned',
+        allocatedAmountClp: 100_000,
+        candidateObligationIds: ['obl-pre-exp'],
+        ambiguityReason: null,
+        resolutionType: 'confirm_rejection',
+        causeCode: 'PRE_EXPORT_REJECTION_RECORDED',
+        rationale: 'Rechazo previo a la nomina del 8 de junio',
+        actorId: 'cfo',
+        supersedesAllocationId: null,
+        recordedAt: tJune9,
+      },
+    ];
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [futureBatch],
+      snapshots: [
+        makeSnapshot({
+          windowStart: T0,
+          windowEnd: tJune9,
+          validUntil: new Date('2026-06-15T00:00:00Z'),
+          recordedAt: tJune9,
+        }),
+      ],
+      movements: [preExportRejMov],
+      allocations: humanConfirmPreExport,
+      evaluatedAt: tJune9,
+    });
+    expect(evaluated.dossiers[0]!.status).toBe('unknown');
+    expect(evaluated.dossiers[0]!.mayRepeatPayment).toBe(false);
+  });
 });

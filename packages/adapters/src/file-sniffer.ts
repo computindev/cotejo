@@ -200,7 +200,7 @@ function findValidRuts(text: string): string[] {
   return found;
 }
 
-/** Labeled holder RUTs in preamble lines, also in separate cells: "RUT: 76.086.428-5", "Rut Titular:;76086428-5". */
+/** Labeled holder RUTs in preamble lines, also in separate cells: "RUT: 76.086.428-5", "Rut Titular:;076086428-5". */
 function findLabeledHolderRuts(lines: readonly string[]): string[] {
   const found: string[] = [];
   const re =
@@ -217,7 +217,8 @@ function extractBankHeadingHolderRuts(
   preamble: readonly string[],
   expectedRut: string | null,
 ): string[] {
-  // Banks print the holder without a label. A dated line is a movement, and its RUT is a supplier's.
+  // Banks print the holder without a label (including leading zeros such as `(076086428-5)`).
+  // A dated line is a movement, and its RUT belongs to a supplier, never the account holder.
   const heading = preamble.filter((line) => !STARTS_WITH_DATE.test(line));
   const named = [...findLabeledHolderRuts(heading), ...heading.flatMap(findValidRuts)];
   return expectedRut && named.includes(expectedRut) ? [expectedRut] : named;
@@ -241,7 +242,6 @@ export function describeUnloadablePurchases({
     ? `La fila ${note.row} es una nota de crédito (tipo ${note.type}${note.folio ? `, folio ${note.folio}` : ''}) y no la pudimos leer. No se cargó nada. No pagues completas las facturas de ese proveedor hasta cargarla. Descarga de nuevo las compras de ese mes desde el SII y súbelas en Cargar archivos sin cambiarles el nombre.`
     : null;
 }
-
 interface CsvClassification {
   kind: 'sii_rpetc_csv' | 'sii_rcv_csv' | 'rcv_ventas' | 'bank_csv';
   headerIdx: number;
@@ -384,12 +384,21 @@ export function detectBankStatementEntityMismatch(input: {
   const candidates: string[] = [];
   if (input.filename) candidates.push(...findValidRuts(input.filename));
   if (input.contentText) {
-    const lines = splitNonEmptyLines(input.contentText.replace(/^\uFEFF/, ''));
-    const header = locateBankCsvHeader(lines);
-    const preamble = header
-      ? lines.slice(0, header.headerIdx)
-      : lines.slice(0, Math.min(lines.length, 15));
-    candidates.push(...extractBankHeadingHolderRuts(preamble, expectedRut));
+    const cleaned = input.contentText.replace(/^\uFEFF/, '');
+    const head = cleaned.slice(0, 512).trimStart();
+    // Skip CSV heading extraction for OFX/QFX payloads so supplier RUTs inside <NAME>/<MEMO>
+    // tags are never mistaken for the account holder (matching `sniffFinancialFile`).
+    const isOfx =
+      /^OFXHEADER:/i.test(head) || /<OFX[\s>]/i.test(cleaned) || /<STMTTRN>/i.test(cleaned);
+    if (!isOfx) {
+      const lines = splitNonEmptyLines(cleaned);
+      const header = locateBankCsvHeader(lines);
+      if (header) {
+        candidates.push(...extractBankHeadingHolderRuts(lines.slice(0, header.headerIdx), expectedRut));
+      } else {
+        candidates.push(...findLabeledHolderRuts(lines.slice(0, Math.min(lines.length, 15))));
+      }
+    }
   }
   return resolveCrossRutMismatch(candidates, expectedRut).crossRutMismatch;
 }

@@ -91,6 +91,9 @@ jobs:
       - name: Clean Offline Autonomous Cycle, Crash Recovery & Incident Drill
         run: pnpm verify:autonomous-exit
 
+      - name: Two-Isolated-Installations Portable Restore & Sync-Disabled Exit Verification
+        run: pnpm verify:portability
+
       # Last step: only this job's disposable PostgreSQL service.
       - name: Verify startup and effective SQL privileges of both distributions
         run: |

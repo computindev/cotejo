@@ -20,3 +20,4 @@ export * from './review-receipt.js';
 export * from './pi-roam-evaluation.js';
 export * from './pilot-readiness-gate.js';
 export * from './multicompany-isolation.js';
+export * from './portable-export.js';

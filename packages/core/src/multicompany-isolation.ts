@@ -585,7 +585,12 @@ export const MobileChangeSinceLastReviewSchema = z
     hasChanges: z.boolean(),
     previousRevisionId: z.string().nullable(),
     currentRevisionId: z.string().min(1),
-    changedCount: z.number().int().nonnegative(),
+    /**
+     * Exact number of changed obligations when computed against a prior snapshot;
+     * `null` when a revision change was detected without a prior item-level snapshot
+     * (never fabricates a count from currently blocked/stale items).
+     */
+    changedCount: z.number().int().nonnegative().nullable(),
     summaryEs: z.string().min(1),
   })
   .strict();
@@ -663,7 +668,7 @@ export interface BuildAuthorizedMobileSummaryInput {
   readonly coverage: readonly MobileSourceCoverage[];
   readonly currentRevisionId: string;
   readonly previousRevisionId?: string | null;
-  readonly changedCount?: number;
+  readonly changedCount?: number | null;
   readonly changeSummaryEs?: string;
   readonly items: readonly MobilePendingItemInput[];
 }
@@ -775,10 +780,16 @@ export function buildAuthorizedMobileSummary(
   const limit = Math.max(1, input.limit ?? Math.max(1, totalPendingCount));
   const pagedItems = orderedItems.slice(offset, offset + limit);
   const hasMore = offset + pagedItems.length < totalPendingCount;
-  const changedCount = input.changedCount ?? 0;
-  const hasChanges =
-    Boolean(input.previousRevisionId && input.previousRevisionId !== input.currentRevisionId) ||
-    changedCount > 0;
+  const revisionChanged = Boolean(
+    input.previousRevisionId && input.previousRevisionId !== input.currentRevisionId,
+  );
+  const changedCount: number | null =
+    input.changedCount !== undefined
+      ? input.changedCount
+      : revisionChanged
+        ? null
+        : 0;
+  const hasChanges = revisionChanged || (changedCount !== null && changedCount > 0);
 
   return AuthorizedMobileSummarySchema.parse({
     schemaVersion: MULTICOMPANY_SCHEMA_VERSION,
@@ -811,7 +822,9 @@ export function buildAuthorizedMobileSummary(
       summaryEs:
         input.changeSummaryEs ??
         (hasChanges
-          ? `Se registraron ${changedCount} cambio(s) desde la última revisión (${input.previousRevisionId ?? 'corte previo'} -> ${input.currentRevisionId}).`
+          ? changedCount !== null
+            ? `Se registraron ${changedCount} cambio(s) desde la última revisión (${input.previousRevisionId ?? 'corte previo'} -> ${input.currentRevisionId}).`
+            : `Se detectaron cambios desde la última revisión (${input.previousRevisionId ?? 'corte previo'} -> ${input.currentRevisionId}); conteo exacto no disponible sin snapshot previo.`
           : 'Sin cambios respecto a la última revisión registrada.'),
     },
     totals: {

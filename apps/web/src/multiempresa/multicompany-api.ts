@@ -96,7 +96,7 @@ export const AuthorizedMobileSummarySchema = z.object({
     hasChanges: z.boolean(),
     previousRevisionId: z.string().nullable(),
     currentRevisionId: z.string(),
-    changedCount: z.number(),
+    changedCount: z.number().nullable(),
     summaryEs: z.string(),
   }),
   totals: z.object({

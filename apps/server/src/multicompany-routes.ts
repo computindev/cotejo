@@ -669,10 +669,11 @@ export function registerMulticompanyRoutes(
       entityRut: entity.rut,
       items: allSemaforoItems,
     });
+    // Without a stored item-level snapshot for previousRevisionId, report honestly that
+    // changes occurred (`changedCount: null`) instead of fabricating a count from currently
+    // blocked/stale obligations.
     const changedCount =
-      previousRevisionId && previousRevisionId !== currentRevisionId
-        ? pendingItems.filter((i) => i.light === 'rojo' || i.isStale).length || 1
-        : 0;
+      previousRevisionId && previousRevisionId !== currentRevisionId ? null : 0;
 
     // Build whole-entity totals and deterministic sort over ALL pending obligations
     // BEFORE applying explicit limit/offset pagination (zero silent 500-row truncation).

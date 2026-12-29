@@ -823,8 +823,38 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     const ownerSummaryOnline = await owner1.agent.req('GET', '/api/multicompany/mobile-summary');
     expect(ownerSummaryOnline.status).toBe(200);
     const entityRevision = (
-      ownerSummaryOnline.json.changesSinceLastReview as { currentRevisionId: string }
+      ownerSummaryOnline.json.changesSinceLastReview as {
+        hasChanges: boolean;
+        changedCount: number | null;
+        currentRevisionId: string;
+      }
     ).currentRevisionId;
+
+    // Passing a different previousRevisionId reports hasChanges=true with changedCount=null
+    // (honest: never fabricates a count from currently blocked/stale obligations).
+    const changedRevSummary = await owner1.agent.req(
+      'GET',
+      `/api/multicompany/mobile-summary?previousRevisionId=rev_prior_different`,
+    );
+    expect(changedRevSummary.status).toBe(200);
+    const revDelta = changedRevSummary.json.changesSinceLastReview as {
+      hasChanges: boolean;
+      changedCount: number | null;
+      summaryEs: string;
+    };
+    expect(revDelta.hasChanges).toBe(true);
+    expect(revDelta.changedCount).toBeNull();
+    expect(revDelta.summaryEs).toContain('Se detectaron cambios');
+
+    // Passing the same currentRevisionId reports hasChanges=false and changedCount=0
+    const sameRevSummary = await owner1.agent.req(
+      'GET',
+      `/api/multicompany/mobile-summary?previousRevisionId=${encodeURIComponent(entityRevision)}`,
+    );
+    expect(sameRevSummary.status).toBe(200);
+    expect(
+      (sameRevSummary.json.changesSinceLastReview as { hasChanges: boolean; changedCount: number | null }),
+    ).toMatchObject({ hasChanges: false, changedCount: 0 });
     const mobile9101 = (
       ownerSummaryOnline.json.items as Array<{
         folio: string;

@@ -14,3 +14,4 @@ export * from './permission-repo.js';
 export * from './approval-binding-repo.js';
 export * from './batch-revalidation-repo.js';
 export * from './multicompany-repo.js';
+export * from './portable-export-repo.js';

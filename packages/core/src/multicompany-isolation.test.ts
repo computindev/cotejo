@@ -379,6 +379,16 @@ describe('Issue #22 core: pending sorting, authorized mobile summary & zero-leak
     const byValidity = buildAuthorizedMobileSummary({ ...base, sortMode: 'validity' });
     expect(byValidity.items[0]!.folio).toBe('8103');
     expect(byValidity.items[0]!.isExpired).toBe(true);
+
+    // When a revision changed without a prior snapshot diff, changedCount is null (never fabricated)
+    const unknownDelta = buildAuthorizedMobileSummary({
+      ...base,
+      sortMode: 'urgency',
+      changedCount: null,
+    });
+    expect(unknownDelta.changesSinceLastReview.hasChanges).toBe(true);
+    expect(unknownDelta.changesSinceLastReview.changedCount).toBeNull();
+    expect(unknownDelta.changesSinceLastReview.summaryEs).toContain('Se detectaron cambios');
   });
 
   it('redacts unauthorized mobile fields and blocks confirmation for non-approvers or offline devices', () => {

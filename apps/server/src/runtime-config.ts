@@ -50,6 +50,9 @@ function isPlaceholderOrDevSecret(value: string | undefined, devDefault: string)
 export function resolveServerRuntimeConfig(
   env: Record<string, string | undefined>,
 ): ResolvedServerRuntimeConfig {
+  if (env.COTEJO_PROFILE !== undefined && env.COTEJO_PROFILE !== 'self-hosted') {
+    throw new Error('INCOMPATIBLE_SETTING: COTEJO_PROFILE (expected self-hosted)');
+  }
   const nodeEnv = (env.NODE_ENV ?? 'development').trim() || 'development';
   const isProduction = nodeEnv === 'production';
 

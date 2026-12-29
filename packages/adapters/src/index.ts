@@ -8,3 +8,4 @@ export * from './decode-text.js';
 export * from './xlsx-sheet-reader.js';
 export * from './bank-profiles.js';
 export * from './file-sniffer.js';
+export * from './rpetc/index.js';

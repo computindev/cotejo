@@ -213,12 +213,21 @@ test.describe('Milestone 10: normie-first UX', () => {
       `subido por ${email}`,
     );
 
-    // Digest modal drawer opens, shows summary totals, and closes on Escape.
-    await page.getByRole('button', { name: 'Compartir resumen' }).click();
+    // Digest modal drawer opens, shows summary totals, traps keyboard focus, and restores focus on Escape.
+    const shareTrigger = page.getByRole('button', { name: 'Compartir resumen' });
+    await shareTrigger.click();
     const digest = page.getByRole('dialog', { name: 'Resumen del día' });
     await expect(digest).toContainText('$1.190.000');
+    for (let i = 0; i < 6; i += 1) {
+      await page.keyboard.press('Tab');
+      const focusInsideDigest = await digest.evaluate((el) => el.contains(document.activeElement));
+      expect(focusInsideDigest).toBe(true);
+    }
+    await page.keyboard.press('Shift+Tab');
+    expect(await digest.evaluate((el) => el.contains(document.activeElement))).toBe(true);
     await page.keyboard.press('Escape');
     await expect(digest).toHaveCount(0);
+    await expect(shareTrigger).toBeFocused();
 
     await approve(page, '101');
     await page.getByRole('button', { name: 'Preparar nómina con 1 aprobada' }).click();

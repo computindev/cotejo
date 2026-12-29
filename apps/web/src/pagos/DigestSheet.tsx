@@ -1,5 +1,12 @@
-import { useEffect, useId, useRef, type CSSProperties } from 'react';
+import { type CSSProperties } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import {
+  Drawer,
+  DrawerBackdrop,
+  DrawerClose,
+  DrawerContent,
+  DrawerTitle,
+} from '@ui-sdk/react/drawer';
 import { useWide } from '../browser';
 import { fetchDigest, type SemaforoResponse } from '../cockpit-api';
 import { describeError, formatClp, formatWhen, invoiceCount } from '../copy-es';
@@ -38,28 +45,7 @@ export function DigestSheet({
   next: { label: string; run: () => void } | null;
 }) {
   const wide = useWide();
-  const titleId = useId();
-  const panelRef = useRef<HTMLDivElement>(null);
   const digestQuery = useQuery({ queryKey: ['digest'], queryFn: fetchDigest, enabled: open });
-
-  useEffect(() => {
-    if (!open) return;
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    panelRef.current?.focus();
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        onOpenChange(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      previous?.focus();
-    };
-  }, [open, onOpenChange]);
-
-  if (!open) return null;
 
   const { summary } = data;
   const { amarillo, rojo, gris } = summary.byLight;
@@ -73,28 +59,12 @@ export function DigestSheet({
   const day = describeDay(data);
 
   return (
-    <div
-      className="sheet-back"
-      data-side={wide ? 'right' : 'bottom'}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onOpenChange(false);
-      }}
-    >
-      <div
-        ref={panelRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        tabIndex={-1}
-        className="sheet digest"
-      >
+    <Drawer open={open} onOpenChange={onOpenChange} side={wide ? 'right' : 'bottom'}>
+      <DrawerBackdrop className="sheet-back" />
+      <DrawerContent className="sheet digest" initialFocus="content">
         <header>
-          <h2 id={titleId} className="section-title">
-            Resumen del día
-          </h2>
-          <button type="button" className="text-btn" onClick={() => onOpenChange(false)}>
-            Cerrar
-          </button>
+          <DrawerTitle className="section-title">Resumen del día</DrawerTitle>
+          <DrawerClose className="text-btn">Cerrar</DrawerClose>
         </header>
         <div className="sheet-body">
           <p className="muted-text">
@@ -152,7 +122,7 @@ export function DigestSheet({
             )}
           </section>
         </div>
-      </div>
-    </div>
+      </DrawerContent>
+    </Drawer>
   );
 }

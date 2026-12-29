@@ -37,23 +37,18 @@ const controlRow = (page: Page, document: string) =>
 const finding = (page: Page, name: string) => page.getByRole('region', { name, exact: true });
 
 async function ensureActiveEntity(page: Page, entityNameSubstring: string) {
-  const select = page.getByLabel('Cambiar entidad legal activa');
+  const select = page.getByRole('combobox', { name: 'Cambiar entidad legal activa' });
   await expect(select).toBeVisible();
-  const options = await select.locator('option').all();
-  for (const option of options) {
-    const label = (await option.textContent()) ?? '';
-    if (label.includes(entityNameSubstring)) {
-      const value = await option.getAttribute('value');
-      if (value) {
-        const current = await select.inputValue();
-        if (current !== value) {
-          await select.selectOption(value);
-        }
-        return;
-      }
-    }
+  const current = (await select.textContent()) ?? '';
+  if (current.includes(entityNameSubstring)) {
+    return;
   }
-  throw new Error(`Could not find legal entity option containing "${entityNameSubstring}"`);
+  await select.click();
+  const listbox = page.getByRole('listbox', { name: 'Cambiar entidad legal activa' });
+  const option = listbox.getByRole('option', { name: entityNameSubstring });
+  await expect(option).toBeVisible();
+  await option.click();
+  await expect(select).toContainText(entityNameSubstring);
 }
 
 test.describe('Cotejo Single-Origin Browser E2E', () => {
@@ -77,9 +72,9 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     await page.getByRole('button', { name: 'Iniciar sesión' }).click();
 
     // Lands in the Semáforo scoped to Andino Logistica SpA
-    const entitySelect = page.getByLabel('Cambiar entidad legal activa');
+    const entitySelect = page.getByRole('combobox', { name: 'Cambiar entidad legal activa' });
     await expect(entitySelect).toBeVisible();
-    await expect(entitySelect.locator('option:checked')).toContainText('Andino Logistica SpA');
+    await expect(entitySelect).toContainText('Andino Logistica SpA');
 
     await expect(page.getByRole('group', { name: 'Semáforo de pagos' })).toBeVisible();
     await page

@@ -105,7 +105,11 @@ export function UiSelect<T extends string = string>({
           ▾
         </span>
       </SelectTrigger>
-      <SelectContent className="ui-select-content" sideOffset={4}>
+      <SelectContent
+        className="ui-select-content"
+        sideOffset={4}
+        {...(!label && ariaLabel !== undefined ? { 'aria-label': ariaLabel } : {})}
+      >
         {options.map((opt) => (
           <SelectItem key={opt.value} value={opt.value} className="ui-select-item">
             <SelectItemText>{opt.label}</SelectItemText>

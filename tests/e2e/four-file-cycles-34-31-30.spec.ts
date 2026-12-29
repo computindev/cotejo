@@ -830,8 +830,14 @@ test.describe('Issue #77: Authenticated 34 -> 31 -> 30 Acceptance + Post-Export 
     expect(noOverflowHistory).toBe(true);
 
     // Switch to Company B -> Company A's batch & alerts do not leak into Company B.
-    const entitySwitcher = page.getByLabel('Cambiar entidad legal activa');
-    await entitySwitcher.selectOption(`${companyB.tenantId}:${companyB.legalEntityId}`);
+    const entitySwitcher = page.getByRole('combobox', { name: 'Cambiar entidad legal activa' });
+    await expect(entitySwitcher).toBeVisible();
+    await entitySwitcher.click();
+    const entityListbox = page.getByRole('listbox', { name: 'Cambiar entidad legal activa' });
+    const companyBOption = entityListbox.getByRole('option', { name: /Andino Mobile B SpA/ });
+    await expect(companyBOption).toBeVisible();
+    await companyBOption.click();
+    await expect(entitySwitcher).toContainText('Andino Mobile B SpA');
     await expect(page.getByTestId('batch-history-empty')).toBeVisible();
 
     expect(pageErrors).toEqual([]);

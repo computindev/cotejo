@@ -419,6 +419,39 @@ describe('Feature 6: Control #2 — Bank Reconciliation, Duplicate Payments & Pa
     expect(outsideWindow.result).toBe('clean');
   });
 
+  it('Scenario 6.3b-companyRut: detects DUPLICATE_PAYMENT_DETECTED across an allocated partial transfer and an equal unallocated transfer when company sender RUT appears in description', () => {
+    const companyRut = '76.111.222-8';
+    const inv100: Obligation = { ...baseObligation, id: 'obl-100', amountClp: 100 };
+    const txAllocated = makeOutflow({
+      id: 'tx-alloc-50',
+      amountClp: 50,
+      counterpartyRut: '76086428-5',
+      description: `TEF origen ${companyRut} Pago Factura 1042`,
+      postedAt: new Date('2026-11-02T10:00:00Z'),
+      matchedObligationId: inv100.id,
+    });
+    const txUnallocated = makeOutflow({
+      id: 'tx-unalloc-50',
+      amountClp: 50,
+      counterpartyRut: '76086428-5',
+      description: `TEF origen ${companyRut} abono`,
+      postedAt: new Date('2026-11-04T10:00:00Z'),
+      matchedObligationId: null,
+    });
+
+    const res = evaluateReconciliationControl({
+      companyRut,
+      obligation: inv100,
+      asOfRecordedAt: T1,
+      snapshots: [completeBankSnapshot],
+      bankTransactions: [txAllocated, txUnallocated],
+    });
+    expect(res.result).toBe('exception');
+    expect(res.reasonCode).toBe('DUPLICATE_PAYMENT_DETECTED');
+    expect(res.duplicateTransactionIds).toEqual(['tx-alloc-50', 'tx-unalloc-50']);
+    expect(res.cleanValidUntil).toBeNull();
+  });
+
   it('Scenario 6.3c: Reversed bank outflow is excluded and does NOT trigger false duplicate', () => {
     const txValid = makeOutflow({ id: 'tx-ok', amountClp: 4_500_000, reversed: false });
     const txReversed = makeOutflow({ id: 'tx-rev', amountClp: 4_500_000, reversed: true });

@@ -82,6 +82,7 @@ export const ReconciliationReasonCodeSchema = z.enum([
 export type ReconciliationReasonCode = z.infer<typeof ReconciliationReasonCodeSchema>;
 
 export const ReconciliationControlInputSchema = z.object({
+  companyRut: z.string().nullable().optional(),
   obligation: ObligationSchema,
   /** Bitemporal cut-off: only facts with recordedAt <= asOfRecordedAt are visible. */
   asOfRecordedAt: z.date(),
@@ -98,6 +99,7 @@ export const ReconciliationControlInputSchema = z.object({
 });
 
 export interface ReconciliationControlInput {
+  companyRut?: string | null;
   obligation: Obligation;
   /** Bitemporal cut-off: only facts with recordedAt <= asOfRecordedAt are visible. */
   asOfRecordedAt: Date;
@@ -301,6 +303,7 @@ export function evaluateReconciliationControl(
   input: ReconciliationControlInput,
 ): ReconciliationAssessment {
   const {
+    companyRut,
     obligation,
     asOfRecordedAt,
     evaluatedAt = asOfRecordedAt,
@@ -498,13 +501,13 @@ export function evaluateReconciliationControl(
   for (let i = 0; i < candidateOutflowsForDup.length; i += 1) {
     const a = candidateOutflowsForDup[i]!;
     if (a.amountClp <= 0) continue;
-    const rutA = movementRut(a);
+    const rutA = movementRut(a, companyRut);
     if (!rutA) continue;
 
     for (let j = i + 1; j < candidateOutflowsForDup.length; j += 1) {
       const b = candidateOutflowsForDup[j]!;
       if (b.amountClp !== a.amountClp || (instalments && a.confirmedAllocation && b.confirmedAllocation)) continue;
-      const rutB = movementRut(b);
+      const rutB = movementRut(b, companyRut);
       if (rutB !== rutA) continue;
 
       const timeDiff = Math.abs(b.postedAt.getTime() - a.postedAt.getTime());

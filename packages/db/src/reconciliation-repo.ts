@@ -1358,6 +1358,7 @@ export async function linkCreditNoteToObligation(
       const bankTxInputs = ctx.effectiveBankTxInputs;
 
       const assessment = evaluateReconciliationControl({
+        companyRut: ctx.companyRut,
         obligation: targetObligation,
         asOfRecordedAt: now,
         evaluatedAt: now,
@@ -1704,6 +1705,7 @@ export async function rematchPendingBankOutflowsInTx(
     for (const obligation of ctx.obligations) {
       if (!touchedObligationIds.has(obligation.id)) continue;
       const assessment = evaluateReconciliationControl({
+        companyRut: ctx.companyRut,
         obligation,
         asOfRecordedAt: now,
         evaluatedAt: now,
@@ -1823,6 +1825,7 @@ export async function assignUnmatchedBankOutflow(
       const bankTxInputs = [...persistedBankTxInputs, ...stillPendingInputs];
 
       const assessment = evaluateReconciliationControl({
+        companyRut: ctx.companyRut,
         obligation: targetObligation,
         asOfRecordedAt: now,
         evaluatedAt: now,
@@ -2122,6 +2125,7 @@ export async function ingestBankStatementAndReconcile(
       const assessments: PersistedReconciliationAssessment[] = [];
       for (const obligation of ctx.obligations) {
         const assessment = evaluateReconciliationControl({
+          companyRut: ctx.companyRut,
           obligation,
           asOfRecordedAt: now,
           evaluatedAt: now,

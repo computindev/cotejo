@@ -28,7 +28,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 describe('Omitted Revenue Review & 13-Week Cash-Flow Engine (Issue #29)', () => {
   describe('Module hygiene and non-autonomous boundaries', () => {
     it('contains zero network, filesystem, or wall-clock calls in runtime library modules', () => {
-      const runtimeFiles = ['types.ts', 'engine.ts', 'scenarios.ts', 'index.ts'];
+      const runtimeFiles = ['types.ts', 'omissions.ts', 'cashflow.ts', 'engine.ts', 'scenarios.ts', 'index.ts'];
       for (const fileName of runtimeFiles) {
         const src = fs.readFileSync(path.join(__dirname, fileName), 'utf8');
         expect(src).not.toMatch(/from\s+['"](?:node:)?(?:fs|http|https|net|tls)['"]/);

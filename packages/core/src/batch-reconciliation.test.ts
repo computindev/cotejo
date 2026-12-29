@@ -4074,6 +4074,226 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     });
     expect(props2).toHaveLength(0);
   });
+
+  it('Codex P2 regression (#70): applies timeline visibility consistently across snapshots so re-importing never exposes a future retry while hiding an earlier rejection', () => {
+    const tPay = new Date('2026-06-02T10:00:00Z');
+    const tNotice = new Date('2026-06-03T10:00:00Z');
+    const tRej = new Date('2026-06-03T15:00:00Z');
+    const tRetry = new Date('2026-06-04T10:00:00Z');
+    const tImportA = new Date('2026-06-05T10:00:00Z');
+    const tImportB = new Date('2026-06-06T10:00:00Z');
+
+    const obl = makeObligation({
+      id: 'obl-c70-p2',
+      folio: '7002',
+      issuerRut: '76111222-8',
+      amountClp: 60,
+      issuedAt: T0,
+      effectiveAt: T0,
+      recordedAt: T0,
+    });
+
+    // Snapshot A: 60-CLP payment, then an oversized 100-CLP rejection notice ordered before a valid 60-CLP rejection
+    const movPay = makeMovement({
+      id: 'mov-c70-p2-pay',
+      sourceSnapshotId: 'snap-A',
+      fitId: 'fit-p2-1',
+      direction: 'outflow',
+      movementKind: 'payment_outflow',
+      amountClp: 60,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '7002',
+      description: 'TEF Factura 7002',
+      postedAt: tPay,
+      recordedAt: tImportA,
+    });
+    const movOversizedNotice = makeMovement({
+      id: 'mov-c70-p2-oversized',
+      sourceSnapshotId: 'snap-A',
+      fitId: 'fit-p2-2',
+      direction: 'inflow',
+      movementKind: 'bank_rejection_notice',
+      amountClp: 100,
+      counterpartyRut: '76111222-8',
+      referenceFolio: null,
+      description: 'Rechazo transferencia bancaria sin folio',
+      postedAt: tNotice,
+      recordedAt: tImportA,
+    });
+    const movValidRej = makeMovement({
+      id: 'mov-c70-p2-rej',
+      sourceSnapshotId: 'snap-A',
+      fitId: 'fit-p2-3',
+      direction: 'inflow',
+      movementKind: 'bank_rejection_notice',
+      amountClp: 60,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '7002',
+      description: 'Rechazo Factura 7002',
+      postedAt: tRej,
+      recordedAt: tImportA,
+    });
+    // Snapshot B: later 60-CLP retry payment
+    const movRetry = makeMovement({
+      id: 'mov-c70-p2-retry',
+      sourceSnapshotId: 'snap-B',
+      fitId: 'fit-p2-4',
+      direction: 'outflow',
+      movementKind: 'payment_outflow',
+      amountClp: 60,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '7002',
+      description: 'Reintento TEF Factura 7002',
+      postedAt: tRetry,
+      recordedAt: tImportB,
+    });
+
+    const allMovements = [movPay, movOversizedNotice, movValidRej, movRetry];
+
+    // (a) Single-pass multi-snapshot import followed by Pass-2 re-import
+    const singlePass1 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: allMovements,
+    });
+    expect(singlePass1.map((p) => [p.movementId, p.allocationKind])).toEqual([
+      ['mov-c70-p2-pay', 'payment_match'],
+      ['mov-c70-p2-rej', 'confirmed_rejection'],
+      ['mov-c70-p2-retry', 'payment_match'],
+    ]);
+
+    const singleAllocs1 = toPersisted(singlePass1, tImportB);
+    const singlePass2 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: singleAllocs1,
+      newMovements: allMovements,
+    });
+    // Without consistent cross-snapshot visibility, movOversizedNotice hides movValidRej (-60)
+    // while exposing movRetry (+60), producing phantom netPaidClp=120 and a spurious ambiguous_hold.
+    expect(singlePass2).toHaveLength(0);
+
+    // (b) Incremental multi-snapshot import (Snapshot A at tImportA, then Snapshot B at tImportB, then re-import)
+    const incPassA = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movPay, movOversizedNotice, movValidRej],
+    });
+    const allocsA = toPersisted(incPassA, tImportA).map((a, i) => ({ ...a, id: `inc-a-${i}` }));
+    const incPassB = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: allocsA,
+      newMovements: allMovements,
+    });
+    expect(incPassB.map((p) => [p.movementId, p.allocationKind])).toEqual([
+      ['mov-c70-p2-retry', 'payment_match'],
+    ]);
+    const allocsAB = [
+      ...allocsA,
+      ...toPersisted(incPassB, tImportB).map((a, i) => ({ ...a, id: `inc-b-${i}` })),
+    ];
+    const incReimport = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: allocsAB,
+      newMovements: allMovements,
+    });
+    expect(incReimport).toHaveLength(0);
+  });
+
+  it('preserves visibility of pre-existing settled obligations when a later snapshot imports a backdated late-RCV movement', () => {
+    const tSettled = new Date('2026-06-05T10:00:00Z');
+    const tImport1 = new Date('2026-06-05T12:00:00Z');
+    const tBackdated = new Date('2026-06-03T10:00:00Z');
+    const tImport2 = new Date('2026-06-06T12:00:00Z');
+
+    const oblSettled = makeObligation({
+      id: 'obl-c70-settled',
+      folio: '9003',
+      issuerRut: '76111222-8',
+      amountClp: 800_000,
+      issuedAt: T0,
+      effectiveAt: T0,
+      recordedAt: T0,
+    });
+    const movSettle = makeMovement({
+      id: 'mov-c70-settle-9003',
+      sourceSnapshotId: 'snap-1',
+      direction: 'outflow',
+      movementKind: 'payment_outflow',
+      amountClp: 800_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9003',
+      description: 'TEF Factura 9003',
+      postedAt: tSettled,
+      recordedAt: tImport1,
+    });
+    const allocs1 = toPersisted(
+      matchStatementMovementsToBatchesAndObligations({
+        obligations: [oblSettled],
+        creditNotes: [],
+        exportedBatches: [],
+        existingAllocations: [],
+        newMovements: [movSettle],
+      }),
+      tImport1,
+    );
+
+    // Later snapshot imports a backdated movement for folio 9099 before invoice 9099 arrives in RCV
+    const movEarly9099 = makeMovement({
+      id: 'mov-c70-early-9099',
+      sourceSnapshotId: 'snap-2',
+      direction: 'outflow',
+      movementKind: 'payment_outflow',
+      amountClp: 175_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9099',
+      description: 'TEF Factura 9099',
+      postedAt: tBackdated,
+      recordedAt: tImport2,
+    });
+
+    const propsBeforeRcv = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblSettled],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: allocs1,
+      newMovements: [movSettle, movEarly9099],
+    });
+    expect(propsBeforeRcv).toHaveLength(0);
+
+    // Once invoice 9099 arrives in RCV, movEarly9099 matches uniquely
+    const oblLate9099 = makeObligation({
+      id: 'obl-c70-late-9099',
+      folio: '9099',
+      issuerRut: '76111222-8',
+      amountClp: 175_000,
+      issuedAt: tBackdated,
+      effectiveAt: tBackdated,
+      recordedAt: tImport2,
+    });
+    const propsAfterRcv = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblSettled, oblLate9099],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: allocs1,
+      newMovements: [movSettle, movEarly9099],
+    });
+    expect(propsAfterRcv).toHaveLength(1);
+    expect(propsAfterRcv[0]).toMatchObject({
+      movementId: 'mov-c70-early-9099',
+      obligationId: 'obl-c70-late-9099',
+      allocationKind: 'payment_match',
+    });
+  });
 });
 
 describe('Property-based invariants for batch-reconciliation (fast-check)', () => {
@@ -4118,6 +4338,7 @@ describe('Property-based invariants for batch-reconciliation (fast-check)', () =
               ) as fc.Arbitrary<'payment_exact' | 'payment_partial' | 'refund_return' | 'rejection'>,
               dayOffset: fc.integer({ min: 1, max: 10 }),
               amountDelta: fc.integer({ min: 0, max: 50_000 }),
+              snapshotIdx: fc.integer({ min: 1, max: 3 }),
             }),
             { minLength: 0, maxLength: 8 },
           ),
@@ -4199,6 +4420,7 @@ describe('Property-based invariants for batch-reconciliation (fast-check)', () =
                 : `Transferencia proveedor${m.includeFolio ? ` folio ${target.folio}` : ''}`;
           return makeMovement({
             id: `pbt-idem-mov-${idx}`,
+            sourceSnapshotId: `snap-${m.snapshotIdx}`,
             fitId: `fit-pbt-${idx}`,
             dedupKey: `fitId:fit-pbt-${idx}`,
             direction: isInflow ? 'inflow' : 'outflow',

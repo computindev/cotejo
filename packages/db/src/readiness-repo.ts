@@ -40,14 +40,7 @@ import {
   type BankStatements,
 } from './bitemporal-repo.js';
 import { ambiguousBankPaymentsInTx } from './bank-payment-review-repo.js';
-import {
-  buildContentMovementIdentityKey,
-  buildMovementIdentityKey,
-  isSyntheticFitId,
-  normalizeAccountKey,
-  normalizeRutComparable,
-  occurrenceDedupKey,
-} from './bank-evidence-projection.js';
+import { normalizeRutComparable } from './bank-evidence-projection.js';
 import { withTenantTx, type TenantScope } from './client.js';
 import { evaluateBoundDecisionsStatusInTx } from './approval-binding-repo.js';
 import {
@@ -770,90 +763,9 @@ export async function loadReadinessFactsInTx(
       creditNotes: allLinkedCns,
       asOfRecordedAt: evaluatedAt,
     });
-    // Map each pending `unmatched_bank_outflows.id` to its canonical `bank_statement_movements.id`
-    // scoped by `(accountKey, fitId, amountClp, postedDay, direction)` so dismissing/reviewing
-    // operation `900` in Account 1 never clears a pending `900` in Account 2 or another row with
-    // the same operation number.
-    const movRes = await client.query<{
-      id: string;
-      account_key: string;
-      fit_id: string;
-      raw_hash: string | null;
-      occurrence_index: number | null;
-      amount_clp: string;
-      posted_at: Date;
-    }>(
-      `SELECT id, account_key, fit_id, raw_hash, occurrence_index, amount_clp, posted_at
-         FROM bank_statement_movements
-        WHERE tenant_id = $1
-          AND legal_entity_id = $2
-          AND direction = 'outflow'
-          AND currency = 'CLP'
-          AND recorded_at <= $3
-        ORDER BY recorded_at ASC, id ASC`,
-      [scope.tenantId, scope.legalEntityId, evaluatedAt],
-    );
-    const movIdByIdentity = new Map<string, string>();
-    const movIdByDefaultContent = new Map<string, string>();
-    const movIdByOccKeyByAcct = new Map<string, string>();
-    const movIdByDefaultOccKey = new Map<string, string>();
-    for (const m of movRes.rows) {
-      const mAcct = normalizeAccountKey(m.account_key);
-      const mFit = m.fit_id.trim();
-      if (isSyntheticFitId(mFit) && m.raw_hash && m.occurrence_index !== null) {
-        const occ = occurrenceDedupKey(m.raw_hash, m.occurrence_index);
-        const acctOcc = `${mAcct}|${occ}`;
-        if (!movIdByOccKeyByAcct.has(acctOcc)) movIdByOccKeyByAcct.set(acctOcc, m.id);
-        if (mAcct === 'default' && !movIdByDefaultOccKey.has(occ)) {
-          movIdByDefaultOccKey.set(occ, m.id);
-        }
-      } else if (mFit) {
-        const amountClp = Number(m.amount_clp);
-        const idKey = buildMovementIdentityKey({
-          accountKey: mAcct,
-          fitId: mFit,
-          amountClp,
-          postedAt: m.posted_at,
-          direction: 'outflow',
-        });
-        if (!movIdByIdentity.has(idKey)) movIdByIdentity.set(idKey, m.id);
-        if (mAcct === 'default') {
-          const contentKey = buildContentMovementIdentityKey({
-            fitId: mFit,
-            amountClp,
-            postedAt: m.posted_at,
-            direction: 'outflow',
-          });
-          if (!movIdByDefaultContent.has(contentKey)) movIdByDefaultContent.set(contentKey, m.id);
-        }
-      }
-    }
-    const pendingToMovementId = new Map<string, string>();
-    for (const p of pendingOutflows) {
-      const pAcct = normalizeAccountKey(p.accountKey);
-      const pFit = p.fitId.trim();
-      let canonicalId: string | undefined;
-      if (isSyntheticFitId(pFit) && p.rawHash && p.occurrenceIndex !== null) {
-        const occ = occurrenceDedupKey(p.rawHash, p.occurrenceIndex);
-        canonicalId = movIdByOccKeyByAcct.get(`${pAcct}|${occ}`) ?? movIdByDefaultOccKey.get(occ);
-      } else {
-        const idKey = buildMovementIdentityKey({
-          accountKey: pAcct,
-          fitId: pFit,
-          amountClp: p.amountClp,
-          postedAt: p.postedAt,
-          direction: 'outflow',
-        });
-        const contentKey = buildContentMovementIdentityKey({
-          fitId: pFit,
-          amountClp: p.amountClp,
-          postedAt: p.postedAt,
-          direction: 'outflow',
-        });
-        canonicalId = movIdByIdentity.get(idKey) ?? movIdByDefaultContent.get(contentKey);
-      }
-      pendingToMovementId.set(p.id, canonicalId ?? p.id);
-    }
+    // Each pending outflow already carries its 1-to-1 resolved canonical `movementId`
+    // from `loadPendingBankOutflowsInTx` (never falling back to bare `fitId`).
+    const pendingToMovementId = new Map(pendingOutflows.map((p) => [p.id, p.movementId ?? p.id]));
     const dismissRes = await client.query<{ obligation_id: string; movement_id: string }>(
       `SELECT obligation_id, movement_id
          FROM bank_payment_dismissals

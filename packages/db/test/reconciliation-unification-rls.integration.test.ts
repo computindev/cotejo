@@ -9,6 +9,8 @@ import {
 } from '@cotejo/core';
 import {
   assertRuntimeRole,
+  assignUnmatchedBankOutflow,
+  buildCombinedLegacyEvidenceProjection,
   createPool,
   dismissBankPayment,
   evaluateAndPersistCession,
@@ -17,8 +19,10 @@ import {
   importStatementForBatchReconciliation,
   ingestBankStatementAndReconcile,
   ingestObligation,
+  listPendingBankOutflows,
   loadReadinessFactsInTx,
   loadSemaforo,
+  matchMovementIdentityToEvidence,
   recordDecision,
   recordSourceSnapshot,
   restorePortableEntityBundle,
@@ -1616,5 +1620,616 @@ describe('PostgreSQL 17 Unified Bank Payment Reviews, Dismissals, RCV Reading & 
         rationale: 'Debe bloquearse por transferencia sin RUT sin revisar',
       }),
     ).rejects.toThrow(/AMBIGUOUS_BANK_PAYMENT/);
+  });
+
+  it('Round 2 P1-1 Path A: statement-first with operation 900 & different amounts ($500k/$700k) matches both A & B cleanly in BOTH movement orders', async () => {
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
+    const postedAt = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+
+    for (const order of ['500k-first', '700k-first'] as const) {
+      const scope: TenantScope = {
+        tenantId: crypto.randomUUID(),
+        legalEntityId: crypto.randomUUID(),
+      };
+      await adminPool.query(
+        `INSERT INTO tenants (id, name) VALUES ($1, $2)`,
+        [scope.tenantId, `Tenant StmtFirstA ${order}`],
+      );
+      await adminPool.query(
+        `INSERT INTO legal_entities (id, tenant_id, legal_name, country_code) VALUES ($1, $2, $3, 'CL')`,
+        [scope.legalEntityId, scope.tenantId, `StmtFirstA ${order} SpA`],
+      );
+      await adminPool.query(
+        `INSERT INTO tax_identifiers (id, tenant_id, legal_entity_id, scheme, value) VALUES ($1, $2, $3, 'CL_RUT', '76888777-2')`,
+        [crypto.randomUUID(), scope.tenantId, scope.legalEntityId],
+      );
+
+      const tx500 = {
+        id: order === '500k-first' ? '900' : '900#2',
+        fitId: '900',
+        direction: 'outflow' as const,
+        amountClp: 500_000,
+        postedAt,
+        accountKey: 'cta-stmt-first',
+        counterpartyRut: '76.101.202-9',
+        counterpartyName: 'Proveedor A SpA',
+        description: 'TEF Factura 9401',
+        referenceFolio: '9401',
+        rawHash: crypto.createHash('sha256').update(`stmt-first-a-500-${order}`).digest('hex'),
+      };
+      const tx700 = {
+        id: order === '500k-first' ? '900#2' : '900',
+        fitId: '900',
+        direction: 'outflow' as const,
+        amountClp: 700_000,
+        postedAt,
+        accountKey: 'cta-stmt-first',
+        counterpartyRut: '76.202.303-2',
+        counterpartyName: 'Proveedor B SpA',
+        description: 'TEF Factura 9402',
+        referenceFolio: '9402',
+        rawHash: crypto.createHash('sha256').update(`stmt-first-a-700-${order}`).digest('hex'),
+      };
+
+      // Step 1: Bank statement uploaded BEFORE purchases file!
+      await ingestBankStatementAndReconcile(runtimePool, scope, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        windowStart: new Date(issuedAt.getTime() - 2 * 24 * 60 * 60 * 1000),
+        windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        accountKey: 'cta-stmt-first',
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+        recordedBy: 'cfo@stmtfirst.test',
+        transactions: order === '500k-first' ? [tx500, tx700] : [tx700, tx500],
+      });
+
+      const pendingBefore = await listPendingBankOutflows(runtimePool, scope);
+      expect(pendingBefore).toHaveLength(2);
+      expect(new Set(pendingBefore.map((p) => p.movementId)).size).toBe(2);
+
+      // Step 2: Invoices arrive AFTER bank statement (auto-rematch runs inside ingestObligation)
+      const oblA = await ingestObligation(runtimePool, scope, {
+        issuerRut: '76.101.202-9',
+        issuerName: 'Proveedor A SpA',
+        folio: '9401',
+        documentType: 'dte_33',
+        amountClp: 500_000,
+        issuedAt,
+        effectiveAt: issuedAt,
+        source: 'sii_rcv_csv',
+        rawHash: crypto.randomBytes(32).toString('hex'),
+      });
+      const oblB = await ingestObligation(runtimePool, scope, {
+        issuerRut: '76.202.303-2',
+        issuerName: 'Proveedor B SpA',
+        folio: '9402',
+        documentType: 'dte_33',
+        amountClp: 700_000,
+        issuedAt,
+        effectiveAt: issuedAt,
+        source: 'sii_rcv_csv',
+        rawHash: crypto.randomBytes(32).toString('hex'),
+      });
+
+      await recordSourceSnapshot(runtimePool, scope, {
+        source: 'sii_rpetc',
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 12 * 60 * 60 * 1000),
+        windowStart: new Date(issuedAt.getTime() - 2 * 24 * 60 * 60 * 1000),
+        windowEnd: new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000),
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+      });
+      await evaluateAndPersistCession(runtimePool, scope, oblA.obligationId);
+      await evaluateAndPersistCession(runtimePool, scope, oblB.obligationId);
+
+      // Assert BOTH A and B are `pagada` with exact paidClp & $0 outstanding (never $1.2M / $0!)
+      const sem = await loadSemaforo(runtimePool, scope);
+      const itemA = sem.items.find((i) => i.obligationId === oblA.obligationId)!;
+      const itemB = sem.items.find((i) => i.obligationId === oblB.obligationId)!;
+      expect(itemA.readiness, `${order}: invoice A`).toMatchObject({
+        state: 'pagada',
+        paidClp: 500_000,
+        outstandingClp: 0,
+        exportable: false,
+      });
+      expect(itemB.readiness, `${order}: invoice B`).toMatchObject({
+        state: 'pagada',
+        paidClp: 700_000,
+        outstandingClp: 0,
+        exportable: false,
+      });
+
+      // Verify allocations bind 1-to-1 to the exact movement_id matching each amount!
+      const allocs = await withTenantTx(
+        runtimePool,
+        scope,
+        async (client) => {
+          const r = await client.query<{
+            obligation_id: string;
+            movement_id: string;
+            allocated_amount_clp: string;
+            mov_amount_clp: string;
+          }>(
+            `SELECT a.obligation_id, a.movement_id, a.allocated_amount_clp, m.amount_clp AS mov_amount_clp
+               FROM reconciliation_allocations a
+               JOIN bank_statement_movements m ON m.id = a.movement_id
+              WHERE a.allocation_kind = 'payment_match'`,
+          );
+          return r.rows;
+        },
+        { readOnly: true },
+      );
+      expect(allocs).toHaveLength(2);
+      for (const a of allocs) {
+        expect(Number(a.allocated_amount_clp)).toBe(Number(a.mov_amount_clp));
+      }
+      expect(new Set(allocs.map((a) => a.movement_id)).size).toBe(2);
+      expect(await listPendingBankOutflows(runtimePool, scope)).toHaveLength(0);
+    }
+  });
+
+  it('Round 2 P1-1 Path B: statement-first with operation 900, SAME day & SAME amount ($500k) for two suppliers preserves both pending rows and pays both without double-crediting', async () => {
+    const scope: TenantScope = {
+      tenantId: crypto.randomUUID(),
+      legalEntityId: crypto.randomUUID(),
+    };
+    await adminPool.query(`INSERT INTO tenants (id, name) VALUES ($1, 'Tenant StmtFirstB')`, [
+      scope.tenantId,
+    ]);
+    await adminPool.query(
+      `INSERT INTO legal_entities (id, tenant_id, legal_name, country_code) VALUES ($1, $2, 'StmtFirstB SpA', 'CL')`,
+      [scope.legalEntityId, scope.tenantId],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (id, tenant_id, legal_entity_id, scheme, value) VALUES ($1, $2, $3, 'CL_RUT', '76888777-2')`,
+      [crypto.randomUUID(), scope.tenantId, scope.legalEntityId],
+    );
+
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
+    const postedAt = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+
+    const equalTxs = [
+      {
+        id: '900',
+        fitId: '900',
+        direction: 'outflow' as const,
+        amountClp: 500_000,
+        postedAt,
+        accountKey: 'cta-same-amt',
+        counterpartyRut: '76.101.202-9',
+        counterpartyName: 'Proveedor Igual A SpA',
+        description: 'TEF Factura 9501 Proveedor A',
+        referenceFolio: '9501',
+        rawHash: crypto.createHash('sha256').update('same-amt-op-900-sup-a').digest('hex'),
+      },
+      {
+        id: '900#2',
+        fitId: '900',
+        direction: 'outflow' as const,
+        amountClp: 500_000,
+        postedAt,
+        accountKey: 'cta-same-amt',
+        counterpartyRut: '76.202.303-2',
+        counterpartyName: 'Proveedor Igual B SpA',
+        description: 'TEF Factura 9502 Proveedor B',
+        referenceFolio: '9502',
+        rawHash: crypto.createHash('sha256').update('same-amt-op-900-sup-b').digest('hex'),
+      },
+    ];
+
+    // Step 1: Ingest statement BEFORE invoices (and re-import once to verify strict idempotency!)
+    for (let pass = 0; pass < 2; pass += 1) {
+      await ingestBankStatementAndReconcile(runtimePool, scope, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        windowStart: new Date(issuedAt.getTime() - 2 * 24 * 60 * 60 * 1000),
+        windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        accountKey: 'cta-same-amt',
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+        recordedBy: 'cfo@sameamt.test',
+        transactions: equalTxs,
+      });
+    }
+
+    const pendingInit = await listPendingBankOutflows(runtimePool, scope);
+    expect(pendingInit).toHaveLength(2);
+    expect(new Set(pendingInit.map((p) => p.movementId)).size).toBe(2);
+
+    // Step 2: Invoice A arrives FIRST -> A gets $500k (NOT $1,000,000!), and Supplier B's row stays pending!
+    const oblA = await ingestObligation(runtimePool, scope, {
+      issuerRut: '76.101.202-9',
+      issuerName: 'Proveedor Igual A SpA',
+      folio: '9501',
+      documentType: 'dte_33',
+      amountClp: 500_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    const pendingAfterA = await listPendingBankOutflows(runtimePool, scope);
+    expect(pendingAfterA).toHaveLength(1);
+    expect(pendingAfterA[0]!.counterpartyRut).toBe('76.202.303-2');
+
+    const semAfterA = await loadSemaforo(runtimePool, scope);
+    expect(semAfterA.items.find((i) => i.obligationId === oblA.obligationId)!.readiness).toMatchObject({
+      state: 'pagada',
+      paidClp: 500_000,
+      outstandingClp: 0,
+    });
+
+    // Step 3: Invoice B arrives SECOND -> BOTH A and B are `pagada` ($500k each, $0 outstanding)
+    const oblB = await ingestObligation(runtimePool, scope, {
+      issuerRut: '76.202.303-2',
+      issuerName: 'Proveedor Igual B SpA',
+      folio: '9502',
+      documentType: 'dte_33',
+      amountClp: 500_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    await recordSourceSnapshot(runtimePool, scope, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 12 * 60 * 60 * 1000),
+      windowStart: new Date(issuedAt.getTime() - 2 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+    await evaluateAndPersistCession(runtimePool, scope, oblA.obligationId);
+    await evaluateAndPersistCession(runtimePool, scope, oblB.obligationId);
+
+    const semBoth = await loadSemaforo(runtimePool, scope);
+    expect(semBoth.items.find((i) => i.obligationId === oblA.obligationId)!.readiness).toMatchObject({
+      state: 'pagada',
+      paidClp: 500_000,
+      outstandingClp: 0,
+      exportable: false,
+    });
+    expect(semBoth.items.find((i) => i.obligationId === oblB.obligationId)!.readiness).toMatchObject({
+      state: 'pagada',
+      paidClp: 500_000,
+      outstandingClp: 0,
+      exportable: false,
+    });
+    expect(await listPendingBankOutflows(runtimePool, scope)).toHaveLength(0);
+  });
+
+  it('Round 2 P1-1 Manual Assignment & P2: binds manual assignment strictly to target account movement and prevents matchMovementIdentityToEvidence from retiring/mispairing a different 900 movement', async () => {
+    const scope: TenantScope = {
+      tenantId: crypto.randomUUID(),
+      legalEntityId: crypto.randomUUID(),
+    };
+    await adminPool.query(`INSERT INTO tenants (id, name) VALUES ($1, 'Tenant ManualAndP2')`, [
+      scope.tenantId,
+    ]);
+    await adminPool.query(
+      `INSERT INTO legal_entities (id, tenant_id, legal_name, country_code) VALUES ($1, $2, 'ManualAndP2 SpA', 'CL')`,
+      [scope.legalEntityId, scope.tenantId],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (id, tenant_id, legal_entity_id, scheme, value) VALUES ($1, $2, $3, 'CL_RUT', '76888777-2')`,
+      [crypto.randomUUID(), scope.tenantId, scope.legalEntityId],
+    );
+
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 12 * 24 * 60 * 60 * 1000);
+    const day1 = new Date(now.getTime() - 3 * 24 * 60 * 60 * 1000);
+    const day2 = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+
+    // Part 1: Manual assignment across two separate bank accounts sharing operation `900`
+    const oblManual = await ingestObligation(runtimePool, scope, {
+      issuerRut: '76.303.404-6',
+      issuerName: 'Proveedor Manual SpA',
+      folio: '9601',
+      documentType: 'dte_33',
+      amountClp: 450_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+
+    await ingestBankStatementAndReconcile(runtimePool, scope, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      accountKey: 'cta-manual-1',
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@manual.test',
+      transactions: [
+        {
+          id: '900',
+          fitId: '900',
+          direction: 'outflow',
+          amountClp: 450_000,
+          postedAt: day1,
+          accountKey: 'cta-manual-1',
+          description: 'Transferencia sin RUT cuenta 1',
+          rawHash: crypto.createHash('sha256').update('manual-acct-1-900').digest('hex'),
+        },
+      ],
+    });
+    await ingestBankStatementAndReconcile(runtimePool, scope, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      accountKey: 'cta-manual-2',
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@manual.test',
+      transactions: [
+        {
+          id: '900',
+          fitId: '900',
+          direction: 'outflow',
+          amountClp: 450_000,
+          postedAt: day1,
+          accountKey: 'cta-manual-2',
+          description: 'Transferencia sin RUT cuenta 2',
+          rawHash: crypto.createHash('sha256').update('manual-acct-2-900').digest('hex'),
+        },
+      ],
+    });
+
+    const pendingBoth = await listPendingBankOutflows(runtimePool, scope);
+    const pendingAcct1 = pendingBoth.find((p) => p.accountKey === 'cta-manual-1')!;
+    const pendingAcct2 = pendingBoth.find((p) => p.accountKey === 'cta-manual-2')!;
+    expect(pendingAcct1.movementId).toBeTruthy();
+    expect(pendingAcct2.movementId).toBeTruthy();
+    expect(pendingAcct1.movementId).not.toBe(pendingAcct2.movementId);
+
+    // Manually assign Account 2's pending outflow -> MUST bind strictly to Account 2's movement
+    // with `accountKey = 'cta-manual-2'` and `movementId = pendingAcct2.movementId`, leaving Account 1 untouched!
+    const assigned = await assignUnmatchedBankOutflow(runtimePool, scope, {
+      unmatchedOutflowId: pendingAcct2.id,
+      obligationId: oblManual.obligationId,
+    });
+    const evAndAlloc = await withTenantTx(
+      runtimePool,
+      scope,
+      async (client) => {
+        const ev = await client.query<{ payload: { accountKey?: string; movementId?: string } }>(
+          `SELECT payload FROM evidence WHERE id = $1`,
+          [assigned.evidenceId],
+        );
+        const allocs = await client.query<{ movement_id: string; obligation_id: string }>(
+          `SELECT movement_id, obligation_id FROM reconciliation_allocations WHERE obligation_id = $1`,
+          [oblManual.obligationId],
+        );
+        return { payload: ev.rows[0]!.payload, allocs: allocs.rows };
+      },
+      { readOnly: true },
+    );
+    expect(evAndAlloc.payload.accountKey).toBe('cta-manual-2');
+    expect(evAndAlloc.payload.movementId).toBe(pendingAcct2.movementId);
+    expect(evAndAlloc.allocs).toHaveLength(1);
+    expect(evAndAlloc.allocs[0]!.movement_id).toBe(pendingAcct2.movementId);
+
+    const pendingRemaining = await listPendingBankOutflows(runtimePool, scope);
+    expect(pendingRemaining).toHaveLength(1);
+    expect(pendingRemaining[0]!.accountKey).toBe('cta-manual-1');
+    expect(pendingRemaining[0]!.movementId).toBe(pendingAcct1.movementId);
+
+    // Part 2 (P2): Unit + DB verification that `matchMovementIdentityToEvidence` &
+    // `buildCombinedLegacyEvidenceProjection` respect day, direction, amount, and movementId,
+    // and reviewing movement 900 #1 ($500k on day1) NEVER retires movement 900 #2 ($700k on day2).
+    const evDay1 = {
+      id: 'ev-900-day1',
+      obligation_id: 'obl-1',
+      effective_at: day1,
+      recorded_at: day1,
+      payload: {
+        txId: '900',
+        fitId: '900',
+        accountKey: 'cta-p2',
+        direction: 'outflow' as const,
+        amountClp: 500_000,
+        postedAt: day1.toISOString(),
+        counterpartyRut: '76.101.202-9',
+        counterpartyName: 'Proveedor A',
+        description: 'Pago 900 dia 1',
+        referenceFolio: '9701',
+        matchStrategy: 'folio_and_rut' as const,
+      },
+    };
+    const evDay2 = {
+      id: 'ev-900-day2',
+      obligation_id: 'obl-2',
+      effective_at: day2,
+      recorded_at: day2,
+      payload: {
+        txId: '900',
+        fitId: '900',
+        accountKey: 'cta-p2',
+        direction: 'outflow' as const,
+        amountClp: 700_000,
+        postedAt: day2.toISOString(),
+        counterpartyRut: '76.202.303-2',
+        counterpartyName: 'Proveedor B',
+        description: 'Pago 900 dia 2',
+        referenceFolio: '9702',
+        matchStrategy: 'folio_and_rut' as const,
+      },
+    };
+
+    // Wrong day, wrong direction, wrong amount MUST NOT match!
+    expect(
+      matchMovementIdentityToEvidence(
+        {
+          id: 'mov-1',
+          fitId: '900',
+          accountKey: 'cta-p2',
+          currency: 'CLP',
+          rawHash: null,
+          occurrenceIndex: null,
+          postedAt: day2,
+          direction: 'outflow',
+          amountClp: 500_000,
+        },
+        [evDay1],
+      ),
+    ).toBeNull();
+    expect(
+      matchMovementIdentityToEvidence(
+        {
+          id: 'mov-1',
+          fitId: '900',
+          accountKey: 'cta-p2',
+          currency: 'CLP',
+          rawHash: null,
+          occurrenceIndex: null,
+          postedAt: day1,
+          direction: 'inflow',
+          amountClp: 500_000,
+        },
+        [evDay1],
+      ),
+    ).toBeNull();
+
+    // Reviewing mov-1 ($500k on day1) in `buildCombinedLegacyEvidenceProjection` MUST retire ONLY
+    // evDay1 and MUST preserve evDay2 ($700k on day2) as an active legacy opening allocation!
+    const projected = buildCombinedLegacyEvidenceProjection(
+      [
+        {
+          id: 'alloc-rev-1',
+          movementId: 'mov-900-1',
+          obligationId: null,
+          batchId: null,
+          allocationKind: 'human_resolution',
+          matchRule: 'human_bank_payment_review',
+          allocatedAmountClp: 0,
+          candidateObligationIds: [],
+          ambiguityReason: null,
+          resolutionType: 'mark_non_payable_expense',
+          causeCode: 'BANK_PAYMENT_REVIEW',
+          rationale: 'Gasto interno',
+          actorId: 'cfo@p2.test',
+          supersedesAllocationId: null,
+          reviewSeq: 1,
+          recordedAt: now,
+        },
+      ],
+      new Map([
+        [
+          'mov-900-1',
+          {
+            id: 'mov-900-1',
+            fitId: '900',
+            accountKey: 'cta-p2',
+            currency: 'CLP',
+            rawHash: null,
+            occurrenceIndex: null,
+            postedAt: day1,
+            direction: 'outflow',
+            amountClp: 500_000,
+          },
+        ],
+      ]),
+      [evDay1, evDay2],
+    );
+    expect(projected.representedEvidenceIds.has('ev-900-day1')).toBe(true);
+    expect(projected.representedEvidenceIds.has('ev-900-day2')).toBe(false);
+    expect(projected.legacyOpeningAllocations).toHaveLength(1);
+    expect(projected.legacyOpeningAllocations[0]!.obligationId).toBe('obl-2');
+    expect(projected.legacyOpeningAllocations[0]!.allocatedAmountClp).toBe(700_000);
+
+    // End-to-end PG17 check: two `900` payments ($500k on day1 for oblP1, $700k on day2 for oblP2);
+    // reviewing movement #1 as non-invoice expense MUST NOT retire or alter oblP2's paid dossier!
+    const oblP1 = await ingestObligation(runtimePool, scope, {
+      issuerRut: '76.101.202-9',
+      issuerName: 'Proveedor P2 A SpA',
+      folio: '9701',
+      documentType: 'dte_33',
+      amountClp: 500_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    const oblP2 = await ingestObligation(runtimePool, scope, {
+      issuerRut: '76.202.303-2',
+      issuerName: 'Proveedor P2 B SpA',
+      folio: '9702',
+      documentType: 'dte_33',
+      amountClp: 700_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    await ingestBankStatementAndReconcile(runtimePool, scope, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      accountKey: 'cta-p2-e2e',
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@p2.test',
+      transactions: [
+        {
+          id: '900',
+          fitId: '900',
+          direction: 'outflow',
+          amountClp: 500_000,
+          postedAt: day1,
+          accountKey: 'cta-p2-e2e',
+          counterpartyRut: '76.101.202-9',
+          description: 'TEF Factura 9701',
+          referenceFolio: '9701',
+          rawHash: crypto.createHash('sha256').update('p2-e2e-900-a').digest('hex'),
+        },
+        {
+          id: '900#2',
+          fitId: '900',
+          direction: 'outflow',
+          amountClp: 700_000,
+          postedAt: day2,
+          accountKey: 'cta-p2-e2e',
+          counterpartyRut: '76.202.303-2',
+          description: 'TEF Factura 9702',
+          referenceFolio: '9702',
+          rawHash: crypto.createHash('sha256').update('p2-e2e-900-b').digest('hex'),
+        },
+      ],
+    });
+    const mov500Id = await withTenantTx(
+      runtimePool,
+      scope,
+      async (client) => {
+        const r = await client.query<{ id: string }>(
+          `SELECT id FROM bank_statement_movements WHERE account_key = 'cta-p2-e2e' AND amount_clp = 500000`,
+        );
+        return r.rows[0]!.id;
+      },
+      { readOnly: true },
+    );
+    await reviewBankPayments(runtimePool, scope, {
+      movementIds: [mov500Id],
+      supplierRut: null,
+      reason: 'Reclasificado como gasto interno',
+      actorId: 'cfo@p2.test',
+      idempotencyKey: crypto.randomUUID(),
+    });
+    const semAfterP2Review = await loadSemaforo(runtimePool, scope);
+    expect(
+      semAfterP2Review.items.find((i) => i.obligationId === oblP1.obligationId)!.readiness.paidClp,
+    ).toBe(0);
+    expect(
+      semAfterP2Review.items.find((i) => i.obligationId === oblP2.obligationId)!.readiness.paidClp,
+    ).toBe(700_000);
+    const overviewAfterP2Review = await getBatchReconciliationOverview(runtimePool, scope);
+    expect(
+      overviewAfterP2Review.dossiers.find((d) => d.obligationId === oblP1.obligationId)!.netPaidClp,
+    ).toBe(0);
+    expect(
+      overviewAfterP2Review.dossiers.find((d) => d.obligationId === oblP2.obligationId)!.netPaidClp,
+    ).toBe(700_000);
   });
 });

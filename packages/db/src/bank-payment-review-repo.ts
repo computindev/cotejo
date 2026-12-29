@@ -18,9 +18,9 @@ import {
 } from '@cotejo/core';
 import { invalidateActiveApprovalBindingsInTx } from './approval-binding-repo.js';
 import {
-  buildContentMovementIdentityKey,
-  buildMovementIdentityKey,
+  matchMovementIdentityToEvidence,
   normalizeAccountKey,
+  type BankTxEvidencePayload,
 } from './bank-evidence-projection.js';
 import { withTenantTx, type TenantScope } from './client.js';
 import { evaluateLoadedReadiness, loadReadinessFactsInTx } from './readiness-repo.js';
@@ -30,6 +30,8 @@ interface ReviewMovementRow {
   source_snapshot_id: string;
   account_key: string;
   fit_id: string;
+  raw_hash: string | null;
+  occurrence_index: number | null;
   amount_clp: string;
   posted_at: Date;
   recorded_at: Date;
@@ -47,23 +49,7 @@ interface LegacyEvidenceRow {
   id: string;
   obligation_id: string;
   source_snapshot_id: string;
-  payload: {
-    txId?: string;
-    fitId?: string;
-    accountKey?: string;
-    direction?: 'outflow' | 'inflow';
-    amountClp?: number;
-    postedAt?: string;
-    counterpartyRut?: string | null;
-    counterpartyName?: string;
-    description?: string;
-    referenceFolio?: string | null;
-    ruts?: Array<{ rut: string; source: string }>;
-    folios?: string[];
-    invoiceFolios?: string[];
-    matchStrategy?: string;
-    reversed?: boolean;
-  };
+  payload: BankTxEvidencePayload;
   effective_at: Date;
   recorded_at: Date;
 }
@@ -240,7 +226,8 @@ export async function loadBankPaymentReviewsInTx(
  */
 export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date) {
   const movRes = await client.query<ReviewMovementRow>(
-    `SELECT id, source_snapshot_id, account_key, fit_id, amount_clp, posted_at, recorded_at,
+    `SELECT id, source_snapshot_id, account_key, fit_id, raw_hash, occurrence_index,
+            amount_clp, posted_at, recorded_at,
             counterparty_rut, counterparty_name, description, reference_folio,
             ruts, folios, invoice_folios, reversed
        FROM bank_statement_movements
@@ -297,46 +284,19 @@ export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date
   );
   const targets = await loadMatchTargetsInTx(client, now);
 
-  const evidenceOblById = new Map<string, string>();
-  const evidenceOblByIdentity = new Map<string, string>();
-  const evidenceOblByDefaultContent = new Map<string, string>();
-  const explicitEvidenceIds = new Set<string>();
-  const explicitEvidenceIdentities = new Set<string>();
-  const explicitEvidenceDefaultContent = new Set<string>();
+  const evidenceById = new Map<string, LegacyEvidenceRow>();
+  const evidenceByMovementId = new Map<string, LegacyEvidenceRow>();
+  const unindexedLegacyEvRows: LegacyEvidenceRow[] = [];
   for (const ev of evRes.rows) {
     if (ev.payload.direction === 'inflow' || ev.payload.reversed) continue;
-    evidenceOblById.set(ev.id, ev.obligation_id);
-    const fitId = (ev.payload.fitId ?? ev.payload.txId ?? '').trim();
-    const evAcct = normalizeAccountKey(ev.payload.accountKey);
-    const evAmount = Number(ev.payload.amountClp ?? 0);
-    const evPostedAt = ev.payload.postedAt ? new Date(ev.payload.postedAt) : ev.effective_at;
-    const evIdentityKey = fitId
-      ? buildMovementIdentityKey({
-          accountKey: evAcct,
-          fitId,
-          amountClp: evAmount,
-          postedAt: evPostedAt,
-          direction: 'outflow',
-        })
-      : '';
-    const evContentKey = fitId
-      ? buildContentMovementIdentityKey({
-          fitId,
-          amountClp: evAmount,
-          postedAt: evPostedAt,
-          direction: 'outflow',
-        })
-      : '';
-    if (evIdentityKey) {
-      evidenceOblByIdentity.set(evIdentityKey, ev.obligation_id);
-      if (evAcct === 'default') evidenceOblByDefaultContent.set(evContentKey, ev.obligation_id);
-    }
-    if (ev.payload.matchStrategy === 'explicit_link') {
-      explicitEvidenceIds.add(ev.id);
-      if (evIdentityKey) {
-        explicitEvidenceIdentities.add(evIdentityKey);
-        if (evAcct === 'default') explicitEvidenceDefaultContent.add(evContentKey);
+    evidenceById.set(ev.id, ev);
+    const evMovId = ev.payload.movementId?.trim() || null;
+    if (evMovId) {
+      if (!evidenceByMovementId.has(evMovId)) {
+        evidenceByMovementId.set(evMovId, ev);
       }
+    } else {
+      unindexedLegacyEvRows.push(ev);
     }
   }
   const autoAllocsByMovId = new Map<
@@ -366,10 +326,7 @@ export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date
 
   const bankTransactions: BankTransactionInput[] = [];
   const seenMovementIds = new Set<string>();
-  const seenIdentityKeys = new Set<string>();
-  const seenDefaultContentKeys = new Set<string>();
-  const seenAllContentKeys = new Set<string>();
-  const seenAllocatedEvidenceKeys = new Set<string>();
+  const consumedLegacyEvIds = new Set<string>();
   const groupedMovementFullAmount = new Map<string, number>();
 
   for (const m of movRes.rows) {
@@ -377,38 +334,20 @@ export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date
     const fitId = m.fit_id.trim();
     const mAcct = normalizeAccountKey(m.account_key);
     const mAmount = Number(m.amount_clp);
-    const mIdentityKey = fitId
-      ? buildMovementIdentityKey({
-          accountKey: mAcct,
-          fitId,
-          amountClp: mAmount,
-          postedAt: m.posted_at,
-          direction: 'outflow',
-        })
-      : '';
-    const mContentKey = fitId
-      ? buildContentMovementIdentityKey({
-          fitId,
-          amountClp: mAmount,
-          postedAt: m.posted_at,
-          direction: 'outflow',
-        })
-      : '';
-    if (mIdentityKey) {
-      seenIdentityKeys.add(mIdentityKey);
-      seenAllContentKeys.add(mContentKey);
-      if (mAcct === 'default') seenDefaultContentKeys.add(mContentKey);
-      for (const alloc of allAllocsByMovId.get(m.id) ?? []) {
-        const splitKey = buildMovementIdentityKey({
-          accountKey: mAcct,
-          fitId,
-          amountClp: alloc.amountClp,
-          postedAt: m.posted_at,
-          direction: 'outflow',
-        });
-        seenAllocatedEvidenceKeys.add(`${alloc.obligationId}|${splitKey}`);
-      }
-    }
+    const movIdentityBase = {
+      id: m.id,
+      fitId,
+      accountKey: mAcct,
+      currency: 'CLP',
+      rawHash: m.raw_hash,
+      occurrenceIndex: m.occurrence_index,
+      postedAt: m.posted_at,
+      direction: 'outflow' as const,
+      counterpartyRut: m.counterparty_rut,
+      description: m.description,
+      referenceFolio: m.reference_folio,
+    };
+
     const baseTx = {
       id: m.id,
       sourceSnapshotId: m.source_snapshot_id,
@@ -429,6 +368,18 @@ export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date
       reversed: m.reversed,
     };
 
+    // Consume any legacy (non-movementId) mirrored split evidence rows belonging strictly to
+    // this movement's prior allocations so reviewed/grouped splits never resurface below.
+    const priorAllocs = allAllocsByMovId.get(m.id) ?? [];
+    for (const alloc of priorAllocs) {
+      const splitEv = matchMovementIdentityToEvidence(
+        { ...movIdentityBase, expectedAmountClp: alloc.amountClp },
+        unindexedLegacyEvRows.filter((e) => e.obligation_id === alloc.obligationId),
+        consumedLegacyEvIds,
+      );
+      if (splitEv) consumedLegacyEvIds.add(splitEv.id);
+    }
+
     const activeAllocs = autoAllocsByMovId.get(m.id);
     if (!reviews.has(m.id) && activeAllocs && activeAllocs.length > 1) {
       groupedMovementFullAmount.set(m.id, mAmount);
@@ -444,20 +395,44 @@ export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date
     }
 
     const singleAlloc = activeAllocs?.[0];
+    const boundEv = evidenceByMovementId.get(m.id) ?? evidenceById.get(m.id) ?? null;
+    // Match at most ONE unindexed legacy evidence row strictly to this movement (1-to-1) so
+    // two movements sharing `(account, fitId, day, amount)` NEVER double-credit the same invoice.
+    const legacyMatchedEv = !boundEv
+      ? matchMovementIdentityToEvidence(
+          {
+            ...movIdentityBase,
+            expectedAmountClp: singleAlloc?.amountClp ?? mAmount,
+          },
+          singleAlloc
+            ? unindexedLegacyEvRows.filter((e) => e.obligation_id === singleAlloc.obligationId)
+            : unindexedLegacyEvRows,
+          consumedLegacyEvIds,
+        )
+      : null;
+    if (legacyMatchedEv) consumedLegacyEvIds.add(legacyMatchedEv.id);
+    if (reviews.has(m.id)) {
+      // Also retire any legacy full-amount evidence row belonging strictly to this reviewed movement.
+      while (true) {
+        const retiredEv = matchMovementIdentityToEvidence(
+          { ...movIdentityBase, expectedAmountClp: mAmount },
+          unindexedLegacyEvRows,
+          consumedLegacyEvIds,
+        );
+        if (!retiredEv) break;
+        consumedLegacyEvIds.add(retiredEv.id);
+      }
+    }
+
     const matchedObligationId =
-      evidenceOblById.get(m.id) ??
       singleAlloc?.obligationId ??
-      (mIdentityKey
-        ? (evidenceOblByIdentity.get(mIdentityKey) ??
-          evidenceOblByDefaultContent.get(mContentKey) ??
-          null)
-        : null);
+      boundEv?.obligation_id ??
+      legacyMatchedEv?.obligation_id ??
+      null;
     const confirmedAllocation =
       Boolean(singleAlloc?.confirmed) ||
-      explicitEvidenceIds.has(m.id) ||
-      (mIdentityKey.length > 0 &&
-        (explicitEvidenceIdentities.has(mIdentityKey) ||
-          explicitEvidenceDefaultContent.has(mContentKey)));
+      boundEv?.payload.matchStrategy === 'explicit_link' ||
+      legacyMatchedEv?.payload.matchStrategy === 'explicit_link';
 
     bankTransactions.push({
       ...baseTx,
@@ -467,36 +442,18 @@ export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date
   }
 
   // Include legacy `evidence(kind='bank_tx')` rows created prior to unified `bank_statement_movements`.
-  // Skip ONLY when exact `movementId` OR full `(account, fitId, amount, date, direction)` identity
-  // was already represented by a `bank_statement_movements` row — never on bare `fitId` alone.
+  // Skip ONLY when exact `movementId` was represented by `movRes` or when the row was consumed 1-to-1 above.
   for (const ev of evRes.rows) {
     if (ev.payload.direction === 'inflow' || ev.payload.reversed) continue;
-    const fitId = (ev.payload.fitId ?? ev.payload.txId ?? ev.id).trim();
-    const evAcct = normalizeAccountKey(ev.payload.accountKey);
-    const evAmount = Number(ev.payload.amountClp ?? 0);
-    const evPostedAt = ev.payload.postedAt ? new Date(ev.payload.postedAt) : ev.effective_at;
-    const evIdentityKey = buildMovementIdentityKey({
-      accountKey: evAcct,
-      fitId,
-      amountClp: evAmount,
-      postedAt: evPostedAt,
-      direction: 'outflow',
-    });
-    const evContentKey = buildContentMovementIdentityKey({
-      fitId,
-      amountClp: evAmount,
-      postedAt: evPostedAt,
-      direction: 'outflow',
-    });
+    const evMovId = ev.payload.movementId?.trim() || null;
     if (
+      (evMovId !== null && seenMovementIds.has(evMovId)) ||
       seenMovementIds.has(ev.id) ||
-      seenIdentityKeys.has(evIdentityKey) ||
-      seenAllocatedEvidenceKeys.has(`${ev.obligation_id}|${evIdentityKey}`) ||
-      seenDefaultContentKeys.has(evContentKey) ||
-      (evAcct === 'default' && seenAllContentKeys.has(evContentKey))
+      consumedLegacyEvIds.has(ev.id)
     ) {
       continue;
     }
+    const fitId = (ev.payload.fitId ?? ev.payload.txId ?? ev.id).trim();
     bankTransactions.push({
       id: ev.id,
       sourceSnapshotId: ev.source_snapshot_id,

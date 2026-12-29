@@ -394,21 +394,35 @@ async function loadLedgerStateInTx(
   const movementsByIdForDedup = new Map<
     string,
     {
+      id: string;
       fitId: string;
       accountKey: string | null;
       currency: string | null;
       rawHash: string | null;
       occurrenceIndex: number | null;
+      postedAt: Date;
+      direction: 'outflow' | 'inflow';
+      amountClp: number;
+      counterpartyRut: string | null;
+      description: string;
+      referenceFolio: string | null;
     }
   >();
   for (const m of movements) {
     const meta = movementMetaById.get(m.id);
     movementsByIdForDedup.set(m.id, {
+      id: m.id,
       fitId: m.fitId,
       accountKey: m.accountKey,
       currency: m.currency,
       rawHash: meta?.rawHash ?? null,
       occurrenceIndex: meta?.occurrenceIndex ?? null,
+      postedAt: m.postedAt,
+      direction: m.direction,
+      amountClp: m.amountClp,
+      counterpartyRut: m.counterpartyRut,
+      description: m.description,
+      referenceFolio: m.referenceFolio,
     });
   }
 
@@ -586,13 +600,14 @@ async function reconcileUnallocatedAndHeldMovementsInTx(
       payload: {
         txId: ev.fitId,
         fitId: ev.fitId,
+        ...(ev.movementId ? { movementId: ev.movementId } : {}),
         direction: 'outflow' as const,
         amountClp: ev.amountClp,
         postedAt: ev.postedAt.toISOString(),
-        counterpartyRut: null,
+        counterpartyRut: ev.counterpartyRut,
         counterpartyName: '',
-        description: '',
-        referenceFolio: null,
+        description: ev.description,
+        referenceFolio: ev.referenceFolio,
         matchStrategy: 'explicit_link' as const,
         ...(ev.accountKey ? { accountKey: ev.accountKey } : {}),
         ...(ev.rawHash ? { rawHash: ev.rawHash } : {}),
@@ -607,12 +622,18 @@ async function reconcileUnallocatedAndHeldMovementsInTx(
       const meta = ledgerBefore.movementMetaById.get(mov.id);
       const matchedCandidate = matchMovementIdentityToEvidence(
         {
+          id: mov.id,
           fitId: mov.fitId,
           accountKey: mov.accountKey,
           currency: mov.currency,
           rawHash: meta?.rawHash ?? null,
           occurrenceIndex: meta?.occurrenceIndex ?? null,
+          postedAt: mov.postedAt,
+          direction: mov.direction,
           expectedAmountClp: mov.amountClp,
+          counterpartyRut: mov.counterpartyRut,
+          description: mov.description,
+          referenceFolio: mov.referenceFolio,
         },
         legacyCandidates,
         consumedLegacyEvIds,

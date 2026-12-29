@@ -1,0 +1,673 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+import {
+  checkCanaryLeakage,
+  type LiveInvestigationFacts,
+  type ResumeActorContext,
+  type ScopedPermissionState,
+} from '@cotejo/core';
+import {
+  createDirectDeterministicRunner,
+  createFileInvestigationMemoryStore,
+  createInMemoryInvestigationMemoryStore,
+  createPiDurableCoordinatorAdapter,
+  createSimulatedPiDurableRuntime,
+  InvestigationCrashSimulatedError,
+  type InvestigationCoordinator,
+  type InvestigationRuntimePorts,
+} from './index.js';
+
+const TENANT_A = '11111111-1111-4111-8111-111111111111';
+const ENTITY_A = '22222222-2222-4222-8222-222222222222';
+const ENTITY_B = '33333333-3333-4333-8333-333333333333';
+const PERM_DESKTOP = '44444444-4444-4444-8444-444444444444';
+const PERM_MOBILE = '55555555-5555-4555-8555-555555555555';
+
+const T_0900 = new Date('2026-12-28T12:00:00.000Z'); // 09:00 CLT
+const T_1107 = new Date('2026-12-28T14:07:00.000Z'); // 11:07 CLT
+const T_1200 = new Date('2026-12-28T15:00:00.000Z'); // 12:00 CLT
+const T_VALID_UNTIL = new Date('2026-12-28T21:00:00.000Z');
+
+const SYNTHETIC_CANARIES: Readonly<Record<string, string>> = Object.freeze({
+  rut: '76111222-8',
+  company: 'Taller del Lago Sintetico SpA',
+  folio: '8041',
+  amount1107: '17150000',
+  amount0900: '18400000',
+  bankAccount: 'CTA-001234567890',
+  siiSecret: 'ClaveTributariaSintetica2026',
+  sessionToken: 'tok_sintetico_super_secreto_998877',
+  email: 'gerencia@taller-sintetico.cl',
+  xmlDoc: '<DTE><Folio>8041</Folio></DTE>',
+});
+
+function makeGrant(overrides: Partial<ScopedPermissionState> = {}): ScopedPermissionState {
+  return {
+    id: PERM_DESKTOP,
+    tenantId: TENANT_A,
+    legalEntityId: ENTITY_A,
+    entityRut: '76111222-8',
+    subjectPersonId: 'person-owner-01',
+    applicationId: 'cotejo-agent',
+    deviceId: 'device-desktop-01',
+    environment: 'local',
+    purpose: 'review_obligations',
+    operations: ['start_review', 'resume_review'],
+    allowedFields: ['batch.summary', 'obligation.status', 'cession.delta'],
+    status: 'active',
+    validFrom: new Date('2026-12-28T11:00:00.000Z'),
+    validUntil: T_VALID_UNTIL,
+    recordedAt: T_0900,
+    ...overrides,
+  };
+}
+
+function makeActor(overrides: Partial<ResumeActorContext> = {}): ResumeActorContext {
+  return {
+    tenantId: TENANT_A,
+    legalEntityId: ENTITY_A,
+    authoritativeEntityRut: '76111222-8',
+    subjectPersonId: 'person-owner-01',
+    applicationId: 'cotejo-agent',
+    deviceId: 'device-desktop-01',
+    environment: 'local',
+    purpose: 'review_obligations',
+    requestedFields: ['batch.summary', 'cession.delta'],
+    ...overrides,
+  };
+}
+
+function makeFacts0900(): LiveInvestigationFacts {
+  return {
+    tenantId: TENANT_A,
+    legalEntityId: ENTITY_A,
+    authoritativeEntityRut: '76111222-8',
+    caseRefId: 'batch-viernes-2026-12-28',
+    dossierRevision: 3,
+    cutAt: T_0900.toISOString(),
+    validUntil: T_VALID_UNTIL.toISOString(),
+    approvedCount: 31,
+    approvedTotalClp: 18_400_000,
+    heldCount: 3,
+    heldTotalClp: 3_920_000,
+    policyVersion: 2,
+    authorizedPayeeBindingsHash: '00112233445566778899aabbccddeeff',
+    changes: [],
+  };
+}
+
+function makeFacts1107(): LiveInvestigationFacts {
+  return {
+    tenantId: TENANT_A,
+    legalEntityId: ENTITY_A,
+    authoritativeEntityRut: '76111222-8',
+    caseRefId: 'batch-viernes-2026-12-28',
+    dossierRevision: 4,
+    cutAt: T_1107.toISOString(),
+    validUntil: T_VALID_UNTIL.toISOString(),
+    approvedCount: 30,
+    approvedTotalClp: 17_150_000,
+    heldCount: 4,
+    heldTotalClp: 5_170_000,
+    policyVersion: 2,
+    authorizedPayeeBindingsHash: '00112233445566778899aabbccddeeff',
+    changes: [
+      {
+        obligationRef: 'doc-folio-8041',
+        changeKind: 'cession_detected',
+        amountClp: 1_250_000,
+        reasonCode: 'LATE_CESSION_DETECTED',
+      },
+    ],
+  };
+}
+
+function createHarness(
+  mode: 'direct_deterministic' | 'pi_durable',
+  overrides: {
+    clock?: () => Date;
+    readLivePermission?: InvestigationRuntimePorts['readLivePermission'];
+    readLiveFacts?: InvestigationRuntimePorts['readLiveFacts'];
+    executeReadOrDraftStep?: InvestigationRuntimePorts['executeReadOrDraftStep'];
+    reconcileUncertainStep?: InvestigationRuntimePorts['reconcileUncertainStep'];
+    filePath?: string;
+  } = {},
+) {
+  let currentTime = T_0900;
+  let currentGrant: ScopedPermissionState | null = makeGrant();
+  let currentFacts: LiveInvestigationFacts | null = makeFacts0900();
+  let readFactsCalls = 0;
+  let executeCalls = 0;
+
+  const ports: InvestigationRuntimePorts = {
+    clock: overrides.clock ?? (() => currentTime),
+    readLivePermission:
+      overrides.readLivePermission ?? (async () => currentGrant),
+    readLiveFacts:
+      overrides.readLiveFacts ??
+      (async () => {
+        readFactsCalls += 1;
+        return currentFacts;
+      }),
+    executeReadOrDraftStep:
+      overrides.executeReadOrDraftStep ??
+      (async () => {
+        executeCalls += 1;
+        return {
+          ok: true as const,
+          draftReviewUrl: 'https://cotejo.local/review/draft-opaque-01',
+        };
+      }),
+    reconcileUncertainStep: overrides.reconcileUncertainStep,
+  };
+
+  const piRuntime =
+    mode === 'pi_durable' ? createSimulatedPiDurableRuntime(SYNTHETIC_CANARIES) : null;
+  const store =
+    mode === 'direct_deterministic'
+      ? overrides.filePath
+        ? createFileInvestigationMemoryStore(overrides.filePath, SYNTHETIC_CANARIES)
+        : createInMemoryInvestigationMemoryStore(SYNTHETIC_CANARIES)
+      : null;
+
+  const coordinator: InvestigationCoordinator =
+    mode === 'pi_durable'
+      ? createPiDurableCoordinatorAdapter({
+          runtime: piRuntime!,
+          ports,
+          canaries: SYNTHETIC_CANARIES,
+        })
+      : createDirectDeterministicRunner({
+          store: store!,
+          ports,
+        });
+
+  return {
+    coordinator,
+    piRuntime,
+    store,
+    setTime: (d: Date) => {
+      currentTime = d;
+    },
+    setGrant: (g: ScopedPermissionState | null) => {
+      currentGrant = g;
+    },
+    setFacts: (f: LiveInvestigationFacts | null) => {
+      currentFacts = f;
+    },
+    getReadFactsCalls: () => readFactsCalls,
+    getExecuteCalls: () => executeCalls,
+  };
+}
+
+describe('Resumable Investigations — Direct Deterministic Runner vs Optional Pi Durable Adapter (Issue #23)', () => {
+  it('reproduces 09:00 -> 11:07 parity WITH and WITHOUT Pi Durable (30 docs / $17.150.000 vs 0 details when revoked)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cotejo-durable-test-'));
+    try {
+      const resultsByMode: Record<string, unknown> = {};
+
+      for (const mode of ['direct_deterministic', 'pi_durable'] as const) {
+        const filePath = path.join(tmpDir, 'direct-memory.json');
+        const h = createHarness(mode, mode === 'direct_deterministic' ? { filePath } : {});
+
+        // 09:00: start investigation on desktop with 31 approved ($18.400.000)
+        const started = await h.coordinator.startInvestigation({
+          intentId: 'inv-viernes-0900',
+          dedupKey: 'dedup:viernes-0900:batch',
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_A,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor(),
+          mcpTool: 'get_semaforo',
+          validForMs: 9 * 60 * 60 * 1000,
+        });
+
+        expect(started.mode).toBe(mode);
+        expect(started.started).toBe(true);
+        expect(started.deduplicated).toBe(false);
+        expect(started.stepExecuted).toBe(true);
+        expect(h.getExecuteCalls()).toBe(1);
+
+        // Deduplication check: same dedupKey does NOT re-execute step
+        const dupStart = await h.coordinator.startInvestigation({
+          intentId: 'inv-viernes-0900-dup',
+          dedupKey: 'dedup:viernes-0900:batch',
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_A,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor(),
+          mcpTool: 'get_semaforo',
+          validForMs: 9 * 60 * 60 * 1000,
+        });
+        expect(dupStart.deduplicated).toBe(true);
+        expect(h.getExecuteCalls()).toBe(1);
+
+        // Cross-entity dedupKey collision MUST NOT leak Entity A's checkpoint to Entity B
+        h.setGrant(makeGrant({ legalEntityId: ENTITY_B, entityRut: '77222333-1' }));
+        const crossEntityDedup = await h.coordinator.startInvestigation({
+          intentId: 'inv-entity-b-probe',
+          dedupKey: 'dedup:viernes-0900:batch',
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_B,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor({ legalEntityId: ENTITY_B, authoritativeEntityRut: '77222333-1' }),
+          mcpTool: 'get_semaforo',
+          validForMs: 9 * 60 * 60 * 1000,
+        });
+        expect(crossEntityDedup.started).toBe(false);
+        expect(crossEntityDedup.deduplicated).toBe(false);
+        expect(crossEntityDedup.blocker).toBe('ENTITY_MISMATCH');
+        expect(crossEntityDedup.checkpoint).toBeNull();
+
+        // 11:07 late cession arrives -> 30 approved ($17.150.000), 1 newly held ($1.250.000)
+        // 12:00 resume on mobile device with valid grant + untrusted historical chat override
+        h.setTime(T_1200);
+        h.setFacts(makeFacts1107());
+        h.setGrant(makeGrant({ id: PERM_MOBILE, deviceId: 'device-mobile-02' }));
+
+        const resumedOk = await h.coordinator.resumeInvestigation({
+          intentId: 'inv-viernes-0900',
+          resumeActor: makeActor({ deviceId: 'device-mobile-02' }),
+          mcpTool: 'propose_decision_draft',
+          stepKind: 'prepare_review_draft',
+          historicalClaims: [
+            {
+              source: 'historical_chat',
+              claimedPolicyVersion: 1,
+              claimedPayeeBindingsHash: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+              claimedDecisionAction: 'approve_for_payment',
+              claimedApprovedCount: 31,
+              claimedApprovedTotalClp: 18_400_000,
+            },
+          ],
+        });
+
+        expect(resumedOk.mode).toBe(mode);
+        expect(resumedOk.resume.allowed).toBe(true);
+        expect(resumedOk.resume.priorContextInvalidated).toBe(true);
+        expect(resumedOk.resume.details?.priorRevision).toBe(3);
+        expect(resumedOk.resume.details?.currentRevision).toBe(4);
+        expect(resumedOk.resume.details?.approvedCount).toBe(30);
+        expect(resumedOk.resume.details?.approvedTotalClp).toBe(17_150_000);
+        expect(resumedOk.resume.details?.changes).toHaveLength(1);
+        expect(resumedOk.resume.ignoredHistoricalOverrides.length).toBe(4);
+        expect(resumedOk.stepExecuted).toBe(true);
+
+        // Scheduled check runs WITHOUT any LLM/model
+        const schedOk = await h.coordinator.runScheduledCheck({
+          intentId: 'inv-viernes-0900',
+          actor: makeActor({ deviceId: 'device-mobile-02' }),
+        });
+        expect(schedOk.ok).toBe(true);
+        expect(schedOk.modelUsed).toBe(false);
+        expect(schedOk.details?.approvedCount).toBe(30);
+        expect(schedOk.details?.approvedTotalClp).toBe(17_150_000);
+
+        // Revoke permission -> resume MUST show ZERO details and MUST NOT even read live facts
+        const readCallsBeforeRevoke = h.getReadFactsCalls();
+        h.setGrant(makeGrant({ id: PERM_MOBILE, deviceId: 'device-mobile-02', status: 'revoked' }));
+
+        const resumedRevoked = await h.coordinator.resumeInvestigation({
+          intentId: 'inv-viernes-0900',
+          resumeActor: makeActor({ deviceId: 'device-mobile-02' }),
+        });
+        expect(resumedRevoked.resume.allowed).toBe(false);
+        expect(resumedRevoked.resume.status).toBe('blocked_permission');
+        expect(resumedRevoked.resume.blocker).toBe('PERMISSION_REVOKED');
+        expect(resumedRevoked.resume.details).toBeNull();
+        expect(h.getReadFactsCalls()).toBe(readCallsBeforeRevoke);
+
+        // Entity changed -> ZERO details and MUST NOT read live facts
+        h.setGrant(makeGrant({ legalEntityId: ENTITY_B, entityRut: '77222333-1' }));
+        const resumedWrongEntity = await h.coordinator.resumeInvestigation({
+          intentId: 'inv-viernes-0900',
+          resumeActor: makeActor({ legalEntityId: ENTITY_B, authoritativeEntityRut: '77222333-1' }),
+        });
+        expect(resumedWrongEntity.resume.allowed).toBe(false);
+        expect(resumedWrongEntity.resume.status).toBe('blocked_entity_changed');
+        expect(resumedWrongEntity.resume.blocker).toBe('ENTITY_MISMATCH');
+        expect(resumedWrongEntity.resume.details).toBeNull();
+        expect(h.getReadFactsCalls()).toBe(readCallsBeforeRevoke);
+
+        // Zero-canary leakage check on persisted disk file / Pi Durable journal
+        if (mode === 'direct_deterministic') {
+          const persisted = fs.readFileSync(filePath, 'utf8');
+          expect(checkCanaryLeakage(persisted, SYNTHETIC_CANARIES).leaked).toBe(false);
+        } else {
+          const journalJson = JSON.stringify(h.piRuntime!.inspectJournal('inv-viernes-0900'));
+          const stateJson = JSON.stringify(h.piRuntime!.loadState('inv-viernes-0900'));
+          expect(checkCanaryLeakage(journalJson, SYNTHETIC_CANARIES).leaked).toBe(false);
+          expect(checkCanaryLeakage(stateJson, SYNTHETIC_CANARIES).leaked).toBe(false);
+          expect(h.piRuntime!.inspectJournal('inv-viernes-0900').length).toBeGreaterThanOrEqual(4);
+        }
+
+        resultsByMode[mode] = {
+          approvedCount: resumedOk.resume.details?.approvedCount,
+          approvedTotalClp: resumedOk.resume.details?.approvedTotalClp,
+          currentRevision: resumedOk.resume.details?.currentRevision,
+          ignoredOverrides: resumedOk.resume.ignoredHistoricalOverrides,
+          schedModelUsed: schedOk.modelUsed,
+          revokedBlocker: resumedRevoked.resume.blocker,
+          revokedDetails: resumedRevoked.resume.details,
+          entityBlocker: resumedWrongEntity.resume.blocker,
+          entityDetails: resumedWrongEntity.resume.details,
+        };
+      }
+
+      // Exact behavioral parity between WITH Pi Durable and WITHOUT Pi Durable!
+      expect(resultsByMode['pi_durable']).toEqual(resultsByMode['direct_deterministic']);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles interruptions BEFORE, DURING (reconciliation), and AFTER a step + retry budget exhaustion in both modes', async () => {
+    for (const mode of ['direct_deterministic', 'pi_durable'] as const) {
+      // 1. Crash BEFORE step -> 0 executions on crash, 1 execution on resume
+      const hBefore = createHarness(mode);
+      await expect(
+        hBefore.coordinator.startInvestigation({
+          intentId: `crash-before-${mode}`,
+          dedupKey: `dedup:before:${mode}`,
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_A,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor(),
+          mcpTool: 'get_semaforo',
+          validForMs: 9 * 60 * 60 * 1000,
+          crashPhase: 'before_step',
+        }),
+      ).rejects.toThrow(InvestigationCrashSimulatedError);
+      expect(hBefore.getExecuteCalls()).toBe(0);
+
+      hBefore.setTime(T_1107);
+      hBefore.setFacts(makeFacts1107());
+      const afterBeforeResume = await hBefore.coordinator.resumeInvestigation({
+        intentId: `crash-before-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'get_semaforo',
+      });
+      expect(afterBeforeResume.resume.allowed).toBe(true);
+      expect(afterBeforeResume.stepExecuted).toBe(true);
+      expect(hBefore.getExecuteCalls()).toBe(1);
+
+      // 2a. Crash DURING step + reconciliation says "already_applied" -> ZERO duplicate execution!
+      const hDuringApplied = createHarness(mode, {
+        reconcileUncertainStep: async () => 'already_applied',
+      });
+      await expect(
+        hDuringApplied.coordinator.startInvestigation({
+          intentId: `crash-during-applied-${mode}`,
+          dedupKey: `dedup:during-applied:${mode}`,
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_A,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor(),
+          mcpTool: 'get_semaforo',
+          validForMs: 9 * 60 * 60 * 1000,
+          crashPhase: 'during_step',
+        }),
+      ).rejects.toThrow(InvestigationCrashSimulatedError);
+
+      hDuringApplied.setTime(T_1107);
+      hDuringApplied.setFacts(makeFacts1107());
+      const resApplied = await hDuringApplied.coordinator.resumeInvestigation({
+        intentId: `crash-during-applied-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'get_semaforo',
+      });
+      expect(resApplied.reconciledOutcome).toBe('already_applied');
+      expect(resApplied.deduplicatedStep).toBe(true);
+      expect(resApplied.stepExecuted).toBe(false);
+      expect(hDuringApplied.getExecuteCalls()).toBe(0);
+
+      // 2b. Crash DURING step + reconciliation says "still_uncertain" -> halts at awaiting_reconciliation!
+      const hDuringUncertain = createHarness(mode, {
+        reconcileUncertainStep: async () => 'still_uncertain',
+      });
+      await expect(
+        hDuringUncertain.coordinator.startInvestigation({
+          intentId: `crash-during-uncertain-${mode}`,
+          dedupKey: `dedup:during-uncertain:${mode}`,
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_A,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor(),
+          mcpTool: 'get_semaforo',
+          validForMs: 9 * 60 * 60 * 1000,
+          crashPhase: 'during_step',
+        }),
+      ).rejects.toThrow(InvestigationCrashSimulatedError);
+
+      hDuringUncertain.setTime(T_1107);
+      hDuringUncertain.setFacts(makeFacts1107());
+      const resUncertain = await hDuringUncertain.coordinator.resumeInvestigation({
+        intentId: `crash-during-uncertain-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'get_semaforo',
+      });
+      expect(resUncertain.resume.status).toBe('awaiting_reconciliation');
+      expect(resUncertain.resume.requiresReconciliation).toBe(true);
+      expect(resUncertain.resume.blocker).toBe('UNCERTAIN_STEP_OUTCOME');
+      expect(resUncertain.stepExecuted).toBe(false);
+
+      // 3. Crash AFTER step -> step already completed once, resume deduplicates (ZERO duplicate calls!)
+      const hAfter = createHarness(mode);
+      await expect(
+        hAfter.coordinator.startInvestigation({
+          intentId: `crash-after-${mode}`,
+          dedupKey: `dedup:after:${mode}`,
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_A,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor(),
+          mcpTool: 'get_semaforo',
+          validForMs: 9 * 60 * 60 * 1000,
+          crashPhase: 'after_step',
+        }),
+      ).rejects.toThrow(InvestigationCrashSimulatedError);
+      expect(hAfter.getExecuteCalls()).toBe(1);
+
+      hAfter.setTime(T_1107);
+      hAfter.setFacts(makeFacts1107());
+      const resAfter = await hAfter.coordinator.resumeInvestigation({
+        intentId: `crash-after-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'get_semaforo',
+      });
+      expect(resAfter.resume.allowed).toBe(true);
+      expect(resAfter.deduplicatedStep).toBe(true);
+      expect(resAfter.stepExecuted).toBe(false);
+      expect(hAfter.getExecuteCalls()).toBe(1);
+
+      // 4. Retry budget enforcement (maxAttempts = 2 -> halts deterministically at halted_retry_budget)
+      const hBudget = createHarness(mode, {
+        executeReadOrDraftStep: async () => ({
+          ok: false,
+          retryable: true,
+          reasonCode: 'UPSTREAM_TIMEOUT',
+        }),
+      });
+      const attempt1 = await hBudget.coordinator.startInvestigation({
+        intentId: `budget-${mode}`,
+        dedupKey: `dedup:budget:${mode}`,
+        caseRef: {
+          caseRefId: 'batch-viernes-2026-12-28',
+          caseRefHash: '0123456789abcdef0123456789abcdef',
+          dossierRevision: 3,
+        },
+        scopeRef: {
+          tenantId: TENANT_A,
+          legalEntityId: ENTITY_A,
+          subjectPersonId: 'person-owner-01',
+          applicationId: 'cotejo-agent',
+          deviceId: 'device-desktop-01',
+          environment: 'local',
+          purpose: 'review_obligations',
+          permissionId: PERM_DESKTOP,
+        },
+        actor: makeActor(),
+        mcpTool: 'get_semaforo',
+        maxAttempts: 2,
+        validForMs: 9 * 60 * 60 * 1000,
+      });
+      expect(attempt1.checkpoint?.retryBudget).toEqual({ maxAttempts: 2, attemptsUsed: 1 });
+
+      hBudget.setTime(T_1107);
+      const attempt2 = await hBudget.coordinator.resumeInvestigation({
+        intentId: `budget-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'get_semaforo',
+      });
+      expect(attempt2.resume.status).toBe('halted_retry_budget');
+      expect(attempt2.resume.blocker).toBe('RETRY_BUDGET_EXHAUSTED');
+
+      // 3rd attempt is blocked before ever executing step again
+      const attempt3 = await hBudget.coordinator.resumeInvestigation({
+        intentId: `budget-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'get_semaforo',
+      });
+      expect(attempt3.resume.status).toBe('halted_retry_budget');
+      expect(attempt3.resume.blocker).toBe('RETRY_BUDGET_EXHAUSTED');
+      expect(attempt3.stepExecuted).toBe(false);
+    }
+  });
+
+  it('blocks signer, connector, vault, policy override, and binding approval targets + isolates durable code from connector/live/broker', async () => {
+    for (const mode of ['direct_deterministic', 'pi_durable'] as const) {
+      const h = createHarness(mode);
+      for (const [target, expectedBlocker] of [
+        ['local_signer', 'CONNECTOR_OR_SIGNER_ACCESS_FORBIDDEN'],
+        ['local_connector', 'CONNECTOR_OR_SIGNER_ACCESS_FORBIDDEN'],
+        ['credential_vault', 'CONNECTOR_OR_SIGNER_ACCESS_FORBIDDEN'],
+        ['change_beneficiary', 'POLICY_OR_PAYEE_OVERRIDE_FORBIDDEN'],
+        ['approve_for_payment', 'MCP_WRITE_FORBIDDEN'],
+      ] as const) {
+        const res = await h.coordinator.startInvestigation({
+          intentId: `forbidden-${target}-${mode}`,
+          dedupKey: `dedup:forbidden:${target}:${mode}`,
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_A,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor(),
+          mcpTool: target,
+          validForMs: 3_600_000,
+        });
+        expect(res.started).toBe(false);
+        expect(res.blocker).toBe(expectedBlocker);
+        expect(res.stepExecuted).toBe(false);
+      }
+    }
+
+    // Static isolation audit: durable production files MUST NOT import connector, live, broker, or vault.
+    const durableDir = path.dirname(fileURLToPath(import.meta.url));
+    const files = fs
+      .readdirSync(durableDir)
+      .filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts'));
+    expect(files.length).toBeGreaterThanOrEqual(3);
+    for (const file of files) {
+      const content = fs.readFileSync(path.join(durableDir, file), 'utf8');
+      expect(content).not.toMatch(/from\s+['"][^'"]*(?:connector|live|broker|vault)['"]/);
+    }
+  });
+});

@@ -372,9 +372,14 @@ function resolveStepIdentity(
   const stepKind: InvestigationStepKind =
     explicitStepKind ??
     (mcpTool === 'propose_decision_draft' ? 'prepare_review_draft' : 'fetch_live_facts');
-  const safeTool = mcpTool.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const safeTool = mcpTool.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 48);
   const stepId = `step-${stepKind}-${safeTool}-1`;
-  const idempotencyKey = `${dedupKey}:${stepId}`;
+  const digest = crypto
+    .createHash('sha256')
+    .update(`${dedupKey}\x00${stepKind}\x00${safeTool}\x001`, 'utf8')
+    .digest('hex');
+  // Fixed 67-char bounded key — never exceeds the 128-char OpaqueIdSchema limit even for 128-char dedupKey.
+  const idempotencyKey = `ik-${digest}`;
   return { stepKind, stepId, idempotencyKey };
 }
 
@@ -534,9 +539,7 @@ export function createDirectDeterministicRunner(options: {
         };
       }
 
-      const now = ports.clock();
-
-      // 3. Revalidate live permission at checkpoint="start" BEFORE consulting dedup index or facts.
+      // 3. Revalidate live permission at checkpoint="start" using a fresh clock after async retrieval.
       const livePermission = await ports.readLivePermission(req.actor);
       if (!livePermission) {
         return {
@@ -548,26 +551,24 @@ export function createDirectDeterministicRunner(options: {
           stepExecuted: false,
         };
       }
-      const permEval = evaluateScopedPermission(
-        livePermission,
-        {
-          tenantId: req.actor.tenantId,
-          legalEntityId: req.actor.legalEntityId,
-          authoritativeEntityRut: req.actor.authoritativeEntityRut,
-          ...(req.actor.claimedEntityRut !== undefined
-            ? { claimedEntityRut: req.actor.claimedEntityRut }
-            : {}),
-          subjectPersonId: req.actor.subjectPersonId,
-          applicationId: req.actor.applicationId,
-          deviceId: req.actor.deviceId,
-          environment: req.actor.environment,
-          purpose: req.actor.purpose,
-          checkpoint: 'start',
-          operation: 'start_review',
-          requestedFields: req.actor.requestedFields,
-        },
-        now,
-      );
+      const startPermRequest = {
+        tenantId: req.actor.tenantId,
+        legalEntityId: req.actor.legalEntityId,
+        authoritativeEntityRut: req.actor.authoritativeEntityRut,
+        ...(req.actor.claimedEntityRut !== undefined
+          ? { claimedEntityRut: req.actor.claimedEntityRut }
+          : {}),
+        subjectPersonId: req.actor.subjectPersonId,
+        applicationId: req.actor.applicationId,
+        deviceId: req.actor.deviceId,
+        environment: req.actor.environment,
+        purpose: req.actor.purpose,
+        checkpoint: 'start' as const,
+        operation: 'start_review' as const,
+        requestedFields: req.actor.requestedFields,
+      };
+      const now = ports.clock();
+      const permEval = evaluateScopedPermission(livePermission, startPermRequest, now);
       if (!permEval.allowed) {
         return {
           mode: 'direct_deterministic',
@@ -693,6 +694,47 @@ export function createDirectDeterministicRunner(options: {
       }
 
       const rawLiveFacts = await ports.readLiveFacts(req.actor, req.caseRef.caseRefId);
+      const afterFactsNow = ports.clock();
+
+      // Re-check permission validity with a fresh clock after async facts retrieval before executing any step.
+      const postFactsPermEval = evaluateScopedPermission(
+        livePermission,
+        startPermRequest,
+        afterFactsNow,
+      );
+      if (!postFactsPermEval.allowed) {
+        const permBlocker: InvestigationBlocker = postFactsPermEval.blockers.includes(
+          'PERMISSION_REVOKED',
+        )
+          ? 'PERMISSION_REVOKED'
+          : postFactsPermEval.blockers.includes('PERMISSION_EXPIRED')
+            ? 'PERMISSION_EXPIRED'
+            : 'PERMISSION_MISSING';
+        cp = store.saveWithCas(
+          {
+            ...cp,
+            revision: cp.revision + 1,
+            status: 'blocked_permission',
+            blocker: permBlocker,
+            nextStep: 'none',
+            inFlightStep: null,
+            recordedAt:
+              afterFactsNow.getTime() < Date.parse(cp.validUntil)
+                ? afterFactsNow.toISOString()
+                : cp.recordedAt,
+          },
+          cp.revision,
+        );
+        return {
+          mode: 'direct_deterministic',
+          started: false,
+          deduplicated: false,
+          blocker: permBlocker,
+          checkpoint: cp,
+          stepExecuted: false,
+        };
+      }
+
       const parsedFacts = rawLiveFacts ? LiveInvestigationFactsSchema.safeParse(rawLiveFacts) : null;
       const liveFacts = parsedFacts?.success ? parsedFacts.data : null;
       const scopeMismatch = Boolean(
@@ -702,7 +744,7 @@ export function createDirectDeterministicRunner(options: {
             liveFacts.caseRefId !== req.caseRef.caseRefId),
       );
       const factsExpired = Boolean(
-        liveFacts && Date.parse(liveFacts.validUntil) <= ports.clock().getTime(),
+        liveFacts && Date.parse(liveFacts.validUntil) <= afterFactsNow.getTime(),
       );
       if (!liveFacts || scopeMismatch || factsExpired) {
         cp = store.saveWithCas(

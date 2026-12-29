@@ -899,6 +899,75 @@ describe('Resumable Investigations — Direct Deterministic Runner vs Optional P
       expect(schedUncertain.blocker).toBe('UNCERTAIN_STEP_OUTCOME');
       expect(schedUncertain.requiresHumanReview).toBe(true);
       expect(schedUncertain.details).toBeNull();
+
+      // 7. Max-length 128-char dedupKey with propose_decision_draft stays within 128-char idempotencyKey bound
+      const longDedupKey = `dedup-${'a'.repeat(122)}`;
+      expect(longDedupKey.length).toBe(128);
+      const hLongDedup = createHarness(mode);
+      const longStart = await hLongDedup.coordinator.startInvestigation({
+        intentId: `long-dedup-${mode}`,
+        dedupKey: longDedupKey,
+        caseRef: {
+          caseRefId: 'batch-viernes-2026-12-28',
+          caseRefHash: '0123456789abcdef0123456789abcdef',
+          dossierRevision: 3,
+        },
+        scopeRef: {
+          tenantId: TENANT_A,
+          legalEntityId: ENTITY_A,
+          subjectPersonId: 'person-owner-01',
+          applicationId: 'cotejo-agent',
+          deviceId: 'device-desktop-01',
+          environment: 'local',
+          purpose: 'review_obligations',
+          permissionId: PERM_DESKTOP,
+        },
+        actor: makeActor(),
+        mcpTool: 'propose_decision_draft',
+        validForMs: 9 * 60 * 60 * 1000,
+      });
+      expect(longStart.started).toBe(true);
+      expect(longStart.stepExecuted).toBe(true);
+      expect(longStart.checkpoint?.stepHistory[0]?.idempotencyKey.length).toBeLessThanOrEqual(128);
+
+      // 8. Permission expiring during startInvestigation async readLiveFacts blocks before executeReadOrDraftStep
+      let startClock = T_0900;
+      const hStartPermExpiry = createHarness(mode, {
+        clock: () => startClock,
+        readLiveFacts: async () => {
+          startClock = new Date(T_VALID_UNTIL.getTime() + 1000);
+          return {
+            ...makeFacts0900(),
+            validUntil: new Date(T_VALID_UNTIL.getTime() + 60_000).toISOString(),
+          };
+        },
+      });
+      const expiredPermStart = await hStartPermExpiry.coordinator.startInvestigation({
+        intentId: `start-perm-exp-${mode}`,
+        dedupKey: `dedup:start-perm-exp:${mode}`,
+        caseRef: {
+          caseRefId: 'batch-viernes-2026-12-28',
+          caseRefHash: '0123456789abcdef0123456789abcdef',
+          dossierRevision: 3,
+        },
+        scopeRef: {
+          tenantId: TENANT_A,
+          legalEntityId: ENTITY_A,
+          subjectPersonId: 'person-owner-01',
+          applicationId: 'cotejo-agent',
+          deviceId: 'device-desktop-01',
+          environment: 'local',
+          purpose: 'review_obligations',
+          permissionId: PERM_DESKTOP,
+        },
+        actor: makeActor(),
+        mcpTool: 'propose_decision_draft',
+        validForMs: 9 * 60 * 60 * 1000,
+      });
+      expect(expiredPermStart.started).toBe(false);
+      expect(expiredPermStart.blocker).toBe('PERMISSION_EXPIRED');
+      expect(expiredPermStart.stepExecuted).toBe(false);
+      expect(hStartPermExpiry.getExecuteCalls()).toBe(0);
     }
   });
 

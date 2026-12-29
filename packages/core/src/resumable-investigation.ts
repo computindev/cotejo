@@ -1026,9 +1026,8 @@ export function runScheduledDeterministicCheck(
     status: resumed.status,
     blocker: resumed.blocker,
     requiresHumanReview:
-      (resumed.details.heldCount !== null && resumed.details.heldCount > 0) ||
-      resumed.details.changes.length > 0 ||
-      resumed.details.changesRedactedByScope ||
+      resumed.status === 'paused_for_review' ||
+      resumed.nextStep === 'await_human_confirmation' ||
       resumed.details.revisionChanged,
     details: resumed.details,
     nextCheckpoint: resumed.nextCheckpoint,

@@ -369,6 +369,35 @@ describe('Resumable Investigations — Minimal Memory, Live Revalidation & Bound
     expect(sched.details?.approvedCount).toBe(30);
     expect(sched.details?.approvedTotalClp).toBe(17_150_000);
 
+    // Even when `batch.summary` is redacted (`heldCount: null`), held obligations still require human review
+    const schedDeltaOnly = runScheduledDeterministicCheck({
+      checkpoint: cp,
+      actor: {
+        tenantId: TENANT_A,
+        legalEntityId: ENTITY_A,
+        authoritativeEntityRut: '76111222-8',
+        subjectPersonId: 'person-cfo-01',
+        applicationId: 'cotejo-scheduler',
+        deviceId: 'device-desktop-01',
+        environment: 'local',
+        purpose: 'review_obligations',
+        requestedFields: ['cession.delta'],
+      },
+      livePermission: makeActiveGrant({
+        applicationId: 'cotejo-scheduler',
+        allowedFields: ['cession.delta'],
+      }),
+      liveFacts: makeLiveFactsAt1107({
+        dossierRevision: 3, // same revision, no changes array, but heldCount = 1
+        changes: [],
+      }),
+      evaluatedAt: T_1200,
+    });
+    expect(schedDeltaOnly.ok).toBe(true);
+    expect(schedDeltaOnly.details?.heldCount).toBeNull();
+    expect(schedDeltaOnly.status).toBe('paused_for_review');
+    expect(schedDeltaOnly.requiresHumanReview).toBe(true);
+
     // MCP & signer/connector boundary guard
     for (const tool of ALLOWED_AGENT_MCP_TOOLS) {
       const res = assertAgentToolBoundary(tool);

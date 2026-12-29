@@ -1,0 +1,496 @@
+import crypto from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import pg from 'pg';
+import {
+  PORTABLE_EXPORT_EXCLUDED_CATEGORIES,
+  PORTABLE_EXPORT_SCHEMA_ID,
+  canonicalizePortableJson,
+  compareInstallationSnapshots,
+  sealPortableExportPayload,
+} from '@cotejo/core';
+import {
+  assertRuntimeRole,
+  createPool,
+  createRuleVersion,
+  evaluateAndPersistCession,
+  exportPortableEntityBundle,
+  grantScopedPermission,
+  ingestObligation,
+  listRuleVersions,
+  listScopedPermissions,
+  loadSemaforo,
+  recordCessionEvidence,
+  recordDecision,
+  recordPaymentBatch,
+  recordShadowOutcome,
+  recordSourceSnapshot,
+  restorePortableEntityBundle,
+  snapshotInstallationDomainState,
+  transitionRuleMode,
+  withTenantTx,
+} from '../src/index.js';
+
+const ADMIN_URL =
+  process.env.DATABASE_ADMIN_URL ??
+  'postgres://postgres:postgres_dev_only@127.0.0.1:5439/cotejo_dev';
+const RUNTIME_URL =
+  process.env.DATABASE_URL ??
+  'postgres://app_runtime:app_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
+
+describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_runtime, Issue #26)', () => {
+  let adminPool: pg.Pool;
+  let runtimePool: pg.Pool;
+
+  const tenantA = crypto.randomUUID();
+  const entityA = crypto.randomUUID();
+  const scopeA = { tenantId: tenantA, legalEntityId: entityA };
+
+  const tenantB = crypto.randomUUID();
+  const entityB = crypto.randomUUID();
+  const scopeB = { tenantId: tenantB, legalEntityId: entityB };
+
+  const tenantC = crypto.randomUUID();
+  const entityC = crypto.randomUUID();
+  const scopeC = { tenantId: tenantC, legalEntityId: entityC };
+
+  const tenantD = crypto.randomUUID();
+  const entityD = crypto.randomUUID();
+  const scopeD = { tenantId: tenantD, legalEntityId: entityD };
+
+  const companyRut = '77410001-6';
+  const otherCompanyRut = '77419999-3';
+  const supplierRut = '76555444-6';
+  const factoringRut = '96888777-7';
+
+  beforeAll(async () => {
+    adminPool = createPool(ADMIN_URL);
+    runtimePool = createPool(RUNTIME_URL);
+    await assertRuntimeRole(runtimePool);
+
+    for (const [tid, tname, eid, ename] of [
+      [tenantA, 'Install A Org', entityA, 'Taller del Lago Sintetico SpA'],
+      [tenantB, 'Install B Clean Org', entityB, 'Taller del Lago Sintetico SpA'],
+      [tenantC, 'Install C Preexisting Org', entityC, 'Taller del Lago Sintetico SpA'],
+      [tenantD, 'Install D Rollback Org', entityD, 'Taller del Lago Sintetico SpA'],
+    ] as const) {
+      await adminPool.query(`INSERT INTO tenants (id, name) VALUES ($1, $2)`, [tid, tname]);
+      await adminPool.query(
+        `INSERT INTO legal_entities (tenant_id, id, legal_name, country_code)
+         VALUES ($1, $2, $3, 'CL')`,
+        [tid, eid, ename],
+      );
+    }
+
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+      [tenantA, entityA, crypto.randomUUID(), companyRut],
+    );
+  });
+
+  afterAll(async () => {
+    await runtimePool?.end();
+    await adminPool?.end();
+  });
+
+  it('exports portable data and rules without credentials/permissions, restores into isolated new identities with exact parity, and never revives expired snapshots or superseded/revoked decisions', async () => {
+    const now = new Date();
+    const issuedDay = new Date(now.getTime() - 14 * 86_400_000);
+    const windowStart = new Date(now.getTime() - 30 * 86_400_000);
+    const futureValidUntil = new Date(now.getTime() + 12 * 3_600_000);
+    const pastValidUntil = new Date(now.getTime() - 6 * 3_600_000);
+
+    // 1. Seed rules (versioned + promoted) on Installation A
+    await createRuleVersion(runtimePool, scopeA, {
+      ruleKey: 'hold_over_5m',
+      definition: {
+        recommendedAction: 'hold_payment',
+        rationaleTemplate: 'Retener facturas sobre 5M para revision reforzada',
+        matchDocumentType: 'dte_33',
+        maxAmountClp: 5_000_000,
+      },
+      actorId: 'owner-a@install-a.test',
+    });
+    for (let i = 0; i < 3; i += 1) {
+      await recordShadowOutcome(runtimePool, scopeA, {
+        ruleKey: 'hold_over_5m',
+        matched: true,
+        actorId: 'owner-a@install-a.test',
+      });
+    }
+    await transitionRuleMode(runtimePool, scopeA, {
+      ruleKey: 'hold_over_5m',
+      targetMode: 'propose',
+      actorId: 'owner-a@install-a.test',
+    });
+
+    // 2. Seed an active scoped permission on Installation A (MUST NOT transfer to Installation B!)
+    await grantScopedPermission(runtimePool, scopeA, {
+      subjectPersonId: 'person-owner-a',
+      applicationId: 'cotejo-local-connector',
+      deviceId: 'dev-install-a-01',
+      environment: 'certification',
+      purpose: 'background_sync',
+      operations: ['start_review', 'deliver_results'],
+      allowedFields: ['version', 'case_id', 'state', 'revision', 'valid_until'],
+      validFrom: new Date(now.getTime() - 60_000),
+      validUntil: futureValidUntil,
+      grantedByActorId: 'owner-a@install-a.test',
+    });
+    const permsA = await listScopedPermissions(runtimePool, scopeA);
+    expect(permsA.length).toBe(1);
+
+    // 3. Seed obligations:
+    //    - oblCleanApproved: clean & approved + exported payment batch
+    //    - oblSuperseded: initially approved, then late cession arrives -> decision superseded_by_recheck
+    //    - oblRevoked: approved, then decision explicitly revoked
+    //    - oblExpiredOnly: evaluated against an EXPIRED snapshot (valid_until in the past)
+    const oblClean = await ingestObligation(runtimePool, scopeA, {
+      issuerRut: supplierRut,
+      folio: '9001',
+      documentType: 'dte_33',
+      amountClp: 1_500_000,
+      issuedAt: issuedDay,
+      effectiveAt: issuedDay,
+      siiReceivedAt: issuedDay,
+      source: 'sii_rcv',
+      rawHash: '1'.repeat(64),
+      issuerName: 'Proveedor Portabilidad SpA',
+    });
+    const oblSuperseded = await ingestObligation(runtimePool, scopeA, {
+      issuerRut: supplierRut,
+      folio: '9002',
+      documentType: 'dte_33',
+      amountClp: 900_000,
+      issuedAt: issuedDay,
+      effectiveAt: issuedDay,
+      siiReceivedAt: issuedDay,
+      source: 'sii_rcv',
+      rawHash: '2'.repeat(64),
+      issuerName: 'Proveedor Portabilidad SpA',
+    });
+    const oblRevoked = await ingestObligation(runtimePool, scopeA, {
+      issuerRut: supplierRut,
+      folio: '9003',
+      documentType: 'dte_33',
+      amountClp: 750_000,
+      issuedAt: issuedDay,
+      effectiveAt: issuedDay,
+      siiReceivedAt: issuedDay,
+      source: 'sii_rcv',
+      rawHash: '3'.repeat(64),
+      issuerName: 'Proveedor Portabilidad SpA',
+    });
+    const oblExpired = await ingestObligation(runtimePool, scopeA, {
+      issuerRut: supplierRut,
+      folio: '9004',
+      documentType: 'dte_33',
+      amountClp: 600_000,
+      issuedAt: issuedDay,
+      effectiveAt: issuedDay,
+      siiReceivedAt: issuedDay,
+      source: 'sii_rcv',
+      rawHash: '4'.repeat(64),
+      issuerName: 'Proveedor Portabilidad SpA',
+    });
+
+    // Record an already-expired RPETC snapshot for oblExpired
+    const expiredSnap = await recordSourceSnapshot(runtimePool, scopeA, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      effectiveAt: new Date(pastValidUntil.getTime() - 24 * 3_600_000),
+      validUntil: pastValidUntil,
+      payloadSha256: 'e'.repeat(64),
+      windowStart,
+      windowEnd: now,
+    });
+    // Record a fresh complete RPETC snapshot
+    const freshSnap = await recordSourceSnapshot(runtimePool, scopeA, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: futureValidUntil,
+      payloadSha256: 'f'.repeat(64),
+      windowStart,
+      windowEnd: now,
+    });
+    expect(expiredSnap.id).not.toBe(freshSnap.id);
+
+    const asmClean = await evaluateAndPersistCession(runtimePool, scopeA, oblClean.obligationId);
+    const asmSup1 = await evaluateAndPersistCession(runtimePool, scopeA, oblSuperseded.obligationId);
+    const asmRev = await evaluateAndPersistCession(runtimePool, scopeA, oblRevoked.obligationId);
+    expect(asmClean.assessment.result).toBe('clean');
+    expect(asmSup1.assessment.result).toBe('clean');
+    expect(asmRev.assessment.result).toBe('clean');
+
+    // Insert an explicitly expired assessment for oblExpired (clean_valid_until in the past)
+    await withTenantTx(runtimePool, scopeA, async (client) => {
+      const expAsmId = crypto.randomUUID();
+      await client.query(
+        `INSERT INTO assessments
+          (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code,
+           summary, clean_valid_until, effective_at, recorded_at)
+         VALUES ($1, $2, $3, $4, 'cession_control', 'clean', 'NO_CESSION_FOUND',
+                 'Corte caducado historico', $5, $6, $6)`,
+        [
+          scopeA.tenantId,
+          scopeA.legalEntityId,
+          expAsmId,
+          oblExpired.obligationId,
+          pastValidUntil,
+          new Date(pastValidUntil.getTime() - 12 * 3_600_000),
+        ],
+      );
+      await client.query(
+        `INSERT INTO assessment_evidence
+          (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
+         VALUES ($1, $2, $3, $4, NULL)`,
+        [scopeA.tenantId, scopeA.legalEntityId, expAsmId, expiredSnap.id],
+      );
+    });
+
+    // Decisions on Installation A:
+    const decClean = await recordDecision(runtimePool, scopeA, {
+      obligationId: oblClean.obligationId,
+      expectedAssessmentId: asmClean.id,
+      actorId: 'owner-a@install-a.test',
+      action: 'approve_for_payment',
+      idempotencyKey: 'port-clean-9001',
+      rationale: 'Aprobada limpia en origen',
+    });
+    const decSup = await recordDecision(runtimePool, scopeA, {
+      obligationId: oblSuperseded.obligationId,
+      expectedAssessmentId: asmSup1.id,
+      actorId: 'owner-a@install-a.test',
+      action: 'approve_for_payment',
+      idempotencyKey: 'port-sup-9002',
+      rationale: 'Aprobada antes de cesion tardia',
+    });
+    const decRev = await recordDecision(runtimePool, scopeA, {
+      obligationId: oblRevoked.obligationId,
+      expectedAssessmentId: asmRev.id,
+      actorId: 'owner-a@install-a.test',
+      action: 'approve_for_payment',
+      idempotencyKey: 'port-rev-9003',
+      rationale: 'Aprobada y luego revocada',
+    });
+    expect(decSup.id).toBeTruthy();
+
+    // Explicitly revoke decRev in decision_events
+    await withTenantTx(runtimePool, scopeA, async (client) => {
+      await client.query(
+        `INSERT INTO decision_events
+          (tenant_id, legal_entity_id, id, decision_id, status, caused_by_assessment_id, reason, recorded_at)
+         VALUES ($1, $2, $3, $4, 'revoked', NULL, 'Revocacion manual previa a salida', clock_timestamp() + interval '1 second')`,
+        [scopeA.tenantId, scopeA.legalEntityId, crypto.randomUUID(), decRev.id],
+      );
+    });
+
+    // Late cession arrives on oblSuperseded -> supersedes decSup!
+    const lateSnap = await recordSourceSnapshot(runtimePool, scopeA, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      effectiveAt: new Date(now.getTime() + 1_000),
+      validUntil: futureValidUntil,
+      payloadSha256: 'c'.repeat(64),
+      windowStart,
+      windowEnd: now,
+    });
+    await recordCessionEvidence(runtimePool, scopeA, {
+      obligationId: oblSuperseded.obligationId,
+      sourceSnapshotId: lateSnap.id,
+      cessionaireRut: factoringRut,
+      cessionaireName: 'Factoring Portabilidad S.A.',
+      effectiveAt: now,
+    });
+    const asmSup2 = await evaluateAndPersistCession(runtimePool, scopeA, oblSuperseded.obligationId);
+    expect(asmSup2.assessment.result).toBe('exception');
+
+    // Record an exported payment batch for oblClean
+    await withTenantTx(
+      runtimePool,
+      scopeA,
+      async (client) =>
+        recordPaymentBatch(client, scopeA, {
+          idempotencyKey: 'batch-port-01',
+          bankFormat: 'bci_csv',
+          exportedByUserId: 'owner-a@install-a.test',
+          exportedByEmail: 'owner-a@install-a.test',
+          csvSha256: '9'.repeat(64),
+          items: [
+            {
+              obligationId: oblClean.obligationId,
+              decisionId: decClean.id,
+              assessmentId: asmClean.id,
+              grossAmountClp: 1_500_000,
+              creditNoteDeductionClp: 0,
+              netAmountClp: 1_500_000,
+            },
+          ],
+        }),
+      { serializeEntityWrites: true },
+    );
+
+    // 4. Export portable bundle from Installation A
+    const bundleA = await exportPortableEntityBundle(runtimePool, scopeA, {
+      appVersion: '0.1.0-portable-test',
+    });
+    const bundleRaw = JSON.stringify(bundleA);
+    expect(bundleA.schemaId).toBe(PORTABLE_EXPORT_SCHEMA_ID);
+    expect(bundleA.payload.portabilityBoundary.credentialsIncluded).toBe(false);
+    expect(bundleA.payload.portabilityBoundary.permissionsIncluded).toBe(false);
+    expect(bundleA.payload.portabilityBoundary.excludedCategories).toEqual([
+      ...PORTABLE_EXPORT_EXCLUDED_CATEGORIES,
+    ]);
+    // Zero raw emails or auth credentials leaked in exported bundle
+    expect(bundleRaw).not.toContain('owner-a@install-a.test');
+    expect(bundleRaw).not.toContain('install-a:perm-01');
+
+    // 5. Restore into isolated Installation B (new tenantB + entityB)
+    const restoreRes = await restorePortableEntityBundle(runtimePool, scopeB, bundleRaw);
+    expect(restoreRes.ok).toBe(true);
+    if (restoreRes.ok) {
+      expect(restoreRes.targetTenantId).toBe(tenantB);
+      expect(restoreRes.targetLegalEntityId).toBe(entityB);
+      expect(restoreRes.reauthorizationRequired).toBe(true);
+      expect(restoreRes.remappedRecordIdsCount).toBeGreaterThan(0);
+    }
+
+    // 6. Compare Installation A vs Installation B domain state
+    const snapA = await snapshotInstallationDomainState(runtimePool, scopeA);
+    const snapB = await snapshotInstallationDomainState(runtimePool, scopeB);
+    const parity = compareInstallationSnapshots(snapA, snapB);
+    expect(parity.parityPassed).toBe(true);
+    expect(parity.differences).toEqual([]);
+    expect(parity.comparedCounts.rules).toBe(snapA.rules.length);
+    expect(parity.comparedCounts.obligations).toBe(4);
+    expect(parity.comparedCounts.paymentBatches).toBe(1);
+
+    // Scoped permissions from A MUST NOT exist on B!
+    expect(snapA.activePermissionsCount).toBe(1);
+    expect(snapB.activePermissionsCount).toBe(0);
+    expect(await listScopedPermissions(runtimePool, scopeB)).toEqual([]);
+
+    // Rules on B have exact same mode/version/shadowMatches
+    const rulesB = await listRuleVersions(runtimePool, scopeB);
+    expect(rulesB[0]).toMatchObject({
+      ruleKey: 'hold_over_5m',
+      mode: 'propose',
+      shadowMatches: 3,
+      shadowConflicts: 0,
+    });
+
+    // Verify Semáforo parity AND that superseded, revoked, and expired states were NOT revived on Installation B
+    const semA = await loadSemaforo(runtimePool, scopeA);
+    const semB = await loadSemaforo(runtimePool, scopeB);
+    const byFolioA = new Map(semA.items.map((i) => [i.folio, i]));
+    const byFolioB = new Map(semB.items.map((i) => [i.folio, i]));
+    for (const folio of ['9001', '9002', '9003', '9004']) {
+      expect(byFolioB.get(folio)?.readiness.light).toBe(byFolioA.get(folio)?.readiness.light);
+      expect(byFolioB.get(folio)?.readiness.state).toBe(
+        byFolioA.get(folio)?.readiness.state,
+      );
+      expect(byFolioB.get(folio)?.readiness.recommendedAction).toBe(
+        byFolioA.get(folio)?.readiness.recommendedAction,
+      );
+      expect(byFolioB.get(folio)?.latestDecisionStatus).toBe(
+        byFolioA.get(folio)?.latestDecisionStatus,
+      );
+    }
+    expect(byFolioB.get('9001')?.readiness.light).toBe('gris'); // exported batch preserved
+    expect(byFolioB.get('9001')?.latestDecisionStatus).toBe('active');
+    expect(byFolioB.get('9002')?.readiness.light).toBe('rojo'); // late cession preserved
+    expect(byFolioB.get('9002')?.latestDecisionStatus).toBe('superseded_by_recheck');
+    expect(byFolioB.get('9003')?.latestDecisionStatus).toBe('revoked'); // revoked never reactivated
+    // Folio 9004 had only an EXPIRED assessment -> stays non-verde (never revived as verde!)
+    expect(byFolioB.get('9004')?.readiness.light).not.toBe('verde');
+  });
+
+  it('rejects incomplete files, mixed entities, incompatible formats, forbidden data, non-empty targets, and mid-tx failures atomically while preserving pre-existing state', async () => {
+    const bundleA = await exportPortableEntityBundle(runtimePool, scopeA);
+    const validRaw = JSON.stringify(bundleA);
+
+    // Seed pre-existing canary state on Entity C
+    const now = new Date();
+    const issuedDay = new Date(now.getTime() - 10 * 86_400_000);
+    await ingestObligation(runtimePool, scopeC, {
+      issuerRut: supplierRut,
+      folio: '7777',
+      documentType: 'dte_33',
+      amountClp: 420_000,
+      issuedAt: issuedDay,
+      effectiveAt: issuedDay,
+      siiReceivedAt: issuedDay,
+      source: 'sii_rcv',
+      rawHash: '7'.repeat(64),
+      issuerName: 'Canario Previo SpA',
+    });
+    const preSnapC = await snapshotInstallationDomainState(runtimePool, scopeC);
+    const preJsonC = canonicalizePortableJson(preSnapC);
+
+    // 1. Truncated JSON
+    const r1 = await restorePortableEntityBundle(runtimePool, scopeC, validRaw.slice(0, 120));
+    expect(r1).toMatchObject({ ok: false, code: 'INVALID_JSON_OR_TRUNCATED', rolledBackAtomically: true });
+
+    // 2. Incomplete bundle (missing decisions section)
+    const missingObj = JSON.parse(validRaw) as Record<string, unknown>;
+    delete ((missingObj.payload as Record<string, unknown>).sections as Record<string, unknown>).decisions;
+    const r2 = await restorePortableEntityBundle(runtimePool, scopeC, JSON.stringify(missingObj));
+    expect(r2).toMatchObject({ ok: false, code: 'INCOMPLETE_BUNDLE', rolledBackAtomically: true });
+
+    // 3. Incompatible format version (2.0)
+    const v2Obj = { ...bundleA, formatVersion: { major: 2, minor: 0 } };
+    const r3 = await restorePortableEntityBundle(runtimePool, scopeC, JSON.stringify(v2Obj));
+    expect(r3).toMatchObject({ ok: false, code: 'INCOMPATIBLE_FORMAT_VERSION', rolledBackAtomically: true });
+
+    // 4. Mixed entity bundle
+    const mixedPayload = JSON.parse(JSON.stringify(bundleA.payload)) as typeof bundleA.payload;
+    mixedPayload.sections.obligations[0]!.sourceLegalEntityId = entityD;
+    const mixedBundle = sealPortableExportPayload(mixedPayload);
+    const r4 = await restorePortableEntityBundle(runtimePool, scopeC, JSON.stringify(mixedBundle));
+    expect(r4).toMatchObject({ ok: false, code: 'MIXED_ENTITY_BUNDLE', rolledBackAtomically: true });
+
+    // 5. Forbidden credentials embedded
+    const credsObj = { ...JSON.parse(validRaw), credentials: { api_key: 'ctk_forbidden_canary_123456' } };
+    const r5 = await restorePortableEntityBundle(runtimePool, scopeC, JSON.stringify(credsObj));
+    expect(r5).toMatchObject({ ok: false, code: 'FORBIDDEN_NON_PORTABLE_DATA', rolledBackAtomically: true });
+
+    // 6. Valid bundle against NON-EMPTY Entity C -> TARGET_ENTITY_NOT_EMPTY
+    const r6 = await restorePortableEntityBundle(runtimePool, scopeC, validRaw);
+    expect(r6).toMatchObject({ ok: false, code: 'TARGET_ENTITY_NOT_EMPTY', rolledBackAtomically: true });
+
+    // Verify Entity C pre-existing state is 100% unchanged after ALL 6 failed attempts!
+    const postSnapC = await snapshotInstallationDomainState(runtimePool, scopeC);
+    expect(canonicalizePortableJson(postSnapC)).toBe(preJsonC);
+
+    // 7. True mid-transaction rollback test on empty Entity D:
+    //    Inject failure AFTER inserting tax_identifiers, rules, snapshots, and obligations.
+    const preSnapD = await snapshotInstallationDomainState(runtimePool, scopeD);
+    const midTxFail = await restorePortableEntityBundle(runtimePool, scopeD, validRaw, {
+      onBeforeCommitForTest: () => {
+        throw new Error('SIMULATED_MID_RESTORE_IO_CRASH');
+      },
+    });
+    expect(midTxFail.ok).toBe(false);
+    expect(midTxFail).toMatchObject({ rolledBackAtomically: true });
+    // Entity D MUST remain 100% empty (0 partial rules, 0 snapshots, 0 obligations)!
+    const postCrashSnapD = await snapshotInstallationDomainState(runtimePool, scopeD);
+    expect(canonicalizePortableJson(postCrashSnapD)).toBe(canonicalizePortableJson(preSnapD));
+    expect(postCrashSnapD.obligations.length).toBe(0);
+    expect(postCrashSnapD.rules.length).toBe(0);
+    expect(postCrashSnapD.sourcesAndCuts.length).toBe(0);
+
+    // 8. Destination bound to a DIFFERENT CL_RUT rejects restore with MIXED_ENTITY_BUNDLE
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+      [tenantD, entityD, crypto.randomUUID(), otherCompanyRut],
+    );
+    const wrongRutTarget = await restorePortableEntityBundle(runtimePool, scopeD, validRaw);
+    expect(wrongRutTarget).toMatchObject({
+      ok: false,
+      code: 'MIXED_ENTITY_BUNDLE',
+      rolledBackAtomically: true,
+    });
+  });
+});

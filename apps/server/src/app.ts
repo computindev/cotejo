@@ -76,6 +76,7 @@ import {
 import { registerCopilotRoutes, type AssistantLlmConfig } from './copilot-routes.js';
 import { registerApprovalRoutes } from './approval-routes.js';
 import { registerPermissionRoutes } from './permission-routes.js';
+import { registerPortabilityRoutes } from './portability-routes.js';
 import {
   registerReviewReceiptRoutes,
   type ReceiptKeyringResolver,
@@ -1308,6 +1309,9 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json({ error: 'POLICY_TRANSITION_FAILED', detail: msg }, 400);
     }
   });
+
+  // Portable single-entity export & atomic restore routes (data & rules only; zero credentials/permissions)
+  registerPortabilityRoutes(app, { pool });
 
   // Credential Vault metadata & lock policy routes (fail-closed 503 if vault unconfigured)
   registerVaultRoutes(app, {

@@ -1,0 +1,1673 @@
+import { z } from 'zod';
+import { sha256HexPure } from './approval-binding.js';
+import { RuleDefinitionSchema, RuleModeSchema } from './policy-engine.js';
+import { ControlResultSchema, DocumentTypeSchema } from './types.js';
+
+export const PORTABLE_EXPORT_SCHEMA_ID = 'cotejo.portable_export.v1' as const;
+export const PORTABLE_EXPORT_FORMAT_MAJOR = 1 as const;
+export const PORTABLE_EXPORT_FORMAT_MINOR = 0 as const;
+export const PORTABLE_EXPORT_MAX_BYTES = 16 * 1024 * 1024;
+
+export const PORTABLE_EXPORT_EXCLUDED_CATEGORIES = [
+  'vault_credentials_and_secrets',
+  'auth_identities_and_sessions',
+  'mcp_api_keys',
+  'scoped_permissions_and_deliveries',
+  'step_up_and_pending_review_drafts',
+  'open_sync_device_keys_and_bindings',
+] as const;
+
+export type PortableExportExcludedCategory =
+  (typeof PORTABLE_EXPORT_EXCLUDED_CATEGORIES)[number];
+
+export const PORTABLE_EXPORT_SECTION_KEYS = [
+  'taxIdentifiers',
+  'ruleVersions',
+  'ruleEvents',
+  'sourceSnapshots',
+  'obligations',
+  'obligationIngestions',
+  'obligationLinks',
+  'evidence',
+  'unmatchedCessions',
+  'unmatchedBankOutflows',
+  'assessments',
+  'assessmentEvidence',
+  'decisions',
+  'decisionEvents',
+  'payees',
+  'payeeAccounts',
+  'payeeAccountEvents',
+  'paymentBatches',
+  'paymentBatchItems',
+  'paymentBatchReceipts',
+  'paymentBatchLifecycleEvents',
+] as const;
+
+export type PortableExportSectionKey = (typeof PORTABLE_EXPORT_SECTION_KEYS)[number];
+
+export interface PortableScopeManifestEntry {
+  readonly category: string;
+  readonly includedInPortableExport: boolean;
+  readonly tablesOrArtifacts: readonly string[];
+  readonly destinationBehaviorEs: string;
+}
+
+export const PORTABLE_EXPORT_SCOPE_MANIFEST: readonly PortableScopeManifestEntry[] = [
+  {
+    category: 'entity_identity_and_tax_profile',
+    includedInPortableExport: true,
+    tablesOrArtifacts: ['legal_entities', 'tax_identifiers'],
+    destinationBehaviorEs:
+      'Se restaura la razon social, pais y RUT tributario de una sola empresa reasignando nuevos tenant_id y legal_entity_id en la instalacion destino.',
+  },
+  {
+    category: 'rules_and_policy_history',
+    includedInPortableExport: true,
+    tablesOrArtifacts: ['rule_versions', 'rule_events'],
+    destinationBehaviorEs:
+      'Se restauran todas las versiones, modos (shadow/propose/enforce/archived), contadores e historial de promocion/degradacion con actores historicos anonimizados.',
+  },
+  {
+    category: 'sources_cuts_and_obligations',
+    includedInPortableExport: true,
+    tablesOrArtifacts: [
+      'source_snapshots',
+      'obligations',
+      'obligation_ingestions',
+      'obligation_links',
+      'evidence',
+      'unmatched_cessions',
+      'unmatched_bank_outflows',
+    ],
+    destinationBehaviorEs:
+      'Se preservan fechas exactas (effective_at, recorded_at, valid_until, window_start/end) sin refrescar ni revivir cortes caducados.',
+  },
+  {
+    category: 'assessments_and_decisions_history',
+    includedInPortableExport: true,
+    tablesOrArtifacts: [
+      'assessments',
+      'assessment_evidence',
+      'decisions',
+      'decision_events',
+    ],
+    destinationBehaviorEs:
+      'Se restauran evaluaciones (con clean_valid_until original) y decisiones con sus eventos (active, superseded_by_recheck, revoked) sin reactivar decisiones superadas ni revocadas.',
+  },
+  {
+    category: 'payees_and_exported_batch_receipts',
+    includedInPortableExport: true,
+    tablesOrArtifacts: [
+      'payees',
+      'payee_accounts',
+      'payee_account_events',
+      'payment_batches',
+      'payment_batch_items',
+      'payment_batch_receipts',
+      'payment_batch_lifecycle_events',
+    ],
+    destinationBehaviorEs:
+      'Se restauran beneficiarios (sin numeros de cuenta en claro, solo ultimos 4 digitos y SHA-256) y comprobantes historicos de exportacion (is_bank_confirmation=false).',
+  },
+  {
+    category: 'vault_credentials_and_secrets',
+    includedInPortableExport: false,
+    tablesOrArtifacts: [
+      'vault.credentials',
+      'vault.credential_secrets',
+      'vault.credential_lock_events',
+      'vault.credential_access_log',
+    ],
+    destinationBehaviorEs:
+      'Excluido y prohibido en exportacion portable; las credenciales de fuentes externas deben reautorizarse o mantenerse apagadas en destino.',
+  },
+  {
+    category: 'auth_identities_and_sessions',
+    includedInPortableExport: false,
+    tablesOrArtifacts: [
+      'user',
+      'session',
+      'account',
+      'verification',
+      'tenant_memberships',
+      'BETTER_AUTH_SECRET',
+    ],
+    destinationBehaviorEs:
+      'Excluido; la instalacion destino crea usuarios, sesiones y secretos propios sin aceptar cookies ni sesiones del origen.',
+  },
+  {
+    category: 'mcp_api_keys',
+    includedInPortableExport: false,
+    tablesOrArtifacts: ['mcp_api_keys'],
+    destinationBehaviorEs:
+      'Excluido; las llaves MCP de solo lectura se emiten nuevamente en destino bajo las nuevas identidades.',
+  },
+  {
+    category: 'scoped_permissions_and_deliveries',
+    includedInPortableExport: false,
+    tablesOrArtifacts: [
+      'scoped_permissions',
+      'scoped_permission_events',
+      'permission_deliveries',
+      'permission_delivery_events',
+    ],
+    destinationBehaviorEs:
+      'Excluido; los permisos acotados no se transfieren y deben autorizarse nuevamente por el titular en destino.',
+  },
+  {
+    category: 'step_up_and_pending_review_drafts',
+    includedInPortableExport: false,
+    tablesOrArtifacts: [
+      'approval_step_up_challenges',
+      'approval_bindings',
+      'payment_batch_proposals',
+      'signed #draft=... URLs',
+      'DRAFT_SIGNING_SECRET',
+    ],
+    destinationBehaviorEs:
+      'Excluido; ninguna revision pendiente o vencida ni desafio step-up del origen se reactiva en destino.',
+  },
+  {
+    category: 'open_sync_device_keys_and_bindings',
+    includedInPortableExport: false,
+    tablesOrArtifacts: [
+      'Ed25519 device private keys',
+      'open_sync device bindings',
+      'temporary support grants',
+    ],
+    destinationBehaviorEs:
+      'Excluido; los dispositivos retirados o vinculados en origen no se transfieren y la operacion local funciona con sincronizacion desactivada.',
+  },
+] as const;
+
+export type PortableRejectionCode =
+  | 'INVALID_JSON_OR_TRUNCATED'
+  | 'DUPLICATE_JSON_KEY'
+  | 'UNSUPPORTED_SCHEMA_ID'
+  | 'INCOMPATIBLE_FORMAT_VERSION'
+  | 'FORBIDDEN_NON_PORTABLE_DATA'
+  | 'INCOMPLETE_BUNDLE'
+  | 'INVALID_SCHEMA'
+  | 'INTEGRITY_HASH_MISMATCH'
+  | 'MIXED_ENTITY_BUNDLE'
+  | 'DANGLING_REFERENCE'
+  | 'TARGET_ENTITY_NOT_EMPTY';
+
+export interface PortableCompatibilityMatrixRow {
+  readonly caseId: string;
+  readonly schemaId: string;
+  readonly formatVersion: string;
+  readonly expectedStatus: 'supported' | 'rejected';
+  readonly expectedCode: 'OK' | PortableRejectionCode;
+  readonly priorStatePreserved: true;
+  readonly notesEs: string;
+}
+
+export const PORTABLE_EXPORT_COMPATIBILITY_MATRIX: readonly PortableCompatibilityMatrixRow[] = [
+  {
+    caseId: 'v1_0_valid_single_entity',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '1.0',
+    expectedStatus: 'supported',
+    expectedCode: 'OK',
+    priorStatePreserved: true,
+    notesEs:
+      'Formato vigente v1.0 de una sola empresa con integridad SHA-256 valida, referencias completas y cero credenciales/permisos.',
+  },
+  {
+    caseId: 'v1_minor_unsupported',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '1.1',
+    expectedStatus: 'rejected',
+    expectedCode: 'INCOMPATIBLE_FORMAT_VERSION',
+    priorStatePreserved: true,
+    notesEs:
+      'Version menor superior no soportada por este motor falla cerrada para evitar perdida silenciosa de campos nuevos.',
+  },
+  {
+    caseId: 'v2_major_incompatible',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '2.0',
+    expectedStatus: 'rejected',
+    expectedCode: 'INCOMPATIBLE_FORMAT_VERSION',
+    priorStatePreserved: true,
+    notesEs: 'Version mayor incompatible rechazada antes de escribir en base de datos.',
+  },
+  {
+    caseId: 'legacy_or_unknown_schema',
+    schemaId: 'cotejo.audit_bundle.v1',
+    formatVersion: '1.0',
+    expectedStatus: 'rejected',
+    expectedCode: 'UNSUPPORTED_SCHEMA_ID',
+    priorStatePreserved: true,
+    notesEs:
+      'Esquemas de otro artefacto (p. ej. audit_bundle o formato legado v0) son rechazados explicitamente.',
+  },
+  {
+    caseId: 'truncated_or_corrupt_json',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '1.0',
+    expectedStatus: 'rejected',
+    expectedCode: 'INVALID_JSON_OR_TRUNCATED',
+    priorStatePreserved: true,
+    notesEs: 'Archivos truncados, vacios, con BOM/NUL o JSON invalido detienen la restauracion.',
+  },
+  {
+    caseId: 'duplicate_json_key',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '1.0',
+    expectedStatus: 'rejected',
+    expectedCode: 'DUPLICATE_JSON_KEY',
+    priorStatePreserved: true,
+    notesEs: 'Claves JSON duplicadas rechazadas antes de parsear para impedir ambiguedad.',
+  },
+  {
+    caseId: 'incomplete_missing_section_or_count_mismatch',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '1.0',
+    expectedStatus: 'rejected',
+    expectedCode: 'INCOMPLETE_BUNDLE',
+    priorStatePreserved: true,
+    notesEs:
+      'Falta una seccion obligatoria o los conteos del manifiesto no coinciden con las filas presentes.',
+  },
+  {
+    caseId: 'tampered_payload_hash',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '1.0',
+    expectedStatus: 'rejected',
+    expectedCode: 'INTEGRITY_HASH_MISMATCH',
+    priorStatePreserved: true,
+    notesEs: 'Cualquier alteracion posterior a la exportacion invalida integrity.payloadSha256.',
+  },
+  {
+    caseId: 'mixed_entities_or_tenants',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '1.0',
+    expectedStatus: 'rejected',
+    expectedCode: 'MIXED_ENTITY_BUNDLE',
+    priorStatePreserved: true,
+    notesEs:
+      'Mezclar registros de dos empresas, dos tenants o dos RUTs tributarios detiene la restauracion.',
+  },
+  {
+    caseId: 'forbidden_credentials_sessions_or_permissions',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '1.0',
+    expectedStatus: 'rejected',
+    expectedCode: 'FORBIDDEN_NON_PORTABLE_DATA',
+    priorStatePreserved: true,
+    notesEs:
+      'Contiene credenciales, secretos, cookies, sesiones, llaves MCP, permisos acotados o claves de dispositivo.',
+  },
+  {
+    caseId: 'dangling_internal_reference',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '1.0',
+    expectedStatus: 'rejected',
+    expectedCode: 'DANGLING_REFERENCE',
+    priorStatePreserved: true,
+    notesEs:
+      'Referencias internas rotas (p. ej. decision hacia evaluacion ausente o evidencia hacia corte ausente).',
+  },
+  {
+    caseId: 'non_empty_target_entity',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '1.0',
+    expectedStatus: 'rejected',
+    expectedCode: 'TARGET_ENTITY_NOT_EMPTY',
+    priorStatePreserved: true,
+    notesEs:
+      'Por seguridad la restauracion exige una empresa destino vacia y preserva integramente cualquier estado previo.',
+  },
+] as const;
+
+const UuidSchema = z.string().uuid();
+const IsoTimestampSchema = z
+  .string()
+  .min(10)
+  .refine((v) => Number.isFinite(Date.parse(v)), 'Invalid ISO timestamp');
+const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/);
+const NonEmptyTextSchema = z.string().min(1).max(500);
+const HistoricalActorRefSchema = z.string().min(1).max(160);
+
+const EntityScopedMetaSchema = z.object({
+  sourceTenantId: UuidSchema,
+  sourceLegalEntityId: UuidSchema,
+});
+
+export const PortableTaxIdentifierRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  scheme: z.string().min(1).max(64),
+  value: z.string().min(1).max(128),
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableRuleVersionRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  ruleKey: z.string().min(1).max(160),
+  version: z.number().int().min(1),
+  mode: z.enum(['shadow', 'propose', 'enforce']),
+  definition: RuleDefinitionSchema,
+  shadowMatches: z.number().int().nonnegative(),
+  shadowConflicts: z.number().int().nonnegative(),
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableRuleEventRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  ruleVersionId: UuidSchema,
+  eventType: z.enum(['created', 'promoted', 'demoted', 'archived']),
+  actorRef: HistoricalActorRefSchema,
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableSourceSnapshotRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  source: z.enum(['sii_rpetc', 'sii_rcv', 'bank_feed', 'erp_po']),
+  status: z.enum(['complete', 'partial', 'failed']),
+  effectiveAt: IsoTimestampSchema,
+  recordedAt: IsoTimestampSchema,
+  validUntil: IsoTimestampSchema,
+  payloadSha256: z.string().min(1).max(128),
+  windowStart: IsoTimestampSchema.nullable(),
+  windowEnd: IsoTimestampSchema.nullable(),
+  accountKey: z.string().max(160).nullable(),
+  recordedByRef: z.string().max(160).nullable(),
+}).strict();
+
+export const PortableObligationRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  issuerRut: z.string().min(1).max(64),
+  folio: z.string().min(1).max(64),
+  documentType: DocumentTypeSchema,
+  amountClp: z.number().int().nonnegative(),
+  issuedAt: IsoTimestampSchema,
+  effectiveAt: IsoTimestampSchema,
+  recordedAt: IsoTimestampSchema,
+  siiReceivedAt: IsoTimestampSchema.nullable(),
+}).strict();
+
+export const PortableObligationIngestionRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  obligationId: UuidSchema,
+  source: z.string().min(1).max(64),
+  rawHash: z.string().min(1).max(128),
+  isDuplicate: z.boolean(),
+  issuerName: z.string().max(300).nullable(),
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableObligationLinkRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  fromObligationId: UuidSchema,
+  toObligationId: UuidSchema,
+  linkType: z.enum(['credit_note', 'debit_note', 'duplicate_of', 'payment_batch']),
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableEvidenceRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  obligationId: UuidSchema,
+  sourceSnapshotId: UuidSchema,
+  kind: z.enum(['sii_rpetc_cession', 'sii_dte_xml', 'bank_tx', 'erp_po', 'email_attachment']),
+  payload: z.record(z.unknown()),
+  effectiveAt: IsoTimestampSchema,
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableUnmatchedCessionRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  sourceSnapshotId: UuidSchema,
+  issuerRut: z.string().min(1).max(64),
+  documentType: DocumentTypeSchema,
+  folio: z.string().min(1).max(64),
+  cessionaireRut: z.string().min(1).max(64),
+  cessionaireName: z.string().max(300),
+  effectiveAt: IsoTimestampSchema,
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableUnmatchedBankOutflowRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  sourceSnapshotId: UuidSchema,
+  fitId: z.string().min(1).max(200),
+  rawHash: z.string().max(128).nullable(),
+  occurrenceIndex: z.number().int().nonnegative().nullable(),
+  amountClp: z.number().int().nonnegative(),
+  postedAt: IsoTimestampSchema,
+  counterpartyRut: z.string().max(64).nullable(),
+  counterpartyName: z.string().max(300),
+  description: z.string().max(500),
+  referenceFolio: z.string().max(128).nullable(),
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableAssessmentRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  obligationId: UuidSchema,
+  controlKey: z.string().min(1).max(120),
+  result: ControlResultSchema,
+  reasonCode: z.string().min(1).max(160),
+  summary: z.string().max(1000),
+  cleanValidUntil: IsoTimestampSchema.nullable(),
+  effectiveAt: IsoTimestampSchema,
+  recordedAt: IsoTimestampSchema,
+})
+  .strict()
+  .refine((row) => row.result !== 'clean' || row.cleanValidUntil !== null, {
+    message: 'HARD_INVARIANT_NO_FALSE_CLEAN: clean assessment must have non-null cleanValidUntil',
+  });
+
+export const PortableAssessmentEvidenceRowSchema = EntityScopedMetaSchema.extend({
+  assessmentId: UuidSchema,
+  sourceSnapshotId: UuidSchema.nullable(),
+  evidenceId: UuidSchema.nullable(),
+})
+  .strict()
+  .refine((row) => row.sourceSnapshotId !== null || row.evidenceId !== null, {
+    message: 'assessmentEvidence row requires sourceSnapshotId or evidenceId',
+  });
+
+export const PortableDecisionRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  obligationId: UuidSchema,
+  assessmentId: UuidSchema,
+  actorRef: HistoricalActorRefSchema,
+  action: z.enum([
+    'approve_for_payment',
+    'hold_payment',
+    'redirect_to_cessionaire',
+    'mark_duplicate',
+    'escalate',
+  ]),
+  idempotencyKey: z.string().min(1).max(200),
+  rationale: z.string().max(1000),
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableDecisionEventRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  decisionId: UuidSchema,
+  status: z.enum(['active', 'superseded_by_recheck', 'revoked']),
+  causedByAssessmentId: UuidSchema.nullable(),
+  reason: z.string().max(1000),
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortablePayeeRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  issuerRut: z.string().min(1).max(64),
+  legalName: z.string().min(1).max(300),
+  provenanceSource: z.enum([
+    'erp_master',
+    'sii_registry',
+    'supplier_onboarding',
+    'bank_confirmation',
+    'manual_entry',
+  ]),
+  provenanceRef: z.string().min(1).max(200),
+  createdByActorRef: HistoricalActorRefSchema,
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortablePayeeAccountRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  payeeId: UuidSchema,
+  supersedesAccountId: UuidSchema.nullable(),
+  bankCode: z.string().min(1).max(64),
+  accountType: z.enum(['checking', 'sight', 'savings']),
+  accountLast4: z.string().regex(/^[0-9]{4}$/),
+  accountFingerprintSha256: Sha256HexSchema,
+  currency: z.literal('CLP'),
+  provenanceSource: z.enum([
+    'erp_master',
+    'sii_registry',
+    'supplier_onboarding',
+    'bank_confirmation',
+    'manual_entry',
+  ]),
+  provenanceRef: z.string().min(1).max(200),
+  proposedByActorRef: HistoricalActorRefSchema,
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortablePayeeAccountEventRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  payeeId: UuidSchema,
+  accountId: UuidSchema,
+  eventType: z.enum(['proposed', 'verified', 'revoked', 'superseded']),
+  actorRef: HistoricalActorRefSchema,
+  actorIsHuman: z.boolean(),
+  verificationChannel: z
+    .enum([
+      'known_callback',
+      'verified_email_domain',
+      'signed_bank_certificate',
+      'in_person_validation',
+      'micro_deposit',
+    ])
+    .nullable(),
+  verificationRef: z.string().max(200).nullable(),
+  validUntil: IsoTimestampSchema.nullable(),
+  reasonCode: z.string().min(1).max(160),
+  recordedAt: IsoTimestampSchema,
+})
+  .strict()
+  .refine(
+    (row) =>
+      row.eventType !== 'verified' ||
+      (row.actorIsHuman &&
+        row.verificationChannel !== null &&
+        row.verificationRef !== null &&
+        row.validUntil !== null),
+    {
+      message: 'Verified payee account event requires human verification metadata and validUntil',
+    },
+  );
+
+export const PortablePaymentBatchRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  idempotencyKey: z.string().max(200).nullable(),
+  bankFormat: z.string().min(1).max(64),
+  rowCount: z.number().int().positive(),
+  totalAmountClp: z.number().int().positive(),
+  csvSha256: Sha256HexSchema,
+  exportedByActorRef: HistoricalActorRefSchema,
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortablePaymentBatchItemRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  batchId: UuidSchema,
+  obligationId: UuidSchema,
+  decisionId: UuidSchema,
+  assessmentId: UuidSchema,
+  grossAmountClp: z.number().int().positive(),
+  creditNoteDeductionClp: z.number().int().nonnegative(),
+  netAmountClp: z.number().int().positive(),
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortablePaymentBatchReceiptRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  batchId: UuidSchema,
+  batchRevisionId: z.string().regex(/^batch_[0-9a-f]{64}$/),
+  entityRut: z.string().max(64).nullable(),
+  policyVersion: z.number().int().min(1),
+  bankFormat: z.string().min(1).max(64),
+  rowCount: z.number().int().positive(),
+  totalAmountClp: z.number().int().positive(),
+  csvSha256: Sha256HexSchema,
+  exportedByActorRef: HistoricalActorRefSchema,
+  receiptKind: z.literal('export_file_generated'),
+  isBankConfirmation: z.literal(false),
+  bankConfirmationStatus: z.literal('not_confirmed_by_bank'),
+  disclaimerEs: z.string().min(10).max(500),
+  receiptSha256: Sha256HexSchema,
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortablePaymentBatchLifecycleEventRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  batchId: UuidSchema,
+  eventType: z.enum(['exported', 'superseded_post_export', 'reconciliation_confirmed']),
+  reasonCode: z.string().min(1).max(160),
+  affectedObligationIds: z.array(UuidSchema),
+  causedByAssessmentId: UuidSchema.nullable(),
+  reconciliationRequired: z.boolean(),
+  reconciliationOutcome: z
+    .enum(['not_submitted_to_bank', 'recalled_at_bank', 'settled_at_bank_confirmed'])
+    .nullable(),
+  cannotRecallFromBank: z.boolean(),
+  actorRef: HistoricalActorRefSchema,
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+const SectionCountsSchema = z
+  .object({
+    taxIdentifiers: z.number().int().nonnegative(),
+    ruleVersions: z.number().int().nonnegative(),
+    ruleEvents: z.number().int().nonnegative(),
+    sourceSnapshots: z.number().int().nonnegative(),
+    obligations: z.number().int().nonnegative(),
+    obligationIngestions: z.number().int().nonnegative(),
+    obligationLinks: z.number().int().nonnegative(),
+    evidence: z.number().int().nonnegative(),
+    unmatchedCessions: z.number().int().nonnegative(),
+    unmatchedBankOutflows: z.number().int().nonnegative(),
+    assessments: z.number().int().nonnegative(),
+    assessmentEvidence: z.number().int().nonnegative(),
+    decisions: z.number().int().nonnegative(),
+    decisionEvents: z.number().int().nonnegative(),
+    payees: z.number().int().nonnegative(),
+    payeeAccounts: z.number().int().nonnegative(),
+    payeeAccountEvents: z.number().int().nonnegative(),
+    paymentBatches: z.number().int().nonnegative(),
+    paymentBatchItems: z.number().int().nonnegative(),
+    paymentBatchReceipts: z.number().int().nonnegative(),
+    paymentBatchLifecycleEvents: z.number().int().nonnegative(),
+  })
+  .strict();
+
+export const PortableEntityExportPayloadSchema = z
+  .object({
+    schemaId: z.literal(PORTABLE_EXPORT_SCHEMA_ID),
+    formatVersion: z
+      .object({
+        major: z.literal(PORTABLE_EXPORT_FORMAT_MAJOR),
+        minor: z.literal(PORTABLE_EXPORT_FORMAT_MINOR),
+      })
+      .strict(),
+    appVersion: z.string().min(1).max(64),
+    exportedAt: IsoTimestampSchema,
+    sourceScope: z
+      .object({
+        tenantId: UuidSchema,
+        legalEntityId: UuidSchema,
+        legalName: NonEmptyTextSchema,
+        countryCode: z.string().min(2).max(8),
+        primaryTaxIdentifier: z
+          .object({
+            scheme: z.string().min(1).max(64),
+            value: z.string().min(1).max(128),
+          })
+          .strict()
+          .nullable(),
+      })
+      .strict(),
+    portabilityBoundary: z
+      .object({
+        credentialsIncluded: z.literal(false),
+        sessionsIncluded: z.literal(false),
+        permissionsIncluded: z.literal(false),
+        deviceKeysIncluded: z.literal(false),
+        reauthorizationRequiredAtDestination: z.literal(true),
+        excludedCategories: z
+          .array(z.enum(PORTABLE_EXPORT_EXCLUDED_CATEGORIES))
+          .refine(
+            (arr) => {
+              const set = new Set(arr);
+              return (
+                arr.length === PORTABLE_EXPORT_EXCLUDED_CATEGORIES.length &&
+                PORTABLE_EXPORT_EXCLUDED_CATEGORIES.every((c) => set.has(c))
+              );
+            },
+            { message: 'excludedCategories must declare all required non-portable categories' },
+          ),
+      })
+      .strict(),
+    manifest: z
+      .object({
+        counts: SectionCountsSchema,
+      })
+      .strict(),
+    sections: z
+      .object({
+        taxIdentifiers: z.array(PortableTaxIdentifierRowSchema),
+        ruleVersions: z.array(PortableRuleVersionRowSchema),
+        ruleEvents: z.array(PortableRuleEventRowSchema),
+        sourceSnapshots: z.array(PortableSourceSnapshotRowSchema),
+        obligations: z.array(PortableObligationRowSchema),
+        obligationIngestions: z.array(PortableObligationIngestionRowSchema),
+        obligationLinks: z.array(PortableObligationLinkRowSchema),
+        evidence: z.array(PortableEvidenceRowSchema),
+        unmatchedCessions: z.array(PortableUnmatchedCessionRowSchema),
+        unmatchedBankOutflows: z.array(PortableUnmatchedBankOutflowRowSchema),
+        assessments: z.array(PortableAssessmentRowSchema),
+        assessmentEvidence: z.array(PortableAssessmentEvidenceRowSchema),
+        decisions: z.array(PortableDecisionRowSchema),
+        decisionEvents: z.array(PortableDecisionEventRowSchema),
+        payees: z.array(PortablePayeeRowSchema),
+        payeeAccounts: z.array(PortablePayeeAccountRowSchema),
+        payeeAccountEvents: z.array(PortablePayeeAccountEventRowSchema),
+        paymentBatches: z.array(PortablePaymentBatchRowSchema),
+        paymentBatchItems: z.array(PortablePaymentBatchItemRowSchema),
+        paymentBatchReceipts: z.array(PortablePaymentBatchReceiptRowSchema),
+        paymentBatchLifecycleEvents: z.array(PortablePaymentBatchLifecycleEventRowSchema),
+      })
+      .strict(),
+  })
+  .strict();
+
+export const PortableEntityExportBundleSchema = z
+  .object({
+    schemaId: z.literal(PORTABLE_EXPORT_SCHEMA_ID),
+    formatVersion: z
+      .object({
+        major: z.literal(PORTABLE_EXPORT_FORMAT_MAJOR),
+        minor: z.literal(PORTABLE_EXPORT_FORMAT_MINOR),
+      })
+      .strict(),
+    payload: PortableEntityExportPayloadSchema,
+    integrity: z
+      .object({
+        algorithm: z.literal('SHA-256'),
+        payloadSha256: Sha256HexSchema,
+      })
+      .strict(),
+  })
+  .strict();
+
+export type PortableEntityExportPayload = z.infer<typeof PortableEntityExportPayloadSchema>;
+export type PortableEntityExportBundle = z.infer<typeof PortableEntityExportBundleSchema>;
+export type PortableSectionCounts = z.infer<typeof SectionCountsSchema>;
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Deterministic canonical JSON serialization with recursive lexicographical
+ * object key sorting and zero insignificant whitespace.
+ */
+export function canonicalizePortableJson(value: unknown): string {
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'boolean' || t === 'string') return JSON.stringify(value);
+  if (t === 'number') return Number.isFinite(value as number) ? JSON.stringify(value) : 'null';
+  if (t === 'undefined' || t === 'function' || t === 'symbol') return 'null';
+  if (t === 'bigint') return JSON.stringify((value as bigint).toString());
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalizePortableJson(item)).join(',')}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj)
+    .filter((k) => obj[k] !== undefined)
+    .sort(compareCodeUnits);
+  const parts = keys.map((k) => `${JSON.stringify(k)}:${canonicalizePortableJson(obj[k])}`);
+  return `{${parts.join(',')}}`;
+}
+
+export function computePortablePayloadSha256(payload: PortableEntityExportPayload): string {
+  return sha256HexPure(canonicalizePortableJson(payload));
+}
+
+export function sealPortableExportPayload(
+  payload: PortableEntityExportPayload,
+): PortableEntityExportBundle {
+  const validatedPayload = PortableEntityExportPayloadSchema.parse(payload);
+  const payloadSha256 = computePortablePayloadSha256(validatedPayload);
+  return PortableEntityExportBundleSchema.parse({
+    schemaId: validatedPayload.schemaId,
+    formatVersion: validatedPayload.formatVersion,
+    payload: validatedPayload,
+    integrity: {
+      algorithm: 'SHA-256',
+      payloadSha256,
+    },
+  });
+}
+
+/**
+ * Deterministically maps a source UUID to a target installation UUID bound to
+ * `(targetTenantId, targetLegalEntityId, sourceId)` so restored records never
+ * collide with source primary keys across installations.
+ */
+export function deriveRestoredUuid(
+  targetTenantId: string,
+  targetLegalEntityId: string,
+  sourceId: string,
+): string {
+  const hex = sha256HexPure(
+    `cotejo:portable-restore-uuid:v1:${targetTenantId}:${targetLegalEntityId}:${sourceId}`,
+  );
+  // Set RFC 4122 version 5 and variant 10xx bits for strict UUID validity
+  const versionByte = `5${hex.slice(13, 16)}`;
+  const variantNibble = ((parseInt(hex[16]!, 16) & 0x3) | 0x8).toString(16);
+  const variantSegment = `${variantNibble}${hex.slice(17, 20)}`;
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${versionByte}-${variantSegment}-${hex.slice(20, 32)}`;
+}
+
+/**
+ * Deterministic anonymized historical actor reference so real emails or auth user IDs
+ * from a source installation never leak or become active identities at destination.
+ */
+export function anonymizeHistoricalActorRef(rawActor: string | null | undefined): string {
+  const normalized = (rawActor ?? '').trim();
+  if (!normalized) return 'historical-actor:unknown';
+  if (normalized.startsWith('historical-actor:')) return normalized;
+  const digest = sha256HexPure(`cotejo:historical-actor:v1:${normalized}`).slice(0, 16);
+  return `historical-actor:${digest}`;
+}
+
+/**
+ * Linear-time recursive-descent JSON duplicate-key scanner.
+ * Rejects duplicate keys at any nesting depth before `JSON.parse` collapses them.
+ */
+export function hasDuplicateJsonKeysInPortableBundle(raw: string): boolean {
+  let i = 0;
+  const n = raw.length;
+
+  const skipWs = () => {
+    while (i < n) {
+      const ch = raw.charCodeAt(i);
+      if (ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0d) i += 1;
+      else break;
+    }
+  };
+
+  const readString = (): string | null => {
+    if (raw[i] !== '"') return null;
+    const start = i;
+    i += 1;
+    while (i < n) {
+      const ch = raw[i]!;
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        i += 1;
+        try {
+          return JSON.parse(raw.slice(start, i)) as string;
+        } catch {
+          return null;
+        }
+      }
+      i += 1;
+    }
+    return null;
+  };
+
+  const scanValue = (): boolean => {
+    skipWs();
+    if (i >= n) return false;
+    const ch = raw[i]!;
+    if (ch === '{') {
+      i += 1;
+      skipWs();
+      const seen = new Set<string>();
+      if (raw[i] === '}') {
+        i += 1;
+        return false;
+      }
+      while (i < n) {
+        skipWs();
+        const key = readString();
+        if (key === null) return false;
+        if (seen.has(key)) return true;
+        seen.add(key);
+        skipWs();
+        if (raw[i] !== ':') return false;
+        i += 1;
+        if (scanValue()) return true;
+        skipWs();
+        if (raw[i] === ',') {
+          i += 1;
+          continue;
+        }
+        if (raw[i] === '}') {
+          i += 1;
+          return false;
+        }
+        return false;
+      }
+      return false;
+    }
+    if (ch === '[') {
+      i += 1;
+      skipWs();
+      if (raw[i] === ']') {
+        i += 1;
+        return false;
+      }
+      while (i < n) {
+        if (scanValue()) return true;
+        skipWs();
+        if (raw[i] === ',') {
+          i += 1;
+          continue;
+        }
+        if (raw[i] === ']') {
+          i += 1;
+          return false;
+        }
+        return false;
+      }
+      return false;
+    }
+    if (ch === '"') {
+      readString();
+      return false;
+    }
+    while (i < n) {
+      const c = raw[i]!;
+      if (c === ',' || c === '}' || c === ']' || c === ' ' || c === '\n' || c === '\r' || c === '\t') {
+        break;
+      }
+      i += 1;
+    }
+    return false;
+  };
+
+  return scanValue();
+}
+
+const FORBIDDEN_NON_PORTABLE_KEY_NAMES = new Set([
+  'credentials',
+  'credential_secrets',
+  'credentialsecrets',
+  'wrapped_dek',
+  'wrappeddek',
+  'ciphertext',
+  'private_key',
+  'privatekey',
+  'private_key_pem',
+  'privatekeypem',
+  'password',
+  'password_hash',
+  'passwordhash',
+  'session',
+  'sessions',
+  'session_token',
+  'sessiontoken',
+  'cookie',
+  'cookies',
+  'access_token',
+  'accesstoken',
+  'refresh_token',
+  'refreshtoken',
+  'mcp_api_keys',
+  'mcpapikeys',
+  'api_key',
+  'apikey',
+  'key_hash',
+  'keyhash',
+  'scoped_permissions',
+  'scopedpermissions',
+  'permission_deliveries',
+  'permissiondeliveries',
+  'approval_step_up_challenges',
+  'step_up_challenges',
+  'draft_token',
+  'drafttoken',
+  'draft_token_sha256',
+  'better_auth_secret',
+  'draft_signing_secret',
+  'device_private_key',
+  'open_sync_bindings',
+  'vault',
+  'vault_credentials',
+]);
+
+const FORBIDDEN_SECRET_VALUE_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i,
+  /\bctk_[A-Za-z0-9_-]{12,}\b/,
+  /\bbetter-auth\.session_token=/i,
+  /\bcotejo_active_entity=/i,
+  /^Bearer\s+[A-Za-z0-9._~+/-]{16,}=*$/i,
+];
+
+function containsForbiddenNonPortableMaterial(value: unknown, pathPrefix = '$'): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') {
+    for (const pat of FORBIDDEN_SECRET_VALUE_PATTERNS) {
+      if (pat.test(value)) {
+        return `forbidden secret material pattern at ${pathPrefix}`;
+      }
+    }
+    return null;
+  }
+  if (Array.isArray(value)) {
+    for (let idx = 0; idx < value.length; idx += 1) {
+      const hit = containsForbiddenNonPortableMaterial(value[idx], `${pathPrefix}[${idx}]`);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (typeof value === 'object') {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const normalizedKey = k.trim().toLowerCase();
+      if (FORBIDDEN_NON_PORTABLE_KEY_NAMES.has(normalizedKey)) {
+        return `forbidden non-portable key "${k}" at ${pathPrefix}`;
+      }
+      const hit = containsForbiddenNonPortableMaterial(v, `${pathPrefix}.${k}`);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+export type PortableBundleValidationResult =
+  | {
+      readonly ok: true;
+      readonly bundle: PortableEntityExportBundle;
+      readonly payloadSha256: string;
+    }
+  | {
+      readonly ok: false;
+      readonly code: PortableRejectionCode;
+      readonly message: string;
+    };
+
+function failValidation(
+  code: PortableRejectionCode,
+  message: string,
+): PortableBundleValidationResult {
+  return { ok: false, code, message };
+}
+
+function collectUniqueIds<T extends { readonly id: string }>(
+  rows: readonly T[],
+  sectionName: string,
+): { readonly ok: true; readonly ids: Set<string> } | { readonly ok: false; readonly message: string } {
+  const ids = new Set<string>();
+  for (const row of rows) {
+    if (ids.has(row.id)) {
+      return { ok: false, message: `Duplicate record id in ${sectionName}` };
+    }
+    ids.add(row.id);
+  }
+  return { ok: true, ids };
+}
+
+/**
+ * Validates a raw JSON string representing a `cotejo.portable_export.v1` bundle.
+ * Fail-closed order:
+ * 1. Non-empty, size bound, zero BOM/NUL, zero duplicate JSON keys, valid JSON.
+ * 2. Schema ID & format version compatibility check.
+ * 3. Forbidden non-portable credential/session/permission/secret scan (zero secret echo).
+ * 4. Completeness check (all required sections + exact manifest counts) & strict Zod schema.
+ * 5. Single-entity / single-tenant purity check (rejects mixed entities or conflicting RUTs).
+ * 6. Internal referential integrity check (zero dangling FKs, acyclic payee account superseding).
+ * 7. Canonical SHA-256 payload integrity verification.
+ */
+export function validatePortableExportPackageRaw(
+  rawJson: string,
+): PortableBundleValidationResult {
+  if (typeof rawJson !== 'string' || rawJson.trim().length === 0) {
+    return failValidation('INVALID_JSON_OR_TRUNCATED', 'Portable export payload is empty.');
+  }
+  if (new TextEncoder().encode(rawJson).length > PORTABLE_EXPORT_MAX_BYTES) {
+    return failValidation(
+      'INVALID_JSON_OR_TRUNCATED',
+      `Portable export exceeds maximum size of ${PORTABLE_EXPORT_MAX_BYTES} bytes.`,
+    );
+  }
+  if (rawJson.charCodeAt(0) === 0xfeff || rawJson.includes('\u0000')) {
+    return failValidation(
+      'INVALID_JSON_OR_TRUNCATED',
+      'Portable export must be clean UTF-8 JSON without BOM or NUL bytes.',
+    );
+  }
+  if (hasDuplicateJsonKeysInPortableBundle(rawJson)) {
+    return failValidation(
+      'DUPLICATE_JSON_KEY',
+      'Portable export contains duplicate JSON object keys.',
+    );
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return failValidation(
+      'INVALID_JSON_OR_TRUNCATED',
+      'Portable export is truncated or not valid JSON.',
+    );
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return failValidation(
+      'INVALID_JSON_OR_TRUNCATED',
+      'Portable export root must be a JSON object.',
+    );
+  }
+
+  const root = parsed as Record<string, unknown>;
+
+  // 1. Check schemaId & formatVersion first for clear compatibility diagnostics
+  if (root.schemaId !== PORTABLE_EXPORT_SCHEMA_ID) {
+    return failValidation(
+      'UNSUPPORTED_SCHEMA_ID',
+      `Unsupported portable export schemaId: expected ${PORTABLE_EXPORT_SCHEMA_ID}.`,
+    );
+  }
+
+  const fv = root.formatVersion as Record<string, unknown> | undefined;
+  if (
+    !fv ||
+    typeof fv !== 'object' ||
+    Array.isArray(fv) ||
+    typeof fv.major !== 'number' ||
+    typeof fv.minor !== 'number'
+  ) {
+    return failValidation(
+      'INCOMPATIBLE_FORMAT_VERSION',
+      'Missing or malformed formatVersion object.',
+    );
+  }
+  if (fv.major !== PORTABLE_EXPORT_FORMAT_MAJOR || fv.minor !== PORTABLE_EXPORT_FORMAT_MINOR) {
+    return failValidation(
+      'INCOMPATIBLE_FORMAT_VERSION',
+      `Incompatible portable export formatVersion ${fv.major}.${fv.minor} (supported: ${PORTABLE_EXPORT_FORMAT_MAJOR}.${PORTABLE_EXPORT_FORMAT_MINOR}).`,
+    );
+  }
+
+  // 2. Scan for forbidden non-portable credentials, sessions, permissions, keys, secrets
+  const forbiddenHit = containsForbiddenNonPortableMaterial(root);
+  if (forbiddenHit) {
+    return failValidation(
+      'FORBIDDEN_NON_PORTABLE_DATA',
+      `Portable export rejected because it includes non-portable credentials, sessions, permissions, or secret material (${forbiddenHit}).`,
+    );
+  }
+
+  // 3. Check structural completeness (payload, integrity, manifest, all required section arrays)
+  const rawPayload = root.payload as Record<string, unknown> | undefined;
+  const rawIntegrity = root.integrity as Record<string, unknown> | undefined;
+  if (
+    !rawPayload ||
+    typeof rawPayload !== 'object' ||
+    Array.isArray(rawPayload) ||
+    !rawIntegrity ||
+    typeof rawIntegrity !== 'object' ||
+    Array.isArray(rawIntegrity)
+  ) {
+    return failValidation(
+      'INCOMPLETE_BUNDLE',
+      'Portable export is missing required payload or integrity block.',
+    );
+  }
+
+  const rawSections = rawPayload.sections as Record<string, unknown> | undefined;
+  const rawManifest = rawPayload.manifest as Record<string, unknown> | undefined;
+  const rawCounts = rawManifest?.counts as Record<string, unknown> | undefined;
+  if (
+    !rawSections ||
+    typeof rawSections !== 'object' ||
+    Array.isArray(rawSections) ||
+    !rawCounts ||
+    typeof rawCounts !== 'object' ||
+    Array.isArray(rawCounts)
+  ) {
+    return failValidation(
+      'INCOMPLETE_BUNDLE',
+      'Portable export is missing required sections or manifest.counts.',
+    );
+  }
+
+  for (const key of PORTABLE_EXPORT_SECTION_KEYS) {
+    if (!Array.isArray(rawSections[key])) {
+      return failValidation(
+        'INCOMPLETE_BUNDLE',
+        `Portable export is missing required section "${key}".`,
+      );
+    }
+    if (typeof rawCounts[key] !== 'number' || rawCounts[key] !== (rawSections[key] as unknown[]).length) {
+      return failValidation(
+        'INCOMPLETE_BUNDLE',
+        `Portable export manifest count mismatch in section "${key}".`,
+      );
+    }
+  }
+
+  // 4. Strict Zod validation
+  const zodRes = PortableEntityExportBundleSchema.safeParse(root);
+  if (!zodRes.success) {
+    const firstIssue = zodRes.error.issues[0];
+    return failValidation(
+      'INVALID_SCHEMA',
+      `Portable export failed strict schema validation at ${firstIssue?.path.join('.') || 'root'}: ${firstIssue?.message ?? 'invalid schema'}`,
+    );
+  }
+
+  const bundle = zodRes.data;
+  const { payload, integrity } = bundle;
+  const { sourceScope, sections } = payload;
+
+  // 5. Single-entity & single-tenant purity check (no mixed companies!)
+  for (const sectionKey of PORTABLE_EXPORT_SECTION_KEYS) {
+    const rows = sections[sectionKey] as readonly {
+      readonly sourceTenantId: string;
+      readonly sourceLegalEntityId: string;
+    }[];
+    for (const row of rows) {
+      if (
+        row.sourceTenantId !== sourceScope.tenantId ||
+        row.sourceLegalEntityId !== sourceScope.legalEntityId
+      ) {
+        return failValidation(
+          'MIXED_ENTITY_BUNDLE',
+          `Section "${sectionKey}" contains records belonging to a different tenant or legal entity.`,
+        );
+      }
+    }
+  }
+
+  // Ensure zero conflicting tax identifiers for the same scheme within one entity
+  const seenTaxByScheme = new Map<string, string>();
+  for (const ti of sections.taxIdentifiers) {
+    const prev = seenTaxByScheme.get(ti.scheme);
+    if (prev && prev !== ti.value) {
+      return failValidation(
+        'MIXED_ENTITY_BUNDLE',
+        `Conflicting tax identifiers for scheme "${ti.scheme}" inside a single-entity export.`,
+      );
+    }
+    seenTaxByScheme.set(ti.scheme, ti.value);
+  }
+  if (sourceScope.primaryTaxIdentifier) {
+    const expected = sourceScope.primaryTaxIdentifier;
+    const listed = seenTaxByScheme.get(expected.scheme);
+    if (!listed || listed !== expected.value) {
+      return failValidation(
+        'MIXED_ENTITY_BUNDLE',
+        `sourceScope.primaryTaxIdentifier does not match taxIdentifiers section for scheme "${expected.scheme}".`,
+      );
+    }
+  }
+
+  // 6. Internal referential integrity + duplicate-id checks across all id-bearing sections
+  const idBearingSections: readonly (readonly [string, readonly { readonly id: string }[]])[] = [
+    ['taxIdentifiers', sections.taxIdentifiers],
+    ['ruleEvents', sections.ruleEvents],
+    ['obligationIngestions', sections.obligationIngestions],
+    ['obligationLinks', sections.obligationLinks],
+    ['unmatchedCessions', sections.unmatchedCessions],
+    ['unmatchedBankOutflows', sections.unmatchedBankOutflows],
+    ['decisionEvents', sections.decisionEvents],
+    ['payeeAccountEvents', sections.payeeAccountEvents],
+    ['paymentBatchItems', sections.paymentBatchItems],
+    ['paymentBatchReceipts', sections.paymentBatchReceipts],
+    ['paymentBatchLifecycleEvents', sections.paymentBatchLifecycleEvents],
+  ];
+  for (const [secName, rows] of idBearingSections) {
+    const uniq = collectUniqueIds(rows, secName);
+    if (!uniq.ok) return failValidation('INVALID_SCHEMA', uniq.message);
+  }
+  const ruleVersionIdsRes = collectUniqueIds(sections.ruleVersions, 'ruleVersions');
+  if (!ruleVersionIdsRes.ok) return failValidation('INVALID_SCHEMA', ruleVersionIdsRes.message);
+  const snapshotIdsRes = collectUniqueIds(sections.sourceSnapshots, 'sourceSnapshots');
+  if (!snapshotIdsRes.ok) return failValidation('INVALID_SCHEMA', snapshotIdsRes.message);
+  const obligationIdsRes = collectUniqueIds(sections.obligations, 'obligations');
+  if (!obligationIdsRes.ok) return failValidation('INVALID_SCHEMA', obligationIdsRes.message);
+  const evidenceIdsRes = collectUniqueIds(sections.evidence, 'evidence');
+  if (!evidenceIdsRes.ok) return failValidation('INVALID_SCHEMA', evidenceIdsRes.message);
+  const assessmentIdsRes = collectUniqueIds(sections.assessments, 'assessments');
+  if (!assessmentIdsRes.ok) return failValidation('INVALID_SCHEMA', assessmentIdsRes.message);
+  const decisionIdsRes = collectUniqueIds(sections.decisions, 'decisions');
+  if (!decisionIdsRes.ok) return failValidation('INVALID_SCHEMA', decisionIdsRes.message);
+  const payeeIdsRes = collectUniqueIds(sections.payees, 'payees');
+  if (!payeeIdsRes.ok) return failValidation('INVALID_SCHEMA', payeeIdsRes.message);
+  const payeeAccountIdsRes = collectUniqueIds(sections.payeeAccounts, 'payeeAccounts');
+  if (!payeeAccountIdsRes.ok) return failValidation('INVALID_SCHEMA', payeeAccountIdsRes.message);
+  const batchIdsRes = collectUniqueIds(sections.paymentBatches, 'paymentBatches');
+  if (!batchIdsRes.ok) return failValidation('INVALID_SCHEMA', batchIdsRes.message);
+
+  const ruleVersionIds = ruleVersionIdsRes.ids;
+  const snapshotIds = snapshotIdsRes.ids;
+  const obligationIds = obligationIdsRes.ids;
+  const evidenceIds = evidenceIdsRes.ids;
+  const assessmentIds = assessmentIdsRes.ids;
+  const decisionIds = decisionIdsRes.ids;
+  const payeeIds = payeeIdsRes.ids;
+  const payeeAccountIds = payeeAccountIdsRes.ids;
+  const batchIds = batchIdsRes.ids;
+
+  for (const row of sections.ruleEvents) {
+    if (!ruleVersionIds.has(row.ruleVersionId)) {
+      return failValidation('DANGLING_REFERENCE', 'ruleEvents references missing ruleVersionId.');
+    }
+  }
+  for (const row of sections.obligationIngestions) {
+    if (!obligationIds.has(row.obligationId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'obligationIngestions references missing obligationId.',
+      );
+    }
+  }
+  for (const row of sections.obligationLinks) {
+    if (!obligationIds.has(row.fromObligationId) || !obligationIds.has(row.toObligationId)) {
+      return failValidation('DANGLING_REFERENCE', 'obligationLinks references missing obligationId.');
+    }
+  }
+  for (const row of sections.evidence) {
+    if (!obligationIds.has(row.obligationId) || !snapshotIds.has(row.sourceSnapshotId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'evidence references missing obligationId or sourceSnapshotId.',
+      );
+    }
+  }
+  for (const row of sections.unmatchedCessions) {
+    if (!snapshotIds.has(row.sourceSnapshotId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'unmatchedCessions references missing sourceSnapshotId.',
+      );
+    }
+  }
+  for (const row of sections.unmatchedBankOutflows) {
+    if (!snapshotIds.has(row.sourceSnapshotId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'unmatchedBankOutflows references missing sourceSnapshotId.',
+      );
+    }
+  }
+  for (const row of sections.assessments) {
+    if (!obligationIds.has(row.obligationId)) {
+      return failValidation('DANGLING_REFERENCE', 'assessments references missing obligationId.');
+    }
+  }
+  for (const row of sections.assessmentEvidence) {
+    if (!assessmentIds.has(row.assessmentId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'assessmentEvidence references missing assessmentId.',
+      );
+    }
+    if (row.sourceSnapshotId && !snapshotIds.has(row.sourceSnapshotId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'assessmentEvidence references missing sourceSnapshotId.',
+      );
+    }
+    if (row.evidenceId && !evidenceIds.has(row.evidenceId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'assessmentEvidence references missing evidenceId.',
+      );
+    }
+  }
+  for (const row of sections.decisions) {
+    if (!obligationIds.has(row.obligationId) || !assessmentIds.has(row.assessmentId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'decisions references missing obligationId or assessmentId.',
+      );
+    }
+  }
+  for (const row of sections.decisionEvents) {
+    if (!decisionIds.has(row.decisionId)) {
+      return failValidation('DANGLING_REFERENCE', 'decisionEvents references missing decisionId.');
+    }
+    if (row.causedByAssessmentId && !assessmentIds.has(row.causedByAssessmentId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'decisionEvents references missing causedByAssessmentId.',
+      );
+    }
+  }
+  const supersedesMap = new Map<string, string>();
+  for (const row of sections.payeeAccounts) {
+    if (!payeeIds.has(row.payeeId)) {
+      return failValidation('DANGLING_REFERENCE', 'payeeAccounts references missing payeeId.');
+    }
+    if (row.supersedesAccountId) {
+      if (!payeeAccountIds.has(row.supersedesAccountId) || row.supersedesAccountId === row.id) {
+        return failValidation(
+          'DANGLING_REFERENCE',
+          'payeeAccounts references missing or self-referential supersedesAccountId.',
+        );
+      }
+      supersedesMap.set(row.id, row.supersedesAccountId);
+    }
+  }
+  // Cycle detection on payeeAccounts.supersedesAccountId
+  for (const startId of supersedesMap.keys()) {
+    const visited = new Set<string>();
+    let cur: string | undefined = startId;
+    while (cur) {
+      if (visited.has(cur)) {
+        return failValidation(
+          'DANGLING_REFERENCE',
+          'Cycle detected in payeeAccounts.supersedesAccountId chain.',
+        );
+      }
+      visited.add(cur);
+      cur = supersedesMap.get(cur);
+    }
+  }
+  for (const row of sections.payeeAccountEvents) {
+    if (!payeeIds.has(row.payeeId) || !payeeAccountIds.has(row.accountId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'payeeAccountEvents references missing payeeId or accountId.',
+      );
+    }
+  }
+  for (const row of sections.paymentBatchItems) {
+    if (
+      !batchIds.has(row.batchId) ||
+      !obligationIds.has(row.obligationId) ||
+      !decisionIds.has(row.decisionId) ||
+      !assessmentIds.has(row.assessmentId)
+    ) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'paymentBatchItems references missing batchId, obligationId, decisionId, or assessmentId.',
+      );
+    }
+  }
+  for (const row of sections.paymentBatchReceipts) {
+    if (!batchIds.has(row.batchId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'paymentBatchReceipts references missing batchId.',
+      );
+    }
+  }
+  for (const row of sections.paymentBatchLifecycleEvents) {
+    if (!batchIds.has(row.batchId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'paymentBatchLifecycleEvents references missing batchId.',
+      );
+    }
+    if (row.causedByAssessmentId && !assessmentIds.has(row.causedByAssessmentId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'paymentBatchLifecycleEvents references missing causedByAssessmentId.',
+      );
+    }
+    for (const oblId of row.affectedObligationIds) {
+      if (!obligationIds.has(oblId)) {
+        return failValidation(
+          'DANGLING_REFERENCE',
+          'paymentBatchLifecycleEvents references missing affectedObligationId.',
+        );
+      }
+    }
+  }
+
+  // 7. Integrity hash verification (last, after full schema & reference checks)
+  const computedSha256 = computePortablePayloadSha256(payload);
+  if (computedSha256 !== integrity.payloadSha256) {
+    return failValidation(
+      'INTEGRITY_HASH_MISMATCH',
+      'Portable export integrity.payloadSha256 does not match canonical payload digest.',
+    );
+  }
+
+  return {
+    ok: true,
+    bundle,
+    payloadSha256: computedSha256,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Installation Parity Snapshot & Comparator (ID-independent)
+// ---------------------------------------------------------------------------
+
+export interface InstallationRuleSummary {
+  readonly ruleKey: string;
+  readonly version: number;
+  readonly mode: z.infer<typeof RuleModeSchema>;
+  readonly shadowMatches: number;
+  readonly shadowConflicts: number;
+  readonly definitionDigestSha256: string;
+  readonly eventTypes: readonly string[];
+  readonly recordedAt: string;
+}
+
+export interface InstallationSourceCutSummary {
+  readonly source: string;
+  readonly status: string;
+  readonly payloadSha256: string;
+  readonly effectiveAt: string;
+  readonly validUntil: string;
+  readonly windowStart: string | null;
+  readonly windowEnd: string | null;
+  readonly accountKey: string | null;
+}
+
+export interface InstallationObligationSummary {
+  readonly businessKey: string; // issuerRut|documentType|folio
+  readonly amountClp: number;
+  readonly issuedAt: string;
+  readonly effectiveAt: string;
+  readonly siiReceivedAt: string | null;
+  readonly latestAssessmentsByControl: Readonly<
+    Record<
+      string,
+      {
+        readonly result: string;
+        readonly reasonCode: string;
+        readonly cleanValidUntil: string | null;
+      }
+    >
+  >;
+  readonly decisions: readonly {
+    readonly idempotencyKey: string;
+    readonly action: string;
+    readonly rationale: string;
+    readonly recordedAt: string;
+    readonly statuses: readonly string[];
+  }[];
+}
+
+export interface InstallationBatchSummary {
+  readonly bankFormat: string;
+  readonly rowCount: number;
+  readonly totalAmountClp: number;
+  readonly csvSha256: string;
+  readonly receiptIsBankConfirmation: boolean | null;
+  readonly lifecycleEvents: readonly string[];
+}
+
+export interface InstallationDomainSnapshot {
+  readonly legalName: string;
+  readonly countryCode: string;
+  readonly taxIdentifiers: readonly string[]; // sorted "scheme:value"
+  readonly rules: readonly InstallationRuleSummary[];
+  readonly sourcesAndCuts: readonly InstallationSourceCutSummary[];
+  readonly obligations: readonly InstallationObligationSummary[];
+  readonly paymentBatches: readonly InstallationBatchSummary[];
+  readonly activePermissionsCount: number;
+  readonly activeMcpKeysCount: number;
+}
+
+export interface CrossInstallationParityResult {
+  readonly parityPassed: boolean;
+  readonly differences: readonly string[];
+  readonly comparedCounts: {
+    readonly rules: number;
+    readonly sourcesAndCuts: number;
+    readonly obligations: number;
+    readonly paymentBatches: number;
+  };
+}
+
+/**
+ * Compares two isolated installations purely by domain content (rules, sources/cuts,
+ * obligations, assessments, decisions/events, and batch receipts), ignoring
+ * installation-local UUIDs, tenant/entity IDs, and local auth identities.
+ */
+export function compareInstallationSnapshots(
+  source: InstallationDomainSnapshot,
+  restored: InstallationDomainSnapshot,
+): CrossInstallationParityResult {
+  const differences: string[] = [];
+
+  if (source.legalName !== restored.legalName) {
+    differences.push(`legalName mismatch: "${source.legalName}" vs "${restored.legalName}"`);
+  }
+  if (source.countryCode !== restored.countryCode) {
+    differences.push(`countryCode mismatch: "${source.countryCode}" vs "${restored.countryCode}"`);
+  }
+  if (canonicalizePortableJson([...source.taxIdentifiers].sort()) !== canonicalizePortableJson([...restored.taxIdentifiers].sort())) {
+    differences.push('taxIdentifiers mismatch between source and restored installation');
+  }
+
+  const sortRules = (rules: readonly InstallationRuleSummary[]) =>
+    [...rules].sort((a, b) =>
+      a.ruleKey === b.ruleKey ? a.version - b.version : compareCodeUnits(a.ruleKey, b.ruleKey),
+    );
+  const sRules = sortRules(source.rules);
+  const rRules = sortRules(restored.rules);
+  if (canonicalizePortableJson(sRules) !== canonicalizePortableJson(rRules)) {
+    differences.push(
+      `rules mismatch (source=${sRules.length}, restored=${rRules.length})`,
+    );
+  }
+
+  const sortCuts = (cuts: readonly InstallationSourceCutSummary[]) =>
+    [...cuts].sort((a, b) =>
+      compareCodeUnits(
+        `${a.source}|${a.effectiveAt}|${a.payloadSha256}|${a.validUntil}`,
+        `${b.source}|${b.effectiveAt}|${b.payloadSha256}|${b.validUntil}`,
+      ),
+    );
+  const sCuts = sortCuts(source.sourcesAndCuts);
+  const rCuts = sortCuts(restored.sourcesAndCuts);
+  if (canonicalizePortableJson(sCuts) !== canonicalizePortableJson(rCuts)) {
+    differences.push(
+      `sourcesAndCuts mismatch (source=${sCuts.length}, restored=${rCuts.length})`,
+    );
+  }
+
+  const sortObls = (obls: readonly InstallationObligationSummary[]) =>
+    [...obls]
+      .map((o) => ({
+        ...o,
+        decisions: [...o.decisions].sort((a, b) =>
+          compareCodeUnits(a.idempotencyKey, b.idempotencyKey),
+        ),
+      }))
+      .sort((a, b) => compareCodeUnits(a.businessKey, b.businessKey));
+  const sObls = sortObls(source.obligations);
+  const rObls = sortObls(restored.obligations);
+  if (sObls.length !== rObls.length) {
+    differences.push(`obligations count mismatch (source=${sObls.length}, restored=${rObls.length})`);
+  } else {
+    for (let i = 0; i < sObls.length; i += 1) {
+      if (canonicalizePortableJson(sObls[i]) !== canonicalizePortableJson(rObls[i])) {
+        differences.push(
+          `obligation divergence at ${sObls[i]!.businessKey} vs ${rObls[i]!.businessKey}`,
+        );
+      }
+    }
+  }
+
+  const sortBatches = (batches: readonly InstallationBatchSummary[]) =>
+    [...batches].sort((a, b) =>
+      compareCodeUnits(
+        `${a.bankFormat}|${a.csvSha256}|${a.rowCount}`,
+        `${b.bankFormat}|${b.csvSha256}|${b.rowCount}`,
+      ),
+    );
+  const sBatches = sortBatches(source.paymentBatches);
+  const rBatches = sortBatches(restored.paymentBatches);
+  if (canonicalizePortableJson(sBatches) !== canonicalizePortableJson(rBatches)) {
+    differences.push(
+      `paymentBatches mismatch (source=${sBatches.length}, restored=${rBatches.length})`,
+    );
+  }
+
+  return {
+    parityPassed: differences.length === 0,
+    differences,
+    comparedCounts: {
+      rules: sRules.length,
+      sourcesAndCuts: sCuts.length,
+      obligations: sObls.length,
+      paymentBatches: sBatches.length,
+    },
+  };
+}

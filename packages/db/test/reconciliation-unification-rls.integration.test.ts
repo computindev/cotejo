@@ -25,6 +25,7 @@ import {
   reviewBankPayments,
   snapshotInstallationDomainState,
   withTenantTx,
+  type TenantScope,
 } from '../src/index.js';
 
 const ADMIN_URL =
@@ -1164,5 +1165,456 @@ describe('PostgreSQL 17 Unified Bank Payment Reviews, Dismissals, RCV Reading & 
     expect(f1AfterReview.facts.ambiguousBankPaymentCount).toBe(0);
     expect(f1AfterReview.facts.ambiguousBankPayments).toHaveLength(1);
     expect(f1AfterReview.facts.latestDecision?.status).toBe('superseded_by_recheck');
+  });
+
+  it('P1-1: preserves two payments sharing bank operation fitId=900 across legacy and batch paths and isolates fitId across accounts', async () => {
+    const scope: TenantScope = { tenantId: crypto.randomUUID(), legalEntityId: crypto.randomUUID() };
+    await adminPool.query(`INSERT INTO tenants (id, name) VALUES ($1, 'Tenant SameFitId')`, [
+      scope.tenantId,
+    ]);
+    await adminPool.query(
+      `INSERT INTO legal_entities (id, tenant_id, legal_name, country_code) VALUES ($1, $2, 'SameFitId SpA', 'CL')`,
+      [scope.legalEntityId, scope.tenantId],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (id, tenant_id, legal_entity_id, scheme, value) VALUES ($1, $2, $3, 'CL_RUT', '76888777-2')`,
+      [crypto.randomUUID(), scope.tenantId, scope.legalEntityId],
+    );
+
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
+    const postedAt = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+
+    const oblA = await ingestObligation(runtimePool, scope, {
+      issuerRut: '76.101.202-3',
+      issuerName: 'Proveedor Operacion Compartida A SpA',
+      folio: '9001',
+      documentType: 'dte_33',
+      amountClp: 500_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    const oblB = await ingestObligation(runtimePool, scope, {
+      issuerRut: '76.202.303-K',
+      issuerName: 'Proveedor Operacion Compartida B SpA',
+      folio: '9002',
+      documentType: 'dte_33',
+      amountClp: 700_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    await recordSourceSnapshot(runtimePool, scope, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 12 * 60 * 60 * 1000),
+      windowStart: new Date(issuedAt.getTime() - 2 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 2 * 24 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+    await evaluateAndPersistCession(runtimePool, scope, oblA.obligationId);
+    const cB = await evaluateAndPersistCession(runtimePool, scope, oblB.obligationId);
+
+    const sharedTxs = [
+      {
+        id: '900',
+        fitId: '900',
+        direction: 'outflow' as const,
+        amountClp: 500_000,
+        postedAt,
+        counterpartyRut: '76101202-3',
+        counterpartyName: 'Proveedor Operacion Compartida A SpA',
+        description: 'TEF Factura 9001',
+        referenceFolio: '9001',
+        rawHash: crypto.createHash('sha256').update('shared-op-900-a').digest('hex'),
+      },
+      {
+        id: '900#2',
+        fitId: '900',
+        direction: 'outflow' as const,
+        amountClp: 700_000,
+        postedAt,
+        counterpartyRut: '76202303-K',
+        counterpartyName: 'Proveedor Operacion Compartida B SpA',
+        description: 'TEF Factura 9002',
+        referenceFolio: '9002',
+        rawHash: crypto.createHash('sha256').update('shared-op-900-b').digest('hex'),
+      },
+    ];
+
+    // 1. Ingest BOTH rows sharing fitId='900' via legacy path (same account `cta-principal`)
+    await ingestBankStatementAndReconcile(runtimePool, scope, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      windowStart: new Date(issuedAt.getTime() - 2 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      accountKey: 'cta-principal',
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@samefit.test',
+      transactions: sharedTxs.map((tx) => ({ ...tx, accountKey: 'cta-principal' })),
+    });
+
+    const sem = await loadSemaforo(runtimePool, scope);
+    const semA = sem.items.find((i) => i.obligationId === oblA.obligationId)!;
+    const semB = sem.items.find((i) => i.obligationId === oblB.obligationId)!;
+    expect(semA.readiness.paidClp).toBe(500_000);
+    expect(semA.readiness.outstandingClp).toBe(0);
+    expect(semA.readiness.state).toBe('pagada');
+    expect(semB.readiness.paidClp).toBe(700_000);
+    expect(semB.readiness.outstandingClp).toBe(0);
+    expect(semB.readiness.state).toBe('pagada');
+    expect(semB.readiness.exportable).toBe(false);
+
+    // Invoice B MUST NOT be approvable again (double-payment blocked fail-closed)
+    await expect(
+      recordDecision(runtimePool, scope, {
+        obligationId: oblB.obligationId,
+        expectedAssessmentId: cB.id,
+        actorId: 'cfo@samefit.test',
+        action: 'approve_for_payment',
+        idempotencyKey: `double-pay-${oblB.obligationId}`,
+        rationale: 'Intento de doble pago sobre factura B',
+      }),
+    ).rejects.toThrow();
+
+    // 2. Idempotent re-import via batch path MUST preserve exact 2 movements & exact paid totals
+    await importStatementForBatchReconciliation(runtimePool, scope, {
+      accountKey: 'cta-principal',
+      currency: 'CLP',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      windowStart: new Date(issuedAt.getTime() - 2 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      status: 'complete',
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@samefit.test',
+      transactions: sharedTxs,
+    });
+    const movCount = await withTenantTx(
+      runtimePool,
+      scope,
+      async (client) => {
+        const r = await client.query<{ cnt: string }>(
+          `SELECT count(*)::text AS cnt FROM bank_statement_movements WHERE account_key = 'cta-principal' AND fit_id = '900'`,
+        );
+        return Number(r.rows[0]!.cnt);
+      },
+      { readOnly: true },
+    );
+    expect(movCount).toBe(2);
+
+    const semAfterReimport = await loadSemaforo(runtimePool, scope);
+    expect(
+      semAfterReimport.items.find((i) => i.obligationId === oblA.obligationId)!.readiness.paidClp,
+    ).toBe(500_000);
+    expect(
+      semAfterReimport.items.find((i) => i.obligationId === oblB.obligationId)!.readiness.paidClp,
+    ).toBe(700_000);
+
+    // 3. Batch-path fresh entity with two rows sharing fitId='900' MUST also keep both rows
+    const scopeBatch: TenantScope = {
+      tenantId: crypto.randomUUID(),
+      legalEntityId: crypto.randomUUID(),
+    };
+    await adminPool.query(`INSERT INTO tenants (id, name) VALUES ($1, 'Tenant BatchSameFitId')`, [
+      scopeBatch.tenantId,
+    ]);
+    await adminPool.query(
+      `INSERT INTO legal_entities (id, tenant_id, legal_name, country_code) VALUES ($1, $2, 'BatchSameFitId SpA', 'CL')`,
+      [scopeBatch.legalEntityId, scopeBatch.tenantId],
+    );
+    const bOblA = await ingestObligation(runtimePool, scopeBatch, {
+      issuerRut: '76.101.202-3',
+      issuerName: 'Proveedor Operacion Compartida A SpA',
+      folio: '9001',
+      documentType: 'dte_33',
+      amountClp: 500_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    const bOblB = await ingestObligation(runtimePool, scopeBatch, {
+      issuerRut: '76.202.303-K',
+      issuerName: 'Proveedor Operacion Compartida B SpA',
+      folio: '9002',
+      documentType: 'dte_33',
+      amountClp: 700_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    await importStatementForBatchReconciliation(runtimePool, scopeBatch, {
+      accountKey: 'cta-batch-1',
+      currency: 'CLP',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      windowStart: new Date(issuedAt.getTime() - 2 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      status: 'complete',
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@samefit.test',
+      transactions: sharedTxs,
+    });
+    const semBatch = await loadSemaforo(runtimePool, scopeBatch);
+    expect(semBatch.items.find((i) => i.obligationId === bOblA.obligationId)!.readiness.paidClp).toBe(
+      500_000,
+    );
+    expect(semBatch.items.find((i) => i.obligationId === bOblB.obligationId)!.readiness.paidClp).toBe(
+      700_000,
+    );
+
+    // 4. Cross-account isolation: reviewing/dismissing fitId='900' in Account 1 MUST NEVER clear a
+    // pending fitId='900' movement in Account 2!
+    const scopeCross: TenantScope = {
+      tenantId: crypto.randomUUID(),
+      legalEntityId: crypto.randomUUID(),
+    };
+    await adminPool.query(`INSERT INTO tenants (id, name) VALUES ($1, 'Tenant CrossAcctFitId')`, [
+      scopeCross.tenantId,
+    ]);
+    await adminPool.query(
+      `INSERT INTO legal_entities (id, tenant_id, legal_name, country_code) VALUES ($1, $2, 'CrossAcct SpA', 'CL')`,
+      [scopeCross.legalEntityId, scopeCross.tenantId],
+    );
+    const xObl1 = await ingestObligation(runtimePool, scopeCross, {
+      issuerRut: '76.555.444-3',
+      issuerName: 'Proveedor CrossAcct SpA',
+      folio: '9101',
+      documentType: 'dte_33',
+      amountClp: 350_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    const xObl2 = await ingestObligation(runtimePool, scopeCross, {
+      issuerRut: '76.555.444-3',
+      issuerName: 'Proveedor CrossAcct SpA',
+      folio: '9102',
+      documentType: 'dte_33',
+      amountClp: 350_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    await ingestBankStatementAndReconcile(runtimePool, scopeCross, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      accountKey: 'cta-1',
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@samefit.test',
+      transactions: [
+        {
+          id: '900',
+          fitId: '900',
+          direction: 'outflow',
+          amountClp: 350_000,
+          postedAt,
+          accountKey: 'cta-1',
+          counterpartyRut: '76555444-3',
+          description: 'Transferencia sin folio cta 1',
+          rawHash: crypto.createHash('sha256').update('cross-acct-1-900').digest('hex'),
+        },
+      ],
+    });
+    await ingestBankStatementAndReconcile(runtimePool, scopeCross, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      accountKey: 'cta-2',
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@samefit.test',
+      transactions: [
+        {
+          id: '900',
+          fitId: '900',
+          direction: 'outflow',
+          amountClp: 350_000,
+          postedAt,
+          accountKey: 'cta-2',
+          counterpartyRut: '76555444-3',
+          description: 'Transferencia sin folio cta 2',
+          rawHash: crypto.createHash('sha256').update('cross-acct-2-900').digest('hex'),
+        },
+      ],
+    });
+
+    const movIdsByAcct = await withTenantTx(
+      runtimePool,
+      scopeCross,
+      async (client) => {
+        const r = await client.query<{ id: string; account_key: string }>(
+          `SELECT id, account_key FROM bank_statement_movements WHERE fit_id = '900' ORDER BY account_key`,
+        );
+        return new Map(r.rows.map((row) => [row.account_key, row.id]));
+      },
+      { readOnly: true },
+    );
+    const movAcct1 = movIdsByAcct.get('cta-1')!;
+    const movAcct2 = movIdsByAcct.get('cta-2')!;
+    expect(movAcct1).toBeTruthy();
+    expect(movAcct2).toBeTruthy();
+    expect(movAcct1).not.toBe(movAcct2);
+
+    // Dismissing cta-1's movement on xObl1 MUST NOT clear cta-2's pending movement on xObl1!
+    await dismissBankPayment(runtimePool, scopeCross, {
+      obligationId: xObl1.obligationId,
+      movementId: movAcct1,
+      actorId: 'cfo@samefit.test',
+      reason: 'Descarte solo para cta-1',
+    });
+    const semCrossAfterDismiss = await loadSemaforo(runtimePool, scopeCross);
+    const x1Item = semCrossAfterDismiss.items.find((i) => i.obligationId === xObl1.obligationId)!;
+    expect(x1Item.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
+    expect(x1Item.readiness.ambiguousBankPayments.map((p) => p.id)).toContain(movAcct2);
+    expect(x1Item.readiness.ambiguousBankPayments.map((p) => p.id)).not.toContain(movAcct1);
+
+    // Reviewing cta-1's movement as non-invoice expense MUST still leave cta-2 pending on xObl1 & xObl2!
+    await reviewBankPayments(runtimePool, scopeCross, {
+      movementIds: [movAcct1],
+      supplierRut: null,
+      reason: 'Gasto interno cta-1',
+      actorId: 'cfo@samefit.test',
+      idempotencyKey: crypto.randomUUID(),
+    });
+    const semCrossAfterReview = await loadSemaforo(runtimePool, scopeCross);
+    for (const oblId of [xObl1.obligationId, xObl2.obligationId]) {
+      const item = semCrossAfterReview.items.find((i) => i.obligationId === oblId)!;
+      expect(item.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
+      expect(item.readiness.ambiguousBankPayments.map((p) => p.id)).toContain(movAcct2);
+    }
+  });
+
+  it('P2-1 & P2-2: surfaces unreviewed no-RUT holds in blockingPaymentCount/readiness and keeps per-month partial RCV holds despite another complete month', async () => {
+    const scope: TenantScope = { tenantId: crypto.randomUUID(), legalEntityId: crypto.randomUUID() };
+    await adminPool.query(`INSERT INTO tenants (id, name) VALUES ($1, 'Tenant P21 P22')`, [
+      scope.tenantId,
+    ]);
+    await adminPool.query(
+      `INSERT INTO legal_entities (id, tenant_id, legal_name, country_code) VALUES ($1, $2, 'P21 P22 SpA', 'CL')`,
+      [scope.legalEntityId, scope.tenantId],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (id, tenant_id, legal_entity_id, scheme, value) VALUES ($1, $2, $3, 'CL_RUT', '76999888-1')`,
+      [crypto.randomUUID(), scope.tenantId, scope.legalEntityId],
+    );
+
+    const now = new Date();
+    const novDate = new Date('2026-11-10T00:00:00.000Z');
+    const decDate = new Date('2026-12-05T00:00:00.000Z');
+
+    // Invoice M1 in November (202611) + partial 202611 RCV snapshot
+    const oblNov = await ingestObligation(runtimePool, scope, {
+      issuerRut: '76.321.654-0',
+      issuerName: 'Proveedor Noviembre SpA',
+      folio: '9201',
+      documentType: 'dte_33',
+      amountClp: 420_000,
+      issuedAt: novDate,
+      effectiveAt: novDate,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    await recordSourceSnapshot(runtimePool, scope, {
+      source: 'sii_rcv',
+      status: 'partial',
+      effectiveAt: new Date(now.getTime() - 10_000),
+      validUntil: new Date(now.getTime() + 12 * 60 * 60 * 1000),
+      windowStart: new Date('2026-11-01T00:00:00.000Z'),
+      windowEnd: new Date('2026-12-01T00:00:00.000Z'),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+
+    // Invoice N1 in December (202612) + complete 202612 RCV snapshot uploaded AFTER Nov partial
+    const oblDec = await ingestObligation(runtimePool, scope, {
+      issuerRut: '76.654.987-2',
+      issuerName: 'Proveedor Diciembre SpA',
+      folio: '9202',
+      documentType: 'dte_33',
+      amountClp: 580_000,
+      issuedAt: decDate,
+      effectiveAt: decDate,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    await recordSourceSnapshot(runtimePool, scope, {
+      source: 'sii_rcv',
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 12 * 60 * 60 * 1000),
+      windowStart: new Date('2026-12-01T00:00:00.000Z'),
+      windowEnd: new Date('2027-01-01T00:00:00.000Z'),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+
+    await recordSourceSnapshot(runtimePool, scope, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 12 * 60 * 60 * 1000),
+      windowStart: new Date('2026-11-01T00:00:00.000Z'),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+    await evaluateAndPersistCession(runtimePool, scope, oblNov.obligationId);
+    const cDec = await evaluateAndPersistCession(runtimePool, scope, oblDec.obligationId);
+
+    // P2-2 assertion: November invoice MUST stay held by RCV_SNAPSHOT_PARTIAL even though
+    // December's newer RCV is complete; December invoice MUST NOT be held by RCV_SNAPSHOT_PARTIAL.
+    const semBeforeBank = await loadSemaforo(runtimePool, scope);
+    expect(
+      semBeforeBank.items.find((i) => i.obligationId === oblNov.obligationId)!.readiness.blockers,
+    ).toContain('RCV_SNAPSHOT_PARTIAL');
+    expect(
+      semBeforeBank.items.find((i) => i.obligationId === oblDec.obligationId)!.readiness.blockers,
+    ).not.toContain('RCV_SNAPSHOT_PARTIAL');
+
+    // P2-1 assertion: Import an unreviewed no-RUT bank transfer matching oblDec's exact $580,000
+    await ingestBankStatementAndReconcile(runtimePool, scope, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      accountKey: 'cta-no-rut',
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@p21.test',
+      transactions: [
+        {
+          id: 'OP-NORUT-580',
+          fitId: 'OP-NORUT-580',
+          direction: 'outflow',
+          amountClp: 580_000,
+          postedAt: new Date('2026-12-08T00:00:00.000Z'),
+          accountKey: 'cta-no-rut',
+          description: 'Transferencia saliente sin RUT',
+          rawHash: crypto.createHash('sha256').update('norut-580').digest('hex'),
+        },
+      ],
+    });
+
+    const semWithHold = await loadSemaforo(runtimePool, scope);
+    const decItem = semWithHold.items.find((i) => i.obligationId === oblDec.obligationId)!;
+    expect(decItem.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
+    expect(decItem.readiness.ambiguousBankPayments).toHaveLength(1);
+    expect(semWithHold.blockingPaymentCount).toBe(1);
+
+    await expect(
+      recordDecision(runtimePool, scope, {
+        obligationId: oblDec.obligationId,
+        expectedAssessmentId: cDec.id,
+        actorId: 'cfo@p21.test',
+        action: 'approve_for_payment',
+        idempotencyKey: `p21-blocked-${oblDec.obligationId}`,
+        rationale: 'Debe bloquearse por transferencia sin RUT sin revisar',
+      }),
+    ).rejects.toThrow(/AMBIGUOUS_BANK_PAYMENT/);
   });
 });

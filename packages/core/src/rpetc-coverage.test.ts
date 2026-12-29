@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   computeRpetcMissingRanges,
   planRpetcPeriods,
+  resolveBankCoverage,
   resolveRpetcCoverage,
 } from './rpetc-coverage.js';
 import type { SourceSnapshot } from './types.js';
@@ -297,5 +298,67 @@ describe('planRpetcPeriods', () => {
       missingFrom: '2026-12-06',
       missingRanges: ranges,
     });
+  });
+
+  it('covers back-to-back Nov 1-30 and Dec 1-20 bank statements with zero gap on Nov 30 (including legacy 23:59:59.999Z windowEnd)', () => {
+    const evalAt = new Date('2026-12-20T18:00:00Z');
+    const downloaded = new Date('2026-12-20T17:00:00Z');
+    const validUntil = new Date('2026-12-21T17:00:00Z');
+
+    const halfOpenSnapshots: SourceSnapshot[] = [
+      {
+        id: 'bank-nov',
+        source: 'bank_feed',
+        status: 'complete',
+        accountKey: 'cta-1',
+        effectiveAt: downloaded,
+        recordedAt: downloaded,
+        validUntil,
+        windowStart: new Date('2026-11-01T00:00:00.000Z'),
+        windowEnd: new Date('2026-12-01T00:00:00.000Z'),
+      },
+      {
+        id: 'bank-dec',
+        source: 'bank_feed',
+        status: 'complete',
+        accountKey: 'cta-1',
+        effectiveAt: downloaded,
+        recordedAt: downloaded,
+        validUntil,
+        windowStart: new Date('2026-12-01T00:00:00.000Z'),
+        windowEnd: new Date('2026-12-21T00:00:00.000Z'),
+      },
+    ];
+    expect(
+      resolveBankCoverage({
+        issuedAt: new Date('2026-11-15T00:00:00.000Z'),
+        snapshots: halfOpenSnapshots,
+        accounts: ['cta-1'],
+        evaluatedAt: evalAt,
+      }),
+    ).toMatchObject({ covered: true });
+
+    // Legacy inclusive `23:59:59.999Z` snapshots MUST normalize to next UTC midnight on read
+    // so Nov 30 is never falsely reported as BANK_PERIOD_NOT_COVERED.
+    const legacyInclusiveSnapshots: SourceSnapshot[] = [
+      {
+        ...halfOpenSnapshots[0]!,
+        id: 'bank-nov-legacy',
+        windowEnd: new Date('2026-11-30T23:59:59.999Z'),
+      },
+      {
+        ...halfOpenSnapshots[1]!,
+        id: 'bank-dec-legacy',
+        windowEnd: new Date('2026-12-20T23:59:59.999Z'),
+      },
+    ];
+    expect(
+      resolveBankCoverage({
+        issuedAt: new Date('2026-11-15T00:00:00.000Z'),
+        snapshots: legacyInclusiveSnapshots,
+        accounts: ['cta-1'],
+        evaluatedAt: evalAt,
+      }),
+    ).toMatchObject({ covered: true });
   });
 });

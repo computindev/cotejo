@@ -24,15 +24,14 @@ import { RECORDED_BY_MAX_LENGTH, normalizeOptionalText } from './bitemporal-repo
 import { withTenantTx, type TenantScope } from './client.js';
 import {
   buildCombinedLegacyEvidenceProjection,
-  buildMovementDedupKey,
   isClpCurrency,
-  isSyntheticFitId,
   loadEffectiveRefundOffsetsInTx,
   matchMovementIdentityToEvidence,
   mirrorBankTxEvidenceInTx,
   normalizeAccountKey,
   normalizeCurrencyCode,
   reevaluateControl2ForObligationsInTx,
+  resolveOrInsertBankMovementInTx,
   type BankTxEvidencePayload,
   type IngestBankTransactionRecord,
 } from './bank-evidence-projection.js';
@@ -859,8 +858,11 @@ export async function importStatementForBatchReconciliation(
         ],
       );
 
-      // Deduplicate movements deterministically per (accountKey, currency, dedupKey)
+      // Deduplicate movements deterministically per (accountKey, currency, fitId, amount, date, direction)
+      // so two distinct payments sharing a bank operation number are BOTH preserved while identical
+      // re-imports are idempotently deduplicated.
       const rawHashCounts = new Map<string, number>();
+      const batchUsedMovementIds = new Set<string>();
       let insertedMovements = 0;
       let deduplicatedMovements = 0;
       const insertedMetaById = new Map<
@@ -874,67 +876,37 @@ export async function importStatementForBatchReconciliation(
         if (rawHash) rawHashCounts.set(rawHash, occIdx + 1);
 
         const fitId = (tx.fitId ?? tx.id).trim();
-        const dedupKey = buildMovementDedupKey(tx, occIdx);
-
-        // Cross-path dedup: if an identical CLP movement was already recorded under `'default'`
-        // by legacy `/api/ingest/bank-statement`, treat it as deduplicated instead of creating a
-        // duplicate CLP movement row under a second account_key.
-        if (isClpCurrency(currency) && accountKey !== 'default') {
-          const isRealFitId = fitId.length > 0 && !isSyntheticFitId(fitId);
-          const existingDefault = await client.query<{ id: string }>(
-            `SELECT id FROM bank_statement_movements
-              WHERE account_key = 'default'
-                AND currency = 'CLP'
-                AND (dedup_key = $1 OR ($2::boolean AND fit_id = $3))
-              LIMIT 1`,
-            [dedupKey, isRealFitId, fitId],
-          );
-          if (existingDefault.rows[0]) {
-            deduplicatedMovements += 1;
-            continue;
-          }
-        }
-
         const movementKind = classifyBankMovementKind({
           direction: tx.direction,
           description: tx.description ?? '',
         });
-        const movId = crypto.randomUUID();
 
-        const ins = await client.query<{ id: string }>(
-          `INSERT INTO bank_statement_movements
-            (tenant_id, legal_entity_id, id, source_snapshot_id, account_key, currency,
-             fit_id, dedup_key, raw_hash, occurrence_index, direction, movement_kind,
-             amount_clp, posted_at, counterparty_rut, counterparty_name, description, reference_folio, recorded_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
-           ON CONFLICT (tenant_id, legal_entity_id, account_key, currency, dedup_key) DO NOTHING
-           RETURNING id`,
-          [
-            scope.tenantId,
-            scope.legalEntityId,
-            movId,
-            snapshotId,
-            accountKey,
-            currency,
-            fitId,
-            dedupKey,
-            rawHash,
-            rawHash ? occIdx : null,
-            tx.direction,
-            movementKind,
-            tx.amountClp,
-            tx.postedAt,
-            tx.counterpartyRut ?? null,
-            tx.counterpartyName ?? '',
-            tx.description ?? '',
-            tx.referenceFolio ?? null,
-            now,
-          ],
-        );
+        const resolved = await resolveOrInsertBankMovementInTx(client, scope, now, {
+          snapshotId,
+          accountKey,
+          currency,
+          fitId,
+          rawHash,
+          occurrenceIndex: rawHash ? occIdx : null,
+          direction: tx.direction,
+          movementKind,
+          amountClp: tx.amountClp,
+          postedAt: tx.postedAt,
+          counterpartyRut: tx.counterpartyRut ?? null,
+          counterpartyName: tx.counterpartyName ?? '',
+          description: tx.description ?? '',
+          referenceFolio: tx.referenceFolio ?? null,
+          ruts: tx.ruts ?? null,
+          folios: tx.folios ?? [],
+          invoiceFolios: tx.invoiceFolios ?? [],
+          reversed: Boolean(tx.reversed),
+          allowCrossAccountDefaultMatch: isClpCurrency(currency) && accountKey !== 'default',
+          batchUsedMovementIds,
+        });
 
-        if (ins.rows[0]) {
+        if (resolved.inserted) {
           insertedMovements += 1;
-          insertedMetaById.set(movId, {
+          insertedMetaById.set(resolved.id, {
             rawHash,
             occurrenceIndex: rawHash ? occIdx : null,
           });

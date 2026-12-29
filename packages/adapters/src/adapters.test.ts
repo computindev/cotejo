@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { splitCsvLine } from './csv-utils.js';
 import {
   buildPaymentBatchCsv,
   canonicalizeFolio,
@@ -348,6 +349,48 @@ describe('Fail-closed Payment Batch CSV Exporter', () => {
       expect(cols).toHaveLength(8); // exact 8 columns (no injected semicolons!)
       expect(cols[1]!.startsWith("'=CMD")).toBe(true);
       expect(cols[3]!.startsWith("'+1042")).toBe(true);
+    }
+  });
+
+  it('neutralizes CSV formula injection hidden behind leading quotes and RFC-4180 escapes quoted fields', () => {
+    const payloads = [
+      '"=1+1"',
+      '""+SUM(A1:A2)""',
+      '"  -2+3"',
+      '"@HYPERLINK(\\"http://evil.invalid\\")"',
+      '"\t=CMD|\' /C calc\'!A0"',
+    ];
+    const candidates = payloads.map((issuerName, idx) => ({
+      obligationId: `obl-q-${idx}`,
+      issuerRut: '76086428-5',
+      issuerName,
+      documentType: 'dte_33' as const,
+      folio: String(2000 + idx),
+      amountClp: 100_000,
+      latestAssessment: {
+        id: `ass-q-${idx}`,
+        result: 'clean' as const,
+        reasonCode: 'NO_CESSION_WITH_COMPLETE_SNAPSHOT',
+        cleanValidUntil: validUntil,
+      },
+      latestDecision: {
+        id: `dec-q-${idx}`,
+        action: 'approve_for_payment',
+        status: 'active',
+      },
+    }));
+
+    const out = buildPaymentBatchCsv(candidates, now);
+    expect(out.ok).toBe(true);
+    if (!out.ok) throw new Error('expected ok');
+    const lines = out.csv.trim().split('\n');
+    expect(lines).toHaveLength(1 + payloads.length);
+    for (let i = 1; i < lines.length; i += 1) {
+      const cells = splitCsvLine(lines[i]!, ';');
+      expect(cells).toHaveLength(8);
+      const parsedName = cells[1]!;
+      expect(parsedName.startsWith("'")).toBe(true);
+      expect(/^[=+\-@\t]/.test(parsedName)).toBe(false);
     }
   });
 });

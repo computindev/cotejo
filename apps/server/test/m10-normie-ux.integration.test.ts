@@ -728,7 +728,7 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
         ]),
         co.upload('compras-otra.csv', [
           RCV_HEADER,
-          '33;44.444.444-4;Otro Proveedor SpA;9049;01/11/2026;01/11/2026;500000',
+          '33;44.444.444-4;Otro Proveedor SpA;9049;01/12/2026;01/12/2026;500000',
         ]),
       ]);
       expect(concurrentPartial.json.status).toBe('partial');
@@ -737,7 +737,7 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
       // One final unrelated complete upload clears latestRcvPartial, yet 904 & 9048 stay held!
       const finalUnrelated = await co.upload('compras-otra-2.csv', [
         RCV_HEADER,
-        '33;22.222.222-2;Tercer Proveedor SpA;9050;01/11/2026;01/11/2026;400000',
+        '33;22.222.222-2;Tercer Proveedor SpA;9050;01/12/2026;01/12/2026;400000',
       ]);
       expect(finalUnrelated.json.status).toBe('complete');
       for (const heldFolio of ['904', '9048']) {

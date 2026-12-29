@@ -1560,12 +1560,12 @@ export function createCotejoApp(options: CreateServerOptions) {
     // Enforce both invitation capability ceiling and direct-membership role boundary on MCP:
     // - When entity invitations are active, require a single valid grant with BOTH a
     //   review-capable role and the `review` capability to keep `mcp:draft`.
-    // - For direct-membership cookie/human sessions (non-API-key), require a review-capable role
-    //   (`REVIEW_PROPOSAL_ROLES`) when a role is present.
+    // - For non-API-key sessions (cookie or custom resolver), fail closed unless a
+    //   review-capable role (`REVIEW_PROPOSAL_ROLES`) is explicitly present.
     const roleAllowsDraft =
       isScopedMcpApiKey ||
-      session.role === undefined ||
-      (REVIEW_PROPOSAL_ROLES as readonly string[]).includes(session.role);
+      (session.role !== undefined &&
+        (REVIEW_PROPOSAL_ROLES as readonly string[]).includes(session.role));
     const hasReviewGrant = mcpGuard.effectiveGrants
       ? mcpGuard.effectiveGrants.some(
           (g) =>

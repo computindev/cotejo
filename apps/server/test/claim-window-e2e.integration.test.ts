@@ -60,6 +60,7 @@ describe('Cotejo Control #4 Ley 19.983 Claim Window E2E + MCP Integration (PG17 
         if (req.headers.get('authorization') !== 'Bearer valid-cw-session') return null;
         return {
           actorId: 'controller@cw-e2e.cl',
+          role: 'controller',
           scope: { tenantId, legalEntityId },
         };
       },

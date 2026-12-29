@@ -45,6 +45,7 @@ describe('Cotejo Control #2 Bank Statement Reconciliation E2E + MCP Integration 
         if (req.headers.get('authorization') !== 'Bearer valid-recon-session') return null;
         return {
           actorId: 'controller@recon-e2e.cl',
+          role: 'controller',
           scope: { tenantId, legalEntityId },
         };
       },

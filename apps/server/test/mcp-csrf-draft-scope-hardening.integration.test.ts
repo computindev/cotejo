@@ -586,4 +586,59 @@ describe('Server Security Hardening P2: MCP draft role gate, MCP CSRF + bodyLimi
     expect(expiredVerify.json).toEqual({ error: 'DRAFT_SCOPE_MISMATCH' });
     expect(expiredVerify.json.switchTo).toBeUndefined();
   });
+
+  it('4. fails closed on mcp:draft when a custom resolveSession omits role', async () => {
+    const customApp = createCotejoApp({
+      pool: runtimePool,
+      allowedOrigins: [AUTH_BASE_URL],
+      webBaseUrl: AUTH_BASE_URL,
+      draftSigningSecret: DRAFT_SECRET,
+      resolveSession: async () => ({
+        actorId: 'custom-roleless@andino.invalid',
+        scope: scopeA,
+      }),
+    });
+
+    const headers = {
+      origin: AUTH_BASE_URL,
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    };
+    const listRes = await customApp.request(`${AUTH_BASE_URL}/mcp`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    expect(listRes.status).toBe(200);
+    const listJson = (await listRes.json()) as {
+      result: { tools: Array<{ name: string }> };
+    };
+    const toolNames = listJson.result.tools.map((t) => t.name);
+    expect(toolNames).toHaveLength(11);
+    expect(toolNames).not.toContain('propose_decision_draft');
+
+    const draftAttempt = await customApp.request(`${AUTH_BASE_URL}/mcp`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'propose_decision_draft',
+          arguments: {
+            obligationId: obligationAId,
+            expectedAssessmentId: assessmentAId,
+            proposedAction: 'hold_payment',
+            rationale: 'Debe rechazarse cuando resolveSession omite role',
+          },
+        },
+      }),
+    });
+    const draftJson = (await draftAttempt.json()) as {
+      error?: unknown;
+      result?: { isError?: boolean };
+    };
+    expect(Boolean(draftJson.error) || draftJson.result?.isError === true).toBe(true);
+  });
 });

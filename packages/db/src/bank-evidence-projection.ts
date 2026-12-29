@@ -4,6 +4,7 @@ import {
   computeEffectiveAllocationTotals,
   evaluateReconciliationControl,
   selectEffectiveAllocations,
+  type BankMovementKind,
   type BankTransactionInput,
   type BankTransactionMatchStrategy,
   type CessionEvidence,
@@ -206,6 +207,38 @@ export function dedupKeyForTx(tx: {
   return `id:${tx.id}`;
 }
 
+export function movementDayKey(postedAt: Date | string): string {
+  const d = postedAt instanceof Date ? postedAt : new Date(postedAt);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString().slice(0, 10);
+}
+
+/**
+ * Full per-account movement identity key distinguishing rows that share a bank operation
+ * number (`fitId`) across accounts, amounts, dates, or directions.
+ */
+export function buildMovementIdentityKey(input: {
+  accountKey?: string | null | undefined;
+  fitId: string;
+  amountClp: number;
+  postedAt: Date | string;
+  direction: 'outflow' | 'inflow';
+}): string {
+  return `acct=${normalizeAccountKey(input.accountKey)}|fit=${input.fitId.trim()}|dir=${input.direction}|day=${movementDayKey(input.postedAt)}|amt=${input.amountClp}`;
+}
+
+/**
+ * Content-only movement identity key `(fitId, direction, day, amount)` used exclusively for
+ * cross-path matching when one side was ingested without an explicit account key (`'default'`).
+ */
+export function buildContentMovementIdentityKey(input: {
+  fitId: string;
+  amountClp: number;
+  postedAt: Date | string;
+  direction: 'outflow' | 'inflow';
+}): string {
+  return `fit=${input.fitId.trim()}|dir=${input.direction}|day=${movementDayKey(input.postedAt)}|amt=${input.amountClp}`;
+}
+
 /**
  * Canonical movement deduplication key for `bank_statement_movements`:
  * real bank FITIDs dedup by `fitId:<value>`; synthetic row-index FITIDs dedup by
@@ -224,6 +257,216 @@ export function buildMovementDedupKey(
     return occurrenceDedupKey(tx.rawHash, occurrenceIndex);
   }
   return `id:${tx.id}`;
+}
+
+export interface ResolveOrInsertBankMovementInput {
+  snapshotId: string;
+  accountKey: string;
+  currency: string;
+  fitId: string;
+  rawHash: string | null;
+  occurrenceIndex: number | null;
+  direction: 'outflow' | 'inflow';
+  movementKind: BankMovementKind;
+  amountClp: number;
+  postedAt: Date;
+  counterpartyRut: string | null;
+  counterpartyName: string;
+  description: string;
+  referenceFolio: string | null;
+  ruts?: Array<{ rut: string; source: string }> | null | undefined;
+  folios?: string[] | undefined;
+  invoiceFolios?: string[] | undefined;
+  reversed?: boolean | undefined;
+  /**
+   * When true, allows matching an identical CLP movement previously ingested under `'default'`
+   * (or matching across accounts when this upload omitted `accountKey`). Never collapses two
+   * distinct numbered accounts or two rows whose `(amountClp, postedDay, direction)` differ.
+   */
+  allowCrossAccountDefaultMatch?: boolean | undefined;
+  /**
+   * Movement IDs already matched or inserted earlier in the SAME statement import batch,
+   * preventing two distinct rows within one statement that share `(fitId, amount, day)` from
+   * collapsing into a single row.
+   */
+  batchUsedMovementIds?: Set<string> | undefined;
+}
+
+/**
+ * Resolves an existing `bank_statement_movements` row or inserts a new one without ever
+ * collapsing two distinct movements that happen to share a bank operation number (`fitId`).
+ */
+export async function resolveOrInsertBankMovementInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  now: Date,
+  input: ResolveOrInsertBankMovementInput,
+): Promise<{ id: string; inserted: boolean; dedupKey: string }> {
+  const accountKey = normalizeAccountKey(input.accountKey);
+  const currency = normalizeCurrencyCode(input.currency);
+  const fitId = input.fitId.trim();
+  const rawHash = input.rawHash?.trim() || null;
+  const occIdx = input.occurrenceIndex;
+  const postedDay = movementDayKey(input.postedAt);
+  const synthetic = isSyntheticFitId(fitId) && rawHash !== null && occIdx !== null;
+  const usedIds = input.batchUsedMovementIds;
+
+  const insertWithKey = async (dedupKey: string): Promise<{ id: string; inserted: boolean; dedupKey: string }> => {
+    const candidateId = crypto.randomUUID();
+    const ins = await client.query<{ id: string }>(
+      `INSERT INTO bank_statement_movements
+        (tenant_id, legal_entity_id, id, source_snapshot_id, account_key, currency,
+         fit_id, dedup_key, raw_hash, occurrence_index, direction, movement_kind,
+         amount_clp, posted_at, counterparty_rut, counterparty_name, description,
+         reference_folio, ruts, folios, invoice_folios, reversed, recorded_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20::text[], $21::text[], $22, $23)
+       ON CONFLICT (tenant_id, legal_entity_id, account_key, currency, dedup_key) DO NOTHING
+       RETURNING id`,
+      [
+        scope.tenantId,
+        scope.legalEntityId,
+        candidateId,
+        input.snapshotId,
+        accountKey,
+        currency,
+        fitId,
+        dedupKey,
+        rawHash,
+        occIdx,
+        input.direction,
+        input.movementKind,
+        input.amountClp,
+        input.postedAt,
+        input.counterpartyRut,
+        input.counterpartyName,
+        input.description,
+        input.referenceFolio,
+        input.ruts ? JSON.stringify(input.ruts) : null,
+        input.folios ?? [],
+        input.invoiceFolios ?? [],
+        Boolean(input.reversed),
+        now,
+      ],
+    );
+    if (ins.rows[0]) {
+      usedIds?.add(ins.rows[0].id);
+      return { id: ins.rows[0].id, inserted: true, dedupKey };
+    }
+    const existing = await client.query<{ id: string }>(
+      `SELECT id FROM bank_statement_movements
+        WHERE account_key = $1 AND currency = $2 AND dedup_key = $3
+        LIMIT 1`,
+      [accountKey, currency, dedupKey],
+    );
+    const id = existing.rows[0]?.id ?? candidateId;
+    usedIds?.add(id);
+    return { id, inserted: false, dedupKey };
+  };
+
+  if (synthetic) {
+    const dedupKey = occurrenceDedupKey(rawHash!, occIdx!);
+    if (input.allowCrossAccountDefaultMatch && isClpCurrency(currency)) {
+      const existingCross = await client.query<{ id: string }>(
+        accountKey === 'default'
+          ? `SELECT id FROM bank_statement_movements
+              WHERE currency = 'CLP' AND dedup_key = $1
+              ORDER BY recorded_at ASC, id ASC`
+          : `SELECT id FROM bank_statement_movements
+              WHERE account_key = 'default' AND currency = 'CLP' AND dedup_key = $1
+              ORDER BY recorded_at ASC, id ASC`,
+        [dedupKey],
+      );
+      const hit = existingCross.rows.find((r) => !usedIds?.has(r.id));
+      if (hit) {
+        usedIds?.add(hit.id);
+        return { id: hit.id, inserted: false, dedupKey };
+      }
+    }
+    return insertWithKey(dedupKey);
+  }
+
+  // Real (non-synthetic) FITID: match existing rows by exact (fitId, direction, postedDay, amountClp),
+  // never collapsing two distinct movements that share the same bank operation number.
+  type ExistingMovRow = {
+    id: string;
+    dedup_key: string;
+    direction: 'outflow' | 'inflow';
+    amount_clp: string;
+    posted_at: Date;
+    raw_hash: string | null;
+  };
+  const sameContent = (r: ExistingMovRow): boolean =>
+    r.direction === input.direction &&
+    Number(r.amount_clp) === input.amountClp &&
+    movementDayKey(r.posted_at) === postedDay;
+
+  const findUnusedMatch = (rows: readonly ExistingMovRow[]): ExistingMovRow | undefined => {
+    const candidates = rows.filter((r) => !usedIds?.has(r.id) && sameContent(r));
+    if (candidates.length === 0) return undefined;
+    if (rawHash) {
+      const exactHash = candidates.find((r) => r.raw_hash === rawHash);
+      if (exactHash) return exactHash;
+    }
+    return candidates[0];
+  };
+
+  const existingSameAcct = fitId
+    ? (
+        await client.query<ExistingMovRow>(
+          `SELECT id, dedup_key, direction, amount_clp, posted_at, raw_hash
+             FROM bank_statement_movements
+            WHERE account_key = $1 AND currency = $2 AND fit_id = $3
+            ORDER BY recorded_at ASC, id ASC`,
+          [accountKey, currency, fitId],
+        )
+      ).rows
+    : [];
+
+  const matchedSameAcct = findUnusedMatch(existingSameAcct);
+  if (matchedSameAcct) {
+    usedIds?.add(matchedSameAcct.id);
+    return { id: matchedSameAcct.id, inserted: false, dedupKey: matchedSameAcct.dedup_key };
+  }
+
+  if (fitId && input.allowCrossAccountDefaultMatch && isClpCurrency(currency)) {
+    const existingCross = (
+      await client.query<ExistingMovRow>(
+        accountKey === 'default'
+          ? `SELECT id, dedup_key, direction, amount_clp, posted_at, raw_hash
+               FROM bank_statement_movements
+              WHERE currency = 'CLP' AND fit_id = $1
+              ORDER BY recorded_at ASC, id ASC`
+          : `SELECT id, dedup_key, direction, amount_clp, posted_at, raw_hash
+               FROM bank_statement_movements
+              WHERE account_key = 'default' AND currency = 'CLP' AND fit_id = $1
+              ORDER BY recorded_at ASC, id ASC`,
+        [fitId],
+      )
+    ).rows;
+    const matchedCross = findUnusedMatch(existingCross);
+    if (matchedCross) {
+      usedIds?.add(matchedCross.id);
+      return { id: matchedCross.id, inserted: false, dedupKey: matchedCross.dedup_key };
+    }
+  }
+
+  const takenDedupKeys = new Set(existingSameAcct.map((r) => r.dedup_key));
+  const baseKey = fitId.length > 0 ? `fitId:${fitId}` : buildMovementDedupKey({ fitId, rawHash: rawHash ?? undefined, id: crypto.randomUUID() }, occIdx ?? 0);
+  let chosenKey = baseKey;
+  if (takenDedupKeys.has(chosenKey)) {
+    const qualified = `fitId:${fitId}|${input.direction}|${postedDay}|${input.amountClp}`;
+    chosenKey = qualified;
+    if (takenDedupKeys.has(chosenKey) && rawHash) {
+      chosenKey = `${qualified}|h:${rawHash.slice(0, 16)}${occIdx !== null ? `#${occIdx}` : ''}`;
+    }
+    let counter = 2;
+    while (takenDedupKeys.has(chosenKey)) {
+      chosenKey = `${qualified}#${counter}`;
+      counter += 1;
+    }
+  }
+
+  return insertWithKey(chosenKey);
 }
 
 export function isPaymentAllocationKind(
@@ -389,6 +632,7 @@ export async function mirrorBankTxEvidenceInTx(
     );
     if (existingByOcc.rows[0]) return false;
   } else {
+    const postedDay = movementDayKey(params.movement.postedAt);
     const existingByFit = await client.query<{ id: string }>(
       `SELECT id
          FROM evidence
@@ -396,8 +640,18 @@ export async function mirrorBankTxEvidenceInTx(
           AND obligation_id = $1
           AND (payload->>'fitId' = $2 OR payload->>'txId' = $2)
           AND (payload->>'accountKey' IS NULL OR payload->>'accountKey' = $3)
+          AND COALESCE(payload->>'direction', 'outflow') = $4
+          AND (payload->>'amountClp') = $5
+          AND left(COALESCE(payload->>'postedAt', to_char(effective_at AT TIME ZONE 'UTC', 'YYYY-MM-DD')), 10) = $6
         LIMIT 1`,
-      [params.obligationId, fitId, accountKey],
+      [
+        params.obligationId,
+        fitId,
+        accountKey,
+        params.movement.direction,
+        String(params.allocatedAmountClp),
+        postedDay,
+      ],
     );
     if (existingByFit.rows[0]) return false;
   }

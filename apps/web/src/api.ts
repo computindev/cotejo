@@ -4,6 +4,7 @@ export type AppView =
   | 'pagos'
   | 'cargar'
   | 'nominas'
+  | 'guia'
   | 'agentes'
   | 'inbox'
   | 'reconciliation'

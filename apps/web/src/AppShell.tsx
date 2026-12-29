@@ -23,6 +23,7 @@ const MAIN_VIEWS: ReadonlyArray<[AppView, string]> = [
 ];
 
 const MORE_VIEWS: ReadonlyArray<[AppView, string]> = [
+  ['guia', 'Guía móvil (demo)'],
   ['inbox', 'Bandeja'],
   ['reconciliation', 'Conciliación'],
   ['duplicates', 'Duplicados'],

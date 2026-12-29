@@ -356,4 +356,171 @@ describe('RPETC Homologation Gate, Parallel Observation & Pause/Fallback (Issue 
       }),
     ).toThrow(/DUPLICATE_HOMOLOGATION_CELL/);
   });
+
+  it('rejects portal baseline files disguised as API samples, mismatched API formats, and wrong/missing environment provenance', () => {
+    const cleanCertJsonObs = buildSyntheticHomologationContrastObservations({
+      apiFormat: 'api_json',
+      environment: 'certification',
+    });
+
+    // Regression 1a: apiDownloads replaced with portalDownloads MUST NOT pass parity
+    const portalDisguisedAsApi = cleanCertJsonObs.map((obs) => ({
+      ...obs,
+      apiDownloads: obs.portalDownloads,
+    }));
+    const disguisedSummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: portalDisguisedAsApi,
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(disguisedSummary.materialDiscrepancyCount).toBe(portalDisguisedAsApi.length);
+    expect(disguisedSummary.discrepancyCodes).toContain('CHANNEL_OR_FORMAT_MISMATCH');
+    expect(disguisedSummary.sourceCanBeEnabled).toBe(false);
+
+    // Regression 1b: api_txt samples evaluated against apiFormat='api_json' MUST be rejected
+    const wrongApiFormatObs = buildSyntheticHomologationContrastObservations({
+      apiFormat: 'api_txt',
+      environment: 'certification',
+    });
+    const wrongFormatSummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: wrongApiFormatObs,
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(wrongFormatSummary.materialDiscrepancyCount).toBe(wrongApiFormatObs.length);
+    expect(wrongFormatSummary.discrepancyCodes).toContain('CHANNEL_OR_FORMAT_MISMATCH');
+    expect(wrongFormatSummary.sourceCanBeEnabled).toBe(false);
+
+    // Regression 1c: API downloads placed in portalDownloads MUST also fail closed
+    const apiDisguisedAsPortal = cleanCertJsonObs.map((obs) => ({
+      ...obs,
+      portalDownloads: obs.apiDownloads,
+    }));
+    const swappedPortalSummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: apiDisguisedAsPortal,
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(swappedPortalSummary.discrepancyCodes).toContain('CHANNEL_OR_FORMAT_MISMATCH');
+    expect(swappedPortalSummary.sourceCanBeEnabled).toBe(false);
+
+    // Regression 2a: certification API downloads supplied to a confirmed production profile MUST be rejected
+    const certSamplesOnProd = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('production'),
+      holderAuthorization: makeValidHolderAuth('production'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: cleanCertJsonObs,
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(certSamplesOnProd.materialDiscrepancyCount).toBe(cleanCertJsonObs.length);
+    expect(certSamplesOnProd.discrepancyCodes).toContain('ENVIRONMENT_PROVENANCE_MISMATCH');
+    expect(certSamplesOnProd.sourceCanBeEnabled).toBe(false);
+
+    // And the production matrix cell MUST remain pendiente / automaticEnabled=false
+    const pauseDrill = rehearsePauseAndManualFallback();
+    const prodCrossEnvReport = evaluateRpetcHomologationMatrix({
+      environmentProfiles: {
+        certification: makeFullyConfirmedProfile('certification'),
+        production: makeFullyConfirmedProfile('production'),
+      },
+      observationsByCell: [certSamplesOnProd],
+      pauseFallback: pauseDrill,
+      contractAutomaticChannelEnabled: true,
+      evaluatedAt: '2026-12-29T00:00:00.000Z',
+    });
+    expect(
+      prodCrossEnvReport.cells.find(
+        (c) => c.environment === 'production' && c.format === 'api_json',
+      ),
+    ).toMatchObject({
+      decision: 'pendiente',
+      automaticEnabled: false,
+    });
+
+    // Regression 2b: API downloads missing metadata.environment MUST be rejected
+    const missingEnvObs = cleanCertJsonObs.map((obs) => ({
+      ...obs,
+      apiDownloads: obs.apiDownloads.map((dl) => {
+        const { environment: _omitted, ...restMeta } = dl.metadata;
+        return { ...dl, metadata: restMeta };
+      }),
+    }));
+    const missingEnvSummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: missingEnvObs,
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(missingEnvSummary.discrepancyCodes).toContain('ENVIRONMENT_PROVENANCE_MISMATCH');
+    expect(missingEnvSummary.sourceCanBeEnabled).toBe(false);
+  });
+
+  it('rechecks holder authorization validity window and live revocations at matrix evaluation time', () => {
+    const pauseDrill = rehearsePauseAndManualFallback();
+    const certJsonObs = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'), // validUntil: 2026-12-31T23:59:59.000Z
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: buildSyntheticHomologationContrastObservations({
+        apiFormat: 'api_json',
+        environment: 'certification',
+      }),
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(certJsonObs.sourceCanBeEnabled).toBe(true);
+    expect(certJsonObs.holderAuthorizationGrantedAt).toBe('2026-11-01T00:00:00.000Z');
+    expect(certJsonObs.holderAuthorizationValidUntil).toBe('2026-12-31T23:59:59.000Z');
+
+    // Regression 3a: evaluating the December summary in January MUST fail closed (expired authorization)
+    const expiredMatrixReport = evaluateRpetcHomologationMatrix({
+      environmentProfiles: {
+        certification: makeFullyConfirmedProfile('certification'),
+        production: DEFAULT_RPETC_ENVIRONMENT_AUTHORIZATION_PROFILES.production,
+      },
+      observationsByCell: [certJsonObs],
+      pauseFallback: pauseDrill,
+      contractAutomaticChannelEnabled: true,
+      evaluatedAt: '2027-01-05T00:00:00.000Z',
+    });
+    const expiredCell = expiredMatrixReport.cells.find(
+      (c) => c.environment === 'certification' && c.format === 'api_json',
+    )!;
+    expect(expiredCell.decision).toBe('pendiente');
+    expect(expiredCell.automaticEnabled).toBe(false);
+    expect(expiredCell.reasons).toContain('HOLDER_AUTHORIZATION_EXPIRED');
+
+    // Regression 3b: revoking holder authorization at matrix time MUST immediately disable the cell
+    const revokedMatrixReport = evaluateRpetcHomologationMatrix({
+      environmentProfiles: {
+        certification: makeFullyConfirmedProfile('certification'),
+        production: DEFAULT_RPETC_ENVIRONMENT_AUTHORIZATION_PROFILES.production,
+      },
+      observationsByCell: [certJsonObs],
+      pauseFallback: pauseDrill,
+      holderAuthorizationsByEnv: {
+        certification: makeValidHolderAuth('certification', { revoked: true }),
+      },
+      contractAutomaticChannelEnabled: true,
+      evaluatedAt: '2026-12-29T00:00:00.000Z',
+    });
+    const revokedCell = revokedMatrixReport.cells.find(
+      (c) => c.environment === 'certification' && c.format === 'api_json',
+    )!;
+    expect(revokedCell.decision).toBe('pendiente');
+    expect(revokedCell.automaticEnabled).toBe(false);
+    expect(revokedCell.reasons).toContain('HOLDER_AUTHORIZATION_REVOKED');
+  });
 });

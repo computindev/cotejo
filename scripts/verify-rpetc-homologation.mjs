@@ -112,6 +112,33 @@ const negativeDiscrepancy = runControlledParallelObservation({
 assert.ok(negativeDiscrepancy.materialDiscrepancyCount > 0);
 assert.equal(negativeDiscrepancy.sourceCanBeEnabled, false);
 
+// Negative check: portal files disguised as API samples & cross-environment provenance MUST fail closed
+const certJsonObsRaw = buildSyntheticHomologationContrastObservations({
+  apiFormat: 'api_json',
+  environment: 'certification',
+});
+const disguisedAsApi = runControlledParallelObservation({
+  environmentProfile: DEFAULT_RPETC_ENVIRONMENT_AUTHORIZATION_PROFILES.certification,
+  holderAuthorization: synthHolderAuth,
+  apiFormat: 'api_json',
+  baselinePayrollDecisions: [],
+  observations: certJsonObsRaw.map((obs) => ({ ...obs, apiDownloads: obs.portalDownloads })),
+  evaluatedAt,
+});
+assert.ok(disguisedAsApi.discrepancyCodes.includes('CHANNEL_OR_FORMAT_MISMATCH'));
+assert.equal(disguisedAsApi.sourceCanBeEnabled, false);
+
+const crossEnv = runControlledParallelObservation({
+  environmentProfile: DEFAULT_RPETC_ENVIRONMENT_AUTHORIZATION_PROFILES.production,
+  holderAuthorization: { ...synthHolderAuth, environment: 'production' },
+  apiFormat: 'api_json',
+  baselinePayrollDecisions: [],
+  observations: certJsonObsRaw,
+  evaluatedAt,
+});
+assert.ok(crossEnv.discrepancyCodes.includes('ENVIRONMENT_PROVENANCE_MISMATCH'));
+assert.equal(crossEnv.sourceCanBeEnabled, false);
+
 // 4. Evaluate public aggregated scope matrix for current default repository posture (zero live client auth)
 const publicReport = evaluateRpetcHomologationMatrix({
   environmentProfiles: DEFAULT_RPETC_ENVIRONMENT_AUTHORIZATION_PROFILES,

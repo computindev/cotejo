@@ -336,6 +336,8 @@ export type RpetcHolderAuthorization = z.infer<typeof RpetcHolderAuthorizationSc
 
 export const HomologationDiscrepancyCodeSchema = z.enum([
   'CONTRAST_SCOPE_MISMATCH',
+  'CHANNEL_OR_FORMAT_MISMATCH',
+  'ENVIRONMENT_PROVENANCE_MISMATCH',
   'API_TRANSPORT_ERROR',
   'CLASSIFICATION_MISMATCH',
   'COVERAGE_STATUS_MISMATCH',
@@ -379,8 +381,11 @@ export interface ObservationContrastResult {
 export interface ParallelObservationSummary {
   readonly environment: RpetcEnvironment;
   readonly apiFormat: Exclude<RpetcEvidenceFormat, 'portal_txt'>;
+  readonly evaluatedAt: string;
   readonly holderAuthorizationValid: boolean;
   readonly holderIdentityAccredited: boolean;
+  readonly holderAuthorizationGrantedAt: string | null;
+  readonly holderAuthorizationValidUntil: string | null;
   readonly environmentAuthorized: boolean;
   readonly payrollDecisionsMutated: false;
   readonly baselineDecisionsDigestBefore: string;
@@ -627,15 +632,24 @@ export function runControlledParallelObservation(input: {
   let holderAuthorizationValid = false;
   let holderIdentityAccredited = false;
   let authorizedDebtorRut: string | null = null;
+  let holderAuthorizationGrantedAt: string | null = null;
+  let holderAuthorizationValidUntil: string | null = null;
   if (!input.holderAuthorization) {
     blockingReasons.add('HOLDER_AUTHORIZATION_MISSING');
   } else {
     const auth = RpetcHolderAuthorizationSchema.parse(input.holderAuthorization);
     authorizedDebtorRut = auth.debtorRut;
     holderIdentityAccredited = auth.holderIdentityAccredited;
+    holderAuthorizationGrantedAt = auth.grantedAt;
+    holderAuthorizationValidUntil = auth.validUntil;
     const validFromMs = Date.parse(auth.grantedAt);
     const validUntilMs = Date.parse(auth.validUntil);
-    const withinWindow = evaluatedAtMs >= validFromMs && evaluatedAtMs < validUntilMs;
+    const withinWindow =
+      Number.isFinite(evaluatedAtMs) &&
+      Number.isFinite(validFromMs) &&
+      Number.isFinite(validUntilMs) &&
+      evaluatedAtMs >= validFromMs &&
+      evaluatedAtMs < validUntilMs;
     const envMatches = auth.environment === input.environmentProfile.environment;
 
     if (!auth.authorizedByHolder) blockingReasons.add('HOLDER_AUTHORIZATION_NOT_GRANTED');
@@ -675,9 +689,32 @@ export function runControlledParallelObservation(input: {
       obsCodes.add('API_TRANSPORT_ERROR');
     }
 
-    // Verify all portal & API downloads match the observation's exact RUT, window, and cutoff
-    const checkScope = (downloads: readonly RpetcRawDownloadInput[]) => {
+    // Verify all portal & API downloads match the observation's exact RUT, window, cutoff,
+    // expected channel/format, and evaluated environment provenance.
+    const checkDownloads = (
+      downloads: readonly RpetcRawDownloadInput[],
+      side: 'portal' | 'api',
+    ) => {
       for (const dl of downloads) {
+        if (side === 'portal') {
+          if (dl.metadata.channel !== 'portal_file' || dl.metadata.declaredFormat !== 'portal_txt') {
+            obsCodes.add('CHANNEL_OR_FORMAT_MISMATCH');
+          }
+          if (
+            dl.metadata.environment != null &&
+            dl.metadata.environment !== input.environmentProfile.environment
+          ) {
+            obsCodes.add('ENVIRONMENT_PROVENANCE_MISMATCH');
+          }
+        } else {
+          if (dl.metadata.channel !== 'rpetc_api' || dl.metadata.declaredFormat !== input.apiFormat) {
+            obsCodes.add('CHANNEL_OR_FORMAT_MISMATCH');
+          }
+          if (dl.metadata.environment !== input.environmentProfile.environment) {
+            obsCodes.add('ENVIRONMENT_PROVENANCE_MISMATCH');
+          }
+        }
+
         const metaRut = isValidRut(dl.metadata.expectedDebtorRut)
           ? normalizeRut(dl.metadata.expectedDebtorRut)
           : null;
@@ -705,9 +742,13 @@ export function runControlledParallelObservation(input: {
         }
       }
     };
-    checkScope(obs.portalDownloads);
-    checkScope(obs.apiDownloads);
-    if (obs.portalDownloads.length !== obs.apiDownloads.length) {
+    checkDownloads(obs.portalDownloads, 'portal');
+    checkDownloads(obs.apiDownloads, 'api');
+    if (
+      obs.portalDownloads.length === 0 ||
+      obs.apiDownloads.length === 0 ||
+      obs.portalDownloads.length !== obs.apiDownloads.length
+    ) {
       obsCodes.add('CONTRAST_SCOPE_MISMATCH');
     } else {
       for (let i = 0; i < obs.portalDownloads.length; i += 1) {
@@ -729,6 +770,19 @@ export function runControlledParallelObservation(input: {
     const apiSegments: NormalizedRpetcSegment[] = obs.apiDownloads.map((dl) =>
       validateAndNormalizeRpetcDownload(dl, { formatPolicy }),
     );
+    for (const seg of portalSegments) {
+      if (seg.channel !== 'portal_file' || seg.format !== 'portal_txt') {
+        obsCodes.add('CHANNEL_OR_FORMAT_MISMATCH');
+      }
+    }
+    for (const seg of apiSegments) {
+      if (seg.channel !== 'rpetc_api' || seg.format !== input.apiFormat) {
+        obsCodes.add('CHANNEL_OR_FORMAT_MISMATCH');
+      }
+      if (seg.environment !== input.environmentProfile.environment) {
+        obsCodes.add('ENVIRONMENT_PROVENANCE_MISMATCH');
+      }
+    }
 
     const decisionsForObs = obs.priorDecisions ?? frozenBaselineDecisions;
     const safeRut = normalizedObsRut ?? '76111222-8';
@@ -812,8 +866,11 @@ export function runControlledParallelObservation(input: {
   return {
     environment: input.environmentProfile.environment,
     apiFormat: input.apiFormat,
+    evaluatedAt: input.evaluatedAt.toISOString(),
     holderAuthorizationValid,
     holderIdentityAccredited,
+    holderAuthorizationGrantedAt,
+    holderAuthorizationValidUntil,
     environmentAuthorized: envEval.authorized,
     payrollDecisionsMutated: false,
     baselineDecisionsDigestBefore,
@@ -1148,9 +1205,12 @@ export function evaluateRpetcHomologationMatrix(input: {
   readonly observationsByCell: readonly ParallelObservationSummary[];
   readonly pauseFallback: PauseFallbackDrillResult;
   readonly activePausePolicy?: RpetcPausePolicy;
+  readonly holderAuthorizationsByEnv?: Partial<Record<RpetcEnvironment, RpetcHolderAuthorization | null>>;
   readonly contractAutomaticChannelEnabled?: boolean;
   readonly evaluatedAt: string;
 }): PublicRpetcHomologationReport {
+  const matrixEvaluatedAt = IsoUtcTimestampSchema.parse(input.evaluatedAt);
+  const matrixEvaluatedAtMs = Date.parse(matrixEvaluatedAt);
   const contractAutoEnabled =
     input.contractAutomaticChannelEnabled ?? RPETC_CONTRACT_MANIFEST.automaticChannelEnabled;
 
@@ -1280,7 +1340,64 @@ export function evaluateRpetcHomologationMatrix(input: {
       }
 
       for (const r of summary.blockingReasons) reasons.add(r);
-      if (!summary.holderAuthorizationValid || !summary.holderIdentityAccredited) {
+
+      const summaryGrantedAtMs = summary.holderAuthorizationGrantedAt
+        ? Date.parse(summary.holderAuthorizationGrantedAt)
+        : Number.NaN;
+      const summaryValidUntilMs = summary.holderAuthorizationValidUntil
+        ? Date.parse(summary.holderAuthorizationValidUntil)
+        : Number.NaN;
+      const summaryWindowValidNow =
+        Number.isFinite(summaryGrantedAtMs) &&
+        Number.isFinite(summaryValidUntilMs) &&
+        matrixEvaluatedAtMs >= summaryGrantedAtMs &&
+        matrixEvaluatedAtMs < summaryValidUntilMs;
+
+      let holderAuthValidNow = summary.holderAuthorizationValid && summaryWindowValidNow;
+      let holderIdentityAccreditedNow = summary.holderIdentityAccredited;
+
+      if (summary.holderAuthorizationValid && !summaryWindowValidNow) {
+        reasons.add('HOLDER_AUTHORIZATION_EXPIRED');
+        restrictions.add(
+          'La autorización del titular expiró o no está vigente a la fecha de evaluación de la matriz; prohibido habilitar fuente automática.',
+        );
+      }
+
+      if (input.holderAuthorizationsByEnv && env in input.holderAuthorizationsByEnv) {
+        const currentAuthRaw = input.holderAuthorizationsByEnv[env];
+        if (!currentAuthRaw) {
+          holderAuthValidNow = false;
+          holderIdentityAccreditedNow = false;
+          reasons.add('HOLDER_AUTHORIZATION_MISSING');
+        } else {
+          const currentAuth = RpetcHolderAuthorizationSchema.parse(currentAuthRaw);
+          const curFromMs = Date.parse(currentAuth.grantedAt);
+          const curUntilMs = Date.parse(currentAuth.validUntil);
+          const curWithinWindow =
+            Number.isFinite(curFromMs) &&
+            Number.isFinite(curUntilMs) &&
+            matrixEvaluatedAtMs >= curFromMs &&
+            matrixEvaluatedAtMs < curUntilMs;
+          const curEnvMatches = currentAuth.environment === env;
+          if (!currentAuth.authorizedByHolder) reasons.add('HOLDER_AUTHORIZATION_NOT_GRANTED');
+          if (!currentAuth.holderIdentityAccredited) reasons.add('HOLDER_IDENTITY_NOT_ACCREDITED');
+          if (currentAuth.revoked) reasons.add('HOLDER_AUTHORIZATION_REVOKED');
+          if (!curWithinWindow) reasons.add('HOLDER_AUTHORIZATION_EXPIRED');
+          if (!curEnvMatches) reasons.add('HOLDER_AUTHORIZATION_ENVIRONMENT_MISMATCH');
+
+          holderIdentityAccreditedNow =
+            holderIdentityAccreditedNow && currentAuth.holderIdentityAccredited;
+          holderAuthValidNow =
+            holderAuthValidNow &&
+            currentAuth.authorizedByHolder &&
+            currentAuth.holderIdentityAccredited &&
+            !currentAuth.revoked &&
+            curWithinWindow &&
+            curEnvMatches;
+        }
+      }
+
+      if (!holderAuthValidNow || !holderIdentityAccreditedNow) {
         restrictions.add(
           'Identidad o autorización vigente del titular no acreditada; prohibido habilitar fuente automática.',
         );
@@ -1302,8 +1419,8 @@ export function evaluateRpetcHomologationMatrix(input: {
       }
 
       const hardBlock =
-        !summary.holderAuthorizationValid ||
-        !summary.holderIdentityAccredited ||
+        !holderAuthValidNow ||
+        !holderIdentityAccreditedNow ||
         summary.materialDiscrepancyCount > 0 ||
         summary.errorCount > 0 ||
         !pauseOk;
@@ -1358,7 +1475,7 @@ export function evaluateRpetcHomologationMatrix(input: {
   const unsignedReport = {
     schemaId: RPETC_HOMOLOGATION_SCHEMA_ID,
     contractVersion: RPETC_CONTRACT_VERSION,
-    evaluatedAt: input.evaluatedAt,
+    evaluatedAt: matrixEvaluatedAt,
     thirdPartyCredentialsAuthorized: false as const,
     payrollDecisionsMutated: false as const,
     contractAutomaticChannelEnabled: contractAutoEnabled,

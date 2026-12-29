@@ -211,6 +211,7 @@ export function registerReviewRoutes(app: CotejoHono, options: ReviewRoutesOptio
     ]);
     return c.json({
       evaluatedAt: semaforo.evaluatedAt,
+      reviewRevision: semaforo.reviewRevision,
       ...formatApprovalDigest(
         semaforo.summary,
         { legalName: entity?.legalName ?? '', rut: entity?.rut ?? null, appUrl: webBaseUrl },

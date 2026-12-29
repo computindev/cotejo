@@ -394,6 +394,7 @@ const factsArb: fc.Arbitrary<PaymentReadinessFacts> = fc.record({
   unlinkedCreditNoteCount: fc.oneof(fc.constant(0), fc.integer({ min: 0, max: 2 })),
   ambiguousBankPaymentCount: fc.oneof(fc.constant(0), fc.integer({ min: 0, max: 2 })),
   rcvSnapshotPartial: fc.boolean(),
+  bankSnapshotPartial: fc.boolean(),
 });
 
 describe('evaluatePaymentReadiness — properties', () => {
@@ -463,6 +464,7 @@ describe('evaluatePaymentReadiness — properties', () => {
           (f.unlinkedCreditNoteCount ?? 0) === 0 &&
           (f.ambiguousBankPaymentCount ?? 0) === 0 &&
           !f.rcvSnapshotPartial &&
+          !f.bankSnapshotPartial &&
           (f.latestBatchRecordedAt === null ||
             f.latestDecision!.recordedAt.getTime() > f.latestBatchRecordedAt.getTime());
         expect(r.exportable).toBe(strictGate);

@@ -75,6 +75,7 @@ const BLOCK_REASON_COPY: readonly [prefix: string, label: string][] = [
   ['RECONCILIATION_BLOCKED', 'La cartola muestra un posible pago doble.'],
   ['UNLINKED_CREDIT_NOTE', 'Hay una nota de crédito sin vincular de este proveedor.'],
   ['AMBIGUOUS_BANK_PAYMENT', 'Hay un pago en la cartola que podría corresponder a esta factura.'],
+  ['BANK_STATEMENT_PARTIAL', 'La cartola bancaria está incompleta o tiene advertencias de lectura.'],
   ['RCV_SNAPSHOT_PARTIAL', 'El archivo de compras tiene filas que no se pudieron leer.'],
   ['NET_PAYABLE_CHANGED', 'El monto neto por pagar cambió después de generar la nómina.'],
 ];

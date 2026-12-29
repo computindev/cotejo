@@ -542,6 +542,12 @@ export async function loadReadinessFactsInTx(
     }
   }
 
+  // Bank statement (`bank_feed`) completeness:
+  // When an entity has uploaded a bank statement whose latest snapshot is partial/failed,
+  // hold payable obligations until a complete statement replaces it.
+  const latestBankPartial =
+    coverage.bank_feed !== null && coverage.bank_feed.status !== 'complete';
+
   // Purchases (sii_rcv) completeness per obligation:
   // Held if the latest entity sii_rcv snapshot is partial/failed, OR if the obligation's
   // latest ingestion was followed by a partial/failed sii_rcv snapshot without a clean re-upload.
@@ -686,6 +692,7 @@ export async function loadReadinessFactsInTx(
       row.document_type === 'dte_61' ? 0 : (ambiguousCountByObl.get(row.id) ?? 0);
     const rcvSnapshotPartial =
       row.document_type === 'dte_61' ? false : latestRcvPartial || rcvPartialOblIds.has(row.id);
+    const bankSnapshotPartial = row.document_type === 'dte_61' ? false : latestBankPartial;
     const facts: PaymentReadinessFacts = {
       obligationId: row.id,
       documentType: row.document_type,
@@ -713,6 +720,7 @@ export async function loadReadinessFactsInTx(
       unlinkedCreditNoteCount,
       ambiguousBankPaymentCount,
       rcvSnapshotPartial,
+      bankSnapshotPartial,
       settledAtBankConfirmed: bankSettledOblIds.has(row.id),
       postExportReconciliationRequired: unreconciledOblIds.has(row.id),
     };

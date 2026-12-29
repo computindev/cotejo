@@ -61,6 +61,9 @@ jobs:
       - name: Verify OSS Package Allowlist, SBOM, Provenance & Test Registry Rehearsal
         run: pnpm verify:oss-package
 
+      - name: Verify Capability Catalog (Offline, Zero-Credentials & Governance)
+        run: pnpm verify:catalog
+
       - name: Compare self-hosted and limited-sync artifacts
         run: pnpm build:limited-sync && pnpm verify:profiles
 

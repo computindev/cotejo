@@ -116,6 +116,7 @@ describe('Four Synthetic File Cycles E2E — Server + Web Read-Model + MCP Parit
     const res = await app.request('/mcp', {
       method: 'POST',
       headers: {
+        origin: ORIGIN,
         'x-test-entity': entityKey,
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',

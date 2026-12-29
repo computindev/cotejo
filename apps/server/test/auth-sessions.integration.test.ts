@@ -235,10 +235,23 @@ describe('Better-auth Local PG17 Sessions, Multi-RUT Switching & Scoped MCP API 
     expect((await app.request('/api/queue')).status).toBe(401);
     expect((await app.request('/api/auth/api-keys')).status).toBe(401);
 
-    // Unauthenticated MCP request
+    // Unauthenticated MCP request without Origin is blocked by jsonCsrfGuard (403);
+    // with allowed Origin (no session) it fails closed with 401.
+    const mcpMissingOrigin = await app.request('/mcp', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    expect(mcpMissingOrigin.status).toBe(403);
+    expect(((await mcpMissingOrigin.json()) as { error: string }).error).toBe('CSRF_BLOCKED');
+
     const mcpUnauth = await app.request('/mcp', {
       method: 'POST',
       headers: {
+        origin,
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',
       },
@@ -600,9 +613,11 @@ describe('Better-auth Local PG17 Sessions, Multi-RUT Switching & Scoped MCP API 
     expect(mcpRevokedRes.status).toBe(401);
 
     // 14. Valid Better-auth human cookie also works on /mcp (when no Bearer header is sent)
+    //     provided it satisfies jsonCsrfGuard (same-origin Origin header).
     const mcpWithCookieRes = await app.request('/mcp', {
       method: 'POST',
       headers: {
+        origin,
         cookie: cookieHeaderFromJar(cookieJar),
         'content-type': 'application/json',
         accept: 'application/json, text/event-stream',

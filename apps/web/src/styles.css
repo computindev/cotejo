@@ -2022,6 +2022,15 @@ a:focus-visible,
   min-width: 0;
 }
 
+.card-head:has(> .status-chip) {
+  flex-wrap: wrap;
+}
+
+.compact-list li > :last-child {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .app-brand {
   font-size: 20px;
 }

@@ -12,8 +12,9 @@ const SAMPLE_RCV_CSV = `Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Mo
 33;76.543.210-K;Servicios Industriales Andes SpA;10421;15/12/2026;1850000
 33;77.111.222-3;Transportes Cordillera Ltda;8820;16/12/2026;4200000`;
 
-const SAMPLE_RPETC_CSV = `RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion
-77.111.222-3;33;8820;96.888.777-1;Factoring Pacífico S.A.;17/12/2026`;
+const SAMPLE_RPETC_CSV = `DATOS_CONSULTA; RUT=76111222-8;TIPO_CONSULTA=DEUDOR;DESDE_DDMMAAAA=01122026;HASTA_DDMMAAAA=31122026
+VENDEDOR;ESTADO_CESION;DEUDOR;MAIL_DEUDOR;TIPO_DOC;NOMBRE_DOC;FOLIO_DOC;FCH_EMIS_DTE;MNT_TOTAL;CEDENTE;RZ_CEDENTE;MAIL_CEDENTE;CESIONARIO;RZ_CESIONARIO;MAIL_CESIONARIO;FCH_CESION;MNT_CESION;FCH_VENCIMIENTO
+77111222-3;Cesion Vigente;76111222-8;null;33;Factura Electronica;8820;2026-12-16;4200000;77111222-3;Transportes Cordillera Ltda;pagos@cordillera.example;96888777-K;Factoring Pacífico S.A.;pagos@factoring.example;2026-12-17 10:30;4200000;2027-01-15`;
 
 const SAMPLE_RPETC_XML = `<AEC>
   <Cesion>
@@ -45,6 +46,9 @@ export function SiiIngestPanel({ open, onToggle }: SiiIngestPanelProps) {
   const [rpetcFormat, setRpetcFormat] = useState<'csv' | 'xml'>('csv');
   const [rpetcStatus, setRpetcStatus] = useState<SnapshotStatus>('complete');
   const [validForHours, setValidForHours] = useState<number>(24);
+  const [rpetcDownloadedAt, setRpetcDownloadedAt] = useState<string>(() =>
+    new Date().toISOString(),
+  );
   const [rpetcContent, setRpetcContent] = useState('');
   const [rpetcFileName, setRpetcFileName] = useState<string | null>(null);
   const [rpetcResult, setRpetcResult] = useState<IngestRpetcResponse | null>(null);
@@ -81,6 +85,7 @@ export function SiiIngestPanel({ open, onToggle }: SiiIngestPanelProps) {
     const text = await file.text();
     setRpetcContent(text);
     setRpetcFileName(file.name);
+    setRpetcDownloadedAt(new Date(file.lastModified).toISOString());
     if (file.name.toLowerCase().endsWith('.xml') || text.trimStart().startsWith('<')) {
       setRpetcFormat('xml');
     } else {
@@ -303,7 +308,7 @@ export function SiiIngestPanel({ open, onToggle }: SiiIngestPanelProps) {
               placeholder={
                 rpetcFormat === 'xml'
                   ? '<AEC><Cesion><IdDTE>...</IdDTE><Cesionario>...</Cesionario></Cesion></AEC>'
-                  : 'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion'
+                  : 'DATOS_CONSULTA; RUT=…;TIPO_CONSULTA=DEUDOR;DESDE_DDMMAAAA=…;HASTA_DDMMAAAA=…'
               }
               aria-label="Contenido CSV o XML de SII RPETC"
             />
@@ -319,6 +324,7 @@ export function SiiIngestPanel({ open, onToggle }: SiiIngestPanelProps) {
                     content: rpetcContent,
                     status: rpetcStatus,
                     validForHours,
+                    downloadedAt: rpetcDownloadedAt,
                   })
                 }
               >

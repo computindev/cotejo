@@ -123,6 +123,16 @@ describe('@cotejo/mcp AX-First security invariants', () => {
       .map((t) => t.name)
       .sort();
     expect(defaultTools).toEqual([...READ_ONLY_MCP_TOOLS]);
+    // Clients use these hints to decide what may run without asking the person.
+    const { tools } = defaultList.json.result as {
+      tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean } }>;
+    };
+    const readOnlyHinted = tools.filter((t) => t.annotations?.readOnlyHint === true).map((t) => t.name);
+    expect(readOnlyHinted.sort()).toEqual([...MCP_READ_TOOLS]);
+    expect(tools.find((t) => t.name === 'propose_decision_draft')?.annotations).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: false,
+    });
 
     // 2. mcp:read only -> 11 read-only tools, NO propose_decision_draft
     const readOnlyList = await callMcpJsonRpc(['mcp:read'], {

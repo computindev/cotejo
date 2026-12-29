@@ -1,71 +1,41 @@
-import { useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { readFileAsBase64 } from '../browser';
-import { commitUpload, previewUpload } from '../cockpit-api';
-import { FILE_KIND_COPY, describeError, formatWhen } from '../copy-es';
-
-const MAX_FILE_BYTES = 5 * 1024 * 1024;
-
-/** `datetime-local` wants local wall-clock time without a zone. */
-function toLocalInput(epochMs: number): string {
-  const date = new Date(epochMs);
-  return new Date(epochMs - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
-}
+import type { UseQueryResult } from '@tanstack/react-query';
+import type { UploadCommit, UploadPreview } from '../cockpit-api';
+import { FILE_KIND_COPY, describeError, formatDay, formatWhen } from '../copy-es';
 
 export interface FileCardProps {
-  id: string;
-  file: File;
+  name: string;
+  tooLarge: boolean;
+  previewQuery: UseQueryResult<{ contentBase64: string; preview: UploadPreview }>;
+  /** `datetime-local` value: when the user downloaded a cessions file. */
+  downloadedAt: string;
+  onDownloadedAt: (value: string) => void;
+  committed: UploadCommit | undefined;
+  commitError: unknown;
   onRemove: () => void;
 }
 
-/** One dropped file: detect, show what it is, and write only after the user confirms. */
-export function FileCard({ id, file, onRemove }: FileCardProps) {
-  const queryClient = useQueryClient();
-  const tooLarge = file.size > MAX_FILE_BYTES;
-  const [downloadedAt, setDownloadedAt] = useState(() => toLocalInput(file.lastModified));
-  const [attested, setAttested] = useState(false);
-
-  const previewQuery = useQuery({
-    queryKey: ['uploadPreview', id],
-    queryFn: async () => {
-      const contentBase64 = await readFileAsBase64(file);
-      const preview = await previewUpload({ filename: file.name, contentBase64 });
-      return { contentBase64, preview };
-    },
-    enabled: !tooLarge,
-    retry: false,
-    staleTime: Infinity,
-  });
-
-  const commitMutation = useMutation({
-    mutationFn: async () => {
-      if (!previewQuery.data) throw new Error('PREVIEW_MISSING');
-      const { contentBase64, preview } = previewQuery.data;
-      return commitUpload({
-        filename: file.name,
-        contentBase64,
-        expectedSha256: preview.file.payloadSha256,
-        expectedKind: preview.file.kind,
-        ...(preview.requiresAttestation
-          ? { downloadedAt: new Date(downloadedAt).toISOString(), attestComplete: attested }
-          : {}),
-      });
-    },
-    onSuccess: () =>
-      queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'uploadPreview' }),
-  });
-
+/** One dropped file: what it is, what it covers and, once loaded, what changed. */
+export function FileCard({
+  name,
+  tooLarge,
+  previewQuery,
+  downloadedAt,
+  onDownloadedAt,
+  committed,
+  commitError,
+  onRemove,
+}: FileCardProps) {
   const preview = previewQuery.data?.preview;
-  const committed = commitMutation.data;
+  const period = preview?.file.coveredPeriod;
 
   return (
-    <article className="card file-card" aria-label={`Archivo ${file.name}`}>
+    <article className="card file-card" aria-label={`Archivo ${name}`}>
       <div className="card-head">
         <div>
           <h3 className="card-title">
-            {preview ? (FILE_KIND_COPY[preview.file.kind] ?? FILE_KIND_COPY['unknown']) : file.name}
+            {preview ? (FILE_KIND_COPY[preview.file.kind] ?? FILE_KIND_COPY['unknown']) : name}
           </h3>
-          <p className="muted-text break-word">{file.name}</p>
+          <p className="muted-text break-word">{name}</p>
         </div>
         <button type="button" className="btn btn-sm btn-ghost" onClick={onRemove}>
           {committed ? 'Cerrar' : 'Quitar'}
@@ -100,6 +70,7 @@ export function FileCard({ id, file, onRemove }: FileCardProps) {
               <p>
                 <strong>{preview.file.recordCount}</strong>{' '}
                 {preview.file.recordCount === 1 ? 'registro' : 'registros'}
+                {period ? ` · Del ${formatDay(period.from)} al ${formatDay(period.to)}` : ''}
                 {preview.file.bankProfileName ? ` · ${preview.file.bankProfileName}` : ''}
                 {preview.entity ? (
                   <>
@@ -118,53 +89,23 @@ export function FileCard({ id, file, onRemove }: FileCardProps) {
               )}
 
               {preview.requiresAttestation && (
-                <div className="attestation">
-                  <label className="field">
-                    <span className="field-label">¿Cuándo lo descargaste del SII?</span>
-                    <input
-                      type="datetime-local"
-                      className="input"
-                      value={downloadedAt}
-                      onChange={(e) => setDownloadedAt(e.target.value)}
-                      required
-                    />
-                  </label>
-                  <label className="check-row">
-                    <input
-                      type="checkbox"
-                      className="checkbox"
-                      checked={attested}
-                      onChange={(e) => setAttested(e.target.checked)}
-                    />
-                    <span>
-                      Confirmo que incluye todas las cesiones informadas a esta empresa hasta la
-                      fecha indicada
-                    </span>
-                  </label>
-                  {!attested && (
-                    <p className="muted-text">
-                      Sin esta confirmación, el archivo se guarda pero ninguna factura pasa a verde.
-                    </p>
-                  )}
-                </div>
+                <label className="field">
+                  <span className="field-label">¿Cuándo lo descargaste del SII?</span>
+                  <input
+                    type="datetime-local"
+                    className="input"
+                    value={downloadedAt}
+                    onChange={(e) => onDownloadedAt(e.target.value)}
+                    required
+                  />
+                </label>
               )}
-
-              <button
-                type="button"
-                className="btn btn-primary btn-lg"
-                disabled={
-                  commitMutation.isPending || (preview.requiresAttestation && !downloadedAt)
-                }
-                onClick={() => commitMutation.mutate()}
-              >
-                {commitMutation.isPending ? 'Cargando…' : 'Cargar archivo'}
-              </button>
             </>
           )}
 
-          {commitMutation.isError && (
+          {commitError !== undefined && (
             <p className="error-text" role="alert">
-              {describeError(commitMutation.error)}
+              {describeError(commitError)}
             </p>
           )}
 

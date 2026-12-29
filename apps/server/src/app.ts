@@ -9,6 +9,7 @@ import {
   parseBankStatementCsv,
   parseBankStatementOfx,
   parseSiiRcvCsv,
+  normalizeRut,
   parseSiiRpetcCsv,
   parseSiiRpetcXml,
 } from '@cotejo/adapters';
@@ -18,6 +19,7 @@ import {
   RuleModeSchema,
 } from '@cotejo/core';
 import {
+  assignUnmatchedBankOutflow,
   buildSignedAuditBundle,
   createMcpApiKey,
   createRuleVersion,
@@ -25,10 +27,12 @@ import {
   evaluateAndPersistDuplicates,
   getObligationAuditPack,
   linkCreditNoteToObligation,
+  getEntityProfile,
   listClaimWindowStatus,
   listDuplicateStatus,
   listMcpApiKeys,
   listObligationsQueue,
+  listPendingBankOutflows,
   listReconciliationStatus,
   listRuleVersions,
   MCP_ALLOWED_SCOPES,
@@ -60,7 +64,13 @@ import {
   requireRoles,
   type SessionContext,
 } from './http.js';
-import { commitBankStatement, commitRcv, commitRpetc } from './ingest-service.js';
+import {
+  commitBankStatement,
+  commitRcv,
+  commitRpetc,
+  resolveRpetcDownloadTime,
+  WrongEntityUploadError,
+} from './ingest-service.js';
 import { registerCopilotRoutes, type AssistantLlmConfig } from './copilot-routes.js';
 import { registerPermissionRoutes } from './permission-routes.js';
 import { registerReviewRoutes } from './review-routes.js';
@@ -133,6 +143,7 @@ export interface CreateServerOptions {
 const IngestRcvBodySchema = z.object({
   csv: z.string().min(1),
   source: z.string().min(1).default('sii_rcv_csv'),
+  filename: z.string().trim().min(1).max(255).optional(),
 });
 
 const IngestRpetcBodySchema = z.object({
@@ -140,17 +151,23 @@ const IngestRpetcBodySchema = z.object({
   content: z.string().min(1),
   status: z.enum(['complete', 'partial', 'failed']).default('complete'),
   validForHours: z.number().positive().max(168).default(24),
+  downloadedAt: z.string().datetime({ offset: true }).optional(),
 });
 
 const IngestBankStatementBodySchema = z.object({
   format: z.enum(['auto', 'csv', 'ofx']).default('auto'),
   content: z.string().min(1),
+  filename: z.string().trim().min(1).max(255).optional(),
   status: z.enum(['complete', 'partial', 'failed']).default('complete'),
   validForHours: z.number().positive().max(168).default(24),
 });
 
 const LinkCreditNoteBodySchema = z.object({
   creditNoteObligationId: z.string().uuid(),
+});
+
+const AssignPendingOutflowBodySchema = z.object({
+  obligationId: z.string().uuid(),
 });
 
 const ScanDuplicatesBodySchema = z.object({
@@ -476,7 +493,7 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
 
-    const parsed = parseSiiRcvCsv(body.data.csv);
+    const parsed = parseSiiRcvCsv(body.data.csv, { filename: body.data.filename });
     if (parsed.error) {
       return c.json(
         { error: parsed.error.code, detail: parsed.error.message, guidance: parsed.error.guidanceEs },
@@ -484,18 +501,33 @@ export function createCotejoApp(options: CreateServerOptions) {
       );
     }
 
-    const { results, snapshotStatus } = await commitRcv(pool, session.scope, {
-      parsed,
-      source: body.data.source,
-      recordedBy: session.actorId,
-    });
-    return c.json({
-      ingestedCount: results.length,
-      snapshotStatus,
-      warnings: parsed.warnings,
-      payloadSha256: parsed.payloadSha256,
-      results,
-    });
+    try {
+      const { results, snapshotStatus } = await commitRcv(pool, session.scope, {
+        parsed,
+        source: body.data.source,
+        recordedBy: session.actorId,
+        ...(body.data.filename ? { filename: body.data.filename } : {}),
+      });
+      return c.json({
+        ingestedCount: results.length,
+        snapshotStatus,
+        warnings: parsed.warnings,
+        payloadSha256: parsed.payloadSha256,
+        results,
+      });
+    } catch (err) {
+      if (err instanceof WrongEntityUploadError) {
+        return c.json(
+          {
+            error: 'UPLOAD_WRONG_ENTITY',
+            expectedRut: err.expectedRut,
+            detectedRut: err.detectedRut,
+          },
+          422,
+        );
+      }
+      throw err;
+    }
   });
 
   app.post('/api/ingest/rpetc', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
@@ -509,17 +541,33 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
 
+    const now = new Date();
+    const downloadTime = resolveRpetcDownloadTime(body.data.downloadedAt, now);
+    if (!downloadTime.ok) {
+      return c.json({ error: downloadTime.error }, 400);
+    }
+
     const parsed =
       body.data.format === 'xml'
         ? parseSiiRpetcXml(body.data.content)
         : parseSiiRpetcCsv(body.data.content);
 
-    const now = new Date();
-    const validUntil = new Date(now.getTime() + body.data.validForHours * 60 * 60 * 1000);
-    const { batch, status, reevaluated } = await commitRpetc(pool, session.scope, {
+    const entity = await getEntityProfile(pool, session.scope);
+    if (parsed.query && entity?.rut && parsed.query.holderRut !== normalizeRut(entity.rut)) {
+      return c.json(
+        { error: 'UPLOAD_WRONG_ENTITY', expectedRut: entity.rut, detectedRut: parsed.query.holderRut },
+        422,
+      );
+    }
+
+    const effectiveHours = Math.min(body.data.validForHours, 24);
+    const validUntil = new Date(
+      downloadTime.downloadedAt.getTime() + effectiveHours * 60 * 60 * 1000,
+    );
+    const { batch, status, warnings, reevaluated } = await commitRpetc(pool, session.scope, {
       parsed,
       status: body.data.status,
-      effectiveAt: now,
+      effectiveAt: downloadTime.downloadedAt,
       validUntil,
       recordedBy: session.actorId,
     });
@@ -531,7 +579,7 @@ export function createCotejoApp(options: CreateServerOptions) {
       parsedCessions: parsed.cessions.length,
       matchedCessions: batch.matchedCount,
       unmatchedCessions: batch.unmatchedCount,
-      warnings: parsed.warnings,
+      warnings,
       reevaluated,
     });
   });
@@ -567,6 +615,70 @@ export function createCotejoApp(options: CreateServerOptions) {
       items: status.items,
     });
   });
+
+  app.get('/api/reconciliation/pending-outflows', async (c) => {
+    const session = c.get('session');
+    const items = await listPendingBankOutflows(pool, session.scope);
+    return c.json({ count: items.length, items });
+  });
+
+  app.post(
+    '/api/reconciliation/pending-outflows/:id/assign',
+    requireRoles(FINANCIAL_MUTATION_ROLES),
+    async (c) => {
+      const session = c.get('session');
+      const parsedOutflowId = UuidParamSchema.safeParse(c.req.param('id'));
+      if (!parsedOutflowId.success) {
+        return c.json({ error: 'INVALID_OUTFLOW_ID' }, 400);
+      }
+      const rawJson = await parseJsonBody(c);
+      if (!rawJson.ok) {
+        return c.json({ error: 'INVALID_JSON' }, 400);
+      }
+      const body = AssignPendingOutflowBodySchema.safeParse(rawJson.data);
+      if (!body.success) {
+        return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+      }
+
+      try {
+        const assigned = await assignUnmatchedBankOutflow(pool, session.scope, {
+          unmatchedOutflowId: parsedOutflowId.data,
+          obligationId: body.data.obligationId,
+        });
+        return c.json(
+          {
+            evidenceId: assigned.evidenceId,
+            unmatchedOutflowId: assigned.unmatchedOutflowId,
+            obligationId: assigned.obligationId,
+            assessment: {
+              id: assigned.assessment.id,
+              controlKey: assigned.assessment.assessment.controlKey,
+              result: assigned.assessment.assessment.result,
+              reasonCode: assigned.assessment.assessment.reasonCode,
+              summary: assigned.assessment.assessment.summary,
+              netPayableClp: assigned.assessment.assessment.netPayableClp,
+              totalPaidClp: assigned.assessment.assessment.totalPaidClp,
+              remainingBalanceClp: assigned.assessment.assessment.remainingBalanceClp,
+              recordedAt: assigned.assessment.recordedAt,
+            },
+          },
+          201,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith('OBLIGATION_NOT_FOUND:')) {
+          return c.json({ error: 'OBLIGATION_NOT_FOUND', detail: msg }, 404);
+        }
+        if (msg.startsWith('UNMATCHED_OUTFLOW_NOT_FOUND:')) {
+          return c.json({ error: 'UNMATCHED_OUTFLOW_NOT_FOUND', detail: msg }, 404);
+        }
+        if (msg.startsWith('INVALID_TARGET_OBLIGATION_TYPE:')) {
+          return c.json({ error: 'INVALID_TARGET_OBLIGATION_TYPE', detail: msg }, 400);
+        }
+        return c.json({ error: 'OUTFLOW_ASSIGN_FAILED', detail: msg }, 400);
+      }
+    },
+  );
 
   app.get('/api/duplicates', async (c) => {
     const session = c.get('session');
@@ -746,13 +858,30 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
 
     const now = new Date();
-    const reconciled = await commitBankStatement(pool, session.scope, {
-      parsed,
-      status: body.data.status,
-      effectiveAt: now,
-      validUntil: new Date(now.getTime() + body.data.validForHours * 60 * 60 * 1000),
-      recordedBy: session.actorId,
-    });
+    let reconciled;
+    try {
+      reconciled = await commitBankStatement(pool, session.scope, {
+        parsed,
+        rawContent: body.data.content,
+        ...(body.data.filename ? { filename: body.data.filename } : {}),
+        status: body.data.status,
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + body.data.validForHours * 60 * 60 * 1000),
+        recordedBy: session.actorId,
+      });
+    } catch (err) {
+      if (err instanceof WrongEntityUploadError) {
+        return c.json(
+          {
+            error: 'UPLOAD_WRONG_ENTITY',
+            expectedRut: err.expectedRut,
+            detectedRut: err.detectedRut,
+          },
+          422,
+        );
+      }
+      throw err;
+    }
 
     return c.json({
       snapshotId: reconciled.snapshotId,

@@ -154,7 +154,9 @@ describe('PostgreSQL 17 Control #4 Ley 19.983 8-Day SII Claim Window & FORCE RLS
     const rpetcSnap = await recordSourceSnapshot(runtimePool, scopeA1, {
       source: 'sii_rpetc',
       status: 'complete',
-      effectiveAt: new Date(nowMs - 14 * MS_PER_DAY),
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      effectiveAt: new Date(nowMs),
       validUntil: new Date(nowMs + 24 * 60 * 60 * 1000),
       payloadSha256: `rpetc-complete-${tenantA}`,
     });

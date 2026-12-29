@@ -47,8 +47,12 @@ export type SniffReasonCode =
   | 'HTML_NOT_SUPPORTED'
   | 'JSON_NOT_SUPPORTED'
   | 'RCV_VENTAS_NOT_SUPPORTED'
+  | 'RCV_NON_REGISTRO_SECTION'
+  | 'RCV_CLAIMED_INVOICES_NOT_PAYABLE'
   | 'RCV_MISSING_REQUIRED_COLUMNS'
   | 'RCV_EMPTY'
+  | 'RPETC_QUERY_MISSING'
+  | 'RPETC_NOT_DEBTOR_QUERY'
   | 'PARSE_FAILED'
   | 'UNRECOGNIZED_FORMAT';
 
@@ -87,6 +91,8 @@ export interface SniffedFinancialFile {
   warnings: string[];
   willDowngradeToPartial: boolean;
   sampleRows: SniffedSampleRow[];
+  /** Days a cessions file covers (inclusive, `YYYY-MM-DD`), read from the file itself. */
+  coveredPeriod: { from: string; to: string } | null;
   /** Holder/company RUT explicitly declared by the file (preamble, filename, receptor tags). */
   detectedHolderRut: string | null;
   crossRutMismatch: { expectedRut: string; detectedRut: string } | null;
@@ -106,13 +112,17 @@ const GUIDANCE = {
   HTML_NOT_SUPPORTED:
     'Este archivo es una página web (HTML), probablemente una sesión vencida o un error del portal. Vuelve a descargarlo en CSV, XML u OFX.',
   JSON_NOT_SUPPORTED:
-    'Este archivo es JSON y Cotejo no lo procesa. Exporta el RPETC en formato CSV o XML desde el SII.',
+    'Este archivo es JSON y Cotejo no lo procesa. Descarga las cesiones en formato TXT desde el SII.',
   RCV_VENTAS_NOT_SUPPORTED:
     'Este archivo es de Ventas; sube tu Registro de Compras (SII > Registro de Compras y Ventas > Compras > Descargar detalles).',
+  RPETC_QUERY_MISSING:
+    'Este archivo de cesiones no dice qué empresa ni qué fechas cubre. Descárgalo de nuevo del SII en formato TXT (Consulta de Cesiones en Período) y súbelo sin modificarlo.',
+  RPETC_NOT_DEBTOR_QUERY:
+    'Este archivo no muestra las facturas que tu empresa debe pagar. Repite la consulta en el SII eligiendo "Está obligado a pagar (Consulta para el Deudor)".',
   PARSE_FAILED:
     'Reconocimos el tipo de archivo pero no pudimos leer sus columnas. Descárgalo nuevamente sin modificar los encabezados.',
   UNRECOGNIZED_FORMAT:
-    'No reconocimos el formato. Sube el Registro de Compras del SII (CSV), el RPETC de cesiones (CSV o XML) o la cartola de tu banco (CSV, Excel .xlsx u OFX).',
+    'No reconocimos el formato. Sube el Registro de Compras del SII (CSV), el archivo de cesiones del SII (TXT) o la cartola de tu banco (CSV, Excel .xlsx u OFX).',
 } as const;
 
 const RPETC_XML_ROOT_RE = /<(?:[a-z0-9_.-]+:)?(?:AEC|EnvioAEC|Cesiones|DTECedido|Cesion)(?=[\s/>])/i;
@@ -244,6 +254,21 @@ function rpetcSampleRows(parsed: RpetcParseResult): SniffedSampleRow[] {
   );
 }
 
+function rpetcExtra(parsed: RpetcParseResult): Partial<SniffedFinancialFile> {
+  const { query } = parsed;
+  const reasonCode = parsed.warnings.some((w) => /^(?:MALFORMED|UNRECOGNIZED)_RPETC/.test(w))
+    ? 'PARSE_FAILED'
+    : !query
+      ? 'RPETC_QUERY_MISSING'
+      : query.role !== 'DEUDOR'
+        ? 'RPETC_NOT_DEBTOR_QUERY'
+        : null;
+  return {
+    coveredPeriod: query ? { from: query.from, to: query.to } : null,
+    ...(reasonCode ? { reasonCode, guidance: GUIDANCE[reasonCode] } : {}),
+  };
+}
+
 function computeWillDowngrade(recordCount: number, warnings: readonly string[]): boolean {
   const nonDedup = warnings.filter((w) => !DEDUP_WARNING_RE.test(w));
   return nonDedup.length > 0 || (recordCount === 0 && warnings.length > 0);
@@ -252,6 +277,59 @@ function computeWillDowngrade(recordCount: number, warnings: readonly string[]):
 function safeNormalizeRut(raw: string | undefined): string | null {
   if (!raw || !isValidRut(raw)) return null;
   return normalizeRut(raw);
+}
+
+export interface EntityRutMismatch {
+  expectedRut: string;
+  detectedRut: string;
+}
+
+function resolveCrossRutMismatch(
+  holderCandidates: readonly string[],
+  expectedEntityRut: string | null | undefined,
+): { detectedHolderRut: string | null; crossRutMismatch: EntityRutMismatch | null } {
+  const expectedRut = safeNormalizeRut(expectedEntityRut ?? undefined);
+  const detectedHolderRut =
+    (expectedRut ? holderCandidates.find((r) => r !== expectedRut) : undefined) ??
+    holderCandidates[0] ??
+    null;
+  const crossRutMismatch =
+    expectedRut && detectedHolderRut && detectedHolderRut !== expectedRut
+      ? { expectedRut, detectedRut: detectedHolderRut }
+      : null;
+  return { detectedHolderRut, crossRutMismatch };
+}
+
+/**
+ * Shared entity-RUT check for bank statements (CSV preamble + filename).
+ * Used by both upload preview/commit and `POST /api/ingest/bank-statement`.
+ */
+export function detectBankStatementEntityMismatch(input: {
+  contentText?: string | undefined;
+  filename?: string | undefined;
+  expectedEntityRut: string | null | undefined;
+}): EntityRutMismatch | null {
+  const candidates: string[] = [];
+  if (input.filename) candidates.push(...findValidRuts(input.filename));
+  if (input.contentText) {
+    const lines = splitNonEmptyLines(input.contentText.replace(/^\uFEFF/, ''));
+    const header = locateBankCsvHeader(lines);
+    const preamble = header ? lines.slice(0, header.headerIdx) : lines.slice(0, Math.min(lines.length, 15));
+    candidates.push(...findLabeledHolderRuts(preamble));
+  }
+  return resolveCrossRutMismatch(candidates, input.expectedEntityRut).crossRutMismatch;
+}
+
+/**
+ * Shared entity-RUT check for RCV filenames (e.g. `RCV_COMPRA_REGISTRO_<RUT>_...`).
+ */
+export function detectRcvEntityMismatch(input: {
+  filename?: string | undefined;
+  expectedEntityRut: string | null | undefined;
+}): EntityRutMismatch | null {
+  if (!input.filename) return null;
+  const candidates = findValidRuts(input.filename);
+  return resolveCrossRutMismatch(candidates, input.expectedEntityRut).crossRutMismatch;
 }
 
 /**
@@ -280,6 +358,7 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
     warnings: [],
     willDowngradeToPartial: true,
     sampleRows: [],
+    coveredPeriod: null,
     detectedHolderRut: null,
     crossRutMismatch: null,
   };
@@ -413,14 +492,10 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
         : []),
       ...parserWarnings,
     ];
-    const detectedHolderRut =
-      (expectedRut ? holderCandidates.find((r) => r !== expectedRut) : undefined) ??
-      holderCandidates[0] ??
-      null;
-    const crossRutMismatch =
-      expectedRut && detectedHolderRut && detectedHolderRut !== expectedRut
-        ? { expectedRut, detectedRut: detectedHolderRut }
-        : null;
+    const { detectedHolderRut, crossRutMismatch } = resolveCrossRutMismatch(
+      holderCandidates,
+      expectedRut,
+    );
     return {
       ...base,
       ...extra,
@@ -450,7 +525,7 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
         if (rut) holderCandidates.push(rut);
       }
       const parsed = parseSiiRpetcXml(text);
-      return finalize('sii_rpetc_xml', parsed.cessions.length, parsed.warnings, parsed.payloadSha256, rpetcSampleRows(parsed));
+      return finalize('sii_rpetc_xml', parsed.cessions.length, parsed.warnings, parsed.payloadSha256, rpetcSampleRows(parsed), rpetcExtra(parsed));
     }
     return reject('unknown', 'UNRECOGNIZED_FORMAT', GUIDANCE.UNRECOGNIZED_FORMAT);
   }
@@ -469,8 +544,10 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
   }
 
   if (csv.kind === 'sii_rpetc_csv') {
-    const receptorCol = csv.headers.findIndex((h) => h === 'rut_receptor' || h === 'rut_deudor');
-    if (receptorCol >= 0) {
+    const receptorCol = csv.headers.findIndex((h) => h === 'rut_receptor' || h === 'rut_deudor' || h === 'deudor');
+    const parsed = parseSiiRpetcCsv(text);
+    // Asked as assignor or assignee, DEUDOR holds other companies.
+    if (receptorCol >= 0 && (!parsed.query || parsed.query.role === 'DEUDOR')) {
       for (const line of lines.slice(csv.headerIdx + 1)) {
         const rut = safeNormalizeRut(splitCsvLine(line, csv.delimiter)[receptorCol]);
         if (rut) {
@@ -478,12 +555,12 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
         }
       }
     }
-    const parsed = parseSiiRpetcCsv(text);
-    return finalize('sii_rpetc_csv', parsed.cessions.length, parsed.warnings, parsed.payloadSha256, rpetcSampleRows(parsed));
+    if (parsed.query) holderCandidates.push(parsed.query.holderRut);
+    return finalize('sii_rpetc_csv', parsed.cessions.length, parsed.warnings, parsed.payloadSha256, rpetcSampleRows(parsed), rpetcExtra(parsed));
   }
 
   if (csv.kind === 'sii_rcv_csv') {
-    const parsed = parseSiiRcvCsv(text);
+    const parsed = parseSiiRcvCsv(text, { filename: filename ?? undefined });
     const sample = parsed.rows.slice(0, MAX_SAMPLE_ROWS).map((r) =>
       sanitizeRow({
         issuerRut: r.issuerRut,

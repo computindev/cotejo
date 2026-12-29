@@ -45,6 +45,16 @@ const CoverageSchema = z.object({
 });
 export type Coverage = z.infer<typeof CoverageSchema>;
 
+/** One monthly cessions query to run in the SII. Days are inclusive `YYYY-MM-DD`. */
+const RpetcPeriodSchema = z.object({
+  from: z.string(),
+  to: z.string(),
+  invoiceCount: z.number(),
+  covered: z.boolean(),
+  validUntil: z.string().nullable(),
+});
+export type RpetcPeriod = z.infer<typeof RpetcPeriodSchema>;
+
 export const SemaforoItemSchema = z.object({
   obligationId: z.string(),
   issuerRut: z.string(),
@@ -54,6 +64,15 @@ export const SemaforoItemSchema = z.object({
   issuedAt: z.string(),
   cessionAssessmentId: z.string().nullable(),
   cessionReasonCode: z.string().nullable(),
+  cessionSources: z.array(
+    z.object({
+      snapshotId: z.string(),
+      from: z.string().nullable(),
+      to: z.string().nullable(),
+      downloadedAt: z.string(),
+      recordedBy: z.string().nullable(),
+    }),
+  ),
   readiness: z.object({
     light: ReadinessLightSchema,
     state: ReadinessStateSchema,
@@ -77,6 +96,7 @@ const LightTotalsSchema = z.object({
 export const SemaforoResponseSchema = z.object({
   evaluatedAt: z.string(),
   coverage: CoverageSchema,
+  rpetcPeriods: z.array(RpetcPeriodSchema),
   summary: z.object({
     totalCount: z.number(),
     byLight: z.object({
@@ -96,6 +116,8 @@ export const SemaforoResponseSchema = z.object({
 export type SemaforoResponse = z.infer<typeof SemaforoResponseSchema>;
 
 export const UploadPreviewSchema = z.object({
+  tenantId: z.string(),
+  legalEntityId: z.string(),
   entity: z.object({ legalName: z.string(), rut: z.string().nullable() }).nullable(),
   file: z.object({
     kind: z.string(),
@@ -106,6 +128,7 @@ export const UploadPreviewSchema = z.object({
     warnings: z.array(z.string()),
     willDowngradeToPartial: z.boolean(),
     sampleRows: z.array(z.record(z.union([z.string(), z.number(), z.null()]))),
+    coveredPeriod: z.object({ from: z.string(), to: z.string() }).nullable(),
     crossRutMismatch: z.object({ expectedRut: z.string(), detectedRut: z.string() }).nullable(),
   }),
   canCommit: z.boolean(),
@@ -124,6 +147,7 @@ export type UploadCommit = z.infer<typeof UploadCommitSchema>;
 
 export const ConnectionsSchema = z.object({
   coverage: CoverageSchema,
+  rpetcPeriods: z.array(RpetcPeriodSchema),
   connectors: z.array(
     z.object({ id: z.string(), availability: z.enum(['available', 'coming_soon']) }),
   ),
@@ -284,6 +308,8 @@ export function commitUpload(
   input: UploadPayload & {
     expectedSha256: string;
     expectedKind: string;
+    expectedTenantId: string;
+    expectedLegalEntityId: string;
     downloadedAt?: string;
     attestComplete?: boolean;
   },

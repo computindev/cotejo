@@ -6,6 +6,7 @@ import { assertRuntimeRole, createPool } from '@cotejo/db';
 import { signDecisionDraftToken } from '@cotejo/mcp';
 import { createCotejoApp } from '../src/app.js';
 import { maskQuestion, parseAssistantLlmUrl } from '../src/copilot-routes.js';
+import { siiCessionsTxt, type CessionRow } from './sii-fixtures.js';
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -21,9 +22,8 @@ const HOUR_MS = 60 * 60 * 1000;
 
 const RCV_HEADER =
   'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Recepcion;Monto Total';
-const RPETC_HEADER = 'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion';
 const BANK_HEADER = 'Fecha;Descripcion;Cargo;Abono;RUT;Folio;ID Operacion';
-const CEDED_ROW = '76.555.444-3;33;102;96.888.777-K;Factoring Sur S.A.;05/11/2026';
+const CEDED_ROW: CessionRow = { issuerRut: '76555444-3', folio: '102' };
 
 const invoice = (folio: string, amount: number, name = 'Logistica Austral SpA') =>
   `33;76.086.428-5;${name};${folio};01/11/2026;01/11/2026;${amount}`;
@@ -108,11 +108,13 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
         ...payload,
         expectedSha256: preview.json.file.payloadSha256,
         expectedKind: preview.json.file.kind,
+        expectedTenantId: preview.json.tenantId,
+        expectedLegalEntityId: preview.json.legalEntityId,
         ...extra,
       });
     };
-    const uploadRpetc = (rows: string[], extra: Json = {}) =>
-      upload('cesiones.csv', [RPETC_HEADER, ...rows], {
+    const uploadRpetc = (rows: CessionRow[], extra: Json = {}, query: Parameters<typeof siiCessionsTxt>[1] = {}) =>
+      upload('cesiones.txt', [siiCessionsTxt(rows, query)], {
         downloadedAt: new Date().toISOString(),
         attestComplete: true,
         ...extra,
@@ -157,6 +159,8 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
     const commitBody = {
       expectedSha256: wrongPreview.json.file.payloadSha256,
       expectedKind: 'sii_rcv_csv',
+      expectedTenantId: wrongPreview.json.tenantId,
+      expectedLegalEntityId: wrongPreview.json.legalEntityId,
     };
     expect(await co.post('/api/uploads/commit', { ...wrongCompany, ...commitBody })).toMatchObject({
       status: 422,
@@ -197,6 +201,53 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
     expect(connections.coverage.sii_rpetc).toMatchObject({ fresh: true, recordedBy: 'cfo@m10.test' });
     expect(connections.coverage.bank_feed).toBeNull();
     expect(connections.connectors.filter((x: Json) => x.availability === 'available')).toHaveLength(1);
+  });
+
+  it('cessions coverage: green needs every month from the issue date, asked by this company as the debtor', async () => {
+    const co = await company();
+    const today = new Date().toISOString().slice(0, 10);
+    await co.upload('compras.csv', [RCV_HEADER, invoice('501', 1_000_000)]);
+    const periods = async () =>
+      (JSON.parse((await co.get('/api/connections')).text) as Json).rpetcPeriods as Json[];
+    const planned = await periods();
+    expect(planned.at(-1)).toMatchObject({ from: '2026-11-01', to: '2026-11-30', invoiceCount: 1, covered: false });
+    expect(planned.length).toBeGreaterThan(1);
+
+    // Everything except the invoice's own month: still not green, and the gap is named.
+    await co.uploadRpetc([], {}, { from: '2026-12-01', to: today });
+    expect(await co.byFolio('501')).toMatchObject({
+      cessionReasonCode: 'RPETC_PERIOD_NOT_COVERED', readiness: { light: 'amarillo', state: 'sin_verificar' },
+    });
+    expect((await periods()).filter((p) => !p.covered)).toMatchObject([{ from: '2026-11-01', to: '2026-11-30' }]);
+
+    const last = await co.uploadRpetc([], {}, { from: '2026-11-01', to: '2026-11-30' });
+    expect(last.json.delta.newlyGreen.map((entry: Json) => entry.folio)).toEqual(['501']);
+    const green = await co.byFolio('501');
+    expect(green.readiness).toMatchObject({ light: 'verde', state: 'por_aprobar' });
+    expect(green.cessionSources.map((source: Json) => source.from).sort()).toEqual(['2026-11-01', '2026-12-01']);
+    expect(green.cessionSources[0].recordedBy).toBe('cfo@m10.test');
+    expect((await periods()).every((p) => p.covered)).toBe(true);
+
+    // Files that prove nothing about this company's debts: refused on upload, partial through the API.
+    const asAssignor = siiCessionsTxt([], { role: 'CEDENTE' });
+    expect((await co.post('/api/uploads/preview', co.file('cesiones.txt', [asAssignor]))).json).toMatchObject({
+      canCommit: false, file: { reasonCode: 'RPETC_NOT_DEBTOR_QUERY' },
+    });
+    const noQuery = siiCessionsTxt().split('\r\n').slice(1).join('\r\n');
+    const api = (content: string) =>
+      co.post('/api/ingest/rpetc', {
+        format: 'csv',
+        content,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      });
+    expect((await api(noQuery)).json).toMatchObject({ status: 'partial' });
+    expect((await api(asAssignor)).json).toMatchObject({ status: 'partial' });
+    expect(await api(siiCessionsTxt([], { rut: '76086428-5' }))).toMatchObject({
+      status: 422, json: { error: 'UPLOAD_WRONG_ENTITY' },
+    });
+    // Newer evidence of unknown scope voids the older one.
+    expect((await co.byFolio('501')).readiness.light).toBe('amarillo');
   });
 
   it('payment batches: blocks paid and partially paid invoices, records one batch under concurrency, and re-downloads identical bytes', async () => {
@@ -312,7 +363,7 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
 
     // A cession that arrives between the request and the sign-off wins.
     const late = tokenOf(await request('302'));
-    await co.uploadRpetc([CEDED_ROW, '76.086.428-5;33;302;96.888.777-K;Factoring Sur S.A.;06/11/2026']);
+    await co.uploadRpetc([CEDED_ROW, { issuerRut: '76086428-5', folio: '302' }]);
     expect((await co.post('/api/drafts/decide', { token: late, outcome: 'accept' })).status).toBe(409);
     expect((await co.byFolio('302')).readiness.light).toBe('rojo');
     expect(await co.countRows('decisions')).toBe(1);
@@ -371,5 +422,433 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
     const huge = { filename: 'x.csv', contentBase64: 'A'.repeat(9 * 1024 * 1024) };
     expect((await co.post('/api/uploads/preview', huge)).status).toBe(413);
     expect((await co.post('/api/uploads/preview', { filename: 'x.csv', contentBase64: 'QQ==' }, { origin: 'https://evil.test' })).status).toBe(403);
+  });
+
+  it('PR #1 review regressions: covers all P1 and P2 findings end-to-end under app_runtime', async () => {
+    const mcpCall = async (co: Awaited<ReturnType<typeof company>>, name: string, args: Json) => {
+      const res = await co.post(
+        '/mcp',
+        { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
+        { accept: 'application/json, text/event-stream' },
+      );
+      expect(res.status).toBe(200);
+      const text = res.json.result?.content?.[0]?.text ?? '{}';
+      return JSON.parse(text) as Json;
+    };
+
+    // P1 #1: old cession files never become fresh evidence through POST /api/ingest/rpetc
+    {
+      const co = await company();
+      await co.upload('compras.csv', [RCV_HEADER, invoice('901', 1_000_000)]);
+      const oldTxt = siiCessionsTxt();
+      const thirtyHoursAgo = new Date(Date.now() - 30 * HOUR_MS).toISOString();
+      await co.upload('cesiones.txt', [oldTxt], { downloadedAt: thirtyHoursAgo, attestComplete: true });
+      expect((await co.byFolio('901')).readiness.state).toBe('sin_verificar');
+
+      // Missing downloadedAt -> 400 RPETC_DOWNLOAD_TIME_REQUIRED
+      const noTime = await co.post('/api/ingest/rpetc', {
+        format: 'csv',
+        content: oldTxt,
+        status: 'complete',
+      });
+      expect(noTime).toMatchObject({ status: 400, json: { error: 'RPETC_DOWNLOAD_TIME_REQUIRED' } });
+
+      // Sending same bytes with original 30h-old downloadedAt -> still expired, never green
+      const resent = await co.post('/api/ingest/rpetc', {
+        format: 'csv',
+        content: oldTxt,
+        status: 'complete',
+        downloadedAt: thirtyHoursAgo,
+      });
+      expect(resent.status).toBe(200);
+      expect(Date.parse(resent.json.validUntil)).toBeLessThan(Date.now());
+      expect((await co.byFolio('901')).readiness).toMatchObject({
+        light: 'amarillo',
+        state: 'sin_verificar',
+        exportable: false,
+      });
+    }
+
+    // P1 #2: claimed invoices (RECLAMADO section or Fecha Reclamo) are refused
+    {
+      const co = await company();
+      const claimedPerType = [
+        'Nro;Tipo Compra;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Recepcion;Fecha Acuse;Fecha Reclamo;Monto Total',
+        '1;Del Giro;66.666.666-6;Proveedor Reclamo SpA;902;01/11/2026;02/11/2026;;04/11/2026;1000000',
+      ];
+      const claimedWithType = [
+        'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Reclamo;Monto Total',
+        '33;66.666.666-6;Proveedor Reclamo SpA;902;01/11/2026;04/11/2026;1000000',
+      ];
+      const p1 = await co.post(
+        '/api/uploads/preview',
+        co.file('RCV_COMPRA_RECLAMADO_76111222-8_202611_33.csv', claimedPerType),
+      );
+      expect(p1.json).toMatchObject({
+        canCommit: false,
+        file: { reasonCode: 'RCV_NON_REGISTRO_SECTION' },
+      });
+      const p2 = await co.post('/api/uploads/preview', co.file('compras.csv', claimedWithType));
+      expect(p2.json).toMatchObject({
+        canCommit: false,
+        file: { reasonCode: 'RCV_CLAIMED_INVOICES_NOT_PAYABLE' },
+      });
+      const apiRefused = await co.post('/api/ingest/rcv', {
+        csv: claimedWithType.join('\n'),
+        filename: 'RCV_COMPRA_RECLAMADO_76111222-8_202611.csv',
+      });
+      expect(apiRefused).toMatchObject({ status: 400, json: { error: 'RCV_NON_REGISTRO_SECTION' } });
+      expect((await co.semaforo()).summary.totalCount).toBe(0);
+    }
+
+    // P1 #3: an older complete download uploaded AFTER a newer partial download does NOT clear doubt
+    {
+      const co = await company();
+      await co.upload('compras.csv', [RCV_HEADER, invoice('908', 1_000_000)]);
+      const badDateRow = siiCessionsTxt([{ issuerRut: '76086428-5', folio: '908', cededOn: '9999-99-99' }]);
+      const oneHourAgo = new Date(Date.now() - 1 * HOUR_MS).toISOString();
+      const threeHoursAgo = new Date(Date.now() - 3 * HOUR_MS).toISOString();
+      const partialRes = await co.post('/api/ingest/rpetc', {
+        format: 'csv',
+        content: badDateRow,
+        status: 'complete',
+        downloadedAt: oneHourAgo,
+      });
+      expect(partialRes.json.status).toBe('partial');
+      expect((await co.byFolio('908')).readiness.light).toBe('amarillo');
+
+      // Upload older complete empty file downloaded 3h ago -> 908 must stay NOT green
+      await co.upload('cesiones-old.txt', [siiCessionsTxt()], {
+        downloadedAt: threeHoursAgo,
+        attestComplete: true,
+      });
+      const item908 = await co.byFolio('908');
+      expect(item908.readiness).toMatchObject({
+        light: 'amarillo',
+        state: 'sin_verificar',
+        exportable: false,
+      });
+      const exp = await co.post('/api/export/payment-batch', { obligationIds: [item908.obligationId] });
+      expect(exp.status).toBe(409);
+    }
+
+    // P1 #4: newer partial RPETC atomically invalidates approved invoices so export is immediately blocked
+    {
+      const co = await company();
+      await co.upload('compras.csv', [
+        RCV_HEADER,
+        invoice('9401', 1_000_000),
+        invoice('9402', 2_000_000),
+      ]);
+      await co.uploadRpetc([]);
+      const id1 = await co.approve('9401');
+      const id2 = await co.approve('9402');
+
+      const partial = await co.post('/api/ingest/rpetc', {
+        format: 'csv',
+        content: siiCessionsTxt([{ issuerRut: 'BAD-RUT', folio: '9999' }]),
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      });
+      expect(partial.json.status).toBe('partial');
+      expect(partial.json.reevaluated).toHaveLength(2);
+      expect((await co.post('/api/export/payment-batch', { obligationIds: [id1, id2] })).status).toBe(409);
+    }
+
+    // P1 #5: unlinked credit note holds supplier's invoices in semaforo, approval and export
+    {
+      const co = await company();
+      await co.upload('compras.csv', [
+        RCV_HEADER,
+        '33;66.666.666-6;Proveedor NC SpA;903;01/11/2026;01/11/2026;1000000',
+        '61;66.666.666-6;Proveedor NC SpA;6903;02/11/2026;02/11/2026;1000000',
+      ]);
+      await co.uploadRpetc([]);
+      const item903 = await co.byFolio('903');
+      expect(item903.readiness).toMatchObject({
+        light: 'amarillo',
+        state: 'retenida',
+        exportable: false,
+        blockers: ['UNLINKED_CREDIT_NOTE'],
+      });
+      const dec = await co.post('/api/decisions', {
+        obligationId: item903.obligationId,
+        expectedAssessmentId: item903.cessionAssessmentId,
+        action: 'approve_for_payment',
+        idempotencyKey: crypto.randomUUID(),
+        rationale: 'Debe fallar por NC sin vincular',
+      });
+      expect(dec).toMatchObject({ status: 409, json: { error: 'APPROVAL_BLOCKED' } });
+      expect((await co.post('/api/export/payment-batch', { obligationIds: [item903.obligationId] })).status).toBe(409);
+    }
+
+    // P1 #6: (1) statement before purchases -> pagada; (2) ambiguous payment holds both candidate invoices
+    {
+      const co = await company();
+      await co.upload('cartola-pre.csv', [
+        BANK_HEADER,
+        '05/11/2026;Pago Factura Folio 905;1.000.000;;66.666.666-6;905;OP-PRE-905',
+      ]);
+      await co.upload('compras.csv', [
+        RCV_HEADER,
+        '33;66.666.666-6;Proveedor Pre SpA;905;01/11/2026;01/11/2026;1000000',
+        '33;55.555.555-5;Proveedor Amb SpA;9061;01/11/2026;01/11/2026;1000000',
+        '33;55.555.555-5;Proveedor Amb SpA;9062;15/11/2026;15/11/2026;1000000',
+      ]);
+      await co.uploadRpetc([]);
+      const item905 = await co.byFolio('905');
+      expect(item905.readiness).toMatchObject({ light: 'gris', state: 'pagada', exportable: false });
+      expect((await co.post('/api/export/payment-batch', { obligationIds: [item905.obligationId] })).status).toBe(409);
+
+      // Before the ambiguous payment arrives, both distinct invoices (14 days apart) are verde/por_aprobar
+      expect((await co.byFolio('9061')).readiness).toMatchObject({ light: 'verde', state: 'por_aprobar' });
+      expect((await co.byFolio('9062')).readiness).toMatchObject({ light: 'verde', state: 'por_aprobar' });
+
+      // Ambiguous payment with no folio to 55.555.555-5 -> both 9061 and 9062 held
+      await co.upload('cartola-amb.csv', [
+        BANK_HEADER,
+        '20/11/2026;TEF Proveedor Amb;1.000.000;;55.555.555-5;;OP-AMB-1',
+      ]);
+      for (const folio of ['9061', '9062']) {
+        const itm = await co.byFolio(folio);
+        expect(itm.readiness).toMatchObject({
+          light: 'amarillo',
+          state: 'retenida',
+          exportable: false,
+          blockers: ['AMBIGUOUS_BANK_PAYMENT'],
+        });
+        expect(
+          (
+            await co.post('/api/decisions', {
+              obligationId: itm.obligationId,
+              expectedAssessmentId: itm.cessionAssessmentId,
+              action: 'approve_for_payment',
+              idempotencyKey: crypto.randomUUID(),
+              rationale: 'Debe fallar por pago ambiguo',
+            })
+          ).status,
+        ).toBe(409);
+      }
+
+      // Human assignment path via HTTP API: list pending outflows, enforce role & resolve ambiguity
+      const pendingBefore = JSON.parse(
+        (await co.get('/api/reconciliation/pending-outflows')).text,
+      ) as Json;
+      expect(pendingBefore.count).toBe(1);
+      const pendingTx = pendingBefore.items[0];
+      const item9061 = await co.byFolio('9061');
+      const item9062 = await co.byFolio('9062');
+      expect(pendingTx.candidateObligationIds.sort()).toEqual(
+        [item9061.obligationId, item9062.obligationId].sort(),
+      );
+      expect(pendingTx.ambiguityReason).toBe('MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT');
+
+      // Viewer role is forbidden from assigning payments
+      expect(
+        (
+          await co.post(
+            `/api/reconciliation/pending-outflows/${pendingTx.id}/assign`,
+            { obligationId: item9061.obligationId },
+            { 'x-test-role': 'viewer' },
+          )
+        ).status,
+      ).toBe(403);
+
+      // Authenticated CFO assigns the payment to 9061 -> 9061 becomes pagada, 9062 is released to verde
+      const assigned = await co.post(
+        `/api/reconciliation/pending-outflows/${pendingTx.id}/assign`,
+        { obligationId: item9061.obligationId },
+      );
+      expect(assigned.status).toBe(201);
+      expect((await co.byFolio('9061')).readiness).toMatchObject({ light: 'gris', state: 'pagada' });
+      expect((await co.byFolio('9062')).readiness).toMatchObject({ light: 'verde', state: 'por_aprobar' });
+      const pendingAfter = JSON.parse(
+        (await co.get('/api/reconciliation/pending-outflows')).text,
+      ) as Json;
+      expect(pendingAfter.count).toBe(0);
+    }
+
+    // P1 #7: a file previewed for company A cannot be committed into company B (409 without writing)
+    {
+      const coA = await company();
+      const coB = await company();
+      const payload = coA.file('compras.csv', [RCV_HEADER, invoice('907', 1_000_000)]);
+      const previewA = await coA.post('/api/uploads/preview', payload);
+      expect(previewA.json).toMatchObject({
+        canCommit: true,
+        tenantId: coA.scope.tenantId,
+        legalEntityId: coA.scope.legalEntityId,
+      });
+      const commitInB = await coB.post('/api/uploads/commit', {
+        ...payload,
+        expectedSha256: previewA.json.file.payloadSha256,
+        expectedKind: previewA.json.file.kind,
+        expectedTenantId: previewA.json.tenantId,
+        expectedLegalEntityId: previewA.json.legalEntityId,
+      });
+      expect(commitInB).toMatchObject({ status: 409, json: { error: 'UPLOAD_ENTITY_MISMATCH' } });
+      expect((await coB.semaforo()).summary.totalCount).toBe(0);
+      expect(await coB.countRows('source_snapshots')).toBe(0);
+    }
+
+    // P1 #8: partial purchases file (unreadable credit note row) holds its invoices in semaforo, approval and export
+    {
+      const co = await company();
+      const partialRcv = await co.upload('compras.csv', [
+        RCV_HEADER,
+        '33;66.666.666-6;Proveedor Parcial SpA;904;01/11/2026;01/11/2026;1000000',
+        '61;66.666.666-6;Proveedor Parcial SpA;6904;02/11/2026;02/11/2026;1.000,50',
+      ]);
+      expect(partialRcv.json.status).toBe('partial');
+      await co.uploadRpetc([]);
+      const item904 = await co.byFolio('904');
+      expect(item904.readiness).toMatchObject({
+        light: 'amarillo',
+        state: 'retenida',
+        exportable: false,
+        blockers: ['RCV_SNAPSHOT_PARTIAL'],
+      });
+      const dec = await co.post('/api/decisions', {
+        obligationId: item904.obligationId,
+        expectedAssessmentId: item904.cessionAssessmentId,
+        action: 'approve_for_payment',
+        idempotencyKey: crypto.randomUUID(),
+        rationale: 'Debe fallar por compras parciales',
+      });
+      expect(dec).toMatchObject({ status: 409, json: { error: 'APPROVAL_BLOCKED' } });
+      expect((await co.post('/api/export/payment-batch', { obligationIds: [item904.obligationId] })).status).toBe(409);
+
+      // Concurrent partial + complete RCV uploads serialize atomically (ingestion + sii_rcv snapshot
+      // in ONE transaction), so an unrelated complete upload never clears 904's partial hold.
+      const [concurrentPartial, unrelatedComplete] = await Promise.all([
+        co.upload('compras-parcial-2.csv', [
+          RCV_HEADER,
+          '33;33.333.333-3;Proveedor Parcial Dos SpA;9048;01/11/2026;01/11/2026;600000',
+          '61;33.333.333-3;Proveedor Parcial Dos SpA;69048;02/11/2026;02/11/2026;2.000,50',
+        ]),
+        co.upload('compras-otra.csv', [
+          RCV_HEADER,
+          '33;44.444.444-4;Otro Proveedor SpA;9049;01/11/2026;01/11/2026;500000',
+        ]),
+      ]);
+      expect(concurrentPartial.json.status).toBe('partial');
+      expect(unrelatedComplete.json.status).toBe('complete');
+
+      // One final unrelated complete upload clears latestRcvPartial, yet 904 & 9048 stay held!
+      const finalUnrelated = await co.upload('compras-otra-2.csv', [
+        RCV_HEADER,
+        '33;22.222.222-2;Tercer Proveedor SpA;9050;01/11/2026;01/11/2026;400000',
+      ]);
+      expect(finalUnrelated.json.status).toBe('complete');
+      for (const heldFolio of ['904', '9048']) {
+        expect((await co.byFolio(heldFolio)).readiness).toMatchObject({
+          light: 'amarillo',
+          state: 'retenida',
+          blockers: ['RCV_SNAPSHOT_PARTIAL'],
+        });
+      }
+      expect((await co.byFolio('9049')).readiness).toMatchObject({
+        light: 'verde',
+        state: 'por_aprobar',
+      });
+      expect((await co.byFolio('9050')).readiness).toMatchObject({
+        light: 'verde',
+        state: 'por_aprobar',
+      });
+    }
+
+    // P1 #9: POST /api/ingest/bank-statement rejects another company's bank statement with 422 without writing
+    {
+      const co = await company();
+      await co.upload('compras.csv', [RCV_HEADER, invoice('913', 1_000_000)]);
+      await co.uploadRpetc([]);
+      const otherCompanyBankCsv = [
+        'RUT: 77.111.222-6',
+        BANK_HEADER,
+        '03/11/2026;Pago Factura Folio 913;1.000.000;;76.086.428-5;913;OP-WRONG-913',
+      ].join('\n');
+      const snapsBefore = await co.countRows('source_snapshots');
+      const res = await co.post('/api/ingest/bank-statement', {
+        format: 'csv',
+        content: otherCompanyBankCsv,
+        status: 'complete',
+      });
+      expect(res).toMatchObject({
+        status: 422,
+        json: { error: 'UPLOAD_WRONG_ENTITY', expectedRut: '76111222-8', detectedRut: '77111222-6' },
+      });
+      expect(await co.countRows('source_snapshots')).toBe(snapsBefore);
+      expect((await co.byFolio('913')).readiness.state).toBe('por_aprobar');
+    }
+
+    // P1 #13: recorded batch cannot be re-downloaded (GET /csv or idempotencyKey replay) after an invoice is ceded
+    {
+      const co = await company();
+      await co.upload('compras.csv', [RCV_HEADER, invoice('909', 1_000_000)]);
+      await co.uploadRpetc([]);
+      const id909 = await co.approve('909');
+      const exp = await co.post('/api/export/payment-batch', {
+        obligationIds: [id909],
+        idempotencyKey: 'batch-909-idem',
+      });
+      expect(exp.status).toBe(200);
+      const batchId = exp.headers.get('x-cotejo-batch-id')!;
+
+      // Now 909 is ceded -> turns red
+      await co.uploadRpetc([{ issuerRut: '76086428-5', folio: '909' }]);
+      expect((await co.byFolio('909')).readiness).toMatchObject({ light: 'rojo', state: 'cedida' });
+
+      // Both GET /api/payment-batches/:id/csv and idempotent replay MUST return 409
+      const csvAgain = await co.get(`/api/payment-batches/${batchId}/csv`);
+      expect(csvAgain.status).toBe(409);
+      expect(JSON.parse(csvAgain.text)).toMatchObject({ error: 'PAYMENT_BATCH_BLOCKED' });
+
+      const replay = await co.post('/api/export/payment-batch', {
+        obligationIds: [id909],
+        idempotencyKey: 'batch-909-idem',
+      });
+      expect(replay).toMatchObject({ status: 409, json: { error: 'PAYMENT_BATCH_BLOCKED' } });
+
+      // Audit record stays available
+      expect((await co.get(`/api/payment-batches/${batchId}`)).status).toBe(200);
+    }
+
+    // P2 #10: expired verdicts are reported as missing_evidence (stale) by check_cession, get_exception_queue and GET /api/queue
+    {
+      const co = await company();
+      await co.upload('compras.csv', [RCV_HEADER, invoice('910', 1_000_000)]);
+      const expRes = await co.post('/api/ingest/rpetc', {
+        format: 'csv',
+        content: siiCessionsTxt(),
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+        validForHours: 0.0002, // ~0.72 seconds
+      });
+      expect(expRes.status).toBe(200);
+      await new Promise((resolve) => setTimeout(resolve, 900));
+
+      const item910 = await co.byFolio('910');
+      expect(item910.readiness.state).toBe('sin_verificar');
+
+      const checked = await mcpCall(co, 'check_cession', { obligationId: item910.obligationId });
+      expect(checked.latestAssessment).toMatchObject({
+        result: 'missing_evidence',
+        reasonCode: 'RPETC_SNAPSHOT_STALE',
+        cleanValidUntil: null,
+      });
+
+      const excQueue = await mcpCall(co, 'get_exception_queue', { includeClean: false });
+      expect(excQueue.items.map((i: Json) => i.obligationId)).toContain(item910.obligationId);
+
+      const apiQueue = JSON.parse(
+        (await co.get('/api/queue?results=exception,missing_evidence')).text,
+      ) as Json;
+      const qItem = apiQueue.items.find((i: Json) => i.obligationId === item910.obligationId);
+      expect(qItem?.latestAssessment).toMatchObject({
+        result: 'missing_evidence',
+        reasonCode: 'RPETC_SNAPSHOT_STALE',
+        cleanValidUntil: null,
+      });
+    }
   });
 });

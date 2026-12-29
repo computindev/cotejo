@@ -15,7 +15,19 @@ export const ParsedRpetcCessionSchema = z.object({
 });
 export type ParsedRpetcCession = z.infer<typeof ParsedRpetcCessionSchema>;
 
+/** What was asked to the SII, as declared by the first line of its TXT export. */
+export interface RpetcQuery {
+  holderRut: string;
+  /** `DEUDOR`, `CEDENTE` or `CESIONARIO`. Only `DEUDOR` lists the invoices this company owes. */
+  role: string;
+  /** Inclusive calendar days, `YYYY-MM-DD`. */
+  from: string;
+  to: string;
+}
+
 export interface RpetcParseResult {
+  /** Null when the file does not say what it covers; it can then never turn an invoice green. */
+  query: RpetcQuery | null;
   cessions: ParsedRpetcCession[];
   warnings: string[];
   payloadSha256: string;
@@ -58,9 +70,55 @@ function looksLikeHtml(content: string): boolean {
   return /<(?:!doctype\s+html|html|head|body|form|script)\b/i.test(content);
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** `DATOS_CONSULTA; RUT=...;TIPO_CONSULTA=DEUDOR;DESDE_DDMMAAAA=01112026;HASTA_DDMMAAAA=30112026` */
+function parseQueryLine(line: string): RpetcQuery | null {
+  const params = new Map(
+    line.split(';').map((part) => {
+      const [key = '', value = ''] = part.split('=');
+      return [key.trim().toUpperCase(), value.trim()] as const;
+    }),
+  );
+  const day = (key: string): string =>
+    parseChileanDate((params.get(key) ?? '').replace(/^(\d{2})(\d{2})(\d{4})$/, '$1/$2/$3'))
+      .toISOString()
+      .slice(0, 10);
+  try {
+    const query = {
+      holderRut: normalizeRut(params.get('RUT') ?? ''),
+      role: (params.get('TIPO_CONSULTA') ?? '').toUpperCase(),
+      from: day('DESDE_DDMMAAAA'),
+      to: day('HASTA_DDMMAAAA'),
+    };
+    return query.from <= query.to ? query : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Half-open [start, end) UTC-midnight window, as stored in `source_snapshots`. */
+export function rpetcQueryWindow(query: RpetcQuery): { windowStart: Date; windowEnd: Date } {
+  return {
+    windowStart: new Date(`${query.from}T00:00:00Z`),
+    windowEnd: new Date(Date.parse(`${query.to}T00:00:00Z`) + DAY_MS),
+  };
+}
+
+/** The SII separates several e-mails with the same `;` it uses between columns. */
+function splitSiiTxtLine(line: string): string[] {
+  const cells: string[] = [];
+  for (const cell of line.split(';')) {
+    if (cell.includes('@') && cells.at(-1)?.includes('@')) cells[cells.length - 1] += `,${cell}`;
+    else cells.push(cell);
+  }
+  return cells;
+}
+
 /**
  * Parses SII RPETC (Registro Público Electrónico de Transferencia de Créditos) CSV exports.
- * Supports `;` or `,` delimiters with RFC-4180 quote handling.
+ * Reads the SII's own TXT ("Consulta de Cesiones en Período") and simpler `;` or `,` tables.
+ * Every row counts as a cession whatever its ESTADO_CESION: blocking one too many is safe.
  *
  * Fail-closed: empty payloads, HTML error pages, and malformed/non-header 1-line payloads
  * emit a `MALFORMED_RPETC_CSV` warning so callers downgrade `complete` -> `partial`
@@ -70,13 +128,17 @@ export function parseSiiRpetcCsv(csvContent: string): RpetcParseResult {
   const cleanContent = csvContent.replace(/^\uFEFF/, '');
   const payloadSha256 = crypto.createHash('sha256').update(cleanContent).digest('hex');
 
-  const lines = cleanContent
+  const allLines = cleanContent
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
+  const hasQueryLine = /^DATOS_CONSULTA\s*;/i.test(allLines[0] ?? '');
+  const query = hasQueryLine ? parseQueryLine(allLines[0]!) : null;
+  const lines = hasQueryLine ? allLines.slice(1) : allLines;
 
   if (lines.length === 0) {
     return {
+      query,
       cessions: [],
       warnings: ['MALFORMED_RPETC_CSV: empty RPETC CSV payload'],
       payloadSha256,
@@ -85,6 +147,7 @@ export function parseSiiRpetcCsv(csvContent: string): RpetcParseResult {
 
   if (looksLikeHtml(cleanContent)) {
     return {
+      query,
       cessions: [],
       warnings: ['MALFORMED_RPETC_CSV: HTML payload received instead of RPETC CSV'],
       payloadSha256,
@@ -105,15 +168,17 @@ export function parseSiiRpetcCsv(csvContent: string): RpetcParseResult {
     );
   };
 
-  const colIssuerRut = findCol(['rut_emisor', 'rut_cedente', 'rut_proveedor']);
+  // In the SII TXT, VENDEDOR issued the invoice; CEDENTE may already be a factoring company.
+  const isSiiTxt = headers.includes('vendedor') && headers.includes('estado_cesion');
+  const colIssuerRut = findCol(isSiiTxt ? ['vendedor'] : ['rut_emisor', 'rut_cedente', 'rut_proveedor']);
   const colDocType = findCol(['tipo_dte', 'tipo_doc', 'tipo_documento']);
   const colFolio = findCol(['folio']);
-  const colCessRut = findCol(['rut_cesionario', 'rut_factoring']);
+  const colCessRut = findCol(isSiiTxt ? ['cesionario'] : ['rut_cesionario', 'rut_factoring']);
   const colCessName = findCol(
-    ['razon_social_cesionario', 'nombre_cesionario', 'cesionario'],
+    ['rz_cesionario', 'razon_social_cesionario', 'nombre_cesionario', 'cesionario'],
     [colCessRut],
   );
-  const colDate = findCol(['fecha_cesion', 'fecha_anotacion', 'fecha']);
+  const colDate = findCol(['fch_cesion', 'fecha_cesion', 'fecha_anotacion', 'fecha']);
 
   if (
     colIssuerRut < 0 ||
@@ -124,6 +189,7 @@ export function parseSiiRpetcCsv(csvContent: string): RpetcParseResult {
     colDate < 0
   ) {
     return {
+      query,
       cessions: [],
       warnings: [
         `MALFORMED_RPETC_CSV: Missing required SII RPETC columns. Found headers: ${headers.join(', ')}`,
@@ -134,7 +200,7 @@ export function parseSiiRpetcCsv(csvContent: string): RpetcParseResult {
 
   if (lines.length < 2) {
     // Valid header-only RPETC export (zero cessions recorded in period)
-    return { cessions: [], warnings: [], payloadSha256 };
+    return { query, cessions: [], warnings: [], payloadSha256 };
   }
 
   const cessions: ParsedRpetcCession[] = [];
@@ -142,8 +208,11 @@ export function parseSiiRpetcCsv(csvContent: string): RpetcParseResult {
 
   for (let idx = 1; idx < lines.length; idx += 1) {
     const rawLine = lines[idx]!;
-    const cells = splitCsvLine(rawLine, delimiter);
+    const cells = isSiiTxt ? splitSiiTxtLine(rawLine) : splitCsvLine(rawLine, delimiter);
     try {
+      if (isSiiTxt && cells.length !== headers.length) {
+        throw new Error(`expected ${headers.length} columns, found ${cells.length}`);
+      }
       cessions.push(
         ParsedRpetcCessionSchema.parse({
           issuerRut: normalizeRut(cells[colIssuerRut] ?? ''),
@@ -162,7 +231,7 @@ export function parseSiiRpetcCsv(csvContent: string): RpetcParseResult {
     }
   }
 
-  return { cessions, warnings, payloadSha256 };
+  return { query, cessions, warnings, payloadSha256 };
 }
 
 function extractXmlTag(block: string, tag: string): string | null {
@@ -195,7 +264,7 @@ export function parseSiiRpetcXml(xmlContent: string): RpetcParseResult {
     warnings.push(
       'UNRECOGNIZED_RPETC_XML: payload does not contain a recognized SII RPETC/AEC XML envelope (<AEC>, <EnvioAEC>, <Cesiones>, <DTECedido>, or <Cesion>)',
     );
-    return { cessions: [], warnings, payloadSha256 };
+    return { query: null, cessions: [], warnings, payloadSha256 };
   }
 
   const blocks = xmlContent.match(/<Cesion\b[\s\S]*?<\/Cesion>/gi) ?? [];
@@ -234,5 +303,5 @@ export function parseSiiRpetcXml(xmlContent: string): RpetcParseResult {
     }
   }
 
-  return { cessions, warnings, payloadSha256 };
+  return { query: null, cessions, warnings, payloadSha256 };
 }

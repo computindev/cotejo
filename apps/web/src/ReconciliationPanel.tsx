@@ -7,7 +7,9 @@ import {
   useReactTable,
 } from '@tanstack/react-table';
 import {
+  assignPendingBankOutflow,
   describeReconciliationReason,
+  fetchPendingBankOutflows,
   fetchReconciliation,
   ingestBankStatement,
   isBankSnapshotFresh,
@@ -105,6 +107,14 @@ export function ReconciliationPanel({
     message: string;
   } | null>(null);
 
+  // Pending / ambiguous bank outflow assignment state
+  const [assignOutflowId, setAssignOutflowId] = useState('');
+  const [assignObligationId, setAssignObligationId] = useState('');
+  const [assignFeedback, setAssignFeedback] = useState<{
+    kind: 'success' | 'error';
+    message: string;
+  } | null>(null);
+
   // Fetch full entity list once and derive the exception-first view via useMemo so DTE 61
   // credit notes stay available for the inline linker without redundant double-fetching.
   const reconQuery = useQuery({
@@ -112,6 +122,35 @@ export function ReconciliationPanel({
     queryFn: () => fetchReconciliation('all'),
     staleTime: 20_000,
     retry: false,
+  });
+
+  const pendingOutflowsQuery = useQuery({
+    queryKey: ['reconciliation', 'pendingOutflows'],
+    queryFn: fetchPendingBankOutflows,
+    staleTime: 20_000,
+    retry: false,
+  });
+
+  const assignOutflowMutation = useMutation({
+    mutationFn: assignPendingBankOutflow,
+    onSuccess: (data) => {
+      setAssignFeedback({
+        kind: 'success',
+        message: `Pago asignado correctamente (evidencia ${data.evidenceId.slice(0, 8)}…).`,
+      });
+      setAssignOutflowId('');
+      setAssignObligationId('');
+      void queryClient.invalidateQueries({ queryKey: ['reconciliation'] });
+      void queryClient.invalidateQueries({ queryKey: ['semaforo'] });
+      void queryClient.invalidateQueries({ queryKey: ['queue'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+    onError: (err) => {
+      setAssignFeedback({
+        kind: 'error',
+        message: err instanceof Error ? err.message : String(err),
+      });
+    },
   });
 
   const ingestMutation = useMutation({
@@ -775,6 +814,104 @@ export function ReconciliationPanel({
           )}
         </form>
       </section>
+
+      {/* Pending / Ambiguous Bank Outflow Assignment */}
+      {(pendingOutflowsQuery.data?.items.length ?? 0) > 0 && (
+        <section className="panel" aria-label="Asignar Pago Bancario Pendiente">
+          <div className="panel-header">
+            <h2 className="panel-title">
+              Pagos Bancarios Pendientes o Ambiguos ({pendingOutflowsQuery.data!.items.length})
+            </h2>
+          </div>
+          <form
+            className="policy-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!assignOutflowId || !assignObligationId) return;
+              assignOutflowMutation.mutate({
+                unmatchedOutflowId: assignOutflowId,
+                obligationId: assignObligationId,
+              });
+            }}
+          >
+            <div className="form-row">
+              <label className="field">
+                <span className="field-label">Pago Bancario Pendiente</span>
+                <select
+                  className="select mono"
+                  value={assignOutflowId}
+                  onChange={(e) => setAssignOutflowId(e.target.value)}
+                >
+                  <option value="">Seleccionar pago bancario…</option>
+                  {pendingOutflowsQuery.data!.items.map((tx) => (
+                    <option key={tx.id} value={tx.id}>
+                      ${tx.amountClp.toLocaleString('es-CL')} CLP ·{' '}
+                      {tx.counterpartyRut ?? 'Sin RUT'} · {tx.description || tx.fitId}
+                      {tx.candidateObligationIds.length > 1
+                        ? ` (${tx.candidateObligationIds.length} candidatas)`
+                        : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="field">
+                <span className="field-label">Factura / Obligación Destino</span>
+                <select
+                  className="select mono"
+                  value={assignObligationId}
+                  onChange={(e) => setAssignObligationId(e.target.value)}
+                >
+                  <option value="">Seleccionar factura destino…</option>
+                  {payableOptions.map((obl) => (
+                    <option key={obl.obligationId} value={obl.obligationId}>
+                      Folio {obl.folio} ({obl.documentType.toUpperCase()}) · {obl.issuerRut} · Neto
+                      ${obl.netPayableClp.toLocaleString('es-CL')} CLP
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <button
+                type="submit"
+                className="btn btn-primary"
+                style={{ alignSelf: 'flex-end' }}
+                disabled={
+                  assignOutflowMutation.isPending || !assignOutflowId || !assignObligationId
+                }
+              >
+                {assignOutflowMutation.isPending ? 'Asignando…' : 'Asignar Pago y Reevaluar'}
+              </button>
+            </div>
+
+            {assignFeedback && (
+              <div
+                className={`alert ${
+                  assignFeedback.kind === 'error' ? 'alert-danger' : 'alert-success'
+                }`}
+                role={assignFeedback.kind === 'error' ? 'alert' : 'status'}
+                style={{ marginBottom: 0, marginTop: 10 }}
+              >
+                <div className="alert-head">
+                  <h4 className="alert-title">
+                    {assignFeedback.kind === 'error'
+                      ? 'No se pudo asignar el pago'
+                      : 'Pago bancario asignado'}
+                  </h4>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setAssignFeedback(null)}
+                  >
+                    Cerrar
+                  </button>
+                </div>
+                <p style={{ margin: 0 }}>{assignFeedback.message}</p>
+              </div>
+            )}
+          </form>
+        </section>
+      )}
 
       {/* Filter Header + Reconciliation Table */}
       <div className="policy-list-bar">

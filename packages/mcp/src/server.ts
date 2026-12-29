@@ -54,6 +54,10 @@ export const READ_ONLY_MCP_TOOLS = [
   'propose_decision_draft',
 ] as const;
 
+const READ_ONLY = { readOnlyHint: true, openWorldHint: false } as const;
+/** Writes nothing itself, but returns a link a person can use to record a decision. */
+const DRAFT_ONLY = { readOnlyHint: false, destructiveHint: false, openWorldHint: false } as const;
+
 export interface CreateCotejoMcpOptions {
   pool: pg.Pool;
   scope: TenantScope;
@@ -109,6 +113,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       documentType: z.enum(['dte_33', 'dte_34', 'dte_61', 'dte_56', 'dte_39', 'other']).optional(),
       folio: z.string().optional(),
     },
+    READ_ONLY,
     async (args) => {
       let targetId = args.obligationId;
       if (!targetId) {
@@ -168,8 +173,22 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       const cessionAssessments = pack.assessments.filter(
         (a) => a.controlKey === 'cl.sii.rpetc_cession',
       );
-      const latestAssessment =
+      const rawLatestAssessment =
         cessionAssessments[cessionAssessments.length - 1] ?? null;
+      // Hard Invariant #1: never report `clean` after `cleanValidUntil` has expired.
+      const latestAssessment =
+        rawLatestAssessment?.result === 'clean' &&
+        (!rawLatestAssessment.cleanValidUntil ||
+          rawLatestAssessment.cleanValidUntil.getTime() <= pack.asOfRecordedAt.getTime())
+          ? {
+              ...rawLatestAssessment,
+              result: 'missing_evidence',
+              reasonCode: 'RPETC_SNAPSHOT_STALE',
+              summary:
+                'RPETC clean verdict has expired; fresh complete RPETC evidence is required.',
+              cleanValidUntil: null,
+            }
+          : rawLatestAssessment;
       const latestDecision = pack.decisions[pack.decisions.length - 1] ?? null;
       const latestDecisionEvent = latestDecision
         ? latestDecision.events[latestDecision.events.length - 1] ?? null
@@ -210,6 +229,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       includeClean: z.boolean().optional().default(false),
       limit: z.number().int().min(1).max(200).optional().default(50),
     },
+    READ_ONLY,
     async (args) => {
       const results: Array<'clean' | 'exception' | 'missing_evidence' | 'not_applicable'> =
         args.includeClean
@@ -247,6 +267,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       obligationId: z.string().uuid(),
       asOfIso: z.string().datetime().optional(),
     },
+    READ_ONLY,
     async (args) => {
       const pack = await getObligationAuditPack(
         pool,
@@ -272,6 +293,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
     {
       includeArchived: z.boolean().optional().default(false),
     },
+    READ_ONLY,
     async (args) => {
       const allPolicies = await listRuleVersions(pool, scope);
       const policies = args.includeArchived
@@ -316,6 +338,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       rationale: z.string().min(3).max(1000),
       agentLabel: z.string().min(1).max(120).optional().default('external-mcp-agent'),
     },
+    DRAFT_ONLY,
     async (args) => {
       const draft = await createDecisionDraft(
         { pool, scope, webBaseUrl, draftSigningSecret },
@@ -358,6 +381,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       limit: z.number().int().min(1).max(200).optional().default(50),
       offset: z.number().int().min(0).optional().default(0),
     },
+    READ_ONLY,
     async ({ light, obligationId, folio, issuerRut, limit, offset }) => {
       const semaforo = await loadSemaforo(pool, scope, {
         ...(light ? { light } : {}),
@@ -377,6 +401,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
     {
       obligationId: z.string().uuid(),
     },
+    READ_ONLY,
     async (args) => {
       const rec = await getObligationReconciliation(pool, scope, args.obligationId);
       if (!rec) {
@@ -432,6 +457,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       includeClean: z.boolean().optional().default(false),
       limit: z.number().int().min(1).max(200).optional().default(50),
     },
+    READ_ONLY,
     async (args) => {
       const results: Array<'clean' | 'exception' | 'missing_evidence' | 'not_applicable'> =
         args.includeClean
@@ -470,6 +496,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       obligationId: z.string().uuid(),
       windowDays: z.number().int().min(0).max(365).optional().default(7),
     },
+    READ_ONLY,
     async (args) => {
       const dup = await getObligationDuplicateStatus(pool, scope, args.obligationId, {
         windowDays: args.windowDays,
@@ -529,6 +556,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       windowDays: z.number().int().min(0).max(365).optional().default(7),
       limit: z.number().int().min(1).max(200).optional().default(50),
     },
+    READ_ONLY,
     async (args) => {
       const results: Array<'clean' | 'exception' | 'missing_evidence' | 'not_applicable'> =
         args.includeClean
@@ -568,6 +596,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
     {
       obligationId: z.string().uuid(),
     },
+    READ_ONLY,
     async (args) => {
       const cw = await getObligationClaimWindowStatus(pool, scope, args.obligationId);
       if (!cw) {
@@ -626,6 +655,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       includeClean: z.boolean().optional().default(false),
       limit: z.number().int().min(1).max(200).optional().default(50),
     },
+    READ_ONLY,
     async (args) => {
       const results: Array<'clean' | 'exception' | 'missing_evidence' | 'not_applicable'> =
         args.includeClean

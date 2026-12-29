@@ -3,13 +3,13 @@ import { useQuery } from '@tanstack/react-query';
 import {
   fetchDigest,
   fetchSemaforo,
-  type Coverage,
   type ReadinessLight,
 } from '../cockpit-api';
 import {
   LIGHT_COPY,
   SOURCE_COPY,
   describeError,
+  describeSource,
   formatClp,
   formatWhen,
   invoiceCount,
@@ -20,13 +20,6 @@ import { InvoiceCard } from './InvoiceCard';
 
 const PAGE_SIZE = 50;
 const MAIN_LIGHTS = ['verde', 'amarillo', 'rojo'] as const;
-
-function sourceStatus(snapshot: Coverage[keyof Coverage]): string {
-  if (!snapshot) return 'falta subir';
-  if (!snapshot.fresh) return 'vencido';
-  if (snapshot.status !== 'complete') return 'incompleto';
-  return `al día hasta ${formatWhen(snapshot.validUntil)}`;
-}
 
 function DigestBox() {
   const digestQuery = useQuery({ queryKey: ['digest'], queryFn: fetchDigest });
@@ -96,7 +89,7 @@ export function SemaforoHome({
       <div className="page">
         <section className="card empty-home">
           <h1 className="page-title">Empieza subiendo tus archivos</h1>
-          <p>Sube tu Registro de Compras y el archivo de cesiones del SII. No necesitas claves.</p>
+          <p>Sube primero tu Registro de Compras. Con esas facturas te diremos qué meses de cesiones pedir al SII. No necesitas claves.</p>
           <button type="button" className="btn btn-primary btn-lg" onClick={onUpload}>
             Cargar archivos
           </button>
@@ -148,14 +141,15 @@ export function SemaforoHome({
       </fieldset>
 
       <section className="source-strip" aria-label="Vigencia de tus archivos">
-        {(['sii_rcv', 'sii_rpetc', 'bank_feed'] as const).map((source) => (
-          <span key={source} className="status-chip">
-            <span aria-hidden="true">
-              {coverage[source]?.fresh && coverage[source]?.status === 'complete' ? '✓' : '!'}
-            </span>{' '}
-            {SOURCE_COPY[source]}: {sourceStatus(coverage[source])}
-          </span>
-        ))}
+        {(['sii_rcv', 'sii_rpetc', 'bank_feed'] as const).map((source) => {
+          const status = describeSource(source, coverage, data.rpetcPeriods);
+          return (
+            <span key={source} className="status-chip">
+              <span aria-hidden="true">{status.ok ? '✓' : '!'}</span> {SOURCE_COPY[source]}:{' '}
+              {status.text}
+            </span>
+          );
+        })}
         <button type="button" className="btn btn-sm" onClick={onUpload}>
           Actualizar
         </button>

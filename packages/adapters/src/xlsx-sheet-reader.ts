@@ -36,7 +36,8 @@ export type XlsxExtractionErrorCode =
   | 'XLSX_ZIP64_UNSUPPORTED'
   | 'XLSX_UNSUPPORTED_COMPRESSION'
   | 'XLSX_CRC_MISMATCH'
-  | 'XLSX_MISSING_SHEET';
+  | 'XLSX_MISSING_SHEET'
+  | 'XLSX_UNREADABLE_SHEET';
 
 export class XlsxExtractionError extends Error {
   readonly code: XlsxExtractionErrorCode;
@@ -52,6 +53,8 @@ export interface XlsxFirstSheetCsv {
   sheetName: string;
   rowCount: number;
   warnings: string[];
+  /** The other sheets, which are not extracted: their rows with data, or null when one cannot be opened or interpreted. */
+  otherSheets: { position: number; name: string; rows: string[] | null }[];
 }
 
 interface ZipEntry {
@@ -456,31 +459,33 @@ export function extractXlsxFirstSheetToCsv(bytes: Uint8Array): XlsxFirstSheetCsv
   let sheetName = 'Sheet1';
   let sheetPath = 'xl/worksheets/sheet1.xml';
   let date1904 = false;
+  let otherSheets: { name: string | undefined; path: string | null }[] = [];
   if (workbookXml) {
     const prMatch = /<workbookPr\b([^>]*?)\/?>/.exec(workbookXml);
     if (prMatch) {
       const v = parseAttributes(prMatch[1] ?? '').get('date1904');
       date1904 = v === '1' || v === 'true';
     }
-    const sheetMatch = /<sheet\b([^>]*?)\/?>/.exec(workbookXml);
-    if (!sheetMatch) {
+    const relsXml = readPart('xl/_rels/workbook.xml.rels') ?? '';
+    const targets = new Map(
+      [...relsXml.matchAll(/<Relationship\b([^>]*?)\/?>/g)].map((m) => {
+        const relAttrs = parseAttributes(m[1] ?? '');
+        return [relAttrs.get('Id'), relAttrs.get('Target')];
+      }),
+    );
+    const sheets = [...workbookXml.matchAll(/<sheet\b([^>]*?)\/?>/g)].map((m) => {
+      const attrs = parseAttributes(m[1] ?? '');
+      const relId = attrs.get('r:id') ?? [...attrs.entries()].find(([k]) => k.endsWith(':id'))?.[1];
+      const target = relId && targets.get(relId);
+      return { name: attrs.get('name'), path: target ? resolveRelTarget(target) : null };
+    });
+    const [first, ...rest] = sheets;
+    if (!first) {
       throw new XlsxExtractionError('XLSX_MISSING_SHEET', 'workbook declares no worksheets');
     }
-    const sheetAttrs = parseAttributes(sheetMatch[1] ?? '');
-    sheetName = sheetAttrs.get('name') ?? sheetName;
-    const relId = sheetAttrs.get('r:id') ?? [...sheetAttrs.entries()].find(([k]) => k.endsWith(':id'))?.[1];
-    const relsXml = readPart('xl/_rels/workbook.xml.rels');
-    if (relId && relsXml) {
-      const relRe = /<Relationship\b([^>]*?)\/?>/g;
-      let rm: RegExpExecArray | null;
-      while ((rm = relRe.exec(relsXml)) !== null) {
-        const relAttrs = parseAttributes(rm[1] ?? '');
-        if (relAttrs.get('Id') === relId && relAttrs.get('Target')) {
-          sheetPath = resolveRelTarget(relAttrs.get('Target')!);
-          break;
-        }
-      }
-    }
+    sheetName = first.name ?? sheetName;
+    sheetPath = first.path ?? sheetPath;
+    otherSheets = rest;
   } else {
     pushWarning('XLSX_NO_WORKBOOK: xl/workbook.xml missing; falling back to xl/worksheets/sheet1.xml');
   }
@@ -497,86 +502,112 @@ export function extractXlsxFirstSheetToCsv(bytes: Uint8Array): XlsxFirstSheetCsv
   const dateStyles = stylesXml ? parseDateStyles(stylesXml) : [];
 
   // 3. Worksheet rows.
-  const sheetDataMatch = /<sheetData\b[^>]*?(?:\/>|>([\s\S]*?)<\/sheetData>)/.exec(sheetXml);
-  const sheetData = sheetDataMatch?.[1] ?? '';
-  const rowRe = /<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g;
-  const cellRe = /<c(?=[\s/>])([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
-  const lines: string[] = [];
-  let rowCount = 0;
-  let columnWarningEmitted = false;
-  let rm: RegExpExecArray | null;
+  const readRows = (xml: string): string[] => {
+    const sheetDataMatch = /<sheetData\b[^>]*?(?:\/>|>([\s\S]*?)<\/sheetData>)/.exec(xml);
+    const sheetData = sheetDataMatch?.[1] ?? '';
+    const rowRe = /<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/g;
+    const cellRe = /<c(?=[\s/>])([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
+    const lines: string[] = [];
+    let rowCount = 0;
+    let columnWarningEmitted = false;
+    let rm: RegExpExecArray | null;
 
-  while ((rm = rowRe.exec(sheetData)) !== null) {
-    rowCount += 1;
-    if (rowCount > XLSX_LIMITS.maxRows) {
-      throw new XlsxExtractionError(
-        'XLSX_TOO_MANY_ROWS',
-        `worksheet has more than ${XLSX_LIMITS.maxRows} rows`,
-      );
-    }
-    const rowBody = rm[1] ?? '';
-    const cells: string[] = [];
-    let nextCol = 0;
-    let cm: RegExpExecArray | null;
-    cellRe.lastIndex = 0;
-    while ((cm = cellRe.exec(rowBody)) !== null) {
-      const attrs = parseAttributes(cm[1] ?? '');
-      const body = cm[2] ?? '';
-      const ref = attrs.get('r');
-      const colIdx = (ref ? columnIndexFromRef(ref) : null) ?? nextCol;
-      nextCol = colIdx + 1;
-      if (colIdx >= XLSX_LIMITS.maxColumns) {
-        if (!columnWarningEmitted) {
-          pushWarning(`XLSX_COLUMNS_TRUNCATED: cells beyond column ${XLSX_LIMITS.maxColumns} ignored`);
-          columnWarningEmitted = true;
-        }
-        continue;
+    while ((rm = rowRe.exec(sheetData)) !== null) {
+      rowCount += 1;
+      if (rowCount > XLSX_LIMITS.maxRows) {
+        throw new XlsxExtractionError(
+          'XLSX_TOO_MANY_ROWS',
+          `worksheet has more than ${XLSX_LIMITS.maxRows} rows`,
+        );
       }
+      // Rows that Excel leaves out keep their place, so "fila 12" is row 12 of the sheet.
+      const position = Number(parseAttributes(rm[1] ?? '').get('r'));
+      while (position <= XLSX_LIMITS.maxRows && lines.length < position - 1) lines.push('');
+      const rowBody = rm[2] ?? '';
+      const cells: string[] = [];
+      let nextCol = 0;
+      let cm: RegExpExecArray | null;
+      cellRe.lastIndex = 0;
+      while ((cm = cellRe.exec(rowBody)) !== null) {
+        const attrs = parseAttributes(cm[1] ?? '');
+        const body = cm[2] ?? '';
+        const ref = attrs.get('r');
+        const colIdx = (ref ? columnIndexFromRef(ref) : null) ?? nextCol;
+        nextCol = colIdx + 1;
+        if (colIdx >= XLSX_LIMITS.maxColumns) {
+          if (!columnWarningEmitted) {
+            pushWarning(`XLSX_COLUMNS_TRUNCATED: cells beyond column ${XLSX_LIMITS.maxColumns} ignored`);
+            columnWarningEmitted = true;
+          }
+          continue;
+        }
 
-      const type = attrs.get('t') ?? 'n';
-      const vMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(body);
-      const rawV = vMatch ? decodeXmlText(vMatch[1] ?? '') : null;
-      let value = '';
+        const type = attrs.get('t') ?? 'n';
+        const vMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(body);
+        const rawV = vMatch ? decodeXmlText(vMatch[1] ?? '') : null;
+        let value = '';
 
-      if (type === 's') {
-        const sIdx = rawV !== null ? Number(rawV) : Number.NaN;
-        if (Number.isInteger(sIdx) && sIdx >= 0 && sIdx < sharedStrings.length) {
-          value = sharedStrings[sIdx]!;
+        if (type === 's') {
+          const sIdx = rawV !== null ? Number(rawV) : Number.NaN;
+          if (Number.isInteger(sIdx) && sIdx >= 0 && sIdx < sharedStrings.length) {
+            value = sharedStrings[sIdx]!;
+          } else if (rawV !== null) {
+            pushWarning(`XLSX_BAD_SHARED_STRING: cell ${ref ?? '?'} references missing string ${rawV}`);
+          }
+        } else if (type === 'inlineStr') {
+          value = collectTextRuns(body);
+        } else if (type === 'str') {
+          value = rawV ?? '';
+        } else if (type === 'b') {
+          value = rawV === '1' ? 'TRUE' : rawV === '0' ? 'FALSE' : (rawV ?? '');
+        } else if (type === 'e') {
+          value = rawV ?? '';
+          pushWarning(`XLSX_CELL_ERROR: cell ${ref ?? '?'} contains spreadsheet error ${value}`);
+        } else if (type === 'd') {
+          value = rawV !== null ? isoToChileanDate(rawV) : '';
         } else if (rawV !== null) {
-          pushWarning(`XLSX_BAD_SHARED_STRING: cell ${ref ?? '?'} references missing string ${rawV}`);
+          const styleIdx = Number(attrs.get('s') ?? '0');
+          const isDate = Number.isInteger(styleIdx) && dateStyles[styleIdx] === true;
+          const numeric = Number(rawV);
+          if (isDate && Number.isFinite(numeric)) {
+            value = excelSerialToChileanDate(numeric, date1904) ?? formatNumeric(rawV);
+          } else {
+            value = formatNumeric(rawV);
+          }
+        } else if (/<f\b/.test(body)) {
+          pushWarning(`XLSX_FORMULA_WITHOUT_VALUE: cell ${ref ?? '?'} has no cached value`);
         }
-      } else if (type === 'inlineStr') {
-        value = collectTextRuns(body);
-      } else if (type === 'str') {
-        value = rawV ?? '';
-      } else if (type === 'b') {
-        value = rawV === '1' ? 'TRUE' : rawV === '0' ? 'FALSE' : (rawV ?? '');
-      } else if (type === 'e') {
-        value = rawV ?? '';
-        pushWarning(`XLSX_CELL_ERROR: cell ${ref ?? '?'} contains spreadsheet error ${value}`);
-      } else if (type === 'd') {
-        value = rawV !== null ? isoToChileanDate(rawV) : '';
-      } else if (rawV !== null) {
-        const styleIdx = Number(attrs.get('s') ?? '0');
-        const isDate = Number.isInteger(styleIdx) && dateStyles[styleIdx] === true;
-        const numeric = Number(rawV);
-        if (isDate && Number.isFinite(numeric)) {
-          value = excelSerialToChileanDate(numeric, date1904) ?? formatNumeric(rawV);
-        } else {
-          value = formatNumeric(rawV);
-        }
-      } else if (/<f\b/.test(body)) {
-        pushWarning(`XLSX_FORMULA_WITHOUT_VALUE: cell ${ref ?? '?'} has no cached value`);
+
+        while (cells.length < colIdx) cells.push('');
+        cells[colIdx] = value;
       }
 
-      while (cells.length < colIdx) cells.push('');
-      cells[colIdx] = value;
+      let last = cells.length - 1;
+      while (last >= 0 && (cells[last] ?? '').trim() === '') last -= 1;
+      lines.push(cells.slice(0, last + 1).map((c) => escapeCsvCell(c ?? '')).join(';'));
     }
+    // Empty means only plain rows and cells without content. Anything else is data that was not understood.
+    const isBlank = !lines.some((line) => /[^;\s]/.test(line));
+    if (isBlank && (!sheetDataMatch || /<(?!\/?(?:row|c)[\s/>])/.test(sheetData))) {
+      throw new XlsxExtractionError('XLSX_UNREADABLE_SHEET', 'worksheet has content that cannot be interpreted');
+    }
+    return lines;
+  };
 
-    let last = cells.length - 1;
-    while (last >= 0 && (cells[last] ?? '').trim() === '') last -= 1;
-    lines.push(cells.slice(0, last + 1).map((c) => escapeCsvCell(c ?? '')).join(';'));
-  }
+  const lines = readRows(sheetXml);
+  const firstSheetWarnings = [...warnings];
 
-  return { csv: lines.join('\n'), sheetName, rowCount, warnings };
+  // 4. The other sheets, last: whatever fails in them must not lose the first one.
+  const others = otherSheets.map(({ name, path }, i) => {
+    let rows: string[] | null = null;
+    try {
+      const xml = path && readPart(path);
+      if (xml) rows = readRows(xml).filter((line) => /[^;\s]/.test(line));
+    } catch {
+      // Too large, damaged or not understood: a person has to look at it.
+    }
+    return { position: i + 2, name: name ?? `Hoja ${i + 2}`, rows };
+  });
+
+  return { csv: lines.join('\n'), sheetName, rowCount: lines.length, warnings: firstSheetWarnings, otherSheets: others };
 }

@@ -8,6 +8,7 @@ import {
   fetchBatchHistoryDetail,
   fetchBatchHistoryList,
   reconcileSupersededBatch,
+  type BatchHistoryDetail,
   type PostExportReconciliationOutcome,
 } from './batch-history-api';
 import {
@@ -18,6 +19,7 @@ import {
   canSubmitReconciliation,
   classifyHistoryError,
   createHistorySingleFlightGuard,
+  mergeReconciliationIntoDetail,
   type HistoryNotice,
   type ReconciliationSelection,
 } from './batch-history-model';
@@ -185,6 +187,10 @@ export function BatchHistory({ canReconcile: canReconcileProp, entityScopeKey }:
       });
 
       if (result.kind === 'confirmed') {
+        queryClient.setQueryData<BatchHistoryDetail | undefined>(
+          ['batchHistory', scopeKey, 'detail', input.batchId],
+          (prev) => mergeReconciliationIntoDetail(prev, result.updated),
+        );
         setFeedbackByBatch((prev) => ({
           ...prev,
           [input.batchId]: {

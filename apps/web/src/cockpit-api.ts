@@ -543,6 +543,14 @@ export function fetchBatchProposals(limit = 50): Promise<BatchProposalList> {
   return getJson(`/api/payment-batches/proposals?limit=${safeLimit}`, BatchProposalListSchema);
 }
 
+export function fetchBatchProposal(proposalId: string): Promise<BatchProposalRecord> {
+  const validId = z.string().uuid().parse(proposalId);
+  return getJson(
+    `/api/payment-batches/proposals/${encodeURIComponent(validId)}`,
+    BatchProposalRecordSchema,
+  );
+}
+
 export async function approveBatchProposal(input: {
   proposalId: string;
   expectedBatchRevisionId: BatchRevisionId;

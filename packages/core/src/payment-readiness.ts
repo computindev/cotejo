@@ -235,6 +235,17 @@ function isActive(decision: ReadinessDecisionFact | null, action?: PriorDecision
   return action === undefined ? true : decision.action === action;
 }
 
+/** Independent decision facts also used when a projection must report every concurrent veto. */
+export function readinessDecisionFacts({ latestDecision: decision, latestBatchRecordedAt }: PaymentReadinessFacts) {
+  const approved = isActive(decision, 'approve_for_payment');
+  return {
+    approved,
+    markedDuplicate: isActive(decision, 'mark_duplicate'),
+    held: decision !== null && decision.status === 'active' && HOLD_ACTIONS.has(decision.action),
+    reapproved: latestBatchRecordedAt !== null && approved && decision !== null && decision.recordedAt > latestBatchRecordedAt,
+  };
+}
+
 function safeClp(value: number): number {
   if (!Number.isFinite(value) || value <= 0) return 0;
   return Math.trunc(value);
@@ -261,7 +272,7 @@ export function evaluatePaymentReadiness(
   const c3 = facts.duplicate;
   const c4 = facts.claimWindow;
   const decision = facts.latestDecision;
-  const hasActiveApproval = isActive(decision, 'approve_for_payment');
+  const { approved: hasActiveApproval, markedDuplicate, held, reapproved } = readinessDecisionFacts(facts);
 
   const caveats: ReadinessCaveat[] = [];
   if (creditNoteDeductionClp > 0 && netPayableClp > 0) caveats.push('CREDIT_NOTE_APPLIED');
@@ -329,7 +340,7 @@ export function evaluatePaymentReadiness(
   // Rule 3 — duplicate obligation / duplicate payment.
   const dupBlockers: ReadinessBlocker[] = [];
   if (c3?.result === 'exception') dupBlockers.push('DUPLICATE_OBLIGATION');
-  if (isActive(decision, 'mark_duplicate')) dupBlockers.push('MARKED_DUPLICATE');
+  if (markedDuplicate) dupBlockers.push('MARKED_DUPLICATE');
   if (c2?.result === 'exception' && DUPLICATE_RECONCILIATION_CODES.has(c2.reasonCode)) {
     dupBlockers.push(
       c2.reasonCode === 'DUPLICATE_PAYMENT_DETECTED'
@@ -366,9 +377,6 @@ export function evaluatePaymentReadiness(
 
   // Rule 8 — already exported in an immutable payment batch.
   if (facts.latestBatchRecordedAt) {
-    const batchMs = facts.latestBatchRecordedAt.getTime();
-    const reapproved =
-      hasActiveApproval && decision !== null && decision.recordedAt.getTime() > batchMs;
     if (!reapproved) {
       return build('en_nomina', ['ALREADY_IN_PAYMENT_BATCH'], 'none');
     }
@@ -376,7 +384,7 @@ export function evaluatePaymentReadiness(
   }
 
   // Rule 9 — held by a human decision or by a blocking claim-window exception.
-  if (decision && decision.status === 'active' && HOLD_ACTIONS.has(decision.action)) {
+  if (held) {
     return build('retenida', ['HELD_BY_DECISION'], 'review_hold');
   }
   if (c4?.result === 'exception') {

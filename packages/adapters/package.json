@@ -17,6 +17,10 @@
       "types": "./src/catalog/index.ts",
       "default": "./src/catalog/index.ts"
     },
+    "./connector": {
+      "types": "./src/connector/index.ts",
+      "default": "./src/connector/index.ts"
+    },
     "./live": {
       "types": "./src/live/index.ts",
       "default": "./src/live/index.ts"

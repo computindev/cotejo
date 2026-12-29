@@ -717,10 +717,10 @@ async function main() {
     await uploadFile(
       'rcv-period.csv',
       makeRcvCsv([
-        { folio: '5001', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -10)), amount: 1_000_000 },
-        { folio: '5002', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -9)), amount: 600_000 },
+        { folio: '5001', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -14)), amount: 1_000_000 },
+        { folio: '5002', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -13)), amount: 600_000 },
         { folio: '5003', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -75)), amount: 450_000 },
-        { folio: '5004', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -8)), amount: 800_000 },
+        { folio: '5004', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -12)), amount: 800_000 },
       ]),
     );
 

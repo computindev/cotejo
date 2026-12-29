@@ -2551,4 +2551,201 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(retProps[0]!.allocationKind).toBe('ambiguous_hold');
     expect(retProps[0]!.candidateObligationIds).toEqual(['obl-crsep-a', 'obl-crsep-b']);
   });
+
+  it('holds a 100-CLP return without folio when same-supplier separate payments A=100 compete with consolidated B=40 + C=60', () => {
+    const oblA = makeObligation({ id: 'obl-crs-a', folio: '9891', issuerRut: '76111222-8', amountClp: 100_000 });
+    const oblB = makeObligation({ id: 'obl-crs-b', folio: '9892', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblC = makeObligation({ id: 'obl-crs-c', folio: '9893', issuerRut: '76111222-8', amountClp: 60_000 });
+
+    const movPayA = makeMovement({
+      id: 'mov-crs-a',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9891',
+      description: 'TEF Factura 9891',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movPayB = makeMovement({
+      id: 'mov-crs-b',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9892',
+      description: 'TEF Factura 9892',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movPayC = makeMovement({
+      id: 'mov-crs-c',
+      amountClp: 60_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9893',
+      description: 'TEF Factura 9893',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movRet100 = makeMovement({
+      id: 'mov-crs-ret100',
+      direction: 'inflow',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Devolucion proveedor sin referencia',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movPayA, movPayB, movPayC, movRet100],
+    });
+
+    const retProps = props.filter((p) => p.movementId === 'mov-crs-ret100');
+    expect(retProps).toHaveLength(1);
+    expect(retProps[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(retProps[0]!.candidateObligationIds).toEqual(['obl-crs-a', 'obl-crs-b', 'obl-crs-c']);
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [movPayA, movPayB, movPayC, movRet100],
+      allocations: toPersisted(props, T2),
+      evaluatedAt: T2,
+    });
+    expect(evaluated.unresolvedAmbiguities).toHaveLength(1);
+    for (const d of evaluated.dossiers) {
+      expect(d.status).toBe('unknown');
+      expect(d.mayRepeatPayment).toBe(false);
+    }
+  });
+
+  it('holds a 100-CLP return without folio when exported batch {A=40, B=60} competes with separate payments {C=30, D=70}', () => {
+    const oblA = makeObligation({ id: 'obl-crb-a', folio: '9894', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-crb-b', folio: '9895', issuerRut: '76111222-8', amountClp: 60_000 });
+    const oblC = makeObligation({ id: 'obl-crb-c', folio: '9896', issuerRut: '76111222-8', amountClp: 30_000 });
+    const oblD = makeObligation({ id: 'obl-crb-d', folio: '9897', issuerRut: '76111222-8', amountClp: 70_000 });
+    const batchAB: ExportedBatchForReconciliation = {
+      batchId: 'batch-crb-ab',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-crb-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-crb-b', netAmountClp: 60_000 },
+      ],
+    };
+
+    const movPayAB = makeMovement({
+      id: 'mov-crb-ab',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Pago nomina proveedor',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movPayC = makeMovement({
+      id: 'mov-crb-c',
+      amountClp: 30_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9896',
+      description: 'TEF Factura 9896',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movPayD = makeMovement({
+      id: 'mov-crb-d',
+      amountClp: 70_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9897',
+      description: 'TEF Factura 9897',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movRet100 = makeMovement({
+      id: 'mov-crb-ret100',
+      direction: 'inflow',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Devolucion proveedor sin referencia',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC, oblD],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      existingAllocations: [],
+      newMovements: [movPayAB, movPayC, movPayD, movRet100],
+    });
+
+    const retProps = props.filter((p) => p.movementId === 'mov-crb-ret100');
+    expect(retProps).toHaveLength(1);
+    expect(retProps[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(retProps[0]!.candidateObligationIds).toEqual([
+      'obl-crb-a',
+      'obl-crb-b',
+      'obl-crb-c',
+      'obl-crb-d',
+    ]);
+  });
+
+  it('holds a 40-CLP return without folio when single payment A=40 competes with an unreversed 40-CLP installment of B=100 (paid 40+60)', () => {
+    const oblA = makeObligation({ id: 'obl-cri-a', folio: '9898', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-cri-b', folio: '9899', issuerRut: '76111222-8', amountClp: 100_000 });
+
+    const movPayA = makeMovement({
+      id: 'mov-cri-a',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9898',
+      description: 'TEF Factura 9898',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movPayB1 = makeMovement({
+      id: 'mov-cri-b1',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9899',
+      description: 'Abono Factura 9899',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movPayB2 = makeMovement({
+      id: 'mov-cri-b2',
+      amountClp: 60_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9899',
+      description: 'Saldo Factura 9899',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movRet40 = makeMovement({
+      id: 'mov-cri-ret40',
+      direction: 'inflow',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      description: 'Devolucion proveedor sin referencia',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movPayA, movPayB1, movPayB2, movRet40],
+    });
+
+    const retProps = props.filter((p) => p.movementId === 'mov-cri-ret40');
+    expect(retProps).toHaveLength(1);
+    expect(retProps[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(retProps[0]!.candidateObligationIds).toEqual(['obl-cri-a', 'obl-cri-b']);
+  });
 });

@@ -800,7 +800,145 @@ export function matchStatementMovementsToBatchesAndObligations(
       const totalReturnInterpretations = candidates.length + totalGroupedReturnCandidates;
       const hasGroupedReturnEvidence = GROUPED_BATCH_RE.test(mov.description) || Boolean(txRut);
 
-      if (candidates.length === 1 && totalGroupedReturnCandidates === 0) {
+      // When no folio is supplied, ALSO check whether any consolidated subset of >=2 separately
+      // paid/exported obligations from the same supplier sums to `mov.amountClp` (e.g. A=100 vs
+      // B=40 + C=60, or batch {A=40, B=60} vs separate {C=30, D=70}), OR whether another
+      // obligation has an unreversed individual payment installment matching `mov.amountClp`
+      // (e.g. A=40 vs B=100 paid via 40+60 installments). Never auto-assign a folio-less return
+      // when any competing consolidated or installment interpretation exists.
+      const consolidatedReturnSubsets: string[][] = [];
+      const truncatedConsolidatedOblIds = new Set<string>();
+      const competingInstallmentIds = new Set<string>();
+
+      if (!txFolio) {
+        const rutsToInspect = txRut
+          ? [txRut]
+          : Array.from(
+              new Set(
+                oblIndex
+                  .filter(
+                    (o) =>
+                      o.rut !== null &&
+                      isChronologicallyEligibleForReturn(o, mov.postedAt) &&
+                      (o.netPaidClp > 0 || batchesByObl.has(o.obligation.id)),
+                  )
+                  .map((o) => o.rut!),
+              ),
+            );
+
+        for (const rut of rutsToInspect) {
+          const supplierReturnable = oblIndex.filter(
+            (o) =>
+              o.rut === rut &&
+              isChronologicallyEligibleForReturn(o, mov.postedAt) &&
+              (o.netPaidClp > 0 || batchesByObl.has(o.obligation.id)),
+          );
+          if (supplierReturnable.length < 2) continue;
+
+          const primaryView = supplierReturnable.map((o) => ({
+            obligationId: o.obligation.id,
+            remainingClp: o.netPaidClp > 0 ? o.netPaidClp : o.netPayableClp,
+          }));
+          const views: Array<Array<{ obligationId: string; remainingClp: number }>> = [primaryView];
+          if (
+            supplierReturnable.some(
+              (o) =>
+                o.netPaidClp > 0 &&
+                batchesByObl.has(o.obligation.id) &&
+                o.netPayableClp !== o.netPaidClp,
+            )
+          ) {
+            views.push(
+              supplierReturnable.map((o) => ({
+                obligationId: o.obligation.id,
+                remainingClp: batchesByObl.has(o.obligation.id) ? o.netPayableClp : o.netPaidClp,
+              })),
+            );
+          }
+
+          for (const view of views) {
+            const strictlySmaller = view.filter(
+              (x) => x.remainingClp > 0 && x.remainingClp < mov.amountClp + toleranceClp,
+            );
+            if (strictlySmaller.length < 2) continue;
+            const totalSmaller = strictlySmaller.reduce((sum, x) => sum + x.remainingClp, 0);
+            if (totalSmaller < mov.amountClp - toleranceClp) continue;
+            const check = findMatchingSubsets(strictlySmaller, mov.amountClp, toleranceClp);
+            for (const subset of check.subsets) {
+              consolidatedReturnSubsets.push(subset.map((s) => s.obligationId));
+            }
+            if (check.searchTruncated) {
+              for (const id of check.eligibleObligationIds) {
+                truncatedConsolidatedOblIds.add(id);
+              }
+            }
+          }
+        }
+
+        const returnCandidateIdSet = new Set(candidates.map((c) => c.obligation.id));
+        for (const o of oblIndex) {
+          if (returnCandidateIdSet.has(o.obligation.id)) continue;
+          if (txRut && o.rut !== txRut) continue;
+          if (o.netPaidClp <= mov.amountClp + toleranceClp) continue;
+          const allocs = runningAllocsByObl.get(o.obligation.id) ?? [];
+          const hasMatchingUnreversedInstallment = allocs.some((a) => {
+            const isPaymentAlloc =
+              a.allocationKind === 'payment_match' ||
+              a.allocationKind === 'grouped_payment_split' ||
+              (a.allocationKind === 'human_resolution' &&
+                a.resolutionType === 'assign_obligations');
+            if (!isPaymentAlloc) return false;
+            if (Math.abs(a.allocatedAmountClp - mov.amountClp) > toleranceClp) return false;
+            const unreversed = a.allocatedAmountClp - (reversedByAllocId.get(a.id) ?? 0);
+            if (unreversed < mov.amountClp - toleranceClp) return false;
+            const effAt = (
+              (a.movementId ? postedAtById.get(a.movementId) : undefined) ?? a.recordedAt
+            ).getTime();
+            return mov.postedAt.getTime() >= effAt - 2 * 24 * 60 * 60 * 1000;
+          });
+          if (hasMatchingUnreversedInstallment) {
+            competingInstallmentIds.add(o.obligation.id);
+          }
+        }
+      }
+
+      const hasCompetingConsolidatedOrInstallmentReturn = (
+        matchedObligationIds?: ReadonlySet<string>,
+      ): boolean => {
+        if (competingInstallmentIds.size > 0) return true;
+        for (const subset of consolidatedReturnSubsets) {
+          if (
+            !matchedObligationIds ||
+            subset.length !== matchedObligationIds.size ||
+            !subset.every((id) => matchedObligationIds.has(id))
+          ) {
+            return true;
+          }
+        }
+        if (truncatedConsolidatedOblIds.size > 0) {
+          if (
+            !matchedObligationIds ||
+            Array.from(truncatedConsolidatedOblIds).some((id) => !matchedObligationIds.has(id))
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const allConsolidatedReturnOblIds = Array.from(
+        new Set([
+          ...consolidatedReturnSubsets.flat(),
+          ...truncatedConsolidatedOblIds,
+          ...competingInstallmentIds,
+        ]),
+      );
+
+      if (
+        candidates.length === 1 &&
+        totalGroupedReturnCandidates === 0 &&
+        !hasCompetingConsolidatedOrInstallmentReturn()
+      ) {
         const target = candidates[0]!;
         const matchedBatch = resolveBatchForMovement(target.obligation.id, mov.postedAt);
         const requiredAttemptClp = matchedBatch ? matchedBatch.netAmountClp : target.netPayableClp;
@@ -858,7 +996,10 @@ export function matchStatementMovementsToBatchesAndObligations(
         candidates.length === 0 &&
         batchReturnCandidates.length === 1 &&
         supplierGroupedReturnCandidates.length === 0 &&
-        hasGroupedReturnEvidence
+        hasGroupedReturnEvidence &&
+        !hasCompetingConsolidatedOrInstallmentReturn(
+          new Set(batchReturnCandidates[0]!.items.map((i) => i.obligationId)),
+        )
       ) {
         const batch = batchReturnCandidates[0]!;
         returnedBatchIds.add(batch.batchId);
@@ -894,7 +1035,10 @@ export function matchStatementMovementsToBatchesAndObligations(
         candidates.length === 0 &&
         batchReturnCandidates.length === 0 &&
         supplierGroupedReturnCandidates.length === 1 &&
-        hasGroupedReturnEvidence
+        hasGroupedReturnEvidence &&
+        !hasCompetingConsolidatedOrInstallmentReturn(
+          new Set(supplierGroupedReturnCandidates[0]!.items.map((i) => i.obligationId)),
+        )
       ) {
         const grp = supplierGroupedReturnCandidates[0]!;
         grp.alreadyReturned = true;
@@ -915,12 +1059,13 @@ export function matchStatementMovementsToBatchesAndObligations(
           proposals.push(prop);
           applyProposalToOblIndex(prop, mov);
         }
-      } else if (totalReturnInterpretations >= 1) {
+      } else if (totalReturnInterpretations >= 1 || allConsolidatedReturnOblIds.length > 0) {
         const allCandIds = Array.from(
           new Set([
             ...candidates.map((c) => c.obligation.id),
             ...batchReturnCandidates.flatMap((b) => b.items.map((i) => i.obligationId)),
             ...supplierGroupedReturnCandidates.flatMap((g) => g.items.map((i) => i.obligationId)),
+            ...allConsolidatedReturnOblIds,
           ]),
         ).sort();
         proposals.push({
@@ -933,7 +1078,7 @@ export function matchStatementMovementsToBatchesAndObligations(
           candidateObligationIds: allCandIds,
           ambiguityReason: 'MULTIPLE_OUTFLOWS_MATCH_REFUND',
           causeCode:
-            totalGroupedReturnCandidates > 0
+            totalGroupedReturnCandidates > 0 || allConsolidatedReturnOblIds.length > 0
               ? 'AMBIGUOUS_GROUPED_REFUND_REQUIRES_HUMAN_REVIEW'
               : 'AMBIGUOUS_REFUND_REQUIRES_HUMAN_REVIEW',
         });

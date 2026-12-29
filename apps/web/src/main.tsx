@@ -11,6 +11,7 @@ import {
 import { z } from 'zod';
 import { isUnauthenticatedError } from './api';
 import { AppShell } from './AppShell';
+import { MobileGuidedReviewPage } from './guia/MobileGuidedReviewPage';
 import { ReviewPage } from './revisar/ReviewPage';
 import './styles.css';
 
@@ -55,7 +56,9 @@ const indexRoute = createRoute({
         onChangeView={(next) => {
           void (next === 'agentes'
             ? navigate({ to: '/agentes' })
-            : navigate({ search: (prev) => ({ ...prev, view: next }) }));
+            : next === 'guia'
+              ? navigate({ to: '/guia' })
+              : navigate({ search: (prev) => ({ ...prev, view: next }) }));
         }}
         onChangeFilter={(next) => {
           void navigate({ search: (prev) => ({ ...prev, filter: next }) });
@@ -75,11 +78,28 @@ const agentsRoute = createRoute({
         view="agentes"
         filter="exceptions"
         onChangeView={(next) => {
-          if (next !== 'agentes') {
+          if (next === 'guia') {
+            void navigate({ to: '/guia' });
+          } else if (next !== 'agentes') {
             void navigate({ to: '/', search: { view: next, filter: 'exceptions' } });
           }
         }}
         onChangeFilter={() => undefined}
+      />
+    );
+  },
+});
+
+const guiaRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/guia',
+  component: function GuiaPage() {
+    const navigate = guiaRoute.useNavigate();
+    return (
+      <MobileGuidedReviewPage
+        onBackToApp={() => {
+          void navigate({ to: '/', search: { view: 'pagos', filter: 'exceptions' } });
+        }}
       />
     );
   },
@@ -91,7 +111,7 @@ const reviewRoute = createRoute({
   component: ReviewPage,
 });
 
-const routeTree = rootRoute.addChildren([indexRoute, agentsRoute, reviewRoute]);
+const routeTree = rootRoute.addChildren([indexRoute, agentsRoute, guiaRoute, reviewRoute]);
 const router = createRouter({ routeTree });
 
 declare module '@tanstack/react-router' {

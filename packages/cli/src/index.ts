@@ -3,10 +3,16 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import {
+  activateCapabilityCatalog,
+  BUILT_IN_CAPABILITY_CATALOG,
+  CapabilityAccessModeSchema,
+  CapabilityAvailabilityStatusSchema,
+  CapabilityDomainSchema,
   parseBankStatement,
   parseSiiRcvCsv,
   parseSiiRpetcCsv,
   parseSiiRpetcXml,
+  queryCapabilityCatalog,
   sniffFinancialFile,
 } from '@cotejo/adapters';
 import { ControlResultSchema, DocumentTypeSchema, type ControlResult } from '@cotejo/core';
@@ -463,9 +469,14 @@ const VALUE_FLAGS = new Set([
   'sample',
   'out',
   'secret',
+  'domain',
+  'access-mode',
+  'availability',
+  'operation',
+  'verify-manifest',
 ]);
 
-const BOOLEAN_FLAGS = new Set(['pretty', 'help', 'version', 'all', 'include-archived']);
+const BOOLEAN_FLAGS = new Set(['pretty', 'help', 'version', 'all', 'include-archived', 'no-examples']);
 
 const ALLOWED_COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
   health: new Set(),
@@ -480,6 +491,7 @@ const ALLOWED_COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
   'mcp-tools': new Set(),
   'mcp-call': new Set(['args']),
   'check-file': new Set(['kind', 'sample']),
+  catalog: new Set(['domain', 'access-mode', 'availability', 'operation', 'no-examples', 'verify-manifest']),
 };
 
 export function renderHelpText(): string {
@@ -502,6 +514,9 @@ export function renderHelpText(): string {
     '  mcp-tools                                       List read-only / draft tools from POST /mcp',
     '  mcp-call <toolName> [--args \'<json>\']           Invoke a read-only / draft tool via POST /mcp',
     '  check-file <path> [--kind <kind>]               100% offline parser & sanity check (auto|rcv|rpetc-csv|rpetc-xml|bank)',
+    '  catalog [--domain <d>] [--access-mode <m>]      100% offline versioned capability catalog (zero account/network/secrets)',
+    '          [--availability <s>] [--operation <id>]',
+    '          [--no-examples] [--verify-manifest <p>]',
     '',
     'Global Options:',
     `  --url <baseUrl>        API base URL (env: COTEJO_URL, default: ${DEFAULT_COTEJO_URL})`,
@@ -1041,6 +1056,67 @@ function renderPrettyOutput(payload: Record<string, unknown>): string {
     ].join('\n');
   }
 
+  if (command === 'catalog') {
+    if (payload['mode'] === 'verify-manifest') {
+      const activated = Boolean(payload['activated']);
+      const filePath = String(payload['path'] ?? '');
+      const statusLabel = activated ? 'ACTIVATED' : 'REJECTED';
+      const code = String(payload['code'] ?? 'OK');
+      const lines = [
+        `Capability Catalog Verification ${statusLabel} [${code}]: ${filePath}`,
+      ];
+      if (typeof payload['governanceDigest'] === 'string') {
+        lines.push(`  Governance SHA: ${payload['governanceDigest']}`);
+      }
+      if (typeof payload['catalogDigest'] === 'string') {
+        lines.push(`  Catalog SHA:    ${payload['catalogDigest']}`);
+      }
+      if (typeof payload['message'] === 'string') {
+        lines.push(`  Detail:         ${payload['message']}`);
+      }
+      return lines.join('\n');
+    }
+
+    const schemaVersion = String(payload['schemaVersion'] ?? '-');
+    const catalogVersion = String(payload['catalogVersion'] ?? '-');
+    const publishedOn = String(payload['publishedOn'] ?? '-');
+    const governance = (payload['governance'] ?? null) as Record<string, unknown> | null;
+    const summary = (payload['summary'] ?? null) as Record<string, unknown> | null;
+    const byAvail = (summary?.['byAvailabilityStatus'] ?? null) as Record<string, unknown> | null;
+    const ops = Array.isArray(payload['operations'])
+      ? (payload['operations'] as Array<Record<string, unknown>>)
+      : [];
+
+    const header = [
+      `Cotejo Capability Catalog (${schemaVersion} · v${catalogVersion} · published ${publishedOn})`,
+      `  Discovery: 100% offline — zero account, zero credentials, zero network, zero business actions`,
+      `  Summary:   ${String(summary?.['totalOperations'] ?? ops.length)} operation(s) · ${String(byAvail?.['available_file'] ?? 0)} available by file · ${String(summary?.['liveConnectionsVerifiedCount'] ?? 0)} verified live`,
+      `  Gov SHA:   ${String(governance?.['reviewRequiredDigest'] ?? '-')}`,
+    ].join('\n');
+
+    if (ops.length === 0) {
+      return `${header}\n\nNo matching operations.`;
+    }
+
+    const rows = ops.map((op) => {
+      const source = (op['officialSource'] ?? null) as Record<string, unknown> | null;
+      return [
+        String(op['operationId'] ?? '-'),
+        String(op['domain'] ?? '-'),
+        String(op['accessMode'] ?? '-'),
+        String(op['availabilityStatus'] ?? '-'),
+        op['availableInProduction'] === true ? 'yes' : 'no',
+        String(source?.['reviewedOn'] ?? '-'),
+        `v${String(op['version'] ?? '?')}`,
+      ];
+    });
+
+    return `${header}\n\n${formatTable(
+      ['OPERATION', 'DOMAIN', 'ACCESS MODE', 'AVAILABILITY', 'PROD', 'REVIEWED', 'VER'],
+      rows,
+    )}`;
+  }
+
   return JSON.stringify(payload, null, 2);
 }
 
@@ -1117,6 +1193,169 @@ export async function runCli(
         'UNKNOWN_COMMAND',
         `Unknown command "${command}". Run with --help to list supported read-only commands.`,
       );
+    }
+
+    // 100% OFFLINE capability catalog discovery & manifest verification (zero account, credentials, or network)
+    if (command === 'catalog') {
+      if (parsed.positionals.length > 0) {
+        throw new CliError(
+          'USAGE_ERROR',
+          `Command "catalog" does not accept positional arguments (received "${parsed.positionals[0]}").`,
+        );
+      }
+
+      const verifyPath = parsed.flags.get('verify-manifest');
+      if (typeof verifyPath === 'string') {
+        const incompatible = ['domain', 'access-mode', 'availability', 'operation', 'no-examples'].filter(
+          (f) => parsed.flags.has(f),
+        );
+        if (incompatible.length > 0) {
+          throw new CliError(
+            'USAGE_ERROR',
+            `Flag --verify-manifest cannot be combined with: ${incompatible.map((f) => `--${f}`).join(', ')}.`,
+          );
+        }
+
+        let rawContent: string;
+        try {
+          const raw = await readFile(verifyPath);
+          rawContent = typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8');
+        } catch (err) {
+          throw new CliError(
+            'FILE_READ_ERROR',
+            `Could not read catalog manifest "${verifyPath}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+
+        let candidate: unknown;
+        try {
+          candidate = JSON.parse(rawContent) as unknown;
+        } catch (err) {
+          throw new CliError(
+            'PARSE_ERROR',
+            `Could not parse JSON in "${verifyPath}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+
+        const activation = activateCapabilityCatalog(candidate, {
+          baselineCatalog: BUILT_IN_CAPABILITY_CATALOG,
+        });
+
+        if (!activation.ok) {
+          writeSuccess(
+            stdout,
+            {
+              ok: false,
+              command: 'catalog',
+              mode: 'verify-manifest',
+              path: verifyPath,
+              activated: false,
+              code: activation.code,
+              message: activation.message,
+              ...(activation.issues ? { issues: activation.issues } : {}),
+              ...(activation.findings ? { findings: activation.findings } : {}),
+              ...(activation.diff ? { diff: activation.diff } : {}),
+              ...(activation.expectedDigest ? { expectedDigest: activation.expectedDigest } : {}),
+              ...(activation.actualDigest ? { actualDigest: activation.actualDigest } : {}),
+            },
+            pretty,
+          );
+          return EXIT_CODES.EXCEPTIONS_FOUND;
+        }
+
+        writeSuccess(
+          stdout,
+          {
+            ok: true,
+            command: 'catalog',
+            mode: 'verify-manifest',
+            path: verifyPath,
+            activated: true,
+            schemaVersion: activation.catalog.schemaVersion,
+            catalogVersion: activation.catalog.catalogVersion,
+            publishedOn: activation.catalog.publishedOn,
+            governanceDigest: activation.governanceDigest,
+            catalogDigest: activation.catalogDigest,
+          },
+          pretty,
+        );
+        return EXIT_CODES.OK;
+      }
+
+      const rawDomain = parsed.flags.get('domain');
+      const domain =
+        typeof rawDomain === 'string'
+          ? (() => {
+              const p = CapabilityDomainSchema.safeParse(rawDomain);
+              if (!p.success) {
+                throw new CliError(
+                  'USAGE_ERROR',
+                  `Invalid --domain "${rawDomain}". Expected one of: ${CapabilityDomainSchema.options.join(', ')}.`,
+                );
+              }
+              return p.data;
+            })()
+          : undefined;
+
+      const rawAccessMode = parsed.flags.get('access-mode');
+      const accessMode =
+        typeof rawAccessMode === 'string'
+          ? (() => {
+              const p = CapabilityAccessModeSchema.safeParse(rawAccessMode);
+              if (!p.success) {
+                throw new CliError(
+                  'USAGE_ERROR',
+                  `Invalid --access-mode "${rawAccessMode}". Expected one of: ${CapabilityAccessModeSchema.options.join(', ')}.`,
+                );
+              }
+              return p.data;
+            })()
+          : undefined;
+
+      const rawAvailability = parsed.flags.get('availability');
+      const availabilityStatus =
+        typeof rawAvailability === 'string'
+          ? (() => {
+              const p = CapabilityAvailabilityStatusSchema.safeParse(rawAvailability);
+              if (!p.success) {
+                throw new CliError(
+                  'USAGE_ERROR',
+                  `Invalid --availability "${rawAvailability}". Expected one of: ${CapabilityAvailabilityStatusSchema.options.join(', ')}.`,
+                );
+              }
+              return p.data;
+            })()
+          : undefined;
+
+      const rawOperation = parsed.flags.get('operation');
+      const operationId = typeof rawOperation === 'string' ? rawOperation : undefined;
+      const includeExamples = parsed.flags.get('no-examples') !== true;
+
+      const result = queryCapabilityCatalog({
+        domain,
+        accessMode,
+        availabilityStatus,
+        operationId,
+        includeExamples,
+      });
+
+      if (operationId !== undefined && result.operations.length === 0) {
+        throw new CliError(
+          'OPERATION_NOT_FOUND',
+          `Unknown capability operation "${operationId}". Run "cotejo catalog" to list registered operations.`,
+        );
+      }
+
+      writeSuccess(
+        stdout,
+        {
+          ok: true,
+          command: 'catalog',
+          ...result,
+        },
+        pretty,
+      );
+      return EXIT_CODES.OK;
     }
 
     // 100% OFFLINE command (zero network/server required)

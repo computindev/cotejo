@@ -8,6 +8,7 @@ import {
   parseSiiRcvCsv,
   parseSiiRpetcCsv,
   parseSiiRpetcXml,
+  sniffFinancialFile,
 } from './index.js';
 
 describe('Chilean RUT utilities', () => {
@@ -67,7 +68,7 @@ describe('SII RCV CSV parser', () => {
     expect(resAcuse.rows[0]?.siiReceivedAt).toEqual(new Date('2026-11-04T12:00:00Z'));
   });
 
-  it('canonicalizes leading-zero folios, enforces strict integer CLP amounts and rejects rollover dates; an unsupported type loads without a warning', () => {
+  it('canonicalizes leading-zero folios, enforces strict integer CLP amounts, rejects rollover dates, and warns on unknown document types', () => {
     expect(canonicalizeFolio('004002')).toBe('4002');
     expect(canonicalizeFolio('000')).toBe('0');
     expect(canonicalizeFolio('  000010  ')).toBe('10');
@@ -94,12 +95,24 @@ describe('SII RCV CSV parser', () => {
       amountClp: 250_000,
       documentType: 'other',
     });
-    // Decimal dot, decimal comma, invalid Feb 31
+    // Decimal dot, decimal comma, invalid Feb 31 are unread; row 6 warns on unknown doc type 99
     expect(res.notRead.map((r) => r.row)).toEqual([3, 4, 5]);
-    expect(res.warnings).toHaveLength(3);
+    expect(res.warnings).toHaveLength(4);
     expect(res.warnings.some((w) => w.includes('1500000.00'))).toBe(true);
     expect(res.warnings.some((w) => w.includes('1.234,50'))).toBe(true);
     expect(res.warnings.some((w) => w.includes('31/02/2026'))).toBe(true);
+    expect(res.warnings.some((w) => w.includes('unknown SII document type'))).toBe(true);
+
+    // Fail-closed: an otherwise valid file with unknown numeric docType 99 still downgrades to partial
+    const unknownOnlyCsv = [
+      'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+      '99;76.086.428-5;Unknown Type;4006;03/11/2026;250000',
+    ].join('\n');
+    const sniffed = sniffFinancialFile({ filename: 'compras.csv', contentText: unknownOnlyCsv });
+    expect(sniffed.kind).toBe('sii_rcv_csv');
+    expect(sniffed.recordCount).toBe(1);
+    expect(sniffed.willDowngradeToPartial).toBe(true);
+    expect(sniffed.warnings.some((w) => w.includes('unknown SII document type'))).toBe(true);
   });
 });
 

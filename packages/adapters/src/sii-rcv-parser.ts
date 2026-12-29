@@ -527,16 +527,6 @@ export function parseSiiRcvCsv(
         ParsedRcvObligationSchema.shape.folio.parse(canonicalizeFolio(raw)),
       );
       const documentType = mapSiiDocType(type);
-      if (
-        filenameMeta?.docType &&
-        colTipo >= 0 &&
-        documentType !== 'other' &&
-        mapSiiDocType(filenameMeta.docType) !== documentType
-      ) {
-        extraWarnings.push(
-          `Row ${row}: document type "${rawTipo}" does not match filename type "${filenameMeta.docType}"`,
-        );
-      }
       const issuedAt = read('la fecha', colFecha, parseChileanDate);
       const siiReceivedAt =
         colFechaRecepcion >= 0 && cell(colFechaRecepcion)
@@ -558,6 +548,19 @@ export function parseSiiRcvCsv(
           rawHash,
         }),
       );
+      if (documentType === 'other') {
+        extraWarnings.push(
+          `Row ${row}: unknown SII document type "${rawTipo}" mapped to "other"`,
+        );
+      } else if (
+        filenameMeta?.docType &&
+        colTipo >= 0 &&
+        mapSiiDocType(filenameMeta.docType) !== documentType
+      ) {
+        extraWarnings.push(
+          `Row ${row}: document type "${rawTipo}" does not match filename type "${filenameMeta.docType}"`,
+        );
+      }
     } catch (err) {
       const reason =
         err instanceof z.ZodError || !(err instanceof Error) ? 'no se pudo leer' : err.message;

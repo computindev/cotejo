@@ -29,7 +29,7 @@ Implementación de referencia y receptor simulado (sin red, reloj inyectado):
 Antes de emitir o recibir cualquier mensaje de sincronización, el dispositivo debe registrarse mediante un `DeviceBinding` validado por `DeviceBindingSchema`:
 
 1. **Divulgación previa obligatoria (`disclosureAcknowledgement`)**: El titular debe aceptar explícitamente el contrato `cotejo.open_sync_disclosure.v1` identificado por su digest SHA-256 (`OPEN_SYNC_DISCLOSURE_CONTRACT.contractDigestSha256`) antes del instante `boundAt`.
-2. **Confirmación fuerte vinculada criptográficamente (`strongConfirmation`)**: Prueba de confirmación (`passkey_webauthn`, `hardware_key` o `local_step_up_challenge`) cuyo `confirmationDigest` ata `(action='bind_device', tenantId, legalEntityId, deviceId, keyThumbprint, method, challengeHash, confirmedByActorId, confirmedAt)` y tiene una antigüedad máxima de 10 minutos respecto de `boundAt`.
+2. **Confirmación fuerte vinculada criptográficamente (`strongConfirmation`)**: Prueba de confirmación (`passkey_webauthn`, `hardware_key` o `local_step_up_challenge`) cuyo `confirmationDigest` ata `(action='bind_device', tenantId, legalEntityId, deviceId, keyThumbprint:validFrom:validUntil, method, challengeHash, confirmedByActorId, confirmedAt)` y tiene una antigüedad máxima de 10 minutos respecto de `boundAt`. De forma simétrica, las concesiones temporales de soporte atan `(grantId:scopes:validFrom:validUntil)` para impedir extender ventanas de vigencia al restaurar un respaldo.
 3. **Alcance visible (`visibleScope`)**:
    - `allowedFields`: exactamente `['version', 'caseId', 'state', 'revision', 'validUntil']`.
    - `operations`: exactamente `['sync_status_publish']`.

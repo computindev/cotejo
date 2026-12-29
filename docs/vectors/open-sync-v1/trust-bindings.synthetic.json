@@ -41,7 +41,7 @@
         "challengeHash": "950629825101f66ce1b5e39c50ccd6f4e8a65e33663c4537784c7a28c962940b",
         "confirmedByActorId": "owner-alpha@synthetic.example",
         "confirmedAt": "2026-04-01T09:58:00.000Z",
-        "confirmationDigest": "423251ffc854fdc8189e780239817c7e4bdf1b2e5fdd50a1a4cd1ffb62a4ea21"
+        "confirmationDigest": "0f6b13e503d12e5be9debe70c3cc9a82df627d0d1199fb8e8e4382c7643f51b5"
       },
       "disclosureAcknowledgement": {
         "schemaVersion": "cotejo.open_sync_disclosure.v1",
@@ -92,7 +92,7 @@
         "challengeHash": "71552a4fe98b3bde95f5b378872531dc86c685d6dcb6953b6f8d87fd058465a3",
         "confirmedByActorId": "owner-alpha@synthetic.example",
         "confirmedAt": "2026-04-01T09:58:00.000Z",
-        "confirmationDigest": "a5943ea1b976923e87a9303036e02cc22be7983053f7ff17c1ef3e1fbc903c5e"
+        "confirmationDigest": "82d74f1c55edebfb3d0cb0ea4c5c1bc4dcfa4102dff941969342307f6de68bfc"
       },
       "disclosureAcknowledgement": {
         "schemaVersion": "cotejo.open_sync_disclosure.v1",
@@ -143,7 +143,7 @@
         "challengeHash": "c65886a38c85716458321010e1f95a86015dcc9cd2d0f9843c0e3c77a76e5fa0",
         "confirmedByActorId": "owner-beta@synthetic.example",
         "confirmedAt": "2026-04-01T09:58:00.000Z",
-        "confirmationDigest": "7ff819f426f3446964608187623c62f61632bb3306b401668005a0eb62dcf2de"
+        "confirmationDigest": "72f4a531880ec0d1014043900d1cbf31f416bed03ea27484a7ea1ce7cb2ba890"
       },
       "disclosureAcknowledgement": {
         "schemaVersion": "cotejo.open_sync_disclosure.v1",
@@ -194,7 +194,7 @@
         "challengeHash": "655fecca380f679b8a9872d66a1d63bb43c3dee275a50cf50e33898e2ff55c67",
         "confirmedByActorId": "owner-beta@synthetic.example",
         "confirmedAt": "2026-04-01T09:58:00.000Z",
-        "confirmationDigest": "e07aeda99c615e4ac666a38fdbff79713c82162073a1fb7abce820465c6eefef"
+        "confirmationDigest": "33c846c7334d89dd245fe1a9e8818e42778c977f02359dcd7c960bcae50039f4"
       },
       "disclosureAcknowledgement": {
         "schemaVersion": "cotejo.open_sync_disclosure.v1",

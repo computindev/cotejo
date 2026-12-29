@@ -15,7 +15,9 @@ import {
   OPEN_SYNC_PROTOCOL_VERSION,
   ConformanceTrustBindingsFileSchema,
   ConformanceVectorFileSchema,
+  buildDeviceBindingConfirmationScopeRef,
   buildPreSyncDisclosureView,
+  buildSupportConfirmationScopeRef,
   createDeviceSyncOutbox,
   createDisclosureAcknowledgement,
   createOpenSyncSimulatedReceiver,
@@ -70,7 +72,11 @@ function makeDeviceFixture(spec: {
     tenantId: spec.tenantId,
     legalEntityId: spec.legalEntityId,
     targetId: spec.deviceId,
-    keyOrScopeRef: kp.keyThumbprint,
+    keyOrScopeRef: buildDeviceBindingConfirmationScopeRef({
+      keyThumbprint: kp.keyThumbprint,
+      validFrom,
+      validUntil,
+    }),
     method: 'passkey_webauthn',
     challengeHash: sha256(`challenge:${spec.bindingId}`),
     confirmedByActorId: spec.actorId,
@@ -293,7 +299,11 @@ describe('device binding: strong confirmation, visible scope, disclosure & isola
       tenantId: TENANT_BETA,
       legalEntityId: ENTITY_BETA,
       targetId: 'dev-beta-reused-key',
-      keyOrScopeRef: dev1.binding.keyThumbprint,
+      keyOrScopeRef: buildDeviceBindingConfirmationScopeRef({
+        keyThumbprint: dev1.binding.keyThumbprint,
+        validFrom: dev1.binding.visibleScope.validFrom,
+        validUntil: dev1.binding.visibleScope.validUntil,
+      }),
       method: 'passkey_webauthn',
       challengeHash: sha256('challenge:reused-key'),
       confirmedByActorId: 'owner-beta@synthetic.example',
@@ -743,7 +753,12 @@ describe('device lifecycle, queued revocation, disconnect, retire, wipe, deletio
         tenantId: TENANT_BETA,
         legalEntityId: ENTITY_BETA,
         targetId: 'support-tech-01@synthetic.example',
-        keyOrScopeRef: `${grantId}:read_device_health`,
+        keyOrScopeRef: buildSupportConfirmationScopeRef({
+          grantId,
+          scopes: ['read_device_health'],
+          validFrom: '2026-04-01T12:00:00.000Z',
+          validUntil: '2026-04-01T14:00:00.000Z',
+        }),
         method: 'hardware_key',
         challengeHash: sha256('support:wipe-test'),
         confirmedByActorId: 'owner-beta@synthetic.example',
@@ -806,7 +821,11 @@ describe('device lifecycle, queued revocation, disconnect, retire, wipe, deletio
       tenantId: TENANT_BETA,
       legalEntityId: ENTITY_BETA,
       targetId: 'dev-beta-reused-key',
-      keyOrScopeRef: devA1.binding.keyThumbprint,
+      keyOrScopeRef: buildDeviceBindingConfirmationScopeRef({
+        keyThumbprint: devA1.binding.keyThumbprint,
+        validFrom: devA1.binding.visibleScope.validFrom,
+        validUntil: devA1.binding.visibleScope.validUntil,
+      }),
       method: 'passkey_webauthn',
       challengeHash: sha256('challenge:backup-reused-key'),
       confirmedByActorId: 'owner-beta@synthetic.example',
@@ -1082,7 +1101,12 @@ describe('device lifecycle, queued revocation, disconnect, retire, wipe, deletio
         tenantId: TENANT_ALPHA,
         legalEntityId: ENTITY_ALPHA,
         targetId: 'support-clone@synthetic.example',
-        keyOrScopeRef: `${grantId}:read_sync_audit_metadata`,
+        keyOrScopeRef: buildSupportConfirmationScopeRef({
+          grantId,
+          scopes: ['read_sync_audit_metadata'],
+          validFrom: '2026-04-01T12:00:00.000Z',
+          validUntil: '2026-04-01T14:00:00.000Z',
+        }),
         method: 'passkey_webauthn',
         challengeHash: sha256('clone-test'),
         confirmedByActorId: 'owner-alpha@synthetic.example',
@@ -1213,7 +1237,12 @@ describe('temporary authorized support access & emergency pause mechanism', () =
         tenantId: TENANT_ALPHA,
         legalEntityId: ENTITY_ALPHA,
         targetId: 'support-01@synthetic.example',
-        keyOrScopeRef: `${spec.grantId}:${[...spec.scopes].sort().join(',')}`,
+        keyOrScopeRef: buildSupportConfirmationScopeRef({
+          grantId: spec.grantId,
+          scopes: spec.scopes,
+          validFrom: spec.validFrom,
+          validUntil: spec.validUntil,
+        }),
         method: 'passkey_webauthn',
         challengeHash: sha256(`grant:${spec.grantId}`),
         confirmedByActorId: 'owner-alpha@synthetic.example',
@@ -1525,6 +1554,154 @@ describe('temporary authorized support access & emergency pause mechanism', () =
       ok: false,
       code: 'PROTOCOL_PAUSED',
     });
+  });
+
+  it('preserves global and entity emergency pauses across backup recovery without clearing newer live pauses', () => {
+    const now = new Date('2026-04-01T12:00:00.000Z');
+    const source = createOpenSyncSimulatedReceiver({ clock: () => now });
+
+    const devA1 = makeDeviceFixture({
+      bindingId: 'aaaa0001-0000-4000-8000-000000000001',
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      deviceId: 'dev-alpha-01',
+      deviceLabel: 'Alpha Phone',
+      actorId: 'owner-alpha@synthetic.example',
+    });
+    expect(source.bindDevice(devA1.binding).ok).toBe(true);
+
+    // Export an unpaused snapshot first
+    const unpausedSnapshot = source.exportBackupSnapshot(['dossier-01']);
+
+    // Activate entity pause and export a paused snapshot
+    source.pauseProtocol({
+      scope: 'entity',
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      actorId: 'owner-alpha@synthetic.example',
+      reason: 'entity_incident_before_backup',
+    });
+    const entityPausedSnapshot = source.exportBackupSnapshot(['dossier-01']);
+
+    // Activate global pause and export a globally paused snapshot
+    source.pauseProtocol({
+      scope: 'global',
+      actorId: 'owner-alpha@synthetic.example',
+      reason: 'global_incident_before_backup',
+    });
+    const globalPausedSnapshot = source.exportBackupSnapshot(['dossier-01']);
+
+    const env = makeSignedEnvelope(devA1, {
+      messageId: 'a6000001-0000-4000-8000-000000000001',
+      sequence: 1,
+      caseId: '99990001-0000-4000-8000-000000000001',
+      state: 'held',
+      revision: 1,
+    });
+
+    // 1. Fresh receiver restoring entityPausedSnapshot stays paused for Entity Alpha
+    const freshEntity = createOpenSyncSimulatedReceiver({ clock: () => now });
+    freshEntity.recoverFromBackupSnapshot(entityPausedSnapshot);
+    expect(freshEntity.getPauseState(TENANT_ALPHA, ENTITY_ALPHA).paused).toBe(true);
+    expect(freshEntity.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(env))).toMatchObject({
+      ok: false,
+      code: 'PROTOCOL_PAUSED',
+    });
+
+    // 2. Fresh receiver restoring globalPausedSnapshot stays globally paused
+    const freshGlobal = createOpenSyncSimulatedReceiver({ clock: () => now });
+    freshGlobal.recoverFromBackupSnapshot(globalPausedSnapshot);
+    expect(freshGlobal.getPauseState().paused).toBe(true);
+    expect(freshGlobal.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(env))).toMatchObject({
+      ok: false,
+      code: 'PROTOCOL_PAUSED',
+    });
+
+    // 3. Restoring an OLDER unpaused snapshot onto a paused live receiver NEVER clears the live pause
+    freshGlobal.recoverFromBackupSnapshot(unpausedSnapshot);
+    expect(freshGlobal.getPauseState().paused).toBe(true);
+    expect(freshGlobal.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(env))).toMatchObject({
+      ok: false,
+      code: 'PROTOCOL_PAUSED',
+    });
+  });
+
+  it('rejects backup-tampered support and device validity window extensions during recovery', () => {
+    let now = new Date('2026-04-01T12:00:00.000Z');
+    const source = createOpenSyncSimulatedReceiver({ clock: () => now });
+
+    const devA1 = makeDeviceFixture({
+      bindingId: 'aaaa0001-0000-4000-8000-000000000001',
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      deviceId: 'dev-alpha-01',
+      deviceLabel: 'Alpha Phone',
+      actorId: 'owner-alpha@synthetic.example',
+      validFrom: '2026-04-01T09:00:00.000Z',
+      validUntil: '2026-04-01T13:00:00.000Z',
+    });
+    expect(source.bindDevice(devA1.binding).ok).toBe(true);
+
+    const grantId = 'f7000001-0000-4000-8000-000000000001';
+    const supportGrant: SupportAccessGrant = {
+      grantId,
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      supportActorId: 'support-window@synthetic.example',
+      grantedByActorId: 'owner-alpha@synthetic.example',
+      ticketRef: 'INC-WINDOW-01',
+      scopes: ['read_sync_audit_metadata'],
+      validFrom: '2026-04-01T12:00:00.000Z',
+      validUntil: '2026-04-01T14:00:00.000Z',
+      strongConfirmation: createStrongConfirmationProof({
+        action: 'grant_support',
+        tenantId: TENANT_ALPHA,
+        legalEntityId: ENTITY_ALPHA,
+        targetId: 'support-window@synthetic.example',
+        keyOrScopeRef: buildSupportConfirmationScopeRef({
+          grantId,
+          scopes: ['read_sync_audit_metadata'],
+          validFrom: '2026-04-01T12:00:00.000Z',
+          validUntil: '2026-04-01T14:00:00.000Z',
+        }),
+        method: 'passkey_webauthn',
+        challengeHash: sha256('window-bind-test'),
+        confirmedByActorId: 'owner-alpha@synthetic.example',
+        confirmedAt: '2026-04-01T11:59:00.000Z',
+      }),
+      status: 'active',
+      revokedAt: null,
+    };
+    expect(source.grantSupportAccess(supportGrant).ok).toBe(true);
+
+    const backup = source.exportBackupSnapshot(['dossier-01']);
+
+    // Days later, attacker edits the exported backup to shift support grant & device binding forward
+    now = new Date('2026-04-05T12:00:00.000Z');
+    const tamperedBackup = structuredClone(backup);
+    (tamperedBackup.supportGrants[0] as { validFrom: string; validUntil: string }).validFrom =
+      '2026-04-05T12:00:00.000Z';
+    (tamperedBackup.supportGrants[0] as { validFrom: string; validUntil: string }).validUntil =
+      '2026-04-05T16:00:00.000Z';
+    (tamperedBackup.bindings[0]!.visibleScope as { validUntil: string }).validUntil =
+      '2026-05-05T12:00:00.000Z';
+
+    const fresh = createOpenSyncSimulatedReceiver({ clock: () => now });
+    const report = fresh.recoverFromBackupSnapshot(tamperedBackup);
+
+    expect(report.blockedRevivalSupportGrantIds).toContain(grantId);
+    expect(report.blockedRevivalDeviceIds).toContain('dev-alpha-01');
+    expect(report.activeBindingsRestored).toEqual([]);
+    expect(
+      fresh.evaluateSupportAccess({
+        grantId,
+        tenantId: TENANT_ALPHA,
+        legalEntityId: ENTITY_ALPHA,
+        supportActorId: 'support-window@synthetic.example',
+        requestedScope: 'read_sync_audit_metadata',
+      }),
+    ).toEqual({ allowed: false, code: 'SUPPORT_GRANT_NOT_FOUND' });
+    expect(fresh.getDeviceBinding(TENANT_ALPHA, ENTITY_ALPHA, 'dev-alpha-01')).toBeNull();
   });
 });
 

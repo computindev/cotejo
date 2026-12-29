@@ -333,6 +333,24 @@ export function generateDeviceEd25519KeyPair(): GeneratedDeviceKeyPair {
   return { publicKeyJwk, keyThumbprint, privateKeyPem };
 }
 
+export function buildDeviceBindingConfirmationScopeRef(input: {
+  readonly keyThumbprint: string;
+  readonly validFrom: string;
+  readonly validUntil: string;
+}): string {
+  return `${input.keyThumbprint}:${input.validFrom}:${input.validUntil}`;
+}
+
+export function buildSupportConfirmationScopeRef(input: {
+  readonly grantId: string;
+  readonly scopes: readonly string[];
+  readonly validFrom: string;
+  readonly validUntil: string;
+}): string {
+  const sortedScopes = [...input.scopes].sort().join(',');
+  return `${input.grantId}:${sortedScopes}:${input.validFrom}:${input.validUntil}`;
+}
+
 export function computeStrongConfirmationDigest(input: {
   readonly action: 'bind_device' | 'resume_protocol' | 'grant_support';
   readonly tenantId: string;
@@ -822,6 +840,10 @@ export interface RecoverableBackupSnapshot {
   readonly supportGrants: readonly SupportAccessGrant[];
   readonly tombstones?: readonly RevocationTombstone[];
   readonly revokedSupportGrantIds?: readonly string[];
+  readonly pauseStates?: {
+    readonly globalPause: PauseState;
+    readonly entityPauses: Readonly<Record<string, PauseState>>;
+  };
   readonly replayWatermarks?: {
     readonly seenMessageIdsByDevice: Readonly<Record<string, readonly string[]>>;
     readonly lastSeqByDevice: Readonly<Record<string, number>>;
@@ -1536,14 +1558,18 @@ export function createOpenSyncSimulatedReceiver(
         };
       }
 
-      // Mandatory strong confirmation bound to (tenantId, legalEntityId, deviceId, keyThumbprint)
+      // Mandatory strong confirmation bound to (tenantId, legalEntityId, deviceId, keyThumbprint, validFrom, validUntil)
       const confirmCheck = verifyConfirmationProof({
         proof: binding.strongConfirmation,
         action: 'bind_device',
         tenantId: binding.tenantId,
         legalEntityId: binding.legalEntityId,
         targetId: binding.deviceId,
-        keyOrScopeRef: binding.keyThumbprint,
+        keyOrScopeRef: buildDeviceBindingConfirmationScopeRef({
+          keyThumbprint: binding.keyThumbprint,
+          validFrom: binding.visibleScope.validFrom,
+          validUntil: binding.visibleScope.validUntil,
+        }),
         expectedActorId: binding.actorId,
         referenceNowMs: Date.parse(binding.boundAt),
       });
@@ -1866,14 +1892,18 @@ export function createOpenSyncSimulatedReceiver(
         };
       }
 
-      const scopeRef = [...grant.scopes].sort().join(',');
       const confirm = verifyConfirmationProof({
         proof: grant.strongConfirmation,
         action: 'grant_support',
         tenantId: grant.tenantId,
         legalEntityId: grant.legalEntityId,
         targetId: grant.supportActorId,
-        keyOrScopeRef: `${grant.grantId}:${scopeRef}`,
+        keyOrScopeRef: buildSupportConfirmationScopeRef({
+          grantId: grant.grantId,
+          scopes: grant.scopes,
+          validFrom: grant.validFrom,
+          validUntil: grant.validUntil,
+        }),
         expectedActorId: grant.grantedByActorId,
         referenceNowMs: clock().getTime(),
       });
@@ -1956,6 +1986,12 @@ export function createOpenSyncSimulatedReceiver(
       for (const [ck, rev] of lastRevisionByCase.entries()) {
         lastRevision[ck] = rev;
       }
+      const activeEntityPauses: Record<string, PauseState> = {};
+      for (const [ek, ep] of entityPauses.entries()) {
+        if (ep.paused) {
+          activeEntityPauses[ek] = structuredClone(ep);
+        }
+      }
       return {
         snapshotAt: nowIso(),
         localDossierIds: [...localDossierIds],
@@ -1963,6 +1999,10 @@ export function createOpenSyncSimulatedReceiver(
         supportGrants: [...supportGrantsById.values()].map((g) => structuredClone(g)),
         tombstones: [...tombstonesByDeviceKey.values()].map((t) => structuredClone(t)),
         revokedSupportGrantIds: [...revokedSupportGrantIds],
+        pauseStates: {
+          globalPause: structuredClone(globalPause),
+          entityPauses: activeEntityPauses,
+        },
         replayWatermarks: {
           seenMessageIdsByDevice: seenMessageIds,
           lastSeqByDevice: lastSeq,
@@ -1976,6 +2016,44 @@ export function createOpenSyncSimulatedReceiver(
       const activeBindingsRestored: string[] = [];
       const blockedRevivalDeviceIds: string[] = [];
       const blockedRevivalSupportGrantIds: string[] = [];
+
+      // Restore active emergency pauses fail-closed FIRST (never clearing a live pause)
+      const isValidActivePause = (p: PauseState | undefined): p is PauseState =>
+        Boolean(
+          p &&
+            p.paused === true &&
+            typeof p.pauseId === 'string' &&
+            p.pauseId.length > 0 &&
+            typeof p.pausedAt === 'string' &&
+            IsoUtcMsSchema.safeParse(p.pausedAt).success &&
+            typeof p.pausedByActorId === 'string' &&
+            OpaqueActorIdSchema.safeParse(p.pausedByActorId).success &&
+            typeof p.reason === 'string' &&
+            p.reason.trim().length > 0,
+        );
+      const syncPauseCounter = (pauseId: string) => {
+        const m = /^pause-(\d+)$/.exec(pauseId);
+        if (m) {
+          const num = Number.parseInt(m[1]!, 10);
+          if (Number.isSafeInteger(num) && num > pauseCounter) {
+            pauseCounter = num;
+          }
+        }
+      };
+      if (snapshot.pauseStates) {
+        if (isValidActivePause(snapshot.pauseStates.globalPause) && !globalPause.paused) {
+          globalPause = structuredClone(snapshot.pauseStates.globalPause);
+          if (globalPause.pauseId) syncPauseCounter(globalPause.pauseId);
+        }
+        if (snapshot.pauseStates.entityPauses && typeof snapshot.pauseStates.entityPauses === 'object') {
+          for (const [ek, ep] of Object.entries(snapshot.pauseStates.entityPauses)) {
+            if (isValidActivePause(ep) && !entityPauses.get(ek)?.paused) {
+              entityPauses.set(ek, structuredClone(ep));
+              if (ep.pauseId) syncPauseCounter(ep.pauseId);
+            }
+          }
+        }
+      }
 
       // Restore permanent tombstones and revoked support IDs monotonically first
       if (snapshot.tombstones) {
@@ -2121,14 +2199,18 @@ export function createOpenSyncSimulatedReceiver(
           blockedRevivalDeviceIds.push(b.deviceId);
           continue;
         }
-        // Verify disclosure & strong confirmation before restoring
+        // Verify disclosure & strong confirmation (including authorized validity window) before restoring
         const confirmOk = verifyConfirmationProof({
           proof: b.strongConfirmation,
           action: 'bind_device',
           tenantId: b.tenantId,
           legalEntityId: b.legalEntityId,
           targetId: b.deviceId,
-          keyOrScopeRef: b.keyThumbprint,
+          keyOrScopeRef: buildDeviceBindingConfirmationScopeRef({
+            keyThumbprint: b.keyThumbprint,
+            validFrom: b.visibleScope.validFrom,
+            validUntil: b.visibleScope.validUntil,
+          }),
           expectedActorId: b.actorId,
           referenceNowMs: Date.parse(b.boundAt),
         }).ok;
@@ -2181,14 +2263,18 @@ export function createOpenSyncSimulatedReceiver(
           blockedRevivalSupportGrantIds.push(g.grantId);
           continue;
         }
-        // Verify original owner strong confirmation binding before restoring support grant
-        const scopeRef = [...g.scopes].sort().join(',');
+        // Verify original owner strong confirmation binding (including authorized validity window)
         const expectedSupportDigest = computeStrongConfirmationDigest({
           action: 'grant_support',
           tenantId: g.tenantId,
           legalEntityId: g.legalEntityId,
           targetId: g.supportActorId,
-          keyOrScopeRef: `${g.grantId}:${scopeRef}`,
+          keyOrScopeRef: buildSupportConfirmationScopeRef({
+            grantId: g.grantId,
+            scopes: g.scopes,
+            validFrom: g.validFrom,
+            validUntil: g.validUntil,
+          }),
           method: g.strongConfirmation.method,
           challengeHash: g.strongConfirmation.challengeHash,
           confirmedByActorId: g.strongConfirmation.confirmedByActorId,

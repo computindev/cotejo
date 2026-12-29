@@ -488,6 +488,34 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     });
     expect(((await batchesAfterImport.json()) as { count: number }).count).toBe(batchCountBefore);
 
+    // Cross-endpoint identity regression (Codex P1): importing the SAME statement via the
+    // legacy `/api/ingest/bank-statement` endpoint MUST deduplicate against mirrored `bank_tx`
+    // evidence and NEVER double-count `paidClp`!
+    const legacyIngestRes = await app.request('/api/ingest/bank-statement', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        format: 'csv',
+        content: fullStatementCsv,
+        status: 'complete',
+      }),
+    });
+    expect(legacyIngestRes.status).toBe(200);
+    const semAfterDualImport = (await (
+      await app.request('/api/semaforo', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{
+        obligationId: string;
+        readiness: { state: string; paidClp: number; blockers: string[] };
+      }>;
+    };
+    const semObl1 = semAfterDualImport.items.find((i) => i.obligationId === obl1)!;
+    const semObl3 = semAfterDualImport.items.find((i) => i.obligationId === obl3)!;
+    expect(semObl1.readiness.state).toBe('pagada');
+    expect(semObl1.readiness.paidClp).toBe(500_000);
+    expect(semObl1.readiness.blockers).not.toContain('DUPLICATE_PAYMENT_DETECTED');
+    expect(semObl3.readiness.paidClp).toBe(800_000); // exact sum of 300k + 500k, never doubled to 1.6M!
+
     // 7. Ambiguity blocks export of BOTH obl5 and obl6 EVEN WITH allowReexport: true
     const blockedAmbExport = await app.request('/api/export/payment-batch', {
       method: 'POST',
@@ -582,6 +610,46 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     });
     expect(exportObl6.status).toBe(200);
 
+    // Reverse cross-endpoint dedup regression (Codex P1):
+    // Import single-outflow payment for obl6 via legacy `/api/ingest/bank-statement` FIRST,
+    // then import the EXACT SAME CSV via `/api/reconciliation/statements/import` SECOND ->
+    // MUST stay `pagada` with `paidClp === 250_000` (zero duplicate bank_tx rows, zero DUPLICATE_PAYMENT_DETECTED)!
+    const payObl6Csv = [
+      'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+      `${issueDateStr};TEF Factura 9006;250000;0;OP-PAY-9006;${SUPPLIER_A_RUT}`,
+    ].join('\n');
+    const legacyObl6 = await app.request('/api/ingest/bank-statement', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({ format: 'csv', content: payObl6Csv, status: 'complete' }),
+    });
+    expect(legacyObl6.status).toBe(200);
+    const reconObl6 = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: payObl6Csv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(reconObl6.status).toBe(200);
+    const semAfterReverseDual = (await (
+      await app.request('/api/semaforo', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{
+        obligationId: string;
+        readiness: { state: string; paidClp: number; blockers: string[] };
+      }>;
+    };
+    const semObl6 = semAfterReverseDual.items.find((i) => i.obligationId === obl6)!;
+    expect(semObl6.readiness.state).toBe('pagada');
+    expect(semObl6.readiness.paidClp).toBe(250_000);
+    expect(semObl6.readiness.blockers).not.toContain('DUPLICATE_PAYMENT_DETECTED');
+
     const reexportConfirmedRejected = await app.request('/api/export/payment-batch', {
       method: 'POST',
       headers: authA,
@@ -645,6 +713,7 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     expect(overview.controlTotalsByAccount.map((c) => `${c.accountKey}:${c.currency}`)).toEqual([
       'cta-clp-01:CLP',
       'cta-usd-02:USD',
+      'default:CLP',
     ]);
     const usdTotals = overview.controlTotalsByAccount.find((c) => c.currency === 'USD')!;
     expect(usdTotals.statementOutflowsTotalClp).toBe(1000);

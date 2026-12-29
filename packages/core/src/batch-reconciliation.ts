@@ -47,6 +47,7 @@ export type ReconciliationMatchRule = z.infer<typeof ReconciliationMatchRuleSche
 
 export const ReconciliationAmbiguityReasonSchema = z.enum([
   'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
+  'EXPLICIT_FOLIO_NOT_FOUND',
   'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
   'MULTIPLE_BATCHES_MATCH_GROUPED_AMOUNT',
   'MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT',
@@ -551,6 +552,43 @@ export function matchStatementMovementsToBatchesAndObligations(
         });
         continue;
       }
+      // Explicit folio + RUT did NOT match any obligation: NEVER fall back to amount-only matching
+      // against a different invoice from the same supplier. Hold conflicting references for review.
+      const supplierOpenIds = oblIndex
+        .filter((o) => o.rut === txRut && o.remainingClp > 0)
+        .map((o) => o.obligation.id);
+      if (supplierOpenIds.length > 0) {
+        proposals.push({
+          movementId: mov.id,
+          obligationId: null,
+          batchId: null,
+          allocationKind: 'ambiguous_hold',
+          matchRule: 'ambiguous_hold',
+          allocatedAmountClp: mov.amountClp,
+          candidateObligationIds: supplierOpenIds,
+          ambiguityReason: 'EXPLICIT_FOLIO_NOT_FOUND',
+          causeCode: 'EXPLICIT_FOLIO_MISMATCH_REQUIRES_HUMAN_REVIEW',
+        });
+      }
+      continue;
+    }
+    if (txFolio && !txRut) {
+      // Explicit folio without RUT: only match if uniquely present; never fall back to amount-only rules
+      const folioOnlyCandidates = oblIndex.filter((o) => o.folio === txFolio && o.remainingClp > 0);
+      if (folioOnlyCandidates.length > 0) {
+        proposals.push({
+          movementId: mov.id,
+          obligationId: null,
+          batchId: null,
+          allocationKind: 'ambiguous_hold',
+          matchRule: 'ambiguous_hold',
+          allocatedAmountClp: mov.amountClp,
+          candidateObligationIds: folioOnlyCandidates.map((c) => c.obligation.id),
+          ambiguityReason: 'EXPLICIT_FOLIO_NOT_FOUND',
+          causeCode: 'EXPLICIT_FOLIO_WITHOUT_RUT_REQUIRES_HUMAN_REVIEW',
+        });
+      }
+      continue;
     }
 
     // Rule 2: Grouped batch payment (single bank outflow matching totalAmountClp of a multi-item exported batch).
@@ -820,6 +858,116 @@ export interface ComputeDossiersAndTotalsInput {
   toleranceClp?: number;
 }
 
+export interface EffectiveAllocationTotals {
+  grossPaidClp: number;
+  refundedClp: number;
+  netPaidClp: number;
+  paymentMovementIds: string[];
+  refundMovementIds: string[];
+  rejectionMovementIds: string[];
+}
+
+/**
+ * Computes effective gross paid, refunded/reversed, and net paid amounts across an
+ * obligation's append-only allocation history.
+ *
+ * Guarantees:
+ * - Same-timestamp payments and rejections/refunds are processed payments-first so random UUID
+ *   tie-breaking can never invert a same-statement payment + return pair.
+ * - A rejection or refund NEVER offsets a future payment recorded at a later timestamp.
+ * - A rejection/refund tied to a specific `batchId` offsets ONLY payments from that same batch
+ *   (falling back to prior unbatched payments only when `batchId` is null).
+ */
+export function computeEffectiveAllocationTotals(
+  allocations: ReadonlyArray<
+    Pick<
+      PersistedAllocationRecord,
+      'id' | 'movementId' | 'batchId' | 'allocationKind' | 'resolutionType' | 'allocatedAmountClp' | 'recordedAt'
+    >
+  >,
+): EffectiveAllocationTotals {
+  const isPayment = (a: (typeof allocations)[number]) =>
+    a.allocationKind === 'payment_match' ||
+    a.allocationKind === 'grouped_payment_split' ||
+    (a.allocationKind === 'human_resolution' && a.resolutionType === 'assign_obligations');
+
+  const isRefundOrRejection = (a: (typeof allocations)[number]) =>
+    a.allocationKind === 'refund_return' ||
+    a.allocationKind === 'confirmed_rejection' ||
+    (a.allocationKind === 'human_resolution' &&
+      (a.resolutionType === 'assign_refund' || a.resolutionType === 'confirm_rejection'));
+
+  // Sort chronologically by recordedAt, with payments BEFORE refunds/rejections at equal timestamps
+  const ordered = [...allocations].sort((a, b) => {
+    const dt = a.recordedAt.getTime() - b.recordedAt.getTime();
+    if (dt !== 0) return dt;
+    const rankA = isPayment(a) ? 0 : isRefundOrRejection(a) ? 1 : 2;
+    const rankB = isPayment(b) ? 0 : isRefundOrRejection(b) ? 1 : 2;
+    if (rankA !== rankB) return rankA - rankB;
+    return a.id.localeCompare(b.id);
+  });
+
+  let grossPaidClp = 0;
+  let refundedClp = 0;
+  let totalAvailableClp = 0;
+  const availableByBatch = new Map<string, number>();
+  const paymentMovIds = new Set<string>();
+  const refundMovIds = new Set<string>();
+  const rejectionMovIds = new Set<string>();
+
+  for (const alloc of ordered) {
+    if (isPayment(alloc)) {
+      grossPaidClp += alloc.allocatedAmountClp;
+      totalAvailableClp += alloc.allocatedAmountClp;
+      const bKey = alloc.batchId ?? '__unbatched__';
+      availableByBatch.set(bKey, (availableByBatch.get(bKey) ?? 0) + alloc.allocatedAmountClp);
+      if (alloc.movementId) paymentMovIds.add(alloc.movementId);
+    } else if (isRefundOrRejection(alloc)) {
+      if (
+        alloc.allocationKind === 'confirmed_rejection' ||
+        (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'confirm_rejection')
+      ) {
+        if (alloc.movementId) rejectionMovIds.add(alloc.movementId);
+      } else {
+        if (alloc.movementId) refundMovIds.add(alloc.movementId);
+      }
+
+      if (alloc.batchId) {
+        const batchAvail = availableByBatch.get(alloc.batchId) ?? 0;
+        const offset = Math.min(alloc.allocatedAmountClp, batchAvail);
+        if (offset > 0) {
+          refundedClp += offset;
+          totalAvailableClp = Math.max(0, totalAvailableClp - offset);
+          availableByBatch.set(alloc.batchId, batchAvail - offset);
+        }
+      } else {
+        // Human-resolved or unbatched refund/rejection: offset against observed payments up to this timestamp only
+        let remainingToOffset = Math.min(alloc.allocatedAmountClp, totalAvailableClp);
+        if (remainingToOffset > 0) {
+          refundedClp += remainingToOffset;
+          totalAvailableClp = Math.max(0, totalAvailableClp - remainingToOffset);
+          for (const [bKey, avail] of availableByBatch.entries()) {
+            if (remainingToOffset <= 0) break;
+            if (avail <= 0) continue;
+            const take = Math.min(avail, remainingToOffset);
+            availableByBatch.set(bKey, avail - take);
+            remainingToOffset -= take;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    grossPaidClp,
+    refundedClp,
+    netPaidClp: Math.max(0, grossPaidClp - refundedClp),
+    paymentMovementIds: [...paymentMovIds].sort(),
+    refundMovementIds: [...refundMovIds].sort(),
+    rejectionMovementIds: [...rejectionMovIds].sort(),
+  };
+}
+
 /**
  * Pure deterministic dossier + control-totals aggregator per obligation and per (accountKey, currency).
  *
@@ -970,12 +1118,10 @@ export function evaluateBatchReconciliationDossiers(
     const exportedBatchIds = batchIdsByObl.get(obl.id) ?? [];
     const latestBatch = latestBatchByObl.get(obl.id) ?? null;
 
-    let grossPaidClp = 0;
-    let explicitRefundedClp = 0;
-    let confirmedRejectionClp = 0;
-    const paymentMovIds = new Set<string>();
-    const refundMovIds = new Set<string>();
-    const rejectionMovIds = new Set<string>();
+    const totals = computeEffectiveAllocationTotals(oblAllocs);
+    const { grossPaidClp, refundedClp, netPaidClp } = totals;
+    const remainingBalanceClp = Math.max(0, netPayableClp - netPaidClp);
+
     let hasConfirmedRejectionForLatestAttempt = false;
     let hasFullRefundForLatestAttempt = false;
 
@@ -987,36 +1133,17 @@ export function evaluateBatchReconciliationDossiers(
 
     for (const alloc of oblAllocs) {
       if (
-        alloc.allocationKind === 'payment_match' ||
-        alloc.allocationKind === 'grouped_payment_split' ||
-        (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'assign_obligations')
-      ) {
-        grossPaidClp += alloc.allocatedAmountClp;
-        if (alloc.movementId) paymentMovIds.add(alloc.movementId);
-      } else if (
         alloc.allocationKind === 'refund_return' ||
         (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'assign_refund')
       ) {
-        explicitRefundedClp += alloc.allocatedAmountClp;
-        if (alloc.movementId) refundMovIds.add(alloc.movementId);
         if (appliesToLatestAttempt(alloc)) hasFullRefundForLatestAttempt = true;
       } else if (
         alloc.allocationKind === 'confirmed_rejection' ||
         (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'confirm_rejection')
       ) {
         if (appliesToLatestAttempt(alloc)) hasConfirmedRejectionForLatestAttempt = true;
-        confirmedRejectionClp += alloc.allocatedAmountClp;
-        if (alloc.movementId) rejectionMovIds.add(alloc.movementId);
       }
     }
-
-    // Order-independent (immune to same-timestamp UUID tie-breaking):
-    // confirmed rejections offset observed outflows up to grossPaidClp, while explicit refunds accumulate cleanly.
-    const refundedClp =
-      explicitRefundedClp +
-      Math.min(confirmedRejectionClp, Math.max(0, grossPaidClp - explicitRefundedClp));
-    const netPaidClp = Math.max(0, grossPaidClp - refundedClp);
-    const remainingBalanceClp = Math.max(0, netPayableClp - netPaidClp);
 
     let status: BatchReconciliationStatus;
     let reasonCode: string;
@@ -1032,7 +1159,7 @@ export function evaluateBatchReconciliationDossiers(
       reasonCode =
         netPaidClp > netPayableClp + toleranceClp
           ? 'OVERPAID_OR_DUPLICATE_OBSERVED'
-          : paymentMovIds.size > 1
+          : totals.paymentMovementIds.length > 1
             ? 'PAID_VIA_MULTIPLE_INSTALLMENTS'
             : 'PAID_CONFIRMED_IN_STATEMENT';
     } else if (netPaidClp > 0) {
@@ -1090,9 +1217,9 @@ export function evaluateBatchReconciliationDossiers(
       mayRepeatPayment,
       paymentInstructionsEmitted: 0,
       exportedBatchIds,
-      linkedPaymentMovementIds: [...paymentMovIds].sort(),
-      linkedRefundMovementIds: [...refundMovIds].sort(),
-      confirmedRejectionMovementIds: [...rejectionMovIds].sort(),
+      linkedPaymentMovementIds: totals.paymentMovementIds,
+      linkedRefundMovementIds: totals.refundMovementIds,
+      confirmedRejectionMovementIds: totals.rejectionMovementIds,
       unresolvedAmbiguityIds: unresolvedAmbIds,
       allocationHistory: oblAllocs,
     };

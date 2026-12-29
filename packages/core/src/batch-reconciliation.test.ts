@@ -649,4 +649,119 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(props[0]!.causeCode).toBe('SUPPLIER_SUBSET_SEARCH_TRUNCATED_REQUIRES_HUMAN_REVIEW');
     expect(props[0]!.candidateObligationIds).toHaveLength(14);
   });
+
+  it('rejects conflicting explicit folios instead of falling back to amount-only or supplier-subset matching', () => {
+    const obl1 = makeObligation({ id: 'obl-f1', folio: '1', issuerRut: '76111222-8', amountClp: 100_000 });
+    const obl2 = makeObligation({ id: 'obl-f2', folio: '2', issuerRut: '76111222-8', amountClp: 60_000 });
+    const obl3 = makeObligation({ id: 'obl-f3', folio: '3', issuerRut: '76111222-8', amountClp: 40_000 });
+
+    // Transfer explicitly names folio 999 for 100,000 CLP -> MUST NOT match obl1 (100k) nor {obl2, obl3} (60k+40k)!
+    const movConflict = makeMovement({
+      id: 'mov-folio-999',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '999',
+      description: 'TEF Factura 999',
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl1, obl2, obl3],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movConflict],
+    });
+    expect(props).toHaveLength(1);
+    expect(props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[0]!.ambiguityReason).toBe('EXPLICIT_FOLIO_NOT_FOUND');
+    expect(props[0]!.obligationId).toBeNull();
+  });
+
+  it('never subtracts a no-debit rejection notice of an earlier attempt from a later successful retry payment', () => {
+    const obl = makeObligation({ id: 'obl-nodebit-rej', folio: '9501', amountClp: 100_000 });
+    const batch1: ExportedBatchForReconciliation = {
+      batchId: 'batch-no-debit-1',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-nodebit-rej', netAmountClp: 100_000 }],
+    };
+    const batch2: ExportedBatchForReconciliation = {
+      batchId: 'batch-retry-2',
+      totalAmountClp: 100_000,
+      recordedAt: T2,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-nodebit-rej', netAmountClp: 100_000 }],
+    };
+
+    // Bank rejects batch 1 at T1 with NO debit observed, then succeeds on retry batch 2 at T3
+    const rejNoticeAlloc: PersistedAllocationRecord = {
+      id: 'alloc-rej-no-debit',
+      movementId: 'mov-rej-notice',
+      obligationId: 'obl-nodebit-rej',
+      batchId: 'batch-no-debit-1',
+      allocationKind: 'confirmed_rejection',
+      matchRule: 'unique_confirmed_rejection',
+      allocatedAmountClp: 100_000,
+      candidateObligationIds: ['obl-nodebit-rej'],
+      ambiguityReason: null,
+      resolutionType: null,
+      causeCode: 'BANK_REJECTION_CONFIRMED',
+      rationale: null,
+      actorId: 'system',
+      supersedesAllocationId: null,
+      recordedAt: T1,
+    };
+    const retryPayAlloc: PersistedAllocationRecord = {
+      id: 'alloc-retry-pay',
+      movementId: 'mov-retry-pay',
+      obligationId: 'obl-nodebit-rej',
+      batchId: 'batch-retry-2',
+      allocationKind: 'payment_match',
+      matchRule: 'unique_folio_and_rut',
+      allocatedAmountClp: 100_000,
+      candidateObligationIds: ['obl-nodebit-rej'],
+      ambiguityReason: null,
+      resolutionType: null,
+      causeCode: 'MATCHED_BY_UNIQUE_FOLIO_AND_RUT',
+      rationale: null,
+      actorId: 'system',
+      supersedesAllocationId: null,
+      recordedAt: T3,
+    };
+
+    const res = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch1, batch2],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T3, recordedAt: T3 })],
+      movements: [
+        makeMovement({
+          id: 'mov-rej-notice',
+          direction: 'inflow',
+          movementKind: 'bank_rejection_notice',
+          amountClp: 100_000,
+          postedAt: T1,
+          recordedAt: T1,
+        }),
+        makeMovement({
+          id: 'mov-retry-pay',
+          direction: 'outflow',
+          movementKind: 'payment_outflow',
+          amountClp: 100_000,
+          postedAt: T3,
+          recordedAt: T3,
+        }),
+      ],
+      allocations: [rejNoticeAlloc, retryPayAlloc],
+      evaluatedAt: T3,
+    });
+
+    const d = res.dossiers[0]!;
+    expect(d.status).toBe('paid');
+    expect(d.grossPaidClp).toBe(100_000);
+    expect(d.refundedClp).toBe(0);
+    expect(d.netPaidClp).toBe(100_000);
+    expect(d.remainingBalanceClp).toBe(0);
+  });
 });

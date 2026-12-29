@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import type pg from 'pg';
 import {
   classifyBankMovementKind,
+  computeEffectiveAllocationTotals,
   evaluateBatchReconciliationDossiers,
   evaluateReconciliationControl,
   matchStatementMovementsToBatchesAndObligations,
@@ -501,17 +502,46 @@ async function reevaluateAffectedControl2InTx(
       WHERE d.obligation_id = ANY($1::uuid[])`,
     [uniqueIds],
   );
-  const refundRes = await client.query<{ obligation_id: string; refunded_clp: string }>(
-    `SELECT obligation_id, sum(allocated_amount_clp)::text AS refunded_clp
+  const allocRes = await client.query<{
+    id: string;
+    movement_id: string | null;
+    obligation_id: string;
+    batch_id: string | null;
+    allocation_kind: ReconciliationAllocationKind;
+    resolution_type: ReconciliationResolutionType | null;
+    allocated_amount_clp: string;
+    recorded_at: Date;
+  }>(
+    `SELECT id, movement_id, obligation_id, batch_id, allocation_kind, resolution_type,
+            allocated_amount_clp, recorded_at
        FROM reconciliation_allocations
       WHERE obligation_id = ANY($1::uuid[])
-        AND (
-          allocation_kind IN ('refund_return', 'confirmed_rejection')
-          OR (allocation_kind = 'human_resolution' AND resolution_type IN ('assign_refund', 'confirm_rejection'))
-        )
-      GROUP BY obligation_id`,
+      ORDER BY recorded_at ASC, id ASC`,
     [uniqueIds],
   );
+
+  const allocsByObl = new Map<string, Array<{
+    id: string;
+    movementId: string | null;
+    batchId: string | null;
+    allocationKind: ReconciliationAllocationKind;
+    resolutionType: ReconciliationResolutionType | null;
+    allocatedAmountClp: number;
+    recordedAt: Date;
+  }>>();
+  for (const r of allocRes.rows) {
+    const list = allocsByObl.get(r.obligation_id) ?? [];
+    list.push({
+      id: r.id,
+      movementId: r.movement_id,
+      batchId: r.batch_id,
+      allocationKind: r.allocation_kind,
+      resolutionType: r.resolution_type,
+      allocatedAmountClp: Number(r.allocated_amount_clp),
+      recordedAt: r.recorded_at,
+    });
+    allocsByObl.set(r.obligation_id, list);
+  }
 
   const snapshots: SourceSnapshot[] = snapRes.rows.map((r) => ({
     id: r.id,
@@ -548,8 +578,11 @@ async function reevaluateAffectedControl2InTx(
   }));
 
   const remainingRefundByObl = new Map<string, number>();
-  for (const r of refundRes.rows) {
-    remainingRefundByObl.set(r.obligation_id, Number(r.refunded_clp));
+  for (const [oblId, oblAllocs] of allocsByObl.entries()) {
+    const effective = computeEffectiveAllocationTotals(oblAllocs);
+    if (effective.refundedClp > 0) {
+      remainingRefundByObl.set(oblId, effective.refundedClp);
+    }
   }
 
   // Apply confirmed refunds/rejections without mutating immutable `evidence` rows
@@ -704,8 +737,11 @@ async function reevaluateAffectedControl2InTx(
 }
 
 /**
- * Mirrors an allocated outflow into `evidence` (`kind = 'bank_tx'`) when not already present
- * so Control #2 (`cl.bank.reconciliation`) and payment readiness reflect the exact observed amount.
+ * Mirrors an allocated outflow into `evidence` (`kind = 'bank_tx'`) using the EXACT same
+ * movement identity (`fitId`, `rawHash`, `occurrenceIndex`) and deduplication semantics as
+ * `ingestBankStatementAndReconcile` (`reconciliation-repo.ts`), so importing the same
+ * statement through BOTH `/api/ingest/bank-statement` and `/api/reconciliation/statements/import`
+ * never duplicates `bank_tx` evidence or produces phantom duplicate payments.
  */
 async function mirrorBankTxEvidenceInTx(
   client: pg.PoolClient,
@@ -714,26 +750,48 @@ async function mirrorBankTxEvidenceInTx(
   params: {
     obligationId: string;
     movement: StatementMovementRecord;
+    rawHash?: string | null | undefined;
+    occurrenceIndex?: number | null | undefined;
     allocatedAmountClp: number;
     matchStrategy: 'explicit_link' | 'folio_and_rut' | 'exact_net_amount_and_rut';
     reversed?: boolean;
   },
 ): Promise<void> {
-  const txKey = `${params.movement.fitId}:${params.obligationId}:${params.reversed ? 'rev' : 'pay'}`;
-  const existing = await client.query<{ id: string }>(
-    `SELECT id
-       FROM evidence
-      WHERE kind = 'bank_tx'
-        AND obligation_id = $1
-        AND payload->>'txId' = $2
-      LIMIT 1`,
-    [params.obligationId, txKey],
-  );
-  if (existing.rows[0]) return;
+  const fitId = params.movement.fitId.trim();
+  const rawHash = params.rawHash?.trim() || null;
+  const occurrenceIndex = params.occurrenceIndex ?? null;
+  const synthetic = isSyntheticFitId(fitId);
+
+  if (synthetic && rawHash && occurrenceIndex !== null) {
+    const existingByOcc = await client.query<{ id: string }>(
+      `SELECT id
+         FROM evidence
+        WHERE kind = 'bank_tx'
+          AND obligation_id = $1
+          AND payload->>'rawHash' = $2
+          AND COALESCE(payload->>'occurrenceIndex', '0') = $3
+        LIMIT 1`,
+      [params.obligationId, rawHash, String(occurrenceIndex)],
+    );
+    if (existingByOcc.rows[0]) return;
+  } else {
+    const existingByFit = await client.query<{ id: string }>(
+      `SELECT id
+         FROM evidence
+        WHERE kind = 'bank_tx'
+          AND obligation_id = $1
+          AND (payload->>'fitId' = $2 OR payload->>'txId' = $2)
+        LIMIT 1`,
+      [params.obligationId, fitId],
+    );
+    if (existingByFit.rows[0]) return;
+  }
 
   const payload: BankTxEvidencePayload = {
-    txId: txKey,
-    fitId: txKey,
+    txId: fitId,
+    fitId,
+    ...(rawHash ? { rawHash } : {}),
+    ...(occurrenceIndex !== null ? { occurrenceIndex } : {}),
     direction: params.movement.direction,
     amountClp: params.allocatedAmountClp,
     postedAt: params.movement.postedAt.toISOString(),
@@ -809,6 +867,10 @@ export async function importStatementForBatchReconciliation(
       let insertedMovements = 0;
       let deduplicatedMovements = 0;
       const insertedRecords: StatementMovementRecord[] = [];
+      const insertedMetaById = new Map<
+        string,
+        { rawHash: string | null; occurrenceIndex: number | null }
+      >();
 
       for (const tx of input.transactions) {
         const rawHash = tx.rawHash?.trim() || null;
@@ -856,6 +918,10 @@ export async function importStatementForBatchReconciliation(
 
         if (ins.rows[0]) {
           insertedMovements += 1;
+          insertedMetaById.set(movId, {
+            rawHash,
+            occurrenceIndex: rawHash ? occIdx : null,
+          });
           insertedRecords.push({
             id: movId,
             sourceSnapshotId: snapshotId,
@@ -932,9 +998,12 @@ export async function importStatementForBatchReconciliation(
               (prop.allocationKind === 'payment_match' ||
                 prop.allocationKind === 'grouped_payment_split')
             ) {
+              const meta = insertedMetaById.get(mov.id);
               await mirrorBankTxEvidenceInTx(client, scope, now, {
                 obligationId: prop.obligationId,
                 movement: mov,
+                rawHash: meta?.rawHash ?? null,
+                occurrenceIndex: meta?.occurrenceIndex ?? null,
                 allocatedAmountClp: prop.allocatedAmountClp,
                 matchStrategy:
                   prop.matchRule === 'unique_folio_and_rut'
@@ -1041,6 +1110,8 @@ export async function resolveAmbiguousReconciliationMovement(
         currency: string;
         fit_id: string;
         dedup_key: string;
+        raw_hash: string | null;
+        occurrence_index: number | null;
         direction: 'outflow' | 'inflow';
         movement_kind: BankMovementKind;
         amount_clp: string;
@@ -1052,6 +1123,7 @@ export async function resolveAmbiguousReconciliationMovement(
         recorded_at: Date;
       }>(
         `SELECT id, source_snapshot_id, account_key, currency, fit_id, dedup_key,
+                raw_hash, occurrence_index,
                 direction, movement_kind, amount_clp, posted_at,
                 counterparty_rut, counterparty_name, description, reference_folio, recorded_at
            FROM bank_statement_movements
@@ -1245,6 +1317,8 @@ export async function resolveAmbiguousReconciliationMovement(
             await mirrorBankTxEvidenceInTx(client, scope, now, {
               obligationId: alloc.obligationId,
               movement,
+              rawHash: movRow.raw_hash,
+              occurrenceIndex: movRow.occurrence_index,
               allocatedAmountClp: alloc.amountClp,
               matchStrategy: 'explicit_link',
             });
@@ -1400,10 +1474,10 @@ export async function countUnresolvedBatchAmbiguitiesByObligationInTx(
 }
 
 /**
- * Loads total confirmed refund / bank rejection amounts (CLP) recorded in
- * `reconciliation_allocations` per obligation inside an active transaction,
- * so `readiness-repo.ts` computes net settled bank outflows without mutating
- * append-only `evidence` rows.
+ * Loads effective confirmed refund / bank rejection offsets (CLP) recorded in
+ * `reconciliation_allocations` per obligation inside an active transaction, using
+ * `computeEffectiveAllocationTotals` so a rejection without a prior debit NEVER
+ * consumes a later retry payment in `readiness-repo.ts`.
  */
 export async function loadConfirmedRefundsByObligationInTx(
   client: pg.PoolClient,
@@ -1413,21 +1487,55 @@ export async function loadConfirmedRefundsByObligationInTx(
   const refunds = new Map<string, number>();
   if (obligationIds.length === 0) return refunds;
 
-  const res = await client.query<{ obligation_id: string; total_clp: string }>(
-    `SELECT obligation_id, sum(allocated_amount_clp)::text AS total_clp
+  const res = await client.query<{
+    id: string;
+    movement_id: string | null;
+    obligation_id: string;
+    batch_id: string | null;
+    allocation_kind: ReconciliationAllocationKind;
+    resolution_type: ReconciliationResolutionType | null;
+    allocated_amount_clp: string;
+    recorded_at: Date;
+  }>(
+    `SELECT id, movement_id, obligation_id, batch_id, allocation_kind, resolution_type,
+            allocated_amount_clp, recorded_at
        FROM reconciliation_allocations
       WHERE tenant_id = $1
         AND legal_entity_id = $2
         AND obligation_id = ANY($3::uuid[])
-        AND (
-          allocation_kind IN ('refund_return', 'confirmed_rejection')
-          OR (allocation_kind = 'human_resolution' AND resolution_type IN ('assign_refund', 'confirm_rejection'))
-        )
-      GROUP BY obligation_id`,
+      ORDER BY recorded_at ASC, id ASC`,
     [scope.tenantId, scope.legalEntityId, [...obligationIds]],
   );
+  const byObl = new Map<
+    string,
+    Array<{
+      id: string;
+      movementId: string | null;
+      batchId: string | null;
+      allocationKind: ReconciliationAllocationKind;
+      resolutionType: ReconciliationResolutionType | null;
+      allocatedAmountClp: number;
+      recordedAt: Date;
+    }>
+  >();
   for (const row of res.rows) {
-    refunds.set(row.obligation_id, Number(row.total_clp));
+    const list = byObl.get(row.obligation_id) ?? [];
+    list.push({
+      id: row.id,
+      movementId: row.movement_id,
+      batchId: row.batch_id,
+      allocationKind: row.allocation_kind,
+      resolutionType: row.resolution_type,
+      allocatedAmountClp: Number(row.allocated_amount_clp),
+      recordedAt: row.recorded_at,
+    });
+    byObl.set(row.obligation_id, list);
+  }
+  for (const [oblId, allocs] of byObl.entries()) {
+    const eff = computeEffectiveAllocationTotals(allocs);
+    if (eff.refundedClp > 0) {
+      refunds.set(oblId, eff.refundedClp);
+    }
   }
   return refunds;
 }

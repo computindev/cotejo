@@ -884,4 +884,107 @@ describe('Local connector egress boundary, mid-execution revocation and zero-sec
     }
     expect(transport.requests).toHaveLength(0);
   });
+
+  it('prevents colon-delimited composite key collisions across grants and tasks', () => {
+    const clock = createFakeClock('2026-12-01T12:00:00.000Z');
+    const keyRing = createLocalConnectorKeyRing({ deviceId: 'device-local-01' });
+    const signer = createSimulatedRestrictedSigner(makeSignerPosture());
+    const grantColonA = makeGrant({ grantId: 'grant:a' });
+    const grantPlain = makeGrant({ grantId: 'grant' });
+    const grants = new Map<string, LocalConnectorAuthorization>([
+      [grantColonA.grantId, grantColonA],
+      [grantPlain.grantId, grantPlain],
+    ]);
+    const transport = createSimulatedTransport();
+
+    const connector = createLocalRpetcConnector({
+      keyRing,
+      signer,
+      policyStore: {
+        getOriginalGrant: (id) => grants.get(id) ?? null,
+        getCurrentPolicy: (id) => grants.get(id) ?? null,
+      },
+      transport,
+      clock: clock.now,
+      rpetcAccessResolver: (id) =>
+        makeRpetcAccess({
+          permission: { ...makeRpetcAccess().permission, grantId: id },
+        }),
+      initialTaskBindings: [
+        {
+          grantId: 'grant:a',
+          taskId: 'b',
+          environment: 'certification',
+          actorRut: '11111111-1',
+          debtorRut: '76000001-9',
+          periodFrom: '2026-11-01',
+          periodTo: '2026-11-15',
+        },
+      ],
+    });
+
+    // Under naive `${grantId}:${taskId}`, (`grant`, `a:b`) would collide with (`grant:a`, `b`)!
+    const collided = connector.executeCommand({
+      operation: 'get_report_status',
+      grantId: 'grant',
+      environment: 'certification',
+      debtorRut: '76000001-9',
+      actorRut: '11111111-1',
+      taskId: 'a:b',
+    });
+    expect(collided.ok).toBe(false);
+    if (!collided.ok) {
+      expect(collided.code).toBe('TASK_SCOPE_UNKNOWN');
+    }
+    expect(transport.requests).toHaveLength(0);
+  });
+
+  it('revalidates authorization after signing and blocks token exchange if revoked or expired mid-sign', () => {
+    const clock = createFakeClock('2026-12-01T12:00:00.000Z');
+    const keyRing = createLocalConnectorKeyRing({ deviceId: 'device-local-01' });
+    const innerSigner = createSimulatedRestrictedSigner(makeSignerPosture());
+    const originalGrant = makeGrant({ validUntil: '2026-12-01T12:05:00.000Z' });
+    let currentGrant = makeGrant({ validUntil: '2026-12-01T12:05:00.000Z' });
+    const transport = createSimulatedTransport();
+
+    // Signer wrapper simulating revocation occurring while hardware signing is executing.
+    const slowRevokingSigner = {
+      posture: innerSigner.posture,
+      signOfficialSeed(rawChallenge: unknown) {
+        const res = innerSigner.signOfficialSeed(rawChallenge);
+        currentGrant = makeGrant({
+          validUntil: '2026-12-01T12:05:00.000Z',
+          status: 'revoked',
+          revokedAt: clock.now().toISOString(),
+        });
+        return res;
+      },
+    };
+
+    const connector = createLocalRpetcConnector({
+      keyRing,
+      signer: slowRevokingSigner,
+      policyStore: makePolicyStore(originalGrant, () => currentGrant),
+      transport,
+      clock: clock.now,
+      rpetcAccessResolver: () => makeRpetcAccess(),
+    });
+
+    const res = connector.executeCommand({
+      operation: 'create_debtor_report',
+      grantId: 'grant-conn-001',
+      environment: 'certification',
+      debtorRut: '76000001-9',
+      actorRut: '11111111-1',
+      periodFrom: '2026-11-01',
+      periodTo: '2026-11-15',
+      idempotencyKey: 'conn-mid-sign-revoke-01',
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.code).toBe('PERMISSION_REVOKED');
+    }
+    // Only rpetc_auth_seed ran; rpetc_auth_exchange_token MUST NOT cross the egress boundary!
+    expect(transport.requests.map((r) => r.operation)).toEqual(['rpetc_auth_seed']);
+  });
 });

@@ -910,13 +910,20 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
     throw new Error('Local connector requires an outbound_only transport');
   }
 
+  function compositeTaskKey(grantId: string, taskId: string): string {
+    return JSON.stringify([grantId, taskId]);
+  }
+
   // Strictly in-memory ephemeral token cache (NEVER persisted, ZERO refresh tokens retained).
   const ephemeralSessions = new Map<string, EphemeralSessionEntry>();
-  const ephemeralDownloadTokens = new Map<string, { readonly token: string; readonly expiresAtMs: number }>();
+  const ephemeralDownloadTokens = new Map<
+    string,
+    { readonly grantId: string; readonly token: string; readonly expiresAtMs: number }
+  >();
   const taskBindings = new Map<string, LocalConnectorTaskScopeBinding>();
   for (const rawBinding of options.initialTaskBindings ?? []) {
     const parsedBinding = LocalConnectorTaskScopeBindingSchema.parse(rawBinding);
-    taskBindings.set(`${parsedBinding.grantId}:${parsedBinding.taskId}`, parsedBinding);
+    taskBindings.set(compositeTaskKey(parsedBinding.grantId, parsedBinding.taskId), parsedBinding);
   }
   const auditEvents: LocalConnectorAuditEvent[] = [];
 
@@ -961,8 +968,8 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
 
   function wipeGrantMemory(grantId: string): void {
     ephemeralSessions.delete(grantId);
-    for (const key of [...ephemeralDownloadTokens.keys()]) {
-      if (key.startsWith(`${grantId}:`)) {
+    for (const [key, entry] of [...ephemeralDownloadTokens.entries()]) {
+      if (entry.grantId === grantId) {
         ephemeralDownloadTokens.delete(key);
       }
     }
@@ -1412,9 +1419,23 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
       };
     }
 
+    // Revalidate AFTER signing and immediately BEFORE crossing the egress boundary
+    // (catches revocation or expiry occurring during slow hardware-backed signing).
+    const postSignGate = revalidateAtEgressBoundary({
+      operation: 'rpetc_auth_exchange_token',
+      grantId: grant.grantId,
+      environment: grant.environment,
+      actorRut: grant.actorRut,
+      debtorRut: grant.debtorRut,
+    });
+    if (!postSignGate.ok) {
+      wipeGrantMemory(grant.grantId);
+      return { ok: false, failure: postSignGate.failure };
+    }
+
     const tokenHttp = sendCatalogRequest(
-      exchangeGate.catalogEntry,
-      exchangeGate.catalogEntry.fixedPathTemplate,
+      postSignGate.catalogEntry,
+      postSignGate.catalogEntry.fixedPathTemplate,
       {
         signedSeedEnvelope: {
           seed: seedValue,
@@ -1543,9 +1564,11 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
     if (cmd.operation === 'create_debtor_report') {
       boundPeriod = { periodFrom: cmd.periodFrom, periodTo: cmd.periodTo };
     } else {
-      const binding = taskBindings.get(`${cmd.grantId}:${cmd.taskId}`);
+      const binding = taskBindings.get(compositeTaskKey(cmd.grantId, cmd.taskId));
       if (
         !binding ||
+        binding.grantId !== cmd.grantId ||
+        binding.taskId !== cmd.taskId ||
         binding.environment !== cmd.environment ||
         binding.actorRut !== cmd.actorRut ||
         binding.debtorRut !== cmd.debtorRut
@@ -1567,7 +1590,7 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
     });
     if (!preGate.ok) {
       if (cmd.operation !== 'create_debtor_report') {
-        ephemeralDownloadTokens.delete(`${cmd.grantId}:${cmd.taskId}`);
+        ephemeralDownloadTokens.delete(compositeTaskKey(cmd.grantId, cmd.taskId));
       }
       return preGate.failure;
     }
@@ -1575,7 +1598,7 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
     // Fail-closed if status/download references a task whose authorized period cannot be established.
     if (missingOrMismatchedTaskBinding) {
       if (cmd.operation !== 'create_debtor_report') {
-        ephemeralDownloadTokens.delete(`${cmd.grantId}:${cmd.taskId}`);
+        ephemeralDownloadTokens.delete(compositeTaskKey(cmd.grantId, cmd.taskId));
       }
       return makeBlocked(
         cmd.operation,
@@ -1601,7 +1624,7 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
     });
     if (!egressGate.ok) {
       if (cmd.operation !== 'create_debtor_report') {
-        ephemeralDownloadTokens.delete(`${cmd.grantId}:${cmd.taskId}`);
+        ephemeralDownloadTokens.delete(compositeTaskKey(cmd.grantId, cmd.taskId));
       }
       return egressGate.failure;
     }
@@ -1621,9 +1644,9 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
     } else if (cmd.operation === 'get_report_status') {
       resolvedPath = resolvedPath.replace('{taskId}', encodeURIComponent(cmd.taskId));
     } else {
-      const dlKey = `${cmd.grantId}:${cmd.taskId}`;
+      const dlKey = compositeTaskKey(cmd.grantId, cmd.taskId);
       const cachedDl = ephemeralDownloadTokens.get(dlKey);
-      if (!cachedDl || cachedDl.expiresAtMs <= clock().getTime()) {
+      if (!cachedDl || cachedDl.grantId !== cmd.grantId || cachedDl.expiresAtMs <= clock().getTime()) {
         return makeBlocked(
           cmd.operation,
           cmd.environment,
@@ -1670,13 +1693,14 @@ export function createLocalRpetcConnector(options: LocalRpetcConnectorOptions) {
           periodFrom: cmd.periodFrom,
           periodTo: cmd.periodTo,
         });
-        taskBindings.set(`${binding.grantId}:${binding.taskId}`, binding);
+        taskBindings.set(compositeTaskKey(binding.grantId, binding.taskId), binding);
       }
       sanitizedData = safeFields;
     } else if (cmd.operation === 'get_report_status') {
       const { downloadToken, sessionToken: _st, refreshToken: _rt, ...safeFields } = httpRes.payload;
       if (typeof downloadToken === 'string' && downloadToken.length > 0) {
-        ephemeralDownloadTokens.set(`${cmd.grantId}:${cmd.taskId}`, {
+        ephemeralDownloadTokens.set(compositeTaskKey(cmd.grantId, cmd.taskId), {
+          grantId: cmd.grantId,
           token: downloadToken,
           expiresAtMs: Math.min(clock().getTime() + 300_000, Date.parse(egressGate.grant.validUntil)),
         });

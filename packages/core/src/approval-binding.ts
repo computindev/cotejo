@@ -381,7 +381,8 @@ export function computeEvidenceDigest(
     unlinkedCreditNoteCount: evidence.unlinkedCreditNoteCount ?? 0,
     ambiguousBankPaymentCount: evidence.ambiguousBankPaymentCount ?? 0,
     rcvSnapshotPartial: evidence.rcvSnapshotPartial ?? false,
-    bankSnapshotPartial: evidence.bankSnapshotPartial ?? false,
+    // Omit bankSnapshotPartial when false to preserve byte-identical digests for pre-existing bound approvals.
+    ...(evidence.bankSnapshotPartial ? { bankSnapshotPartial: true } : {}),
     reconciliationAssessmentId: evidence.reconciliationAssessmentId ?? null,
     duplicateAssessmentId: evidence.duplicateAssessmentId ?? null,
     claimWindowAssessmentId: evidence.claimWindowAssessmentId ?? null,

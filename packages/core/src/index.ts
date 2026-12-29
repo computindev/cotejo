@@ -10,3 +10,4 @@ export * from './m7-contracts.js';
 export * from './payment-readiness.js';
 export * from './copilot-intents.js';
 export * from './scoped-permissions.js';
+export * from './privacy-outputs.js';

@@ -22,6 +22,15 @@ import { useCopy } from './browser';
 import { Loading } from './Loading';
 import { VaultPanel } from './VaultPanel';
 import { describeError } from './copy-es';
+import { UiCheckbox, UiSelect } from './ui/controls';
+
+const KEY_DURATION_OPTIONS = [
+  { value: '30', label: '30 días' },
+  { value: '90', label: '90 días' },
+  { value: '180', label: '180 días' },
+  { value: '365', label: '1 año' },
+  { value: 'never', label: 'No vence' },
+] as const;
 
 const GROUPS: readonly { status: McpApiKeyLifecycleStatus; label: string; mark: string; explain: string }[] = [
   { status: 'active', label: 'Funcionan', mark: 'mark', explain: 'Quien tenga una de estas claves puede consultar esta empresa.' },
@@ -48,7 +57,7 @@ function KeyForm() {
     mutationFn: () => createMcpApiKey({
       label: label.trim(),
       scopes: drafts ? ['mcp:read', 'mcp:draft'] : ['mcp:read'],
-      ...(days ? { expiresInDays: Number(days) } : {}),
+      ...(days !== 'never' ? { expiresInDays: Number(days) } : {}),
     }),
     onSuccess: () => {
       setLabel('');
@@ -80,21 +89,18 @@ function KeyForm() {
           <span className="field-label">Quién la usará</span>
           <input className="input" required minLength={2} maxLength={120} value={label} placeholder="Asistente de tesorería" onChange={(e) => setLabel(e.target.value)} />
         </label>
-        <label className="field">
-          <span className="field-label">Cuánto dura</span>
-          <select className="select" value={days} onChange={(e) => setDays(e.target.value)}>
-            <option value="30">30 días</option>
-            <option value="90">90 días</option>
-            <option value="180">180 días</option>
-            <option value="365">1 año</option>
-            <option value="">No vence</option>
-          </select>
-        </label>
+        <UiSelect
+          label="Cuánto dura"
+          value={days}
+          onValueChange={setDays}
+          options={KEY_DURATION_OPTIONS}
+        />
       </div>
-      <label className="check-row">
-        <input type="checkbox" className="checkbox" checked={drafts} onChange={(e) => setDrafts(e.target.checked)} />
-        <span>Permitir que también prepare solicitudes para que una persona las apruebe</span>
-      </label>
+      <UiCheckbox
+        checked={drafts}
+        onCheckedChange={setDrafts}
+        label="Permitir que también prepare solicitudes para que una persona las apruebe"
+      />
       <button type="submit" className="btn btn-primary fit" disabled={create.isPending || label.trim().length < 2}>
         {create.isPending ? 'Creando…' : 'Crear clave'}
       </button>

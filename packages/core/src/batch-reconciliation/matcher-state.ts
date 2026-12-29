@@ -417,16 +417,10 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
   });
 
   const newMovementsById = new Map(input.newMovements.map((m) => [m.id, m]));
-  const isReversalAllocation = (alloc: PersistedAllocationRecord): boolean =>
-    alloc.allocationKind === 'refund_return' ||
-    alloc.allocationKind === 'confirmed_rejection' ||
-    (alloc.allocationKind === 'human_resolution' &&
-      (alloc.resolutionType === 'assign_refund' || alloc.resolutionType === 'confirm_rejection'));
 
   interface ReimportedAllocEntry {
     key: TimelineKey;
     sourceSnapshotId: string;
-    isReversal: boolean;
     alloc: RunningAlloc;
     movementId: string | null;
     rawAlloc: PersistedAllocationRecord;
@@ -446,7 +440,6 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
     reimportedAllocs.push({
       key,
       sourceSnapshotId: matchedMov.sourceSnapshotId,
-      isReversal: isReversalAllocation(alloc),
       alloc: { ...alloc, effectiveAt: new Date(key.timeMs) },
       movementId: matchedMov.id,
       rawAlloc: alloc,
@@ -594,14 +587,21 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
   const advanceExistingAllocationsUpTo = (mov: StatementMovementRecord): void => {
     if (reimportedAllocs.length === 0) return;
     const movKey = movementTimelineKey(mov);
+    const movRecordedMs = mov.recordedAt.getTime();
     const visibleReimported: Array<{ alloc: RunningAlloc; rawAlloc: PersistedAllocationRecord }> =
       [];
     let sig = '';
     for (let i = 0; i < reimportedAllocs.length; i += 1) {
       const r = reimportedAllocs[i]!;
+      // Apply consistent chronological visibility across snapshots for both payments and reversals:
+      // hide any allocation strictly later on the timeline unless it was already persisted in an
+      // earlier snapshot strictly before `mov` entered the ledger (`alloc.recordedAt < mov.recordedAt`).
+      // This prevents asymmetric payment-visible / reversal-hidden phantom balances while preserving
+      // pre-existing settled ledger visibility when a backdated late-RCV movement arrives.
       const shouldHide =
         compareTimelineKeys(r.key, movKey) > 0 &&
-        (r.sourceSnapshotId === mov.sourceSnapshotId || r.isReversal);
+        (r.sourceSnapshotId === mov.sourceSnapshotId ||
+          r.rawAlloc.recordedAt.getTime() >= movRecordedMs);
       if (!shouldHide) {
         visibleReimported.push({ alloc: r.alloc, rawAlloc: r.rawAlloc });
         sig += `${i},`;

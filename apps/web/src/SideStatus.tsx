@@ -1,4 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
+import { Meter, MeterIndicator, MeterLabel, MeterTrack, MeterValue } from '@ui-sdk/react/meter';
 import { fetchSemaforo } from './cockpit-api';
 import { SOURCE_COPY, describeError, describeSource } from './copy-es';
 
@@ -26,16 +27,24 @@ export function FileFreshness() {
         const left = status.validUntil ? Math.max(0, Date.parse(status.validUntil) - Date.now()) : 0;
         const hours = Math.floor(left / 3_600_000);
         const freshText = hours >= 1 ? `quedan ${hours} h` : 'vence pronto';
+        const statusText = status.ok ? freshText : status.text;
         return (
-          <div key={source} className="file-row">
-            <span>{SOURCE_COPY[source]}</span>
-            <span className={status.ok ? undefined : 'mark mark-hold'}>
-              {status.ok ? freshText : status.text}
-            </span>
-            <i aria-hidden="true">
-              <i style={{ width: `${status.ok ? Math.min(100, (left / DAY_MS) * 100) : 0}%` }} />
-            </i>
-          </div>
+          <Meter
+            key={source}
+            className="file-row"
+            min={0}
+            max={DAY_MS}
+            value={status.ok ? Math.min(DAY_MS, left) : 0}
+            getValueLabel={() => statusText}
+          >
+            <MeterLabel>{SOURCE_COPY[source]}</MeterLabel>
+            <MeterValue {...(status.ok ? {} : { className: 'mark mark-hold' })}>
+              {statusText}
+            </MeterValue>
+            <MeterTrack className="file-meter-track">
+              <MeterIndicator className="file-meter-indicator" />
+            </MeterTrack>
+          </Meter>
         );
       })}
     </section>

@@ -75,16 +75,27 @@ export const IncidentDrillPhaseRecordSchema = z
   .strict();
 export type IncidentDrillPhaseRecord = z.infer<typeof IncidentDrillPhaseRecordSchema>;
 
+export const ReviewerKindSchema = z.enum(['independent_human', 'agent', 'automated_ci']);
+export type ReviewerKind = z.infer<typeof ReviewerKindSchema>;
+
+const NON_HUMAN_ROLE_REF_RE =
+  /^(?:(?:ai|llm|agent|bot|auto|automated|automation|ci|codex|claude|gemini|copilot)(?:[-_]|$)|.*(?:[-_](?:agent|bot|llm|ai|automation|ci))$)/i;
+
 export const BoundaryIndependentReviewSchema = z
   .object({
     boundary: ReviewBoundarySchema,
     reviewerRoleRef: z.string().regex(/^[a-z0-9][a-z0-9_-]{1,63}$/),
+    reviewerKind: ReviewerKindSchema.optional(),
     independentOfAuthor: z.boolean(),
     status: z.enum(['approved', 'pending', 'changes_requested']),
     openCriticalFindings: z.number().int().nonnegative(),
     resolvedCriticalFindings: z.number().int().nonnegative(),
     criticalFindingsChannel: z.enum(['private_security_channel', 'public_issue', 'none']),
     reviewedAt: z.string().datetime().nullable(),
+    validUntil: z.string().datetime().nullable().optional(),
+    reviewedReleaseVersion: z.string().trim().min(1).max(64).nullable().optional(),
+    reviewedCommitSha: z.string().regex(/^[0-9a-f]{7,40}$/).nullable().optional(),
+    reviewedBundleSha256: z.string().regex(/^[0-9a-f]{64}$/).nullable().optional(),
   })
   .strict();
 export type BoundaryIndependentReview = z.infer<typeof BoundaryIndependentReviewSchema>;
@@ -150,6 +161,11 @@ export const PilotReadinessBlockerCodeSchema = z.enum([
   'SAFE_INTERRUPTION_NOT_VERIFIED',
   'MISSING_INDEPENDENT_BOUNDARY_REVIEW',
   'REVIEW_NOT_INDEPENDENT',
+  'AGENT_OR_AUTOMATED_REVIEW_FORBIDDEN',
+  'INDEPENDENT_REVIEW_EXPIRED',
+  'INDEPENDENT_REVIEW_VERSION_MISMATCH',
+  'INDEPENDENT_REVIEW_SHA_MISMATCH',
+  'INDEPENDENT_REVIEW_ARTIFACT_MISMATCH',
   'OPEN_CRITICAL_FINDING',
   'CRITICAL_FINDING_NON_PRIVATE_CHANNEL',
 ]);
@@ -271,7 +287,10 @@ export function evaluatePilotReadinessGate(
     }
   }
 
-  // 3. Independent security/operational boundary reviews (fail-closed if ANY missing or non-independent)
+  // 3. Independent human security/operational boundary reviews
+  //    Fail-closed if ANY review is missing, pending, non-independent, expired,
+  //    bound to another version/SHA/artifact, or signed by an agent/automation.
+  const evaluatedAtMs = Date.parse(input.evaluatedAt);
   const reviewByBoundary = new Map<ReviewBoundary, BoundaryIndependentReview>();
   for (const r of input.independentReviews) {
     reviewByBoundary.set(r.boundary, r);
@@ -285,6 +304,16 @@ export function evaluatePilotReadinessGate(
       continue;
     }
     openCriticalFindings += rev.openCriticalFindings;
+
+    const isAgentOrAutomated =
+      rev.reviewerKind === 'agent' ||
+      rev.reviewerKind === 'automated_ci' ||
+      NON_HUMAN_ROLE_REF_RE.test(rev.reviewerRoleRef) ||
+      (rev.status === 'approved' && rev.reviewerKind !== 'independent_human');
+    if (isAgentOrAutomated) {
+      blockers.add('AGENT_OR_AUTOMATED_REVIEW_FORBIDDEN');
+    }
+
     if (!rev.independentOfAuthor) {
       blockers.add('REVIEW_NOT_INDEPENDENT');
     }
@@ -297,19 +326,49 @@ export function evaluatePilotReadinessGate(
     ) {
       blockers.add('CRITICAL_FINDING_NON_PRIVATE_CHANNEL');
     }
-    if (
-      rev.status !== 'approved' ||
-      rev.reviewedAt === null
-    ) {
+    if (rev.status !== 'approved' || rev.reviewedAt === null) {
       blockers.add('MISSING_INDEPENDENT_BOUNDARY_REVIEW');
+      continue;
     }
+
+    // Approved reviews MUST be unexpired and bound to this exact version, commit SHA, and bundle digest.
+    const reviewedAtMs = Date.parse(rev.reviewedAt);
+    const validUntilMs = rev.validUntil ? Date.parse(rev.validUntil) : Number.NaN;
+    const isExpiredOrInvalidWindow =
+      !Number.isFinite(reviewedAtMs) ||
+      !Number.isFinite(validUntilMs) ||
+      reviewedAtMs > evaluatedAtMs ||
+      validUntilMs <= reviewedAtMs ||
+      validUntilMs <= evaluatedAtMs;
+    if (isExpiredOrInvalidWindow) {
+      blockers.add('INDEPENDENT_REVIEW_EXPIRED');
+    }
+
+    const versionMatches = rev.reviewedReleaseVersion === input.releaseVersion;
+    if (!versionMatches) {
+      blockers.add('INDEPENDENT_REVIEW_VERSION_MISMATCH');
+    }
+
+    const shaMatches = rev.reviewedCommitSha === input.commitSha;
+    if (!shaMatches) {
+      blockers.add('INDEPENDENT_REVIEW_SHA_MISMATCH');
+    }
+
+    const artifactMatches = rev.reviewedBundleSha256 === input.bundleSha256;
+    if (!artifactMatches) {
+      blockers.add('INDEPENDENT_REVIEW_ARTIFACT_MISMATCH');
+    }
+
     if (
-      rev.status === 'approved' &&
+      !isAgentOrAutomated &&
       rev.independentOfAuthor &&
       rev.openCriticalFindings === 0 &&
-      rev.reviewedAt !== null &&
       (rev.resolvedCriticalFindings === 0 ||
-        rev.criticalFindingsChannel === 'private_security_channel')
+        rev.criticalFindingsChannel === 'private_security_channel') &&
+      !isExpiredOrInvalidWindow &&
+      versionMatches &&
+      shaMatches &&
+      artifactMatches
     ) {
       boundariesApprovedIndependently += 1;
     }

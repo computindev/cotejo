@@ -17,8 +17,8 @@
  *    - FORBID .skip( and .only(
  *    - Flag any test file with zero expect( calls
  * 5. SQL migration filename & numeric prefix guard over packages/db/sql/*.sql:
- *    - REQUIRE every .sql file matches /^(\d{3})_[a-z0-9_]+\.sql$/
- *    - FORBID duplicate 3-digit numeric prefixes (e.g. 020_a.sql + 020_b.sql)
+ *    - REQUIRE every .sql file matches /^(\d{3}|\d{14})_[a-z0-9][a-z0-9_]*\.sql$/ (legacy 001_..099_ or UTC YYYYMMDDHHMMSS_slug.sql)
+ *    - FORBID duplicate numeric/timestamp prefixes (e.g. 020_a.sql + 020_b.sql or identical 14-digit timestamps)
  * 6. packages/adapters/src/** (excluding live/**, broker/**, and *.test.ts):
  *    - FORBID importing: http, https, net, tls, node:http, node:https, node:net, node:tls
  *    - FORBID calling fetch(...)
@@ -207,11 +207,11 @@ function matchesVaultOrLiveForbidden(specifier) {
   return null;
 }
 
-export const SQL_MIGRATION_FILENAME_RE = /^(\d{3})_[a-z0-9_]+\.sql$/;
+export const SQL_MIGRATION_FILENAME_RE = /^(\d{3}|\d{14})_[a-z0-9][a-z0-9_]*\.sql$/;
 
 /**
- * Validate a list of SQL migration filenames for strict `NNN_snake_case.sql` naming
- * and uniqueness of the 3-digit numeric prefix.
+ * Validate a list of SQL migration filenames for strict legacy `NNN_snake_case.sql`
+ * or UTC timestamped `YYYYMMDDHHMMSS_snake_case.sql` naming and unique prefixes.
  */
 export function validateSqlMigrations(filenames) {
   const migrationViolations = [];

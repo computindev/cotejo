@@ -155,15 +155,6 @@ export function classifyDiffEntries(entries, policy = loadMergePolicy()) {
 
     const status = entry.status.trim().toUpperCase();
     const statusKind = status[0] ?? '';
-    const oldMode = entry.oldMode ?? '100644';
-    const newMode = entry.newMode ?? '100644';
-
-    // Symlinks always escalate to High
-    if (oldMode === '120000' || newMode === '120000' || statusKind === 'T') {
-      bump('high', `SYMLINK_OR_TYPECHANGE:${entry.path}`);
-      fileClassifications.push({ path: entry.path, tier: 'high', reason: 'SYMLINK_OR_TYPECHANGE' });
-      continue;
-    }
 
     // Deletions always escalate to High (fail-closed)
     if (statusKind === 'D') {
@@ -172,30 +163,84 @@ export function classifyDiffEntries(entries, policy = loadMergePolicy()) {
       continue;
     }
 
-    // Mode changes on modified/renamed files escalate to High
-    if (
-      statusKind !== 'A' &&
-      oldMode !== '000000' &&
-      newMode !== '000000' &&
-      oldMode !== newMode
-    ) {
-      bump('high', `FILE_MODE_CHANGE:${entry.path} (${oldMode}->${newMode})`);
-      fileClassifications.push({ path: entry.path, tier: 'high', reason: 'FILE_MODE_CHANGE' });
-      continue;
-    }
-
-    // Executable new file escalates to High
-    if (statusKind === 'A' && newMode === '100755') {
-      bump('high', `EXECUTABLE_FILE_ADDED:${entry.path}`);
-      fileClassifications.push({ path: entry.path, tier: 'high', reason: 'EXECUTABLE_FILE_ADDED' });
-      continue;
-    }
-
     // Unknown git status fails closed
-    if (!['A', 'M', 'R', 'C'].includes(statusKind)) {
+    if (!['A', 'M', 'R', 'C', 'T'].includes(statusKind)) {
       bump('high', `UNKNOWN_DIFF_STATUS:${status}:${entry.path}`);
       fileClassifications.push({ path: entry.path, tier: 'high', reason: 'UNKNOWN_DIFF_STATUS' });
       continue;
+    }
+
+    // Require explicit 6-digit octal file-mode metadata; never assume regular file (100644)
+    const OCTAL_MODE_RE = /^[0-7]{6}$/;
+    const hasValidOldMode = typeof entry.oldMode === 'string' && OCTAL_MODE_RE.test(entry.oldMode);
+    const hasValidNewMode = typeof entry.newMode === 'string' && OCTAL_MODE_RE.test(entry.newMode);
+
+    if (statusKind === 'T') {
+      bump('high', `SYMLINK_OR_TYPECHANGE:${entry.path}`);
+      fileClassifications.push({ path: entry.path, tier: 'high', reason: 'SYMLINK_OR_TYPECHANGE' });
+      continue;
+    }
+
+    if (statusKind === 'A') {
+      if (!hasValidNewMode || (entry.oldMode !== undefined && !hasValidOldMode)) {
+        bump('high', `INCOMPLETE_OR_INVALID_FILE_MODE:${entry.path}`);
+        fileClassifications.push({
+          path: entry.path,
+          tier: 'high',
+          reason: 'INCOMPLETE_OR_INVALID_FILE_MODE',
+        });
+        continue;
+      }
+      if (entry.oldMode !== undefined && entry.oldMode !== '000000') {
+        bump('high', `INCOMPLETE_OR_INVALID_FILE_MODE:${entry.path}`);
+        fileClassifications.push({
+          path: entry.path,
+          tier: 'high',
+          reason: 'INCOMPLETE_OR_INVALID_FILE_MODE',
+        });
+        continue;
+      }
+      if (entry.newMode === '120000') {
+        bump('high', `SYMLINK_OR_TYPECHANGE:${entry.path}`);
+        fileClassifications.push({ path: entry.path, tier: 'high', reason: 'SYMLINK_OR_TYPECHANGE' });
+        continue;
+      }
+      if (entry.newMode === '100755') {
+        bump('high', `EXECUTABLE_FILE_ADDED:${entry.path}`);
+        fileClassifications.push({ path: entry.path, tier: 'high', reason: 'EXECUTABLE_FILE_ADDED' });
+        continue;
+      }
+      if (entry.newMode !== '100644') {
+        bump('high', `NON_REGULAR_FILE_MODE:${entry.path} (${entry.newMode})`);
+        fileClassifications.push({ path: entry.path, tier: 'high', reason: 'NON_REGULAR_FILE_MODE' });
+        continue;
+      }
+    } else {
+      // M, R, C require both oldMode and newMode explicitly
+      if (!hasValidOldMode || !hasValidNewMode || entry.oldMode === '000000' || entry.newMode === '000000') {
+        bump('high', `INCOMPLETE_OR_INVALID_FILE_MODE:${entry.path}`);
+        fileClassifications.push({
+          path: entry.path,
+          tier: 'high',
+          reason: 'INCOMPLETE_OR_INVALID_FILE_MODE',
+        });
+        continue;
+      }
+      if (entry.oldMode === '120000' || entry.newMode === '120000') {
+        bump('high', `SYMLINK_OR_TYPECHANGE:${entry.path}`);
+        fileClassifications.push({ path: entry.path, tier: 'high', reason: 'SYMLINK_OR_TYPECHANGE' });
+        continue;
+      }
+      if (entry.oldMode !== entry.newMode) {
+        bump('high', `FILE_MODE_CHANGE:${entry.path} (${entry.oldMode}->${entry.newMode})`);
+        fileClassifications.push({ path: entry.path, tier: 'high', reason: 'FILE_MODE_CHANGE' });
+        continue;
+      }
+      if (entry.newMode !== '100644') {
+        bump('high', `NON_REGULAR_FILE_MODE:${entry.path} (${entry.newMode})`);
+        fileClassifications.push({ path: entry.path, tier: 'high', reason: 'NON_REGULAR_FILE_MODE' });
+        continue;
+      }
     }
 
     // Rename and copy entries MUST include a valid non-empty oldPath; otherwise fail closed to High

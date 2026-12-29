@@ -252,9 +252,34 @@ export async function loadReadinessFactsInTx(
       WHERE tenant_id = $1
         AND legal_entity_id = $2
         AND source = ANY($3::text[])
-        AND source <> 'bank_feed'
+        AND source NOT IN ('bank_feed', 'sii_rcv')
       ORDER BY source, recorded_at DESC, id DESC`,
     [scope.tenantId, scope.legalEntityId, COVERAGE_SOURCES],
+  );
+  // Aggregate the latest `sii_rcv` snapshot per declared month (`YYYYMM`) or `'unscoped'`
+  // so uploading a complete closed historical month NEVER clears an expired or partial
+  // current-month RCV snapshot.
+  const rcvByMonthRes = await client.query<{
+    month_key: string;
+    id: string;
+    status: SourceCoverageStatus;
+    effective_at: Date;
+    recorded_at: Date;
+    valid_until: Date;
+    window_start: Date | null;
+    window_end: Date | null;
+    recorded_by: string | null;
+  }>(
+    `SELECT DISTINCT ON (COALESCE(to_char(window_start AT TIME ZONE 'UTC', 'YYYYMM'), 'unscoped'))
+        COALESCE(to_char(window_start AT TIME ZONE 'UTC', 'YYYYMM'), 'unscoped') AS month_key,
+        id, status, effective_at, recorded_at, valid_until, window_start, window_end, recorded_by
+       FROM source_snapshots
+      WHERE tenant_id = $1
+        AND legal_entity_id = $2
+        AND source = 'sii_rcv'
+        AND recorded_at <= $3
+      ORDER BY COALESCE(to_char(window_start AT TIME ZONE 'UTC', 'YYYYMM'), 'unscoped'), recorded_at DESC, id DESC`,
+    [scope.tenantId, scope.legalEntityId, evaluatedAt],
   );
   // Aggregate the latest CLP `bank_feed` snapshot per account so uploading a `complete`
   // statement for CLP account B NEVER clears an incomplete/partial/expired statement on
@@ -282,14 +307,6 @@ export async function loadReadinessFactsInTx(
   );
   const coverage: SourceCoverageSummary = { sii_rcv: null, sii_rpetc: null, bank_feed: null };
   for (const row of snapRes.rows) {
-    const rcvClosedMonth =
-      row.source === 'sii_rcv' &&
-      row.status === 'complete' &&
-      isClosedRcvMonthSnapshot({
-        effectiveAt: row.effective_at,
-        windowStart: row.window_start,
-        windowEnd: row.window_end,
-      });
     coverage[row.source] = {
       snapshotId: row.id,
       status: row.status,
@@ -297,13 +314,67 @@ export async function loadReadinessFactsInTx(
       recordedAt: row.recorded_at,
       validUntil: row.valid_until,
       recordedBy: row.recorded_by,
-      fresh:
-        row.status === 'complete' &&
-        (row.valid_until.getTime() > evaluatedAt.getTime() || rcvClosedMonth),
+      fresh: row.status === 'complete' && row.valid_until.getTime() > evaluatedAt.getTime(),
       coveredPeriod: formatCoveredPeriodFromWindow(row.source, {
         effectiveAt: row.effective_at,
         windowStart: row.window_start,
         windowEnd: row.window_end,
+      }),
+    };
+  }
+  const rcvBucketByKey = new Map<
+    string,
+    {
+      monthKey: string;
+      status: SourceCoverageStatus;
+      isClosed: boolean;
+      fresh: boolean;
+      validUntil: Date;
+      recordedAt: Date;
+    }
+  >();
+  if (rcvByMonthRes.rows.length > 0) {
+    const rcvRows = [...rcvByMonthRes.rows].sort(
+      (a, b) => b.recorded_at.getTime() - a.recorded_at.getTime() || b.id.localeCompare(a.id),
+    );
+    for (const row of rcvRows) {
+      const isClosed =
+        row.status === 'complete' &&
+        isClosedRcvMonthSnapshot({
+          effectiveAt: row.effective_at,
+          windowStart: row.window_start,
+          windowEnd: row.window_end,
+        });
+      const fresh =
+        row.status === 'complete' &&
+        (row.valid_until.getTime() > evaluatedAt.getTime() || isClosed);
+      rcvBucketByKey.set(row.month_key, {
+        monthKey: row.month_key,
+        status: row.status,
+        isClosed,
+        fresh,
+        validUntil: row.valid_until,
+        recordedAt: row.recorded_at,
+      });
+    }
+    const latest = rcvRows[0]!;
+    const openRows = rcvRows.filter((r) => !rcvBucketByKey.get(r.month_key)!.isClosed);
+    const earliestValidUntil = (openRows.length > 0 ? openRows : rcvRows).reduce(
+      (min, r) => (r.valid_until.getTime() < min.getTime() ? r.valid_until : min),
+      (openRows[0] ?? latest).valid_until,
+    );
+    coverage.sii_rcv = {
+      snapshotId: latest.id,
+      status: latest.status,
+      effectiveAt: latest.effective_at,
+      recordedAt: latest.recorded_at,
+      validUntil: earliestValidUntil,
+      recordedBy: latest.recorded_by,
+      fresh: rcvRows.every((r) => rcvBucketByKey.get(r.month_key)!.fresh),
+      coveredPeriod: formatCoveredPeriodFromWindow('sii_rcv', {
+        effectiveAt: latest.effective_at,
+        windowStart: latest.window_start,
+        windowEnd: latest.window_end,
       }),
     };
   }
@@ -667,16 +738,11 @@ export async function loadReadinessFactsInTx(
     !coverage.bank_feed.fresh;
 
   // Purchases (sii_rcv) completeness per obligation:
-  // Held if the latest entity sii_rcv snapshot is partial/failed, OR if the obligation's
-  // latest ingestion was followed by a partial/failed sii_rcv snapshot without a clean re-upload.
+  // Held if the obligation's covered month (or unscoped fallback) is partial/failed, OR if
+  // the obligation's latest ingestion was followed by a partial/failed sii_rcv snapshot without
+  // a clean re-upload.
   const latestRcvPartial = coverage.sii_rcv !== null && coverage.sii_rcv.status !== 'complete';
-  const latestRcvExpired =
-    coverage.sii_rcv !== null &&
-    coverage.sii_rcv.status === 'complete' &&
-    !coverage.sii_rcv.fresh;
-  const expiredRcvMonth = coverage.sii_rcv?.coveredPeriod?.from
-    ? coverage.sii_rcv.coveredPeriod.from.slice(0, 7).replace('-', '')
-    : null;
+  const unscopedRcvBucket = rcvBucketByKey.get('unscoped') ?? null;
   const rcvPartialOblIds = new Set<string>();
   if (coverage.sii_rcv !== null && !latestRcvPartial) {
     const rcvSnapsRes = await client.query<{ status: SourceCoverageStatus; recorded_at: Date }>(
@@ -821,6 +887,20 @@ export async function loadReadinessFactsInTx(
         : (unlinkedCnDaysByRut.get(row.issuer_rut) ?? []).filter((cnDay) => cnDay >= rowDay).length;
     const ambiguousBankPaymentCount =
       row.document_type === 'dte_61' ? 0 : (ambiguousCountByObl.get(row.id) ?? 0);
+    const oblMonth = row.issued_at.toISOString().slice(0, 7).replace('-', '');
+    const receivedMonth = row.sii_received_at
+      ? row.sii_received_at.toISOString().slice(0, 7).replace('-', '')
+      : null;
+    const scopedBucketsForObl = [
+      rcvBucketByKey.get(oblMonth),
+      ...(receivedMonth && receivedMonth !== oblMonth ? [rcvBucketByKey.get(receivedMonth)] : []),
+    ].filter((b): b is NonNullable<typeof b> => b !== undefined);
+    const rcvBucketsForObl =
+      scopedBucketsForObl.length > 0
+        ? scopedBucketsForObl
+        : unscopedRcvBucket
+          ? [unscopedRcvBucket]
+          : [];
     const rcvSnapshotPartial =
       row.document_type === 'dte_61' ? false : latestRcvPartial || rcvPartialOblIds.has(row.id);
     const bankSnapshotPartial = row.document_type === 'dte_61' ? false : latestBankPartial;
@@ -828,9 +908,20 @@ export async function loadReadinessFactsInTx(
       row.document_type !== 'dte_61' && latestBankExpired
         ? bankCoverageGap('BANK_STATEMENT_EXPIRED', coverage.bank_feed?.coveredPeriod ?? null)
         : undefined;
+    const expiredRcvBucketsForObl =
+      row.document_type === 'dte_61'
+        ? []
+        : rcvBucketsForObl.filter(
+            (b) => !b.isClosed && b.validUntil.getTime() <= evaluatedAt.getTime(),
+          );
     const purchasesCoverage =
-      row.document_type !== 'dte_61' && latestRcvExpired
-        ? purchasesCoverageGap([], expiredRcvMonth ? [expiredRcvMonth] : [])
+      expiredRcvBucketsForObl.length > 0
+        ? purchasesCoverageGap(
+            [],
+            expiredRcvBucketsForObl
+              .map((b) => b.monthKey)
+              .filter((k) => k !== 'unscoped'),
+          )
         : undefined;
     const facts: PaymentReadinessFacts = {
       obligationId: row.id,

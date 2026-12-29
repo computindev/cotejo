@@ -811,5 +811,118 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
     });
     expect(closedExport.status).toBe(200);
     expect(closedExport.headers.get('content-type')).toContain('text/csv');
+
+    // 3. Per-month RCV isolation (Codex Round 2 P1):
+    //    Uploading a complete closed historical month MUST NOT clear an expired current-month RCV!
+    const perMonthCo = await createSyntheticCompany('Per-Month RCV Isolation SpA', '77.520.009-K');
+    const currMonthYyyyMm = issuedRecent.toISOString().slice(0, 7).replace('-', '');
+    const expired26hAgo = new Date(now.getTime() - 26 * HOUR_MS).toISOString();
+
+    await perMonthCo.guidedUpload(
+      `RCV_COMPRA_REGISTRO_77520009-K_${currMonthYyyyMm}.csv`,
+      buildRcvCsv('7960', 300_000, issuedRecent),
+      { downloadedAt: expired26hAgo },
+    );
+    await perMonthCo.guidedUpload(
+      `RCV_COMPRA_REGISTRO_77520009-K_${closedYyyyMm}.csv`,
+      buildRcvCsv('7961', 420_000, closedMonthDate),
+      { downloadedAt: downloaded48hAgo },
+    );
+    let mCursor = new Date(Date.UTC(closedMonthDate.getUTCFullYear(), closedMonthDate.getUTCMonth(), 1));
+    while (mCursor.getTime() <= now.getTime()) {
+      const mEnd = new Date(Date.UTC(mCursor.getUTCFullYear(), mCursor.getUTCMonth() + 1, 0));
+      const chunkTo = mEnd.getTime() < toDate.getTime() ? mEnd : toDate;
+      const chunkTxt = buildRpetcTxt({ holderRut: '77520009-K', from: mCursor, to: chunkTo });
+      expect(
+        (
+          await perMonthCo.guidedUpload(`cesiones-pm-${mCursor.toISOString().slice(0, 7)}.txt`, chunkTxt, {
+            downloadedAt: freshNow,
+            attestComplete: true,
+          })
+        ).status,
+      ).toBe(200);
+      mCursor = new Date(Date.UTC(mCursor.getUTCFullYear(), mCursor.getUTCMonth() + 1, 1));
+    }
+
+    const semPerMonth = await perMonthCo.semaforo();
+    expect(semPerMonth.coverage.sii_rcv?.fresh).toBe(false);
+    const currItem = semPerMonth.items.find((i) => i.folio === '7960')!;
+    const histItem = semPerMonth.items.find((i) => i.folio === '7961')!;
+    expect(currItem.readiness.exportable).toBe(false);
+    expect(currItem.readiness.blockers).toContain('PURCHASES_MONTH_MISSING');
+    expect(histItem.readiness.state).toBe('por_aprobar');
+
+    // Current-month obligation remains blocked with 0 CSV bytes even after closed historical upload
+    const blockedCurr = await perMonthCo.req('/api/export/payment-batch', {
+      body: { obligationIds: [currItem.obligationId] },
+    });
+    expect(blockedCurr.status).toBe(409);
+    expect(blockedCurr.headers.get('content-disposition')).toBeNull();
+
+    // Closed historical-month obligation remains exportable after approval
+    const histOblId = await perMonthCo.approveFolio('7961');
+    const okHist = await perMonthCo.req('/api/export/payment-batch', {
+      body: { obligationIds: [histOblId] },
+    });
+    expect(okHist.status).toBe(200);
+    expect(okHist.headers.get('content-type')).toContain('text/csv');
+
+    // 4. Attested renewal preserved on subsequent unattested duplicate imports (Codex Round 2 P2):
+    //    Expired -> attested renewal (fresh) -> unattested duplicate MUST keep attested deadline
+    //    (never extend past it AND never revert back to the older expired snapshot)!
+    const renewCo = await createSyntheticCompany('Attested Renewal Preserve SpA', '77.520.010-3');
+    const renewRcvFile = `RCV_COMPRA_REGISTRO_77520010-3_${currMonthYyyyMm}.csv`;
+    const renewRcvCsv = buildRcvCsv('7970', 550_000, issuedRecent);
+    const renewBankCsv = buildBankCsv(
+      new Date(now.getTime() - 2 * DAY_MS),
+      new Date(now.getTime() - 1 * DAY_MS),
+      '79',
+    );
+    const renewRpetc = buildRpetcTxt({ holderRut: '77520010-3', from: fromDate, to: toDate });
+    const renewedAt = new Date(now.getTime() - 10 * 60 * 1000).toISOString();
+
+    // Initial expired uploads for RCV + Bank
+    await renewCo.guidedUpload(renewRcvFile, renewRcvCsv, { downloadedAt: expired26hAgo });
+    await renewCo.guidedUpload('cesiones-renew.txt', renewRpetc, {
+      downloadedAt: freshNow,
+      attestComplete: true,
+    });
+    await renewCo.guidedUpload('cartola-renew.csv', renewBankCsv, { downloadedAt: expired26hAgo });
+
+    // Attested renewals of identical bytes at `renewedAt`
+    const renewedRcv = await renewCo.guidedUpload(renewRcvFile, renewRcvCsv, {
+      downloadedAt: renewedAt,
+      attestFreshDownload: true,
+    });
+    const renewedBank = await renewCo.guidedUpload('cartola-renew.csv', renewBankCsv, {
+      downloadedAt: renewedAt,
+      attestFreshDownload: true,
+    });
+    expect(renewedRcv.json.status).toBe('complete');
+    expect(renewedBank.json.status).toBe('complete');
+
+    // Subsequent unattested duplicate imports at `freshNow` MUST preserve `renewedAt + 24h` (not extend & not revert!)
+    const dupRcv = await renewCo.guidedUpload(renewRcvFile, renewRcvCsv, {
+      downloadedAt: freshNow,
+      attestFreshDownload: false,
+    });
+    const dupBank = await renewCo.guidedUpload('cartola-renew.csv', renewBankCsv, {
+      downloadedAt: freshNow,
+      attestFreshDownload: false,
+    });
+    expect(dupRcv.json.status).toBe('complete');
+    expect(dupRcv.json.validUntil).toBe(renewedRcv.json.validUntil);
+    expect(dupBank.json.status).toBe('complete');
+    expect(dupBank.json.validUntil).toBe(renewedBank.json.validUntil);
+
+    const semRenewed = await renewCo.semaforo();
+    expect(semRenewed.coverage.sii_rcv?.fresh).toBe(true);
+    expect(semRenewed.coverage.bank_feed?.fresh).toBe(true);
+    const renewOblId = await renewCo.approveFolio('7970');
+    const okRenewed = await renewCo.req('/api/export/payment-batch', {
+      body: { obligationIds: [renewOblId] },
+    });
+    expect(okRenewed.status).toBe(200);
+    expect(okRenewed.headers.get('content-type')).toContain('text/csv');
   });
 });

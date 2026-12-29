@@ -138,8 +138,7 @@ export function buildUploadCommitPayload(input: {
     file: { payloadSha256: string; kind: string };
   };
   downloadedAt: string;
-  attestComplete: boolean;
-  attestFreshOther: boolean;
+  attested: boolean;
 }): Parameters<typeof commitUpload>[0] {
   return {
     filename: input.filename,
@@ -151,9 +150,9 @@ export function buildUploadCommitPayload(input: {
     ...(input.preview.requiresAttestation
       ? {
           downloadedAt: new Date(input.downloadedAt).toISOString(),
-          attestComplete: input.attestComplete,
+          attestComplete: input.attested,
         }
-      : input.attestFreshOther
+      : input.attested
         ? { attestFreshDownload: true }
         : {}),
   };
@@ -166,7 +165,6 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
   const [files, setFiles] = useState<UploadEntry[]>([]);
   const [dragging, setDragging] = useState(false);
   const [attested, setAttested] = useState(false);
-  const [attestFreshOther, setAttestFreshOther] = useState(false);
 
   const patchFile = (id: string, patch: Partial<UploadEntry>) =>
     setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, ...patch } : f)));
@@ -208,8 +206,7 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
               contentBase64,
               preview,
               downloadedAt: entry.downloadedAt,
-              attestComplete: attested,
-              attestFreshOther,
+              attested,
             }),
           );
           patchFile(entry.id, { committed, error: undefined });
@@ -220,7 +217,6 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
     },
     onSettled: () => {
       setAttested(false);
-      setAttestFreshOther(false);
       return queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'uploadPreview' });
     },
   });
@@ -242,7 +238,6 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
     });
     // The confirmation covers the files on screen, not the ones added later.
     setAttested(false);
-    setAttestFreshOther(false);
     setFiles((prev) => [...added, ...prev]);
   };
 
@@ -313,26 +308,21 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
 
       {ready.length > 0 && (
         <section className="card" aria-label="Confirmar la carga">
-          {readyCessions.length > 0 && (
-            <>
-              <UiCheckbox
-                checked={attested}
-                onCheckedChange={setAttested}
-                label="Confirmo que los archivos de cesiones se descargaron del SII en la fecha indicada y que nadie los modificó"
-              />
-              {!attested && (
-                <p className="muted-text">
-                  Sin esta confirmación se guardan, pero ninguna factura pasa a verde.
-                </p>
-              )}
-            </>
-          )}
-          {readyNonCessions.length > 0 && (
-            <UiCheckbox
-              checked={attestFreshOther}
-              onCheckedChange={setAttestFreshOther}
-              label="Confirmo que descargué recientemente estos archivos de compras o cartolas desde el SII o el banco (necesario solo para renovar un archivo idéntico ya vencido)"
-            />
+          <UiCheckbox
+            checked={attested}
+            onCheckedChange={setAttested}
+            label={
+              readyCessions.length > 0 && readyNonCessions.length > 0
+                ? 'Confirmo que estos archivos se descargaron recientemente del SII o del banco en la fecha indicada y que nadie los modificó'
+                : readyCessions.length > 0
+                  ? 'Confirmo que los archivos de cesiones se descargaron del SII en la fecha indicada y que nadie los modificó'
+                  : 'Confirmo que descargué recientemente estos archivos de compras o cartolas desde el SII o el banco (necesario solo para renovar un archivo idéntico ya vencido)'
+            }
+          />
+          {readyCessions.length > 0 && !attested && (
+            <p className="muted-text">
+              Sin esta confirmación se guardan, pero ninguna factura pasa a verde.
+            </p>
           )}
           <button
             type="button"

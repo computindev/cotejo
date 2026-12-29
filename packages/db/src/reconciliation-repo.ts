@@ -1050,25 +1050,29 @@ export async function ingestBankStatementAndReconcile(
       let reimportedFromEffectiveAt: Date | undefined;
 
       if (!input.attestFreshDownload) {
-        const priorRes = await client.query<{ effective_at: Date; valid_until: Date }>(
-          `SELECT effective_at, valid_until
+        const priorRes = await client.query<{
+          status: SourceCoverageStatus;
+          effective_at: Date;
+          valid_until: Date;
+        }>(
+          `SELECT status, effective_at, valid_until
              FROM source_snapshots
             WHERE source = 'bank_feed'
               AND payload_sha256 = $1
-              AND (effective_at < $2 OR valid_until < $3)
-            ORDER BY effective_at ASC, recorded_at ASC
+            ORDER BY (status = 'complete') DESC, effective_at DESC, recorded_at DESC
             LIMIT 1`,
-          [input.payloadSha256, input.effectiveAt, input.validUntil],
+          [input.payloadSha256],
         );
         if (priorRes.rows[0]) {
-          if (priorRes.rows[0].effective_at.getTime() < effectiveAt.getTime()) {
-            effectiveAt = priorRes.rows[0].effective_at;
+          const prior = priorRes.rows[0];
+          if (prior.effective_at.getTime() < effectiveAt.getTime()) {
+            effectiveAt = prior.effective_at;
           }
-          if (priorRes.rows[0].valid_until.getTime() < effectiveValidUntil.getTime()) {
-            effectiveValidUntil = priorRes.rows[0].valid_until;
+          if (prior.valid_until.getTime() < effectiveValidUntil.getTime()) {
+            effectiveValidUntil = prior.valid_until;
           }
-          if (priorRes.rows[0].valid_until.getTime() <= now.getTime()) {
-            reimportedFromEffectiveAt = priorRes.rows[0].effective_at;
+          if (prior.valid_until.getTime() <= now.getTime()) {
+            reimportedFromEffectiveAt = prior.effective_at;
             if (effectiveStatus === 'complete') {
               effectiveStatus = 'partial';
             }

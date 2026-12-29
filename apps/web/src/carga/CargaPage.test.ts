@@ -21,8 +21,7 @@ describe('CargaPage fresh-download attestation wiring (Issue #79)', () => {
         contentBase64: 'YWJj',
         preview: basePreview(kind, false),
         downloadedAt: '2026-12-28T14:00',
-        attestComplete: false,
-        attestFreshOther: false,
+        attested: false,
       });
       expect(payload).not.toHaveProperty('attestFreshDownload');
       expect(payload).not.toHaveProperty('attestComplete');
@@ -58,8 +57,7 @@ describe('CargaPage fresh-download attestation wiring (Issue #79)', () => {
       contentBase64: 'YWJj',
       preview: basePreview('bank_csv', false),
       downloadedAt: '2026-12-28T14:00',
-      attestComplete: false,
-      attestFreshOther: true,
+      attested: true,
     });
     expect(payload.attestFreshDownload).toBe(true);
 
@@ -75,8 +73,7 @@ describe('CargaPage fresh-download attestation wiring (Issue #79)', () => {
       contentBase64: 'YWJj',
       preview: basePreview('sii_rpetc_csv', true),
       downloadedAt: '2026-12-28T14:00:00.000Z',
-      attestComplete: true,
-      attestFreshOther: false,
+      attested: true,
     });
     expect(payload.attestComplete).toBe(true);
     expect(payload.downloadedAt).toBe('2026-12-28T14:00:00.000Z');

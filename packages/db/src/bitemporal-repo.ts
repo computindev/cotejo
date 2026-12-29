@@ -397,24 +397,33 @@ export async function recordRpetcBatchAtomic(
       let effectiveValidUntil: Date = input.validUntil;
       let reimportedFromEffectiveAt: Date | undefined;
       if (effectiveStatus === 'complete' && !input.attestFreshDownload) {
-        const priorRes = await client.query<{ effective_at: Date; valid_until: Date }>(
-          `SELECT effective_at, valid_until
+        const priorRes = await client.query<{
+          status: SourceCoverageStatus;
+          effective_at: Date;
+          valid_until: Date;
+        }>(
+          `SELECT status, effective_at, valid_until
              FROM source_snapshots
             WHERE source = 'sii_rpetc'
               AND payload_sha256 = $1
-              AND (effective_at < $2 OR valid_until < $3)
-            ORDER BY effective_at ASC, recorded_at ASC
+            ORDER BY (status = 'complete') DESC, effective_at DESC, recorded_at DESC
             LIMIT 1`,
-          [input.payloadSha256, input.effectiveAt, input.validUntil],
+          [input.payloadSha256],
         );
         if (priorRes.rows[0]) {
-          effectiveStatus = 'partial';
-          reimportedFromEffectiveAt = priorRes.rows[0].effective_at;
-          if (priorRes.rows[0].effective_at.getTime() < effectiveAt.getTime()) {
-            effectiveAt = priorRes.rows[0].effective_at;
-          }
-          if (priorRes.rows[0].valid_until.getTime() < effectiveValidUntil.getTime()) {
-            effectiveValidUntil = priorRes.rows[0].valid_until;
+          const prior = priorRes.rows[0];
+          const attemptedExtension =
+            prior.effective_at.getTime() < effectiveAt.getTime() ||
+            prior.valid_until.getTime() < effectiveValidUntil.getTime();
+          if (attemptedExtension) {
+            effectiveStatus = 'partial';
+            reimportedFromEffectiveAt = prior.effective_at;
+            if (prior.effective_at.getTime() < effectiveAt.getTime()) {
+              effectiveAt = prior.effective_at;
+            }
+            if (prior.valid_until.getTime() < effectiveValidUntil.getTime()) {
+              effectiveValidUntil = prior.valid_until;
+            }
           }
         }
       }
@@ -2278,23 +2287,19 @@ export async function ingestObligationsBatchAtomic(
 
         if (!input.rcvSnapshot.attestFreshDownload) {
           const priorRes = await client.query<{
+            status: SourceCoverageStatus;
             effective_at: Date;
             valid_until: Date;
             window_start: Date | null;
             window_end: Date | null;
           }>(
-            `SELECT effective_at, valid_until, window_start, window_end
+            `SELECT status, effective_at, valid_until, window_start, window_end
                FROM source_snapshots
               WHERE source = 'sii_rcv'
                 AND payload_sha256 = $1
-                AND (effective_at < $2 OR valid_until < $3)
-              ORDER BY effective_at ASC, recorded_at ASC
+              ORDER BY (status = 'complete') DESC, effective_at DESC, recorded_at DESC
               LIMIT 1`,
-            [
-              input.rcvSnapshot.payloadSha256,
-              input.rcvSnapshot.effectiveAt,
-              input.rcvSnapshot.validUntil,
-            ],
+            [input.rcvSnapshot.payloadSha256],
           );
           if (priorRes.rows[0]) {
             const prior = priorRes.rows[0];

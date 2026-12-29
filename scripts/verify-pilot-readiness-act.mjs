@@ -41,6 +41,35 @@ function extractTableValue(markdown, labelPattern) {
   return match ? match[1].trim() : null;
 }
 
+function parseNonNegInt(raw) {
+  if (typeof raw !== 'string') return null;
+  const match = raw.trim().match(/^(\d+)$/);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function parsePassFailCount(raw) {
+  if (typeof raw !== 'string') return null;
+  const match = raw.trim().match(/^(PASS|FAIL)\s*\((\d+)\/(\d+)\)$/i);
+  if (!match) return null;
+  const status = match[1].toUpperCase();
+  const passed = Number(match[2]);
+  const required = Number(match[3]);
+  if (!Number.isSafeInteger(passed) || !Number.isSafeInteger(required)) return null;
+  return { status, passed, required };
+}
+
+function parseOutboundEgressRow(raw) {
+  if (typeof raw !== 'string') return null;
+  const match = raw.trim().match(/^(S[íi]|No)\s*\((\d+)\s+intentos?\s+salientes?\)$/i);
+  if (!match) return null;
+  const blockedYes = /^s[íi]$/i.test(match[1]);
+  const attempts = Number(match[2]);
+  if (!Number.isSafeInteger(attempts) || attempts < 0) return null;
+  return { blockedYes, attempts };
+}
+
 export function parsePilotReadinessActDoc(markdown) {
   const releaseVersion = extractTableValue(markdown, 'Versión candidata');
   const commitSha = extractTableValue(markdown, 'SHA candidato evaluado');
@@ -59,6 +88,35 @@ export function parsePilotReadinessActDoc(markdown) {
   const boundariesApproved = reviewCountMatch ? Number(reviewCountMatch[1]) : null;
   const boundariesRequired = reviewCountMatch ? Number(reviewCountMatch[2]) : null;
 
+  const suitesRaw = extractTableValue(markdown, 'Suites técnicas automatizadas');
+  const incidentDrillRaw = extractTableValue(
+    markdown,
+    'Fases del ensayo de incidentes y recuperación',
+  );
+  const outboundEgressRaw = extractTableValue(
+    markdown,
+    'Salida de red externa bloqueada verificada',
+  );
+  const hostedDependenciesRaw = extractTableValue(
+    markdown,
+    'Dependencias alojadas \\/ proveedor \\/ modelo requeridas',
+  );
+  const missingEvidenceBatchesRaw = extractTableValue(
+    markdown,
+    'Lotes habilitados con evidencia obligatoria ausente',
+  );
+  const obsoleteAuthRevivedRaw = extractTableValue(
+    markdown,
+    'Autorizaciones obsoletas revividas tras caída o restauración',
+  );
+
+  const suites = parsePassFailCount(suitesRaw);
+  const incidentDrill = parsePassFailCount(incidentDrillRaw);
+  const outboundEgress = parseOutboundEgressRow(outboundEgressRaw);
+  const hostedDependenciesCount = parseNonNegInt(hostedDependenciesRaw);
+  const batchesEnabledWithMissingEvidence = parseNonNegInt(missingEvidenceBatchesRaw);
+  const obsoleteAuthorizationsRevived = parseNonNegInt(obsoleteAuthRevivedRaw);
+
   return {
     releaseVersion,
     commitSha,
@@ -69,6 +127,12 @@ export function parsePilotReadinessActDoc(markdown) {
     decisionMatchCount: decisionMatches.length,
     boundariesApproved,
     boundariesRequired,
+    suites,
+    incidentDrill,
+    outboundEgress,
+    hostedDependenciesCount,
+    batchesEnabledWithMissingEvidence,
+    obsoleteAuthorizationsRevived,
   };
 }
 
@@ -127,6 +191,83 @@ export function verifyPilotReadinessAct({
     });
   }
 
+  // Strictly validate all published technical aggregate rows before recomputing the act.
+  let technicalAggregatesParseable = true;
+  if (!parsed.suites) {
+    technicalAggregatesParseable = false;
+    violations.push({
+      code: 'MISSING_TECHNICAL_AGGREGATE',
+      message: 'Missing or unparseable "Suites técnicas automatizadas" aggregate row.',
+    });
+  } else if (
+    parsed.suites.required !== core.REQUIRED_VERIFICATION_SUITES.length ||
+    parsed.suites.passed > parsed.suites.required ||
+    (parsed.suites.status === 'PASS' && parsed.suites.passed !== parsed.suites.required) ||
+    (parsed.suites.status === 'FAIL' && parsed.suites.passed === parsed.suites.required)
+  ) {
+    violations.push({
+      code: 'INVALID_TECHNICAL_AGGREGATE',
+      message: `Inconsistent suites aggregate: ${parsed.suites.status} (${parsed.suites.passed}/${parsed.suites.required}).`,
+    });
+  }
+
+  if (!parsed.incidentDrill) {
+    technicalAggregatesParseable = false;
+    violations.push({
+      code: 'MISSING_TECHNICAL_AGGREGATE',
+      message: 'Missing or unparseable "Fases del ensayo de incidentes y recuperación" aggregate row.',
+    });
+  } else if (
+    parsed.incidentDrill.required !== core.REQUIRED_INCIDENT_DRILL_PHASES.length ||
+    parsed.incidentDrill.passed > parsed.incidentDrill.required ||
+    (parsed.incidentDrill.status === 'PASS' &&
+      parsed.incidentDrill.passed !== parsed.incidentDrill.required) ||
+    (parsed.incidentDrill.status === 'FAIL' &&
+      parsed.incidentDrill.passed === parsed.incidentDrill.required)
+  ) {
+    violations.push({
+      code: 'INVALID_TECHNICAL_AGGREGATE',
+      message: `Inconsistent incident drill aggregate: ${parsed.incidentDrill.status} (${parsed.incidentDrill.passed}/${parsed.incidentDrill.required}).`,
+    });
+  }
+
+  if (!parsed.outboundEgress) {
+    technicalAggregatesParseable = false;
+    violations.push({
+      code: 'MISSING_TECHNICAL_AGGREGATE',
+      message: 'Missing or unparseable "Salida de red externa bloqueada verificada" aggregate row.',
+    });
+  } else if (parsed.outboundEgress.blockedYes && parsed.outboundEgress.attempts > 0) {
+    violations.push({
+      code: 'INVALID_TECHNICAL_AGGREGATE',
+      message: `Contradictory outbound egress row: claimed blocked with ${parsed.outboundEgress.attempts} outbound attempts.`,
+    });
+  }
+
+  if (parsed.hostedDependenciesCount === null) {
+    technicalAggregatesParseable = false;
+    violations.push({
+      code: 'MISSING_TECHNICAL_AGGREGATE',
+      message: 'Missing or unparseable "Dependencias alojadas / proveedor / modelo requeridas" aggregate row.',
+    });
+  }
+
+  if (parsed.batchesEnabledWithMissingEvidence === null) {
+    technicalAggregatesParseable = false;
+    violations.push({
+      code: 'MISSING_TECHNICAL_AGGREGATE',
+      message: 'Missing or unparseable "Lotes habilitados con evidencia obligatoria ausente" aggregate row.',
+    });
+  }
+
+  if (parsed.obsoleteAuthorizationsRevived === null) {
+    technicalAggregatesParseable = false;
+    violations.push({
+      code: 'MISSING_TECHNICAL_AGGREGATE',
+      message: 'Missing or unparseable "Autorizaciones obsoletas revividas tras caída o restauración" aggregate row.',
+    });
+  }
+
   for (const boundary of core.REQUIRED_REVIEW_BOUNDARIES) {
     if (!docMarkdown.includes(`\`${boundary}\``)) {
       violations.push({
@@ -169,6 +310,7 @@ export function verifyPilotReadinessAct({
 
   let recomputed = null;
   if (
+    technicalAggregatesParseable &&
     parsed.releaseVersion &&
     parsed.commitSha &&
     /^[0-9a-f]{40}$/.test(parsed.commitSha) &&
@@ -177,28 +319,38 @@ export function verifyPilotReadinessAct({
     parsed.evaluatedAt &&
     Number.isFinite(Date.parse(parsed.evaluatedAt))
   ) {
-    // Re-evaluate deterministically for the candidate with 0/6 signed human reviews.
+    const suitesPassedCount =
+      parsed.suites.status === 'PASS'
+        ? Math.min(parsed.suites.passed, core.REQUIRED_VERIFICATION_SUITES.length)
+        : Math.min(parsed.suites.passed, core.REQUIRED_VERIFICATION_SUITES.length - 1);
+    const incidentPassedCount =
+      parsed.incidentDrill.status === 'PASS'
+        ? Math.min(parsed.incidentDrill.passed, core.REQUIRED_INCIDENT_DRILL_PHASES.length)
+        : Math.min(parsed.incidentDrill.passed, core.REQUIRED_INCIDENT_DRILL_PHASES.length - 1);
+
+    // Re-evaluate deterministically from the parsed published aggregates (never hardcoded green).
     recomputed = core.evaluatePilotReadinessGate({
       releaseVersion: parsed.releaseVersion,
       commitSha: parsed.commitSha,
       bundleSha256: parsed.bundleSha256,
       scopeDescription: CANONICAL_ACT_SCOPE_SUMMARY,
-      outboundEgressBlockedVerified: true,
-      zeroHostedDependenciesVerified: true,
+      outboundEgressBlockedVerified:
+        parsed.outboundEgress.blockedYes && parsed.outboundEgress.attempts === 0,
+      zeroHostedDependenciesVerified: parsed.hostedDependenciesCount === 0,
       safeInterruptionPrioritized: true,
-      batchesEnabledWithMissingEvidence: 0,
-      suites: core.REQUIRED_VERIFICATION_SUITES.map((suite) => ({
+      batchesEnabledWithMissingEvidence: parsed.batchesEnabledWithMissingEvidence,
+      suites: core.REQUIRED_VERIFICATION_SUITES.map((suite, idx) => ({
         suite,
-        passed: true,
+        passed: idx < suitesPassedCount,
         elapsedMs: 0,
       })),
-      incidentDrillPhases: core.REQUIRED_INCIDENT_DRILL_PHASES.map((phase) => ({
+      incidentDrillPhases: core.REQUIRED_INCIDENT_DRILL_PHASES.map((phase, idx) => ({
         phase,
         ownerRole: 'ops-recovery-lead',
         elapsedMs: 0,
-        passed: true,
-        historyPreserved: true,
-        obsoleteAuthorizationsRevived: 0,
+        passed: idx < incidentPassedCount,
+        historyPreserved: idx < incidentPassedCount,
+        obsoleteAuthorizationsRevived: idx === 0 ? parsed.obsoleteAuthorizationsRevived : 0,
       })),
       independentReviews: core.REQUIRED_REVIEW_BOUNDARIES.map((boundary) => ({
         boundary,
@@ -405,6 +557,46 @@ export function runGateAndActNegativeSelfTests({ docMarkdown, core, liveBundleSh
         '**Decisión actual:** `GO_PILOT`',
       ),
       overrideLiveBundleSha256: 'f'.repeat(64),
+    },
+    {
+      name: 'mutating suites aggregate from PASS (8/8) to FAIL (7/8) fails actSha256 verification',
+      expectedCode: 'ACT_SHA256_MISMATCH',
+      docMarkdown: docMarkdown.replace(
+        /(\|\s*Suites técnicas automatizadas\s*\|\s*`)PASS \(8\/8\)(`\s*\|)/,
+        '$1FAIL (7/8)$2',
+      ),
+    },
+    {
+      name: 'mutating batches enabled without mandatory evidence from 0 to 1 fails actSha256 verification',
+      expectedCode: 'ACT_SHA256_MISMATCH',
+      docMarkdown: docMarkdown.replace(
+        /(\|\s*Lotes habilitados con evidencia obligatoria ausente\s*\|\s*`)0(`\s*\|)/,
+        '$11$2',
+      ),
+    },
+    {
+      name: 'mutating outbound egress attempts from 0 to 2 fails closed',
+      expectedCode: 'ACT_SHA256_MISMATCH',
+      docMarkdown: docMarkdown.replace(
+        /(\|\s*Salida de red externa bloqueada verificada\s*\|\s*`)Sí \(0 intentos salientes\)(`\s*\|)/,
+        '$1No (2 intentos salientes)$2',
+      ),
+    },
+    {
+      name: 'contradictory outbound egress row (Sí with 2 attempts) fails aggregate validation',
+      expectedCode: 'INVALID_TECHNICAL_AGGREGATE',
+      docMarkdown: docMarkdown.replace(
+        /(\|\s*Salida de red externa bloqueada verificada\s*\|\s*`)Sí \(0 intentos salientes\)(`\s*\|)/,
+        '$1Sí (2 intentos salientes)$2',
+      ),
+    },
+    {
+      name: 'mutating obsolete authorizations revived from 0 to 1 fails actSha256 verification',
+      expectedCode: 'ACT_SHA256_MISMATCH',
+      docMarkdown: docMarkdown.replace(
+        /(\|\s*Autorizaciones obsoletas revividas tras caída o restauración\s*\|\s*`)0(`\s*\|)/,
+        '$11$2',
+      ),
     },
     {
       name: 'leaking an email address into the public act fails public hygiene',

@@ -1781,7 +1781,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         }
       }
 
-      // Partial payment for a supplier that has open obligations within date window without a folio -> ambiguous hold!
+      // Partial or excess folio-less outflow for a supplier with open obligations within date window -> ambiguous hold!
       const supplierOpenIds = oblIndex
         .filter(
           (o) =>
@@ -1790,11 +1790,8 @@ export function matchStatementMovementsToBatchesAndObligations(
             isWithinDateWindow(mov.postedAt, o.obligation.issuedAt),
         )
         .map((o) => o.obligation.id);
-      if (supplierOpenIds.length === 1 && mov.amountClp < oblById.get(supplierOpenIds[0]!)!.remainingClp) {
-        // Unique open obligation for that supplier receiving a partial payment (abono) without folio:
-        // Wait — if there is ONLY 1 obligation for this supplier in total, still hold as ambiguous
-        // if another obligation exists for the supplier; if truly 1 single obligation for the supplier
-        // AND it's less than netPayableClp, route to human review unless folio was given so we never guess.
+      if (supplierOpenIds.length === 1) {
+        const isExcess = mov.amountClp > oblById.get(supplierOpenIds[0]!)!.remainingClp;
         proposals.push({
           movementId: mov.id,
           obligationId: null,
@@ -1804,7 +1801,9 @@ export function matchStatementMovementsToBatchesAndObligations(
           allocatedAmountClp: mov.amountClp,
           candidateObligationIds: supplierOpenIds,
           ambiguityReason: 'PARTIAL_PAYMENT_WITHOUT_UNIQUE_OBLIGATION',
-          causeCode: 'PARTIAL_OUTFLOW_WITHOUT_FOLIO_REQUIRES_HUMAN_REVIEW',
+          causeCode: isExcess
+            ? 'EXCESS_OUTFLOW_WITHOUT_FOLIO_REQUIRES_HUMAN_REVIEW'
+            : 'PARTIAL_OUTFLOW_WITHOUT_FOLIO_REQUIRES_HUMAN_REVIEW',
         });
         continue;
       }
@@ -1824,26 +1823,29 @@ export function matchStatementMovementsToBatchesAndObligations(
       }
     }
 
-    // Rule 5: Unattributed outflow (no RUT) matching one or more exported batch items by exact amount within date window -> ambiguous hold!
-    const exportedExactAmountObls = oblIndex.filter(
-      (o) =>
-        batchesByObl.has(o.obligation.id) &&
-        o.remainingClp > 0 &&
-        isWithinDateWindow(mov.postedAt, o.obligation.issuedAt) &&
-        Math.abs(o.remainingClp - mov.amountClp) <= toleranceClp,
-    );
-    if (exportedExactAmountObls.length > 0) {
-      proposals.push({
-        movementId: mov.id,
-        obligationId: null,
-        batchId: null,
-        allocationKind: 'ambiguous_hold',
-        matchRule: 'ambiguous_hold',
-        allocatedAmountClp: mov.amountClp,
-        candidateObligationIds: exportedExactAmountObls.map((o) => o.obligation.id),
-        ambiguityReason: 'UNATTRIBUTED_OUTFLOW_CANDIDATE_BATCH',
-        causeCode: 'UNATTRIBUTED_OUTFLOW_MATCHES_EXPORTED_AMOUNT',
-      });
+    // Rule 5: Unattributed outflow (no RUT and no folio) matching one or more exported batch items
+    // by exact amount within date window -> ambiguous hold!
+    if (!txRut && !txFolio) {
+      const exportedExactAmountObls = oblIndex.filter(
+        (o) =>
+          batchesByObl.has(o.obligation.id) &&
+          o.remainingClp > 0 &&
+          isWithinDateWindow(mov.postedAt, o.obligation.issuedAt) &&
+          Math.abs(o.remainingClp - mov.amountClp) <= toleranceClp,
+      );
+      if (exportedExactAmountObls.length > 0) {
+        proposals.push({
+          movementId: mov.id,
+          obligationId: null,
+          batchId: null,
+          allocationKind: 'ambiguous_hold',
+          matchRule: 'ambiguous_hold',
+          allocatedAmountClp: mov.amountClp,
+          candidateObligationIds: exportedExactAmountObls.map((o) => o.obligation.id),
+          ambiguityReason: 'UNATTRIBUTED_OUTFLOW_CANDIDATE_BATCH',
+          causeCode: 'UNATTRIBUTED_OUTFLOW_MATCHES_EXPORTED_AMOUNT',
+        });
+      }
     }
   }
 

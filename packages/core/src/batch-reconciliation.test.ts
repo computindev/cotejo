@@ -2900,4 +2900,68 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(bProps[0]!.allocationKind).toBe('payment_match');
     expect(bProps[0]!.obligationId).toBe('obl-pir2-b');
   });
+
+  it('holds a folio-less supplier outflow exceeding the remaining balance of the supplier sole open invoice (60 paid + 70 outflow on 100 invoice)', () => {
+    const obl = makeObligation({ id: 'obl-exc-1', folio: '9911', issuerRut: '76111222-8', amountClp: 100_000 });
+    const mov60 = makeMovement({
+      id: 'mov-exc-60',
+      amountClp: 60_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9911',
+      description: 'Abono Factura 9911',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const mov70 = makeMovement({
+      id: 'mov-exc-70',
+      amountClp: 70_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin referencia',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [mov60, mov70],
+    });
+
+    const secondProps = props.filter((p) => p.movementId === 'mov-exc-70');
+    expect(secondProps).toHaveLength(1);
+    expect(secondProps[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(secondProps[0]!.candidateObligationIds).toEqual(['obl-exc-1']);
+    expect(secondProps[0]!.causeCode).toBe('EXCESS_OUTFLOW_WITHOUT_FOLIO_REQUIRES_HUMAN_REVIEW');
+  });
+
+  it('does NOT hold Supplier A exported 100-CLP invoice for a 100-CLP outflow explicitly naming unrelated Supplier B', () => {
+    const oblA = makeObligation({ id: 'obl-unrel-a', folio: '9912', issuerRut: '76111222-8', amountClp: 100_000 });
+    const batchA: ExportedBatchForReconciliation = {
+      batchId: 'batch-unrel-a',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-unrel-a', netAmountClp: 100_000 }],
+    };
+    const movOtherSupplier = makeMovement({
+      id: 'mov-unrel-b',
+      amountClp: 100_000,
+      counterpartyRut: '77111222-6',
+      description: 'Transferencia a otro proveedor sin referencia',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA],
+      creditNotes: [],
+      exportedBatches: [batchA],
+      existingAllocations: [],
+      newMovements: [movOtherSupplier],
+    });
+
+    expect(props).toHaveLength(0);
+  });
 });

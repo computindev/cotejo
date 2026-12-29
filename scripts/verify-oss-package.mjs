@@ -81,6 +81,16 @@ assert.ok(
   'Expected FORBIDDEN_ARTIFACT_CONTENT for leaked .map/.env files',
 );
 
+assert.equal(
+  rehearsal.negativeMalformedRevocation.ok,
+  false,
+  'Malformed revocations.json unexpectedly passed',
+);
+assert.ok(
+  rehearsal.negativeMalformedRevocation.failures.some((f) => f.code === 'INVALID_REVOCATION_JSON'),
+  'Expected INVALID_REVOCATION_JSON for malformed revocations.json',
+);
+
 // Revocation of v2 must reject v2 while rollback to approved v1 passes.
 assert.equal(rehearsal.revokedV2.ok, false, 'Revoked v2 unexpectedly passed');
 assert.ok(
@@ -108,6 +118,7 @@ console.log(
         untrustedPublisher: rehearsal.negativeUntrustedSigner.failures.map((f) => f.code),
         missingSignature: rehearsal.negativeMissingSignature.failures.map((f) => f.code),
         forbiddenFiles: rehearsal.negativeForbiddenFiles.failures.map((f) => f.code),
+        malformedRevocation: rehearsal.negativeMalformedRevocation.failures.map((f) => f.code),
       },
       revocationAndRollback: {
         revokedV2: rehearsal.revokedV2.failures.map((f) => f.code),

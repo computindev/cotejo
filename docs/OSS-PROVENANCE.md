@@ -17,25 +17,25 @@ La distribución `self-hosted-oss` (`dist-server/`) admite únicamente archivos 
 ## 2. Separación entre validación de PR y publicación
 
 - **CI de PR (`.github/workflows/ci.yml`):** permisos mínimos `contents: read`. Instala dependencias fijadas (`pnpm install --frozen-lockfile`), compila `dist-server/` y ejecuta `pnpm verify:oss-package` (inspección de lista positiva, SBOM CycloneDX y ensayo en registro local temporal con 1 compilación válida, 3 negativas, revocación y recuperación). **Nunca recibe secretos de publicación ni publica versiones reales.**
-- **Publicación y atestación (`.github/workflows/release-provenance.yml`):** separada de PRs; solo se ejecuta en tags `v*` o `workflow_dispatch` manual con `id-token: write` y `attestations: write`.
+- **Publicación y atestación (`.github/workflows/release-provenance.yml`):** separada de PRs; solo se ejecuta en tags `v*` o `workflow_dispatch` manual con `id-token: write` y `attestations: write`. Genera `dist-release/checksums.sha256`, `dist-release/sbom.cdx.json`, `dist-release/provenance.json`, emite atestación GitHub Build Provenance para los tres manifiestos y, cuando está configurado el secreto aislado `OSS_PROVENANCE_PRIVATE_KEY_PEM`, firma además `dist-release/provenance.sig` (Ed25519).
 - **Revisión obligatoria:** `.github/CODEOWNERS` exige aprobación explícita del mantenedor para cualquier cambio en workflows, scripts de empaquetado/verificación, `Dockerfile` y esta guía.
 
 ## 3. Instrucciones independientes de verificación (sin confiar en la UI)
 
-Con una copia local del paquete (`dist-server/`), los manifiestos (`checksums.sha256`, `sbom.cdx.json`, `provenance.json`, `provenance.sig`), la lista firmada de revocaciones (`revocations.json`, `revocations.sig`) y la clave pública Ed25519 del publicador autorizado:
+Con una copia local del paquete (`dist-server/`) y los manifiestos emitidos en `dist-release/` (`checksums.sha256`, `sbom.cdx.json`, `provenance.json` y, cuando se firma con Ed25519, `provenance.sig`), más la lista firmada de revocaciones (`revocations.json`, `revocations.sig`) y la clave pública Ed25519 del publicador autorizado:
 
 1. **Verificar huellas de archivos directamente en disco:**
    ```sh
-   (cd dist-server && sha256sum -c ../manifest/checksums.sha256)
+   (cd dist-server && sha256sum -c ../dist-release/checksums.sha256)
    ```
-2. **Verificar firma Ed25519, lista positiva, SBOM, identidad del publicador y revocaciones sin red:**
+2. **Verificar firma Ed25519 (`provenance.sig`), lista positiva, SBOM, identidad del publicador y revocaciones sin red:**
    ```sh
    node -e '
      import fs from "node:fs";
      import { verifyReleaseBundle } from "./scripts/oss-provenance-lib.mjs";
      const result = verifyReleaseBundle({
        distDir: "./dist-server",
-       manifestDir: "./manifest",
+       manifestDir: "./dist-release",
        revocationsDir: "./revocations",
        trustedPublicKeys: { "release-key-2026": fs.readFileSync("./trusted-publisher.pub.pem", "utf8") },
        expectedRepository: "computindev/cotejo",
@@ -45,10 +45,11 @@ Con una copia local del paquete (`dist-server/`), los manifiestos (`checksums.sh
      console.log("VERIFIED", result.provenance.version, result.provenance.commitSha);
    '
    ```
-3. **Verificar procedencia GitHub Actions (en releases publicados con `actions/attest-build-provenance`):**
+3. **Verificar procedencia GitHub Actions (emitida siempre por `actions/attest-build-provenance`):**
    ```sh
    gh attestation verify dist-release/checksums.sha256 --repo computindev/cotejo
    gh attestation verify dist-release/sbom.cdx.json --repo computindev/cotejo
+   gh attestation verify dist-release/provenance.json --repo computindev/cotejo
    ```
 
 ## 4. Actualización, revocación y recuperación

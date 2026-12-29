@@ -352,7 +352,7 @@ export function writeSignedRevocations({
  * Produces checksums, CycloneDX SBOM, provenance statement, and Ed25519 signature
  * for an inspected distribution directory.
  */
-export function createSignedReleaseManifests({
+export function createReleaseManifests({
   distDir,
   outDir,
   repoRoot,
@@ -394,15 +394,27 @@ export function createSignedReleaseManifests({
     sbomComponentCount: sbom.components.length,
   };
   const provenanceJson = `${JSON.stringify(provenance, null, 2)}\n`;
-  const provenanceSig = `${signCanonicalText(provenanceJson, privateKeyPem)}\n`;
 
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(path.join(outDir, 'checksums.sha256'), inspection.checksumsText, 'utf8');
   fs.writeFileSync(path.join(outDir, 'sbom.cdx.json'), sbomJson, 'utf8');
   fs.writeFileSync(path.join(outDir, 'provenance.json'), provenanceJson, 'utf8');
-  fs.writeFileSync(path.join(outDir, 'provenance.sig'), provenanceSig, 'utf8');
 
-  return { inspection, provenance, sbom };
+  let signed = false;
+  if (privateKeyPem) {
+    const provenanceSig = `${signCanonicalText(provenanceJson, privateKeyPem)}\n`;
+    fs.writeFileSync(path.join(outDir, 'provenance.sig'), provenanceSig, 'utf8');
+    signed = true;
+  }
+
+  return { inspection, provenance, sbom, signed };
+}
+
+export function createSignedReleaseManifests(options) {
+  if (!options.privateKeyPem) {
+    throw new Error('MISSING_PRIVATE_KEY_PEM: createSignedReleaseManifests requires privateKeyPem');
+  }
+  return createReleaseManifests(options);
 }
 
 /**
@@ -516,15 +528,38 @@ export function verifyReleaseBundle({
     } else {
       const revJson = fs.readFileSync(revJsonPath, 'utf8');
       const revSig = fs.readFileSync(revSigPath, 'utf8');
-      const rev = JSON.parse(revJson);
-      const revPubKey = trustedPublicKeys[rev.keyId];
-      if (!revPubKey || !verifyCanonicalSignature(revJson, revSig, revPubKey)) {
-        failures.push({ code: 'INVALID_REVOCATION_SIGNATURE', detail: 'Revocation list signature invalid' });
-      } else if (
-        (rev.revokedVersions ?? []).includes(provenance.version) ||
-        (rev.revokedBundleDigests ?? []).includes(provenance.bundleSha256)
-      ) {
-        failures.push({ code: 'VERSION_REVOKED', detail: `Version ${provenance.version} is revoked` });
+      let rev = null;
+      try {
+        rev = JSON.parse(revJson);
+      } catch {
+        failures.push({
+          code: 'INVALID_REVOCATION_JSON',
+          detail: 'revocations.json is not valid JSON',
+        });
+      }
+      if (rev !== null) {
+        if (typeof rev !== 'object' || Array.isArray(rev)) {
+          failures.push({
+            code: 'INVALID_REVOCATION_JSON',
+            detail: 'revocations.json must be a JSON object',
+          });
+        } else {
+          const revPubKey = trustedPublicKeys[rev.keyId];
+          if (!revPubKey || !verifyCanonicalSignature(revJson, revSig, revPubKey)) {
+            failures.push({
+              code: 'INVALID_REVOCATION_SIGNATURE',
+              detail: 'Revocation list signature invalid',
+            });
+          } else if (
+            (rev.revokedVersions ?? []).includes(provenance.version) ||
+            (rev.revokedBundleDigests ?? []).includes(provenance.bundleSha256)
+          ) {
+            failures.push({
+              code: 'VERSION_REVOKED',
+              detail: `Version ${provenance.version} is revoked`,
+            });
+          }
+        }
       }
     }
   }
@@ -722,6 +757,19 @@ export function runTestRegistryRehearsal({ sourceDistDir, repoRoot, commitSha })
       revocationsDir,
     });
 
+    // Negative #4: Malformed revocations.json must fail closed with INVALID_REVOCATION_JSON (never throw).
+    const malformedRevDir = path.join(workRoot, 'neg-malformed-revocations');
+    fs.mkdirSync(malformedRevDir, { recursive: true });
+    fs.writeFileSync(path.join(malformedRevDir, 'revocations.json'), '{not-valid-json', 'utf8');
+    fs.writeFileSync(path.join(malformedRevDir, 'revocations.sig'), 'invalid-sig\n', 'utf8');
+    const negMalformedRevocation = verifyReleaseBundle({
+      distDir: v1.verDist,
+      manifestDir: v1.verManifest,
+      trustedPublicKeys,
+      expectedBuilderIdentity: builderIdentity,
+      revocationsDir: malformedRevDir,
+    });
+
     return {
       validInstallV1: installV1,
       validUpgradeV2: upgradeV2,
@@ -730,6 +778,7 @@ export function runTestRegistryRehearsal({ sourceDistDir, repoRoot, commitSha })
       negativeUntrustedSigner: negUntrusted,
       negativeMissingSignature: negMissingSig,
       negativeForbiddenFiles: negForbidden,
+      negativeMalformedRevocation: negMalformedRevocation,
       revokedV2: v2AfterRevoke,
       rollbackToApprovedV1: rollbackToV1,
     };

@@ -48,25 +48,35 @@ jobs:
       - name: Run OSS package allowlist, SBOM and provenance verification
         run: pnpm verify:oss-package
 
-      - name: Generate CycloneDX SBOM and SHA-256 checksums for commit
+      - name: Generate CycloneDX SBOM, SHA-256 checksums and provenance manifests
         env:
           RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          OSS_PROVENANCE_KEY_ID: ${{ vars.OSS_PROVENANCE_KEY_ID || 'release-key-2026' }}
+          OSS_PROVENANCE_PRIVATE_KEY_PEM: ${{ secrets.OSS_PROVENANCE_PRIVATE_KEY_PEM }}
         run: |
           node -e '
-            import fs from "node:fs";
             import path from "node:path";
-            import { generateCycloneDxSbom, inspectDistributionDir } from "./scripts/oss-provenance-lib.mjs";
+            import { createReleaseManifests } from "./scripts/oss-provenance-lib.mjs";
             const outDir = path.resolve("dist-release");
-            fs.mkdirSync(outDir, { recursive: true });
-            const inspection = inspectDistributionDir(path.resolve("dist-server"));
-            if (!inspection.ok) throw new Error("Distribution inspection failed");
-            const { sbomJson } = generateCycloneDxSbom({
+            const repo = process.env.GITHUB_REPOSITORY || "computindev/cotejo";
+            const ref = process.env.GITHUB_REF || "refs/heads/main";
+            const builderIdentity = `https://github.com/${repo}/.github/workflows/release-provenance.yml@${ref}`;
+            const privateKeyPem = process.env.OSS_PROVENANCE_PRIVATE_KEY_PEM?.trim() || undefined;
+            const { signed } = createReleaseManifests({
+              distDir: path.resolve("dist-server"),
+              outDir,
               repoRoot: process.cwd(),
               version: process.env.RELEASE_VERSION,
               commitSha: process.env.GITHUB_SHA,
+              repository: repo,
+              builderIdentity,
+              keyId: process.env.OSS_PROVENANCE_KEY_ID || "release-key-2026",
+              privateKeyPem,
+              builtAt: new Date().toISOString(),
             });
-            fs.writeFileSync(path.join(outDir, "checksums.sha256"), inspection.checksumsText, "utf8");
-            fs.writeFileSync(path.join(outDir, "sbom.cdx.json"), sbomJson, "utf8");
+            console.log(JSON.stringify({ outDir: "dist-release", ed25519Signed: signed }));
           '
 
       - name: Generate Build Provenance Attestation
@@ -75,14 +85,14 @@ jobs:
           subject-path: |
             dist-release/checksums.sha256
             dist-release/sbom.cdx.json
+            dist-release/provenance.json
 
       - name: Preserve verified distribution and attested manifests as workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: cotejo-oss-release-${{ github.sha }}
           path: |
-            dist-release/checksums.sha256
-            dist-release/sbom.cdx.json
+            dist-release/
             dist-server/
           retention-days: 30
           include-hidden-files: false

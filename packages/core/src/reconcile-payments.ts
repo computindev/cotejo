@@ -1035,6 +1035,7 @@ export function matchBankTransactionsToObligations(
       }
     }
 
+    const txRuts = movementRuts(tx, input.companyRut);
     const txRut = movementRut(tx, input.companyRut);
     const reference = normalizeFolio(tx.referenceFolio) ?? extractFolioFromDescription(tx.description);
     const txFolio = reference && invoiceReferences(tx).has(reference) ? reference : null;
@@ -1116,6 +1117,53 @@ export function matchBankTransactionsToObligations(
             amountCandidates.length > 1
               ? 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT'
               : 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
+        });
+        linkedTransactions.push({ ...tx, matchedObligationId: null });
+        continue;
+      }
+    }
+
+    // Multi-RUT fail-closed guard: when 2+ non-company RUTs appear on the bank row,
+    // never auto-match, but still surface conservative ambiguity candidates so readiness
+    // holds matching invoices instead of leaving them payable.
+    if (!txRut && txRuts.length >= 2) {
+      const multiRutSet = new Set(txRuts);
+      const refs = invoiceReferences(tx);
+      const folioCutoffMs = chileDayMs(tx.postedAt) + prepaymentWindowMs + MS_PER_DAY;
+      const multiFolioCandidates =
+        refs.size > 0
+          ? indexedObligations.filter(
+              (item) =>
+                item.normalizedRut !== null &&
+                multiRutSet.has(item.normalizedRut) &&
+                item.normalizedFolio !== null &&
+                refs.has(item.normalizedFolio) &&
+                item.obligation.issuedAt.getTime() < folioCutoffMs,
+            )
+          : [];
+      const txPostedMs = tx.postedAt.getTime();
+      const multiAmountCandidates = indexedObligations.filter((item) => {
+        if (item.normalizedRut === null || !multiRutSet.has(item.normalizedRut)) return false;
+        if (Math.abs(tx.amountClp - item.netPayableClp) > toleranceClp) return false;
+        const deltaMs = txPostedMs - item.obligation.issuedAt.getTime();
+        return deltaMs >= -prepaymentWindowMs && deltaMs <= matchWindowMs;
+      });
+      const candidateObligationIds = uniqueSorted([
+        ...multiFolioCandidates.flatMap((c) =>
+          collisions.has(c.obligation.id) ? collisionGroupOf(c) : [c.obligation.id],
+        ),
+        ...multiAmountCandidates.flatMap((c) =>
+          collisions.has(c.obligation.id) ? collisionGroupOf(c) : [c.obligation.id],
+        ),
+      ]);
+      if (candidateObligationIds.length > 0) {
+        ambiguous.push({
+          transactionId: tx.id,
+          candidateObligationIds,
+          reason:
+            multiFolioCandidates.length > 0
+              ? 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT'
+              : 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
         });
         linkedTransactions.push({ ...tx, matchedObligationId: null });
         continue;

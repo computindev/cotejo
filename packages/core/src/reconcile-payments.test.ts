@@ -161,6 +161,48 @@ describe('Feature 6: Control #2 — Bank Reconciliation, Duplicate Payments & Pa
     ]);
   });
 
+  it('emits conservative ambiguity candidates when a bank row carries supplier counterpartyRut plus another non-company RUT in description', () => {
+    const companyRut = '76.111.222-8';
+    const otherNonCompanyRut = '77.999.888-6';
+    const txWithFolio = makeOutflow({
+      id: 'tx-multi-rut-folio',
+      amountClp: baseObligation.amountClp,
+      counterpartyRut: '76086428-5',
+      description: `TEF ref ${otherNonCompanyRut} Pago Factura 1042`,
+      referenceFolio: null,
+      matchedObligationId: null,
+    });
+    const txAmountOnly = makeOutflow({
+      id: 'tx-multi-rut-amount',
+      amountClp: baseObligation.amountClp,
+      counterpartyRut: '76086428-5',
+      description: `TEF ref ${otherNonCompanyRut} abono`,
+      referenceFolio: null,
+      matchedObligationId: null,
+    });
+
+    const batch = matchBankTransactionsToObligations({
+      companyRut,
+      obligations: [baseObligation],
+      asOfRecordedAt: T1,
+      bankTransactions: [txWithFolio, txAmountOnly],
+    });
+    expect(batch.matches).toEqual([]);
+    expect(batch.unmatchedTransactionIds).toEqual([]);
+    expect(batch.ambiguous).toEqual([
+      {
+        transactionId: 'tx-multi-rut-amount',
+        candidateObligationIds: [baseObligation.id],
+        reason: 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
+      },
+      {
+        transactionId: 'tx-multi-rut-folio',
+        candidateObligationIds: [baseObligation.id],
+        reason: 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
+      },
+    ]);
+  });
+
   it('preserves a confirmedAllocation in findBankPaymentHolds even when another DTE shares the same supplier/folio without a review entry', () => {
     const second = { ...baseObligation, id: 'exempt', documentType: 'dte_34' as const };
     const confirmedTx = makeOutflow({

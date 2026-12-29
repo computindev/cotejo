@@ -566,25 +566,39 @@ export function evaluateOpenReadControl(rawRequest: unknown): OpenReadControlRes
     effectiveAt: new Date(req.obligation.issuedAt),
     recordedAt: new Date(req.obligation.issuedAt),
   };
-  const snapshots: SourceSnapshot[] = req.snapshots.map((s) => ({
-    id: s.id,
-    source: s.source,
-    status: s.status,
-    effectiveAt: new Date(s.effectiveAt),
-    recordedAt: new Date(s.recordedAt),
-    validUntil: new Date(s.validUntil),
-    windowStart: s.windowStart ? new Date(s.windowStart) : null,
-    windowEnd: s.windowEnd ? new Date(s.windowEnd) : null,
-  }));
-  const cessions: CessionEvidence[] = req.cessions.map((c) => ({
-    id: c.id,
-    obligationId: c.obligationId,
-    cessionaireRut: c.cessionaireRut,
-    cessionaireName: c.cessionaireName,
-    effectiveAt: new Date(c.effectiveAt),
-    recordedAt: new Date(c.recordedAt),
-    sourceSnapshotId: c.sourceSnapshotId,
-  }));
+  const snapshots: SourceSnapshot[] = req.snapshots
+    .map((s) => ({
+      id: s.id,
+      source: s.source,
+      status: s.status,
+      effectiveAt: new Date(s.effectiveAt),
+      recordedAt: new Date(s.recordedAt),
+      validUntil: new Date(s.validUntil),
+      windowStart: s.windowStart ? new Date(s.windowStart) : null,
+      windowEnd: s.windowEnd ? new Date(s.windowEnd) : null,
+    }))
+    .sort(
+      (a, b) =>
+        a.recordedAt.getTime() - b.recordedAt.getTime() ||
+        a.effectiveAt.getTime() - b.effectiveAt.getTime() ||
+        a.id.localeCompare(b.id),
+    );
+  const cessions: CessionEvidence[] = req.cessions
+    .map((c) => ({
+      id: c.id,
+      obligationId: c.obligationId,
+      cessionaireRut: c.cessionaireRut,
+      cessionaireName: c.cessionaireName,
+      effectiveAt: new Date(c.effectiveAt),
+      recordedAt: new Date(c.recordedAt),
+      sourceSnapshotId: c.sourceSnapshotId,
+    }))
+    .sort(
+      (a, b) =>
+        a.recordedAt.getTime() - b.recordedAt.getTime() ||
+        a.effectiveAt.getTime() - b.effectiveAt.getTime() ||
+        a.id.localeCompare(b.id),
+    );
   const priorDecisions: PriorDecision[] = (req.priorDecisions ?? [])
     .filter((d) => d.obligationId === req.obligation.id)
     .map((d) => ({
@@ -594,7 +608,8 @@ export function evaluateOpenReadControl(rawRequest: unknown): OpenReadControlRes
       action: d.action,
       status: d.status,
       recordedAt: new Date(d.recordedAt),
-    }));
+    }))
+    .sort((a, b) => a.recordedAt.getTime() - b.recordedAt.getTime() || a.id.localeCompare(b.id));
 
   const asOfRecordedAt = new Date(req.asOfRecordedAt);
   const evaluatedAt = new Date(req.evaluatedAt ?? req.asOfRecordedAt);

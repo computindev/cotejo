@@ -632,6 +632,17 @@ describe('dual independent ERP conformance, operator portability, destination re
           recordedAt: '2026-04-10T14:00:00.000Z',
           sourceSnapshotId: SYNTHETIC_SNAPSHOT_ID,
         },
+        {
+          // Exact timestamp tie on both recordedAt & effectiveAt with a different cessionaire:
+          // deterministic id tie-breaker guarantees identical summary & digest regardless of arrival order
+          id: '88880002-0000-4000-8000-000000000002',
+          obligationId: SYNTHETIC_OBLIGATION_ID,
+          cessionaireRut: '96777666-2',
+          cessionaireName: 'Factoring Sintetico Norte S.A.',
+          effectiveAt: '2026-04-08T12:00:00.000Z',
+          recordedAt: '2026-04-10T14:00:00.000Z',
+          sourceSnapshotId: SYNTHETIC_SNAPSHOT_ID,
+        },
       ],
       priorDecisions: [
         {

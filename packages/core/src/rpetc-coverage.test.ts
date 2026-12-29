@@ -1,6 +1,10 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { planRpetcPeriods, resolveRpetcCoverage } from './rpetc-coverage.js';
+import {
+  computeRpetcMissingRanges,
+  planRpetcPeriods,
+  resolveRpetcCoverage,
+} from './rpetc-coverage.js';
 import type { SourceSnapshot } from './types.js';
 
 const HOUR = 60 * 60 * 1000;
@@ -179,5 +183,119 @@ describe('planRpetcPeriods', () => {
       issueDates: [day('2026-12-02')], snapshots: [], evaluatedAt: new Date('2027-01-01T01:00:00Z'),
     });
     expect(current).toMatchObject({ from: '2026-12-01', to: '2026-12-31' });
+  });
+
+  it('handles 28/29/30/31-day months, leap years (Feb 2024/2028 vs Feb 2026), and year rollovers', () => {
+    // Leap year February 2028 (29 days) + March (31 days) + April (30 days)
+    const leapEval = new Date('2028-04-30T15:00:00Z');
+    const mk = (from: string, to: string) =>
+      file(from, to, {
+        effectiveAt: new Date(leapEval.getTime() - HOUR),
+        recordedAt: new Date(leapEval.getTime() - HOUR),
+        validUntil: new Date(leapEval.getTime() + 23 * HOUR),
+      });
+    const feb28Only = mk('2028-02-01', '2028-02-28'); // Missing Feb 29 on leap year!
+    const mar = mk('2028-03-01', '2028-03-31');
+    const apr = mk('2028-04-01', '2028-04-30');
+
+    expect(
+      resolveRpetcCoverage({
+        from: day('2028-02-15'),
+        through: leapEval,
+        snapshots: [feb28Only, mar, apr],
+        asOfRecordedAt: leapEval,
+      }),
+    ).toMatchObject({ covered: false, gap: 'RPETC_PERIOD_NOT_COVERED', missingFrom: '2028-02-29' });
+
+    const feb29 = mk('2028-02-01', '2028-02-29');
+    expect(
+      resolveRpetcCoverage({
+        from: day('2028-02-15'),
+        through: leapEval,
+        snapshots: [feb29, mar, apr],
+        asOfRecordedAt: leapEval,
+      }),
+    ).toMatchObject({ covered: true });
+
+    const leapPlan = planRpetcPeriods({
+      issueDates: [day('2028-02-15')],
+      snapshots: [feb28Only, mar, apr],
+      evaluatedAt: leapEval,
+    });
+    expect(leapPlan).toMatchObject([
+      { from: '2028-04-01', to: '2028-04-30', covered: true, missingRanges: [] },
+      { from: '2028-03-01', to: '2028-03-31', covered: true, missingRanges: [] },
+      {
+        from: '2028-02-01',
+        to: '2028-02-29',
+        covered: false,
+        gap: 'RPETC_PERIOD_NOT_COVERED',
+        missingFrom: '2028-02-29',
+        missingRanges: [{ from: '2028-02-29', to: '2028-02-29', gap: 'RPETC_PERIOD_NOT_COVERED' }],
+      },
+    ]);
+
+    // Non-leap February 2026 (28 days) + year rollover Dec 2025 -> Jan 2026 -> Feb 2026
+    const nonLeapEval = new Date('2026-03-01T15:00:00Z');
+    const mk26 = (from: string, to: string) =>
+      file(from, to, {
+        effectiveAt: new Date(nonLeapEval.getTime() - HOUR),
+        recordedAt: new Date(nonLeapEval.getTime() - HOUR),
+        validUntil: new Date(nonLeapEval.getTime() + 23 * HOUR),
+      });
+    const rolloverPlan = planRpetcPeriods({
+      issueDates: [day('2025-12-20')],
+      snapshots: [
+        mk26('2025-12-01', '2025-12-31'),
+        mk26('2026-01-01', '2026-01-31'),
+        mk26('2026-02-01', '2026-02-28'),
+        mk26('2026-03-01', '2026-03-01'),
+      ],
+      evaluatedAt: nonLeapEval,
+    });
+    expect(rolloverPlan.map((p) => [p.from, p.to, p.covered])).toEqual([
+      ['2026-03-01', '2026-03-01', true],
+      ['2026-02-01', '2026-02-28', true],
+      ['2026-01-01', '2026-01-31', true],
+      ['2025-12-01', '2025-12-31', true],
+    ]);
+  });
+
+  it('computes exact missingRanges across multiple gaps, stale stretches, and partial stretches', () => {
+    const freshEarly = file('2026-12-01', '2026-12-05');
+    const staleMid = file('2026-12-06', '2026-12-10', {
+      effectiveAt: new Date(NOW.getTime() - 26 * HOUR),
+      recordedAt: new Date(NOW.getTime() - 26 * HOUR),
+      validUntil: new Date(NOW.getTime() - 2 * HOUR),
+    });
+    const partialSlice = file('2026-12-15', '2026-12-18', { status: 'partial' });
+    const freshTail = file('2026-12-19', '2026-12-22');
+
+    const ranges = computeRpetcMissingRanges({
+      from: day('2026-12-01'),
+      through: NOW, // 2026-12-27 CL
+      snapshots: [freshEarly, staleMid, partialSlice, freshTail],
+      asOfRecordedAt: NOW,
+    });
+    expect(ranges).toEqual([
+      { from: '2026-12-06', to: '2026-12-10', gap: 'RPETC_SNAPSHOT_STALE' },
+      { from: '2026-12-11', to: '2026-12-14', gap: 'RPETC_PERIOD_NOT_COVERED' },
+      { from: '2026-12-15', to: '2026-12-18', gap: 'RPETC_SNAPSHOT_INCOMPLETE' },
+      { from: '2026-12-23', to: '2026-12-27', gap: 'RPETC_PERIOD_NOT_COVERED' },
+    ]);
+
+    const [decPeriod] = planRpetcPeriods({
+      issueDates: [day('2026-12-01')],
+      snapshots: [freshEarly, staleMid, partialSlice, freshTail],
+      evaluatedAt: NOW,
+    });
+    expect(decPeriod).toMatchObject({
+      from: '2026-12-01',
+      to: '2026-12-27',
+      covered: false,
+      gap: 'RPETC_SNAPSHOT_STALE',
+      missingFrom: '2026-12-06',
+      missingRanges: ranges,
+    });
   });
 });

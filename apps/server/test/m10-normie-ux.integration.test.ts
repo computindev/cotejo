@@ -851,4 +851,154 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
       });
     }
   });
+
+  it('Issue #9: blocks forged re-import renewal, rejects partial filters & invalid files atomically, and exposes missingRanges & separated coverage', async () => {
+    // 1. Re-importing identical old RPETC bytes with forged downloadedAt=now via /api/ingest/rpetc NEVER renews validity
+    {
+      const co = await company();
+      await co.upload('compras.csv', [RCV_HEADER, invoice('951', 1_000_000)]);
+      const oldTxt = siiCessionsTxt();
+      const twoDaysAgo = new Date(Date.now() - 48 * HOUR_MS).toISOString();
+
+      const first = await co.post('/api/ingest/rpetc', {
+        format: 'csv',
+        content: oldTxt,
+        status: 'complete',
+        downloadedAt: twoDaysAgo,
+      });
+      expect(first.status).toBe(200);
+      expect((await co.byFolio('951')).readiness).toMatchObject({
+        light: 'amarillo',
+        state: 'sin_verificar',
+      });
+
+      // Attacker/script re-imports the EXACT SAME old bytes claiming downloadedAt=now (without attestFreshDownload)
+      const reimported = await co.post('/api/ingest/rpetc', {
+        format: 'csv',
+        content: oldTxt,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      });
+      expect(reimported.status).toBe(200);
+      expect(reimported.json.status).toBe('partial');
+      expect(
+        (reimported.json.warnings as string[]).some((w) => w.startsWith('RPETC_REIMPORTED_PAYLOAD')),
+      ).toBe(true);
+      expect((await co.byFolio('951')).readiness).toMatchObject({
+        light: 'amarillo',
+        state: 'sin_verificar',
+        exportable: false,
+      });
+    }
+
+    // 2. Partial-filter RPETC TXT: refused atomically on /api/uploads/*, partial on /api/ingest/rpetc while still blocking ceded invoice
+    {
+      const co = await company();
+      await co.upload('compras.csv', [
+        RCV_HEADER,
+        invoice('952', 1_000_000),
+        '33;66.666.666-6;Proveedor Sintetico SpA;953;01/11/2026;01/11/2026;2000000',
+      ]);
+      const baseTxt = siiCessionsTxt([{ issuerRut: '66666666-6', folio: '953' }]);
+      const filteredTxt = baseTxt.replace(
+        'TIPO_CONSULTA=DEUDOR;',
+        'TIPO_CONSULTA=DEUDOR;CEDENTE=66666666-6;',
+      );
+
+      const preview = await co.post('/api/uploads/preview', co.file('cesiones-filtro.txt', [filteredTxt]));
+      expect(preview.json).toMatchObject({
+        canCommit: false,
+        file: { reasonCode: 'RPETC_PARTIAL_FILTER' },
+      });
+      const snapsBefore = await co.countRows('source_snapshots');
+      const commit = await co.post('/api/uploads/commit', {
+        ...co.file('cesiones-filtro.txt', [filteredTxt]),
+        expectedSha256: preview.json.file.payloadSha256,
+        expectedKind: 'sii_rpetc_csv',
+        expectedTenantId: preview.json.tenantId,
+        expectedLegalEntityId: preview.json.legalEntityId,
+        downloadedAt: new Date().toISOString(),
+        attestComplete: true,
+      });
+      expect(commit).toMatchObject({ status: 422, json: { error: 'UPLOAD_NOT_SUPPORTED' } });
+      expect(await co.countRows('source_snapshots')).toBe(snapsBefore);
+
+      // Through /api/ingest/rpetc: stored as partial (952 stays amarillo) AND positive cession still blocks 953 (rojo)
+      const apiIngest = await co.post('/api/ingest/rpetc', {
+        format: 'csv',
+        content: filteredTxt,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      });
+      expect(apiIngest.status).toBe(200);
+      expect(apiIngest.json.status).toBe('partial');
+      expect((await co.byFolio('952')).readiness).toMatchObject({
+        light: 'amarillo',
+        state: 'sin_verificar',
+      });
+      expect((await co.byFolio('953')).readiness).toMatchObject({
+        light: 'rojo',
+        state: 'cedida',
+      });
+    }
+
+    // 3. Atomic discard of gzip uploads (zero DB writes)
+    {
+      const co = await company();
+      const gzipBase64 = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]).toString('base64');
+      const prev = await co.post('/api/uploads/preview', {
+        filename: 'compras.csv.gz',
+        contentBase64: gzipBase64,
+      });
+      expect(prev.json).toMatchObject({
+        canCommit: false,
+        file: { reasonCode: 'GZIP_NOT_SUPPORTED' },
+      });
+      const commUnsupported = await co.post('/api/uploads/commit', {
+        filename: 'compras.csv.gz',
+        contentBase64: gzipBase64,
+        expectedSha256: prev.json.file.payloadSha256,
+        expectedKind: 'unsupported',
+        expectedTenantId: prev.json.tenantId,
+        expectedLegalEntityId: prev.json.legalEntityId,
+      });
+      expect(commUnsupported).toMatchObject({ status: 400, json: { error: 'INVALID_BODY' } });
+      const commSpoofed = await co.post('/api/uploads/commit', {
+        filename: 'compras.csv.gz',
+        contentBase64: gzipBase64,
+        expectedSha256: prev.json.file.payloadSha256,
+        expectedKind: 'sii_rcv_csv',
+        expectedTenantId: prev.json.tenantId,
+        expectedLegalEntityId: prev.json.legalEntityId,
+      });
+      expect(commSpoofed).toMatchObject({ status: 409, json: { error: 'UPLOAD_PREVIEW_MISMATCH' } });
+      expect(await co.countRows('source_snapshots')).toBe(0);
+    }
+
+    // 4. GET /api/connections exposes separated coverage, exact missingRanges for partial months, pendingBankOutflowsCount, and limits
+    {
+      const co = await company();
+      await co.upload('compras.csv', [RCV_HEADER, invoice('954', 1_000_000)]);
+      // Cover only 2026-11-01..2026-11-15 of November -> 2026-11-16..2026-11-30 must be listed as exact missingRange
+      await co.uploadRpetc([], {}, { from: '2026-11-01', to: '2026-11-15' });
+      const conns = JSON.parse((await co.get('/api/connections')).text) as Json;
+      expect(conns.coverage.sii_rcv).toMatchObject({ fresh: true });
+      expect(conns.coverage.sii_rpetc).toMatchObject({ fresh: true });
+      expect(conns.coverage.bank_feed).toBeNull();
+      expect(conns.pendingBankOutflowsCount).toBe(0);
+      expect(conns.limits).toMatchObject({ maxBytes: 5 * 1024 * 1024, maxRows: 50_000 });
+
+      const nov = (conns.rpetcPeriods as Json[]).find((p) => p.from === '2026-11-01');
+      expect(nov).toMatchObject({
+        from: '2026-11-01',
+        to: '2026-11-30',
+        covered: false,
+        gap: 'RPETC_PERIOD_NOT_COVERED',
+        missingFrom: '2026-11-16',
+        missingRanges: [
+          { from: '2026-11-16', to: '2026-11-30', gap: 'RPETC_PERIOD_NOT_COVERED' },
+        ],
+      });
+    }
+  });
 });

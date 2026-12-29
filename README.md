@@ -8,7 +8,7 @@ Built **AX-First** ([docs/AX-FIRST-PRINCIPLES.md](docs/AX-FIRST-PRINCIPLES.md)):
 
 [Distribution profiles](docs/DISTRIBUTION-PROFILES.md): `self-hosted` keeps the offline file workflow. `limited-sync` shows local service status only; it sends nothing.
 
-[Visión 2027–2029](docs/vision/README.md) · [Diseño de seguridad](docs/vision/seguridad.md) · [API RPETC del SII](docs/vision/sii-rpetc.md) · [Plan de trabajo](https://github.com/computindev/cotejo/issues/2)
+[Visión 2027–2029](docs/vision/README.md) · [Diseño de seguridad](docs/vision/seguridad.md) · [API RPETC del SII](docs/vision/sii-rpetc.md) · [Matriz de compatibilidad de archivos](docs/FILE-COVERAGE-COMPATIBILITY.md) · [Plan de trabajo](https://github.com/computindev/cotejo/issues/2)
 
 ## 30-Second Local Demo (100% Local PostgreSQL 17 — Zero Cloud Dependencies)
 

@@ -27,6 +27,7 @@ import { isValidRut, normalizeRut } from './rut.js';
  */
 
 export const SNIFFER_MAX_BYTES = 5 * 1024 * 1024;
+export const SNIFFER_MAX_ROWS = 50_000;
 
 export type SniffedFileKind =
   | 'sii_rcv_csv'
@@ -39,8 +40,10 @@ export type SniffedFileKind =
 
 export type SniffReasonCode =
   | 'FILE_TOO_LARGE'
+  | 'FILE_TOO_MANY_ROWS'
   | 'EMPTY_FILE'
   | 'INVALID_BASE64'
+  | 'GZIP_NOT_SUPPORTED'
   | 'PDF_NOT_SUPPORTED'
   | 'XLS_LEGACY_NOT_SUPPORTED'
   | 'XLSX_UNREADABLE'
@@ -53,6 +56,8 @@ export type SniffReasonCode =
   | 'RCV_EMPTY'
   | 'RPETC_QUERY_MISSING'
   | 'RPETC_NOT_DEBTOR_QUERY'
+  | 'RPETC_PARTIAL_FILTER'
+  | 'RPETC_UNCONFIRMED_LAYOUT'
   | 'PARSE_FAILED'
   | 'UNRECOGNIZED_FORMAT';
 
@@ -101,8 +106,12 @@ export interface SniffedFinancialFile {
 const GUIDANCE = {
   FILE_TOO_LARGE:
     'El archivo supera el máximo de 5 MB. Descarga un período más corto (por ejemplo, un mes) e inténtalo de nuevo.',
+  FILE_TOO_MANY_ROWS:
+    'El archivo supera el máximo de 50.000 líneas. Descarga un período más corto (por ejemplo, un mes) e inténtalo de nuevo.',
   EMPTY_FILE: 'El archivo está vacío. Vuelve a descargarlo desde el SII o tu banco.',
   INVALID_BASE64: 'El archivo llegó dañado durante la carga. Vuelve a seleccionarlo e inténtalo de nuevo.',
+  GZIP_NOT_SUPPORTED:
+    'Los archivos comprimidos (.gz) no se cargan directamente. Descomprímelo primero y sube el archivo CSV o TXT interior.',
   PDF_NOT_SUPPORTED:
     'Los PDF no se pueden leer de forma confiable. Descarga el archivo en formato CSV, Excel (.xlsx), XML u OFX.',
   XLS_LEGACY_NOT_SUPPORTED:
@@ -119,6 +128,10 @@ const GUIDANCE = {
     'Este archivo de cesiones no dice qué empresa ni qué fechas cubre. Descárgalo de nuevo del SII en formato TXT (Consulta de Cesiones en Período) y súbelo sin modificarlo.',
   RPETC_NOT_DEBTOR_QUERY:
     'Este archivo no muestra las facturas que tu empresa debe pagar. Repite la consulta en el SII eligiendo "Está obligado a pagar (Consulta para el Deudor)".',
+  RPETC_PARTIAL_FILTER:
+    'Este archivo de cesiones tiene filtros parciales (por ejemplo cedente, cesionario o folio) y no acredita cobertura completa. Repite la consulta en el SII sin filtros opcionales.',
+  RPETC_UNCONFIRMED_LAYOUT:
+    'Este archivo tiene línea de consulta pero no el formato oficial de columnas del SII TXT. Descárgalo nuevamente desde el SII sin modificarlo.',
   PARSE_FAILED:
     'Reconocimos el tipo de archivo pero no pudimos leer sus columnas. Descárgalo nuevamente sin modificar los encabezados.',
   UNRECOGNIZED_FORMAT:
@@ -256,15 +269,21 @@ function rpetcSampleRows(parsed: RpetcParseResult): SniffedSampleRow[] {
 
 function rpetcExtra(parsed: RpetcParseResult): Partial<SniffedFinancialFile> {
   const { query } = parsed;
-  const reasonCode = parsed.warnings.some((w) => /^(?:MALFORMED|UNRECOGNIZED)_RPETC/.test(w))
+  const reasonCode: SniffReasonCode | null = parsed.warnings.some((w) =>
+    /^(?:MALFORMED|UNRECOGNIZED)_RPETC/.test(w),
+  )
     ? 'PARSE_FAILED'
     : !query
       ? 'RPETC_QUERY_MISSING'
       : query.role !== 'DEUDOR'
         ? 'RPETC_NOT_DEBTOR_QUERY'
-        : null;
+        : parsed.warnings.some((w) => w.startsWith('RPETC_UNCONFIRMED_LAYOUT:'))
+          ? 'RPETC_UNCONFIRMED_LAYOUT'
+          : query.partialFilters && query.partialFilters.length > 0
+            ? 'RPETC_PARTIAL_FILTER'
+            : null;
   return {
-    coveredPeriod: query ? { from: query.from, to: query.to } : null,
+    coveredPeriod: query && !reasonCode ? { from: query.from, to: query.to } : null,
     ...(reasonCode ? { reasonCode, guidance: GUIDANCE[reasonCode] } : {}),
   };
 }
@@ -416,6 +435,9 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
   // ---- 2. Binary magic bytes. ----
   let text: string;
   const xlsxWarnings: string[] = [];
+  if (startsWithBytes(bytes, [0x1f, 0x8b])) {
+    return reject('unsupported', 'GZIP_NOT_SUPPORTED', GUIDANCE.GZIP_NOT_SUPPORTED, { container: 'binary' });
+  }
   if (startsWithBytes(bytes, [0x25, 0x50, 0x44, 0x46])) {
     return reject('unsupported', 'PDF_NOT_SUPPORTED', GUIDANCE.PDF_NOT_SUPPORTED, { container: 'binary' });
   }
@@ -532,6 +554,9 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
 
   // ---- 7-10. CSV families. ----
   const lines = splitNonEmptyLines(text);
+  if (lines.length > SNIFFER_MAX_ROWS) {
+    return reject('unsupported', 'FILE_TOO_MANY_ROWS', GUIDANCE.FILE_TOO_MANY_ROWS);
+  }
   const csv = classifyCsv(lines);
   if (!csv) {
     return reject('unknown', 'UNRECOGNIZED_FORMAT', GUIDANCE.UNRECOGNIZED_FORMAT);
@@ -598,5 +623,78 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
 /** Re-exported for callers that need the sniffer's hard caps (UI copy, request validators). */
 export const SNIFFER_LIMITS = {
   maxBytes: SNIFFER_MAX_BYTES,
+  maxRows: SNIFFER_MAX_ROWS,
   xlsx: XLSX_LIMITS,
 } as const;
+
+export interface FileFormatCompatibilityEntry {
+  id: string;
+  sourceBucket: 'sii_rcv' | 'sii_rpetc' | 'bank_feed' | 'rejected';
+  format: string;
+  canEnableClean: boolean;
+  pilotStatus: 'uncorroborated_disabled' | 'rejected_atomically';
+  maxBytes: number;
+  notes: string;
+}
+
+/**
+ * Machine-readable public compatibility matrix (mirrored in `docs/FILE-COVERAGE-COMPATIBILITY.md`).
+ * Every SII/bank format remains `uncorroborated_disabled` for pilot use until corroborated
+ * privately against an authorized export from the source.
+ */
+export const FILE_FORMAT_COMPATIBILITY_MATRIX: readonly FileFormatCompatibilityEntry[] = [
+  {
+    id: 'sii_rcv_registro_csv',
+    sourceBucket: 'sii_rcv',
+    format: 'SII RCV Compras REGISTRO CSV (con Tipo Doc o sufijo _33/_34/_61/_56)',
+    canEnableClean: false,
+    pilotStatus: 'uncorroborated_disabled',
+    maxBytes: SNIFFER_MAX_BYTES,
+    notes: 'Solo sección REGISTRO sin Fecha Reclamo; filas descartadas degradan a partial y retienen facturas.',
+  },
+  {
+    id: 'sii_rcv_non_registro_or_claimed',
+    sourceBucket: 'rejected',
+    format: 'SII RCV RECLAMADO / PENDIENTE / NO_INCLUIR / filas con Fecha Reclamo / Ventas',
+    canEnableClean: false,
+    pilotStatus: 'rejected_atomically',
+    maxBytes: SNIFFER_MAX_BYTES,
+    notes: 'Descartado atómicamente (0 escrituras): RCV_NON_REGISTRO_SECTION, RCV_CLAIMED_INVOICES_NOT_PAYABLE o RCV_VENTAS_NOT_SUPPORTED.',
+  },
+  {
+    id: 'sii_rpetc_txt_deudor_unfiltered',
+    sourceBucket: 'sii_rpetc',
+    format: 'SII RPETC TXT Consulta de Cesiones en Período (18 columnas, DATOS_CONSULTA DEUDOR sin filtros)',
+    canEnableClean: true,
+    pilotStatus: 'uncorroborated_disabled',
+    maxBytes: SNIFFER_MAX_BYTES,
+    notes: 'Requiere RUT empresa, rol DEUDOR, fechas contiguas emisión→corte, frescura <=24h y sin filtros parciales. Pendiente corroboración privada de descarga oficial y semántica de 0 filas.',
+  },
+  {
+    id: 'sii_rpetc_filtered_or_other_role_or_xml',
+    sourceBucket: 'sii_rpetc',
+    format: 'SII RPETC TXT con filtros parciales / CEDENTE / CESIONARIO / sin DATOS_CONSULTA / XML AEC',
+    canEnableClean: false,
+    pilotStatus: 'uncorroborated_disabled',
+    maxBytes: SNIFFER_MAX_BYTES,
+    notes: 'Rechazado en carga guiada; por API se registra como partial (cesiones positivas bloquean, nunca habilitan verde).',
+  },
+  {
+    id: 'bank_statement_csv_xlsx_ofx',
+    sourceBucket: 'bank_feed',
+    format: 'Cartola bancaria chilena CSV / XLSX (primera hoja) / OFX-QFX',
+    canEnableClean: false,
+    pilotStatus: 'uncorroborated_disabled',
+    maxBytes: SNIFFER_MAX_BYTES,
+    notes: 'Valida RUT titular (422 si difiere), deduplica solapamientos, re-matchea egresos previos y retiene pagos ambiguos.',
+  },
+  {
+    id: 'unsupported_containers',
+    sourceBucket: 'rejected',
+    format: 'GZIP (.gz), PDF, XLS legado, HTML, JSON, ZIP no-XLSX, >5 MB o >50.000 líneas',
+    canEnableClean: false,
+    pilotStatus: 'rejected_atomically',
+    maxBytes: SNIFFER_MAX_BYTES,
+    notes: 'Descartado atómicamente antes de escribir en base de datos.',
+  },
+] as const;

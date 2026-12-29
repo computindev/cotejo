@@ -6,6 +6,7 @@ import {
   parseSiiRcvCsv,
   parseSiiRpetcCsv,
   parseSiiRpetcXml,
+  SNIFFER_LIMITS,
   sniffFinancialFile,
   type SniffedFinancialFile,
 } from '@cotejo/adapters';
@@ -13,6 +14,7 @@ import { diffReadiness, evaluatePaymentReadiness, toReadinessSummaryItem } from 
 import {
   evaluateLoadedReadiness,
   getEntityProfile,
+  listPendingBankOutflows,
   loadReadinessFactsInTx,
   planLoadedRpetcPeriods,
   withTenantTx,
@@ -164,6 +166,7 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
           ...common,
           parsed: file.kind === 'sii_rpetc_xml' ? parseSiiRpetcXml(text) : parseSiiRpetcCsv(text),
           status: body.data.attestComplete && !file.willDowngradeToPartial ? 'complete' : 'partial',
+          attestFreshDownload: body.data.attestComplete,
         });
         status = committed.status;
       } else {
@@ -212,11 +215,16 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
 
   app.get('/api/connections', async (c) => {
     const { scope } = c.get('session');
-    const loaded = await loadFacts(pool, scope);
+    const [loaded, pendingOutflows] = await Promise.all([
+      loadFacts(pool, scope),
+      listPendingBankOutflows(pool, scope),
+    ]);
     return c.json({
       evaluatedAt: loaded.evaluatedAt,
       coverage: loaded.coverage,
       rpetcPeriods: planLoadedRpetcPeriods(loaded, evaluateLoadedReadiness(loaded)),
+      pendingBankOutflowsCount: pendingOutflows.length,
+      limits: SNIFFER_LIMITS,
       // Live adapters are fixture_only until M11: never offer them, never ask for credentials.
       connectors: [
         { id: 'files', availability: 'available' },

@@ -23,6 +23,11 @@ export interface RpetcQuery {
   /** Inclusive calendar days, `YYYY-MM-DD`. */
   from: string;
   to: string;
+  /**
+   * Non-empty extra filter keys present in `DATOS_CONSULTA` (e.g. `CEDENTE=...`, `FOLIO=...`).
+   * A filtered query can supply positive cession evidence, never company-wide absence.
+   */
+  partialFilters?: string[];
 }
 
 export interface RpetcParseResult {
@@ -31,6 +36,8 @@ export interface RpetcParseResult {
   cessions: ParsedRpetcCession[];
   warnings: string[];
   payloadSha256: string;
+  /** True when the parsed file contained zero cession rows. */
+  hasZeroRows?: boolean;
 }
 
 function normalizeHeader(h: string): string {
@@ -72,24 +79,40 @@ function looksLikeHtml(content: string): boolean {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+const UNCONDITIONAL_QUERY_KEYS = new Set([
+  'DATOS_CONSULTA',
+  'RUT',
+  'TIPO_CONSULTA',
+  'DESDE_DDMMAAAA',
+  'HASTA_DDMMAAAA',
+]);
+
 /** `DATOS_CONSULTA; RUT=...;TIPO_CONSULTA=DEUDOR;DESDE_DDMMAAAA=01112026;HASTA_DDMMAAAA=30112026` */
 function parseQueryLine(line: string): RpetcQuery | null {
-  const params = new Map(
-    line.split(';').map((part) => {
-      const [key = '', value = ''] = part.split('=');
-      return [key.trim().toUpperCase(), value.trim()] as const;
-    }),
-  );
+  const params = new Map<string, string>();
+  const partialFilters: string[] = [];
+  for (const part of line.split(';')) {
+    const trimmedPart = part.trim();
+    if (!trimmedPart) continue;
+    const eqIdx = trimmedPart.indexOf('=');
+    const key = (eqIdx >= 0 ? trimmedPart.slice(0, eqIdx) : trimmedPart).trim().toUpperCase();
+    const value = (eqIdx >= 0 ? trimmedPart.slice(eqIdx + 1) : '').trim();
+    params.set(key, value);
+    if (!UNCONDITIONAL_QUERY_KEYS.has(key) && value.length > 0 && !/^null$/i.test(value)) {
+      partialFilters.push(`${key}=${value}`);
+    }
+  }
   const day = (key: string): string =>
     parseChileanDate((params.get(key) ?? '').replace(/^(\d{2})(\d{2})(\d{4})$/, '$1/$2/$3'))
       .toISOString()
       .slice(0, 10);
   try {
-    const query = {
+    const query: RpetcQuery = {
       holderRut: normalizeRut(params.get('RUT') ?? ''),
       role: (params.get('TIPO_CONSULTA') ?? '').toUpperCase(),
       from: day('DESDE_DDMMAAAA'),
       to: day('HASTA_DDMMAAAA'),
+      ...(partialFilters.length > 0 ? { partialFilters } : {}),
     };
     return query.from <= query.to ? query : null;
   } catch {
@@ -169,7 +192,12 @@ export function parseSiiRpetcCsv(csvContent: string): RpetcParseResult {
   };
 
   // In the SII TXT, VENDEDOR issued the invoice; CEDENTE may already be a factoring company.
-  const isSiiTxt = headers.includes('vendedor') && headers.includes('estado_cesion');
+  const isSiiTxt =
+    headers.includes('vendedor') &&
+    headers.includes('estado_cesion') &&
+    headers.includes('deudor') &&
+    headers.includes('folio_doc') &&
+    headers.includes('cesionario');
   const colIssuerRut = findCol(isSiiTxt ? ['vendedor'] : ['rut_emisor', 'rut_cedente', 'rut_proveedor']);
   const colDocType = findCol(['tipo_dte', 'tipo_doc', 'tipo_documento']);
   const colFolio = findCol(['folio']);
@@ -195,16 +223,28 @@ export function parseSiiRpetcCsv(csvContent: string): RpetcParseResult {
         `MALFORMED_RPETC_CSV: Missing required SII RPETC columns. Found headers: ${headers.join(', ')}`,
       ],
       payloadSha256,
+      hasZeroRows: true,
     };
+  }
+
+  const warnings: string[] = [];
+  if (hasQueryLine && !isSiiTxt) {
+    warnings.push(
+      'RPETC_UNCONFIRMED_LAYOUT: DATOS_CONSULTA query line paired with a non-official RPETC column layout cannot prove company-wide absence of cessions',
+    );
+  }
+  if (query?.partialFilters && query.partialFilters.length > 0) {
+    warnings.push(
+      `RPETC_PARTIAL_FILTER: query restricts results (${query.partialFilters.join(', ')}); cannot prove company-wide absence of cessions`,
+    );
   }
 
   if (lines.length < 2) {
     // Valid header-only RPETC export (zero cessions recorded in period)
-    return { query, cessions: [], warnings: [], payloadSha256 };
+    return { query, cessions: [], warnings, payloadSha256, hasZeroRows: true };
   }
 
   const cessions: ParsedRpetcCession[] = [];
-  const warnings: string[] = [];
 
   for (let idx = 1; idx < lines.length; idx += 1) {
     const rawLine = lines[idx]!;
@@ -213,10 +253,17 @@ export function parseSiiRpetcCsv(csvContent: string): RpetcParseResult {
       if (isSiiTxt && cells.length !== headers.length) {
         throw new Error(`expected ${headers.length} columns, found ${cells.length}`);
       }
+      const rawDocType = (cells[colDocType] ?? '').trim();
+      const documentType = mapSiiDocType(rawDocType);
+      if (documentType === 'other') {
+        warnings.push(
+          `RPETC row ${idx + 1}: unknown SII document type "${rawDocType}" mapped to "other"`,
+        );
+      }
       cessions.push(
         ParsedRpetcCessionSchema.parse({
           issuerRut: normalizeRut(cells[colIssuerRut] ?? ''),
-          documentType: mapSiiDocType(cells[colDocType] ?? ''),
+          documentType,
           folio: canonicalizeFolio(cells[colFolio] ?? ''),
           cessionaireRut: normalizeRut(cells[colCessRut] ?? ''),
           cessionaireName: (cells[colCessName] ?? '').trim(),
@@ -231,7 +278,7 @@ export function parseSiiRpetcCsv(csvContent: string): RpetcParseResult {
     }
   }
 
-  return { query, cessions, warnings, payloadSha256 };
+  return { query, cessions, warnings, payloadSha256, hasZeroRows: cessions.length === 0 };
 }
 
 function extractXmlTag(block: string, tag: string): string | null {
@@ -275,7 +322,13 @@ export function parseSiiRpetcXml(xmlContent: string): RpetcParseResult {
       const cesionario = extractXmlTag(block, 'Cesionario') ?? block;
 
       const issuerRut = normalizeRut(extractXmlTag(idDte, 'RUTEmisor') ?? '');
-      const documentType = mapSiiDocType(extractXmlTag(idDte, 'TipoDTE') ?? '');
+      const rawDocType = extractXmlTag(idDte, 'TipoDTE') ?? '';
+      const documentType = mapSiiDocType(rawDocType);
+      if (documentType === 'other') {
+        warnings.push(
+          `XML Cesion #${i + 1}: unknown SII document type "${rawDocType}" mapped to "other"`,
+        );
+      }
       const folio = canonicalizeFolio(extractXmlTag(idDte, 'Folio') ?? '');
       const cessionaireRut = normalizeRut(extractXmlTag(cesionario, 'RUT') ?? '');
       const cessionaireName = extractXmlTag(cesionario, 'RazonSocial') ?? '';
@@ -303,5 +356,5 @@ export function parseSiiRpetcXml(xmlContent: string): RpetcParseResult {
     }
   }
 
-  return { query: null, cessions, warnings, payloadSha256 };
+  return { query: null, cessions, warnings, payloadSha256, hasZeroRows: cessions.length === 0 };
 }

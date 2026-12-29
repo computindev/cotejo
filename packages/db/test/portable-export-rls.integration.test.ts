@@ -10,21 +10,27 @@ import {
 } from '@cotejo/core';
 import {
   assertRuntimeRole,
+  createEntityInvitation,
   createPool,
+  createRoutineTemplate,
   createRuleVersion,
   evaluateAndPersistCession,
   evaluateAndPersistDuplicates,
   exportPortableEntityBundle,
   grantScopedPermission,
+  importStatementForBatchReconciliation,
   ingestObligation,
   listRuleVersions,
   listScopedPermissions,
   loadSemaforo,
   recordCessionEvidence,
   recordDecision,
+  recordEntitySyncHeartbeat,
+  recordExternalNoticeDispatch,
   recordPaymentBatch,
   recordShadowOutcome,
   recordSourceSnapshot,
+  resolveAmbiguousReconciliationMovement,
   restorePortableEntityBundle,
   snapshotInstallationDomainState,
   transitionRuleMode,
@@ -200,13 +206,25 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
       issuerName: 'Proveedor Portabilidad SpA',
     });
 
-    // Re-ingest oblClean with a conflicting amount to verify obligation_ingestions.amount_clp
+    // Dedicated folio 9005 re-ingested with a conflicting amount to verify obligation_ingestions.amount_clp
     // survives portable export/restore and still triggers DOCUMENTARY_AMOUNT_MISMATCH (Codex P1)
+    const oblMismatch = await ingestObligation(runtimePool, scopeA, {
+      issuerRut: supplierRut,
+      folio: '9005',
+      documentType: 'dte_33',
+      amountClp: 500_000,
+      issuedAt: issuedDay,
+      effectiveAt: issuedDay,
+      siiReceivedAt: issuedDay,
+      source: 'sii_rcv',
+      rawHash: '5'.repeat(64),
+      issuerName: 'Proveedor Portabilidad SpA',
+    });
     await ingestObligation(runtimePool, scopeA, {
       issuerRut: supplierRut,
-      folio: '9001',
+      folio: '9005',
       documentType: 'dte_33',
-      amountClp: 1_750_000,
+      amountClp: 750_000,
       issuedAt: issuedDay,
       effectiveAt: issuedDay,
       siiReceivedAt: issuedDay,
@@ -215,9 +233,9 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
       issuerName: 'Proveedor Portabilidad SpA',
     });
     const dupResA = await evaluateAndPersistDuplicates(runtimePool, scopeA);
-    const dup9001A = dupResA.assessments.find((a) => a.obligationId === oblClean.obligationId);
-    expect(dup9001A?.assessment.result).toBe('exception');
-    expect(dup9001A?.assessment.reasonCode).toBe('DOCUMENTARY_AMOUNT_MISMATCH');
+    const dup9005A = dupResA.assessments.find((a) => a.obligationId === oblMismatch.obligationId);
+    expect(dup9005A?.assessment.result).toBe('exception');
+    expect(dup9005A?.assessment.reasonCode).toBe('DOCUMENTARY_AMOUNT_MISMATCH');
 
     // Record an already-expired historical RPETC snapshot for oblExpired
     // (recorded 24h before its past valid_until covering issuedDay..downloadDay so historical backing is authentic)
@@ -400,7 +418,7 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
     expect(parity.parityPassed).toBe(true);
     expect(parity.differences).toEqual([]);
     expect(parity.comparedCounts.rules).toBe(snapA.rules.length);
-    expect(parity.comparedCounts.obligations).toBe(4);
+    expect(parity.comparedCounts.obligations).toBe(5);
     expect(parity.comparedCounts.paymentBatches).toBe(1);
 
     // Scoped permissions from A MUST NOT exist on B!
@@ -422,7 +440,7 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
     const semB = await loadSemaforo(runtimePool, scopeB);
     const byFolioA = new Map(semA.items.map((i) => [i.folio, i]));
     const byFolioB = new Map(semB.items.map((i) => [i.folio, i]));
-    for (const folio of ['9001', '9002', '9003', '9004']) {
+    for (const folio of ['9001', '9002', '9003', '9004', '9005']) {
       expect(byFolioB.get(folio)?.readiness.light).toBe(byFolioA.get(folio)?.readiness.light);
       expect(byFolioB.get(folio)?.readiness.state).toBe(
         byFolioA.get(folio)?.readiness.state,
@@ -441,14 +459,15 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
     expect(byFolioB.get('9003')?.latestDecisionStatus).toBe('revoked'); // revoked never reactivated
     // Folio 9004 had only an EXPIRED assessment -> stays non-verde (never revived as verde!)
     expect(byFolioB.get('9004')?.readiness.light).not.toBe('verde');
+    expect(byFolioB.get('9005')?.readiness.light).toBe('rojo'); // conflicting amount mismatch preserved
 
     // Re-running Control #3 (duplicates) on restored Installation B MUST still detect
     // DOCUMENTARY_AMOUNT_MISMATCH because obligation_ingestions.amount_clp was preserved (Codex P1)
-    const obl9001B = byFolioB.get('9001')!.obligationId;
+    const obl9005B = byFolioB.get('9005')!.obligationId;
     const dupResB = await evaluateAndPersistDuplicates(runtimePool, scopeB);
-    const dup9001B = dupResB.assessments.find((a) => a.obligationId === obl9001B);
-    expect(dup9001B?.assessment.result).toBe('exception');
-    expect(dup9001B?.assessment.reasonCode).toBe('DOCUMENTARY_AMOUNT_MISMATCH');
+    const dup9005B = dupResB.assessments.find((a) => a.obligationId === obl9005B);
+    expect(dup9005B?.assessment.result).toBe('exception');
+    expect(dup9005B?.assessment.reasonCode).toBe('DOCUMENTARY_AMOUNT_MISMATCH');
   });
 
   it('rejects incomplete files, mixed entities, incompatible formats, forbidden data, non-empty targets, and mid-tx failures atomically while preserving pre-existing state', async () => {
@@ -547,5 +566,257 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
     });
     const mismatchSnap = await snapshotInstallationDomainState(runtimePool, scopeMismatch);
     expect(mismatchSnap.obligations.length).toBe(0);
+  });
+
+  it('preserves 019 currency/reconciliation ledger and 020 routine_templates across restore while excluding 020 invitations, heartbeats, and external notices', async () => {
+    const tenantSrc = crypto.randomUUID();
+    const entitySrc = crypto.randomUUID();
+    const scopeSrc = { tenantId: tenantSrc, legalEntityId: entitySrc };
+
+    const tenantDst = crypto.randomUUID();
+    const entityDst = crypto.randomUUID();
+    const scopeDst = { tenantId: tenantDst, legalEntityId: entityDst };
+
+    const tenantTplOnly = crypto.randomUUID();
+    const entityTplOnly = crypto.randomUUID();
+    const scopeTplOnly = { tenantId: tenantTplOnly, legalEntityId: entityTplOnly };
+
+    const seamRut = '77410088-1';
+    for (const [tid, tname, eid] of [
+      [tenantSrc, 'Seam Src Org', entitySrc],
+      [tenantDst, 'Seam Dst Org', entityDst],
+      [tenantTplOnly, 'Seam TplOnly Org', entityTplOnly],
+    ] as const) {
+      await adminPool.query(`INSERT INTO tenants (id, name) VALUES ($1, $2)`, [tid, tname]);
+      await adminPool.query(
+        `INSERT INTO legal_entities (tenant_id, id, legal_name, country_code)
+         VALUES ($1, $2, 'Comercial Seam Sintetica SpA', 'CL')`,
+        [tid, eid],
+      );
+    }
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+      [tenantSrc, entitySrc, crypto.randomUUID(), seamRut],
+    );
+
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 10 * 86_400_000);
+    const futureValid = new Date(now.getTime() + 12 * 3_600_000);
+
+    // 1. Seed two obligations with identical amount so a bank outflow triggers an ambiguous_hold,
+    //    then resolve via human_resolution (creating a supersedes_allocation_id chain!)
+    const obl1 = await ingestObligation(runtimePool, scopeSrc, {
+      issuerRut: supplierRut,
+      folio: '9101',
+      documentType: 'dte_33',
+      amountClp: 450_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv',
+      rawHash: '9'.repeat(64),
+      issuerName: 'Proveedor Seam SpA',
+    });
+    const obl2 = await ingestObligation(runtimePool, scopeSrc, {
+      issuerRut: supplierRut,
+      folio: '9102',
+      documentType: 'dte_33',
+      amountClp: 450_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv',
+      rawHash: '8'.repeat(64),
+      issuerName: 'Proveedor Seam SpA',
+    });
+
+    // 2. Seed a foreign-currency USD bank statement snapshot (must NOT silently become 'CLP' on restore!)
+    const usdSnapId = await withTenantTx(
+      runtimePool,
+      scopeSrc,
+      async (client) => {
+        const id = crypto.randomUUID();
+        await client.query(
+          `INSERT INTO source_snapshots
+            (tenant_id, legal_entity_id, id, source, status, currency, effective_at,
+             recorded_at, valid_until, payload_sha256, window_start, window_end, account_key)
+           VALUES ($1, $2, $3, 'bank_feed', 'complete', 'USD', $4, $4, $5, $6, $7, $4, 'acct-usd-01')`,
+          [
+            tenantSrc,
+            entitySrc,
+            id,
+            now,
+            futureValid,
+            'd'.repeat(64),
+            issuedAt,
+          ],
+        );
+        return id;
+      },
+      { serializeEntityWrites: true },
+    );
+    expect(usdSnapId).toBeTruthy();
+
+    // 3. Import a CLP bank statement creating an ambiguous_hold, then resolve it with human_resolution
+    const importRes = await importStatementForBatchReconciliation(runtimePool, scopeSrc, {
+      accountKey: 'acct-clp-01',
+      currency: 'CLP',
+      status: 'complete',
+      payloadSha256: 'e'.repeat(64),
+      effectiveAt: now,
+      validUntil: futureValid,
+      windowStart: issuedAt,
+      windowEnd: now,
+      recordedBy: 'analyst-src@install-a.test',
+      transactions: [
+        {
+          id: 'tx-amb-9101',
+          fitId: 'FIT-AMB-9101',
+          direction: 'outflow',
+          amountClp: 450_000,
+          postedAt: now,
+          counterpartyRut: supplierRut,
+          counterpartyName: 'Proveedor Seam SpA',
+          description: 'Transferencia sin folio',
+          referenceFolio: null,
+        },
+      ],
+    });
+    expect(importRes.ambiguousHoldsCount).toBe(1);
+    expect(importRes.unresolvedAmbiguities.length).toBe(1);
+    const ambiguousMovementId = importRes.unresolvedAmbiguities[0]!.movementId!;
+
+    const resolveRes = await resolveAmbiguousReconciliationMovement(runtimePool, scopeSrc, {
+      movementId: ambiguousMovementId,
+      resolutionType: 'assign_obligations',
+      allocations: [{ obligationId: obl1.obligationId, amountClp: 450_000 }],
+      causeCode: 'HUMAN_MATCHED_9101',
+      rationale: 'Respaldado por comprobante interno',
+      actorId: 'cfo-src@install-a.test',
+    });
+    expect(resolveRes.paymentInstructionsEmitted).toBe(0);
+    expect(obl2.obligationId).toBeTruthy();
+
+    // 4. Seed 020 portable routine_template + NON-PORTABLE invitation, heartbeat, and external notice
+    await createRoutineTemplate(runtimePool, scopeSrc, {
+      rawDefinition: {
+        templateKey: 'monthly_close_cl',
+        name: 'Cierre mensual CL',
+        description: 'Plantilla declarativa sin datos de empresa',
+        scheduleCadence: 'monthly',
+        requiredSources: ['sii_rcv', 'sii_rpetc', 'bank_feed'],
+        ruleSpecs: [
+          {
+            ruleKey: 'hold_high_value',
+            definition: {
+              recommendedAction: 'hold_payment',
+              rationaleTemplate: 'Revisar montos altos',
+              matchDocumentType: 'dte_33',
+              maxAmountClp: 3_000_000,
+            },
+          },
+        ],
+      },
+      createdByActorId: 'owner-src@install-a.test',
+    });
+
+    await createEntityInvitation(runtimePool, scopeSrc, {
+      claimedEntityRut: seamRut,
+      firmId: 'firm-estudio-sintetico',
+      firmName: 'Estudio Contable Sintetico',
+      inviteeUserId: 'external-user-01',
+      inviteeEmail: 'contador@estudio-sintetico.test',
+      role: 'analyst',
+      capabilities: ['read', 'review'],
+      allowedMobileFields: ['status', 'urgency'],
+      validFrom: issuedAt,
+      validUntil: futureValid,
+      invitedByActorId: 'owner-src@install-a.test',
+    });
+
+    await recordEntitySyncHeartbeat(runtimePool, scopeSrc, {
+      deviceId: 'device-origin-01',
+      deviceState: 'online',
+      lastSyncAt: now,
+      reportedByActorId: 'owner-src@install-a.test',
+    });
+
+    await recordExternalNoticeDispatch(runtimePool, scopeSrc, {
+      eventCategory: 'pending_review',
+      urgency: 'high',
+      recipientUserId: 'external-user-01',
+      webBaseUrl: 'https://origin.local',
+    });
+
+    // 5. Export from Installation A and verify 019+020 inclusion & exclusion boundaries
+    const bundle = await exportPortableEntityBundle(runtimePool, scopeSrc, {
+      appVersion: '0.2.0-test',
+    });
+    expect(bundle.formatVersion).toEqual({ major: 1, minor: 1 });
+    expect(bundle.payload.sections.sourceSnapshots.some((s) => s.currency === 'USD')).toBe(true);
+    expect(bundle.payload.sections.bankStatementMovements.length).toBe(1);
+    expect(bundle.payload.sections.reconciliationAllocations.length).toBe(2);
+    expect(
+      bundle.payload.sections.reconciliationAllocations.some(
+        (a) => a.supersedesAllocationId !== null,
+      ),
+    ).toBe(true);
+    expect(bundle.payload.sections.reconciliationRuns.length).toBe(2);
+    expect(bundle.payload.sections.routineTemplates.length).toBe(1);
+    const rawBundle = JSON.stringify(bundle);
+    expect(rawBundle).not.toContain('contador@estudio-sintetico.test');
+    expect(rawBundle).not.toContain('device-origin-01');
+    expect(rawBundle).not.toContain('https://origin.local');
+
+    // 6. Restore into clean Installation B and verify 100% parity including currency, reconciliation & templates
+    const restoreRes = await restorePortableEntityBundle(runtimePool, scopeDst, rawBundle);
+    expect(restoreRes.ok).toBe(true);
+
+    const snapSrc = await snapshotInstallationDomainState(runtimePool, scopeSrc);
+    const snapDst = await snapshotInstallationDomainState(runtimePool, scopeDst);
+    const parity = compareInstallationSnapshots(snapSrc, snapDst);
+    expect(parity.parityPassed).toBe(true);
+    expect(parity.differences).toEqual([]);
+    expect(parity.comparedCounts.reconciliationMovements).toBe(1);
+    expect(parity.comparedCounts.reconciliationAllocations).toBe(2);
+    expect(parity.comparedCounts.reconciliationRuns).toBe(2);
+    expect(parity.comparedCounts.routineTemplates).toBe(1);
+    expect(snapDst.sourcesAndCuts.some((s) => s.currency === 'USD')).toBe(true);
+
+    // 7. Confirm 020 non-portable tables are strictly empty on Installation B
+    const nonPortableCounts = await withTenantTx(runtimePool, scopeDst, async (client) => {
+      const r = await client.query<{
+        inv: string;
+        inv_evt: string;
+        hb: string;
+        notice: string;
+      }>(
+        `SELECT
+          (SELECT count(*) FROM entity_invitations)::text AS inv,
+          (SELECT count(*) FROM entity_invitation_events)::text AS inv_evt,
+          (SELECT count(*) FROM entity_sync_heartbeats)::text AS hb,
+          (SELECT count(*) FROM external_notice_dispatches)::text AS notice`,
+      );
+      return r.rows[0]!;
+    });
+    expect(nonPortableCounts).toEqual({ inv: '0', inv_evt: '0', hb: '0', notice: '0' });
+
+    // 8. Confirm TARGET_ENTITY_NOT_EMPTY triggers when destination only holds a routine_template
+    await createRoutineTemplate(runtimePool, scopeTplOnly, {
+      rawDefinition: {
+        templateKey: 'existing_tpl',
+        name: 'Plantilla existente',
+        description: 'Debe impedir restauracion sobre entidad no vacia',
+        scheduleCadence: 'weekly',
+        requiredSources: ['sii_rcv'],
+        ruleSpecs: [],
+      },
+      createdByActorId: 'owner-dst@install-c.test',
+    });
+    const blockedOnTpl = await restorePortableEntityBundle(runtimePool, scopeTplOnly, rawBundle);
+    expect(blockedOnTpl).toMatchObject({
+      ok: false,
+      code: 'TARGET_ENTITY_NOT_EMPTY',
+      rolledBackAtomically: true,
+    });
   });
 });

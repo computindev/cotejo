@@ -609,6 +609,18 @@ export async function loadReadinessFactsInTx(
     evaluatedAt,
   );
   const batchById = new Map(batchRes.rows.map((r) => [r.obligation_id, r]));
+  const unreconciledBatches = await findUnreconciledSupersededBatchesForObligationsInTx(
+    client,
+    scope,
+    ids,
+  );
+  const unreconciledOblIds = new Set(unreconciledBatches.flatMap((b) => b.obligationIds));
+  const bankSettledBatches = await findBankSettledBatchesForObligationsInTx(
+    client,
+    scope,
+    ids,
+  );
+  const bankSettledOblIds = new Set(bankSettledBatches.flatMap((b) => b.obligationIds));
 
   const items: LoadedReadinessItem[] = oblRes.rows.map((row) => {
     const assessed = toControlFact(assByKey.get(`${row.id}|${READINESS_CONTROL_KEYS.cession}`));
@@ -701,6 +713,8 @@ export async function loadReadinessFactsInTx(
       unlinkedCreditNoteCount,
       ambiguousBankPaymentCount,
       rcvSnapshotPartial,
+      settledAtBankConfirmed: bankSettledOblIds.has(row.id),
+      postExportReconciliationRequired: unreconciledOblIds.has(row.id),
     };
     return {
       obligationId: row.id,
@@ -796,24 +810,13 @@ export async function loadSemaforo(
   const offset = clampInt(options.offset, 0, 0, Number.MAX_SAFE_INTEGER);
   const light = options.light ?? null;
 
-  const { loaded, entityRut, blockedByPostExportLifecycle } = await withTenantTx(
+  const { loaded, entityRut } = await withTenantTx(
     pool,
     scope,
     async (client) => {
       const facts = await loadReadinessFactsInTx(client, scope);
       const rut = await resolveEntityRutInTx(client, scope);
-      const allIds = facts.items.map((item) => item.obligationId);
-      const unreconciled = await findUnreconciledSupersededBatchesForObligationsInTx(
-        client,
-        scope,
-        allIds,
-      );
-      const bankSettled = await findBankSettledBatchesForObligationsInTx(client, scope, allIds);
-      const blockedIds = new Set<string>([
-        ...unreconciled.flatMap((b) => b.obligationIds),
-        ...bankSettled.flatMap((b) => b.obligationIds),
-      ]);
-      return { loaded: facts, entityRut: rut, blockedByPostExportLifecycle: blockedIds };
+      return { loaded: facts, entityRut: rut };
     },
     {
       isolationLevel: 'REPEATABLE READ',
@@ -822,9 +825,7 @@ export async function loadSemaforo(
   );
 
   const all = sortSemaforoItems(evaluateLoadedReadiness(loaded));
-  const readyItems = all.filter(
-    (item) => item.readiness.exportable && !blockedByPostExportLifecycle.has(item.obligationId),
-  );
+  const readyItems = all.filter((item) => item.readiness.exportable);
   const summary = summarizeReadiness(
     all.map((item) =>
       toReadinessSummaryItem(item.readiness, {

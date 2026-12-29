@@ -922,12 +922,64 @@ describe('Full Batch Export Revalidation E2E — Vision Scenario 34 -> 31 -> 30 
     });
     await evaluateAndPersistCession(runtimePool, setScope, oLateCede.obligationId);
 
+    // Regression (PR #45 Codex P2): even if a fresh post-export approval is recorded on the
+    // unaffected member while the batch is awaiting reconciliation, Semáforo items AND summary
+    // MUST project it as non-exportable (`retenida` / POST_EXPORT_RECONCILIATION_REQUIRED).
+    await recordDecision(runtimePool, setScope, {
+      obligationId: oClean.obligationId,
+      expectedAssessmentId: aClean.id,
+      actorId: 'cfo-set@synthetic.invalid',
+      action: 'approve_for_payment',
+      idempotencyKey: `set-clean-reapprove-${crypto.randomUUID()}`,
+      rationale: 'Re-aprobación mientras la nómina anterior exige conciliación',
+    });
+
+    const semWhileUnreconciled = (await (await setReq('/api/semaforo')).json()) as {
+      summary: { approvedReadyCount: number };
+      reviewRevision: { readyCount: number; readyBatchRevisionId: string | null };
+      items: Array<{
+        obligationId: string;
+        readiness: { state: string; exportable: boolean; blockers: string[] };
+      }>;
+    };
+    const cleanWhileUnreconciled = semWhileUnreconciled.items.find(
+      (i) => i.obligationId === oClean.obligationId,
+    )!;
+    expect(cleanWhileUnreconciled.readiness.exportable).toBe(false);
+    expect(cleanWhileUnreconciled.readiness.state).toBe('retenida');
+    expect(cleanWhileUnreconciled.readiness.blockers).toContain(
+      'POST_EXPORT_RECONCILIATION_REQUIRED',
+    );
+    expect(semWhileUnreconciled.summary.approvedReadyCount).toBe(0);
+    expect(semWhileUnreconciled.reviewRevision.readyCount).toBe(0);
+    expect(semWhileUnreconciled.reviewRevision.readyBatchRevisionId).toBeNull();
+
     // Reconcile batch as settled_at_bank_confirmed (bank already paid before bank statement import!)
     const reconcileRes = await setReq(`/api/payment-batches/${batchId}/reconcile`, {
       outcome: 'settled_at_bank_confirmed',
       rationale: 'Banco confirmó que la nómina ya fue ejecutada y pagada',
     });
     expect(reconcileRes.status).toBe(200);
+
+    // After settled_at_bank_confirmed, Semáforo items AND summary MUST project oClean as
+    // `pagada` (`exportable: false`, ALREADY_SETTLED_AT_BANK_CONFIRMED) despite the fresh approval.
+    const semAfterSettled = (await (await setReq('/api/semaforo')).json()) as {
+      summary: { approvedReadyCount: number };
+      reviewRevision: { readyCount: number; readyBatchRevisionId: string | null };
+      items: Array<{
+        obligationId: string;
+        readiness: { state: string; exportable: boolean; blockers: string[] };
+      }>;
+    };
+    const cleanAfterSettled = semAfterSettled.items.find(
+      (i) => i.obligationId === oClean.obligationId,
+    )!;
+    expect(cleanAfterSettled.readiness.exportable).toBe(false);
+    expect(cleanAfterSettled.readiness.state).toBe('pagada');
+    expect(cleanAfterSettled.readiness.blockers).toContain('ALREADY_SETTLED_AT_BANK_CONFIRMED');
+    expect(semAfterSettled.summary.approvedReadyCount).toBe(0);
+    expect(semAfterSettled.reviewRevision.readyCount).toBe(0);
+    expect(semAfterSettled.reviewRevision.readyBatchRevisionId).toBeNull();
 
     // Attempting to re-export the unaffected clean obligation with allowReexport: true MUST be blocked (0 CSV bytes)
     const reexportAttempt = await setReq('/api/export/payment-batch', {

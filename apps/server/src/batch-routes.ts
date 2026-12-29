@@ -19,10 +19,8 @@ import {
   confirmPostExportBatchReconciliation,
   evaluateLoadedReadiness,
   findAlreadyExportedObligations,
-  findBankSettledBatchesForObligationsInTx,
   findPaymentBatchByIdempotencyKey,
   findPendingUnapprovedProposalInTx,
-  findUnreconciledSupersededBatchesForObligationsInTx,
   getBatchProposalInTx,
   getExportedBatchReceiptAndLifecycleInTx,
   getPaymentBatchInTx,
@@ -164,19 +162,16 @@ async function evaluateBatchInTx(
   );
   const bindingViolationByObl = new Map(bindingViolations.map((v) => [v.obligationId, v]));
 
-  const unreconciledBatches = await findUnreconciledSupersededBatchesForObligationsInTx(
-    client,
-    scope,
-    sortedIds,
+  const unreconciledOblIds = new Set(
+    loaded.items
+      .filter((item) => item.facts.postExportReconciliationRequired)
+      .map((item) => item.obligationId),
   );
-  const unreconciledOblIds = new Set(unreconciledBatches.flatMap((b) => b.obligationIds));
-
-  const bankSettledBatches = await findBankSettledBatchesForObligationsInTx(
-    client,
-    scope,
-    sortedIds,
+  const bankSettledOblIds = new Set(
+    loaded.items
+      .filter((item) => item.facts.settledAtBankConfirmed)
+      .map((item) => item.obligationId),
   );
-  const bankSettledOblIds = new Set(bankSettledBatches.flatMap((b) => b.obligationIds));
 
   const candidates = sortedIds.map((id): PaymentBatchCandidate => {
     const item = itemById.get(id);
@@ -266,6 +261,8 @@ async function evaluateBatchInTx(
     const facts = factsById.get(id);
     for (const blocker of item.readiness.blockers) {
       if (reported.has(id) && REPORTED_BY_CSV_GATE.has(blocker)) continue;
+      if (blocker === 'POST_EXPORT_RECONCILIATION_REQUIRED' && unreconciledOblIds.has(id)) continue;
+      if (blocker === 'ALREADY_SETTLED_AT_BANK_CONFIRMED' && bankSettledOblIds.has(id)) continue;
       blockedItems.push({
         obligationId: id,
         folio: item.folio,
@@ -295,7 +292,6 @@ async function evaluateBatchInTx(
     csvGate,
     blockedItems,
     alreadyExportedIds,
-    unreconciledBatches,
   };
 }
 

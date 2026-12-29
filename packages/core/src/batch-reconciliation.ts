@@ -414,18 +414,36 @@ export function matchStatementMovementsToBatchesAndObligations(
   });
   const oblById = new Map(oblIndex.map((x) => [x.obligation.id, x]));
 
-  // Map obligation -> latest exported batch ID containing it
-  const batchIdByObl = new Map<string, string>();
+  // Map obligation -> all exported batches containing it (sorted newest-first)
+  const batchesByObl = new Map<string, Array<{ batchId: string; recordedAt: Date }>>();
   const sortedBatches = [...input.exportedBatches].sort(
     (a, b) => b.recordedAt.getTime() - a.recordedAt.getTime() || a.batchId.localeCompare(b.batchId),
   );
   for (const batch of sortedBatches) {
     for (const item of batch.items) {
-      if (!batchIdByObl.has(item.obligationId)) {
-        batchIdByObl.set(item.obligationId, batch.batchId);
+      const list = batchesByObl.get(item.obligationId) ?? [];
+      if (!list.some((x) => x.batchId === batch.batchId)) {
+        list.push({ batchId: batch.batchId, recordedAt: batch.recordedAt });
       }
+      batchesByObl.set(item.obligationId, list);
     }
   }
+
+  /**
+   * Associates a movement with the latest exported payment attempt chronologically compatible
+   * with `postedAt` (so a historical June 3 rejection imported after a June 8 retry links to
+   * the June 2 attempt, NEVER the June 8 retry).
+   */
+  const resolveBatchIdForMovement = (obligationId: string, postedAt: Date): string | null => {
+    const batches = batchesByObl.get(obligationId);
+    if (!batches || batches.length === 0) return null;
+    const cutoffMs = postedAt.getTime() + 24 * 60 * 60 * 1000;
+    const compatible = batches.find((b) => b.recordedAt.getTime() <= cutoffMs);
+    if (compatible) return compatible.batchId;
+    // If postedAt precedes every batch (e.g., date-only CSV on a recent export), link to the
+    // earliest attempt rather than a newer retry.
+    return batches[batches.length - 1]!.batchId;
+  };
 
   const proposals: ProposedStatementAllocation[] = [];
   const sortedMovements = [...input.newMovements]
@@ -466,14 +484,14 @@ export function matchStatementMovementsToBatchesAndObligations(
 
       // Candidates: obligations that were paid OR exported in a batch
       let candidates = oblIndex.filter((o) => {
-        const wasPaidOrExported = o.netPaidClp > 0 || batchIdByObl.has(o.obligation.id);
+        const wasPaidOrExported = o.netPaidClp > 0 || batchesByObl.has(o.obligation.id);
         if (!wasPaidOrExported) return false;
         if (txRut && o.rut !== txRut) return false;
         if (txFolio) return o.folio === txFolio;
         // Without folio: match exact netPaid or exported netPayable amount
         const matchesPaid = o.netPaidClp > 0 && Math.abs(o.netPaidClp - mov.amountClp) <= toleranceClp;
         const matchesExported =
-          batchIdByObl.has(o.obligation.id) &&
+          batchesByObl.has(o.obligation.id) &&
           Math.abs(o.netPayableClp - mov.amountClp) <= toleranceClp;
         return matchesPaid || matchesExported;
       });
@@ -481,7 +499,7 @@ export function matchStatementMovementsToBatchesAndObligations(
       // Narrow further if RUT was missing and exact folio matched uniquely
       if (candidates.length === 0 && !txRut && txFolio) {
         candidates = oblIndex.filter(
-          (o) => (o.netPaidClp > 0 || batchIdByObl.has(o.obligation.id)) && o.folio === txFolio,
+          (o) => (o.netPaidClp > 0 || batchesByObl.has(o.obligation.id)) && o.folio === txFolio,
         );
       }
 
@@ -518,7 +536,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         proposals.push({
           movementId: mov.id,
           obligationId: target.obligation.id,
-          batchId: batchIdByObl.get(target.obligation.id) ?? null,
+          batchId: resolveBatchIdForMovement(target.obligation.id, mov.postedAt),
           allocationKind: allocKind,
           matchRule,
           allocatedAmountClp: mov.amountClp,
@@ -586,7 +604,7 @@ export function matchStatementMovementsToBatchesAndObligations(
                 (o) =>
                   o.rut === txRut &&
                   (o.netPaidClp > mov.amountClp + toleranceClp ||
-                    (batchIdByObl.has(o.obligation.id) &&
+                    (batchesByObl.has(o.obligation.id) &&
                       o.netPayableClp > mov.amountClp + toleranceClp)),
               )
               .map((o) => o.obligation.id)
@@ -633,7 +651,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         proposals.push({
           movementId: mov.id,
           obligationId: target.obligation.id,
-          batchId: batchIdByObl.get(target.obligation.id) ?? null,
+          batchId: resolveBatchIdForMovement(target.obligation.id, mov.postedAt),
           allocationKind: 'payment_match',
           matchRule: 'unique_folio_and_rut',
           allocatedAmountClp: mov.amountClp,
@@ -858,31 +876,26 @@ export function matchStatementMovementsToBatchesAndObligations(
       if (exactAmountCandidates.length === 1) {
         const target = exactAmountCandidates[0]!;
         // Before asserting uniqueness on a single-invoice amount match (with NO folio),
-        // check whether another subset of open invoices for the same supplier also sums to
-        // `mov.amountClp` (e.g., A=100 vs B=40+C=60). If a competing grouped subset exists
-        // (or the search was truncated while other open invoices could sum to `mov.amountClp`),
-        // route to `ambiguous_hold` rather than guessing!
-        const otherOpenSupplierObls = oblIndex
-          .filter(
-            (o) =>
-              o.rut === txRut &&
-              o.remainingClp > 0 &&
-              o.obligation.id !== target.obligation.id,
-          )
+        // check whether ANY grouped subset (>= 2 open obligations for the same supplier,
+        // INCLUDING `target`'s own remaining balance if partially paid, e.g. A remaining 40 + B 60 = 100)
+        // also sums to `mov.amountClp`. If a competing grouped subset exists (or search
+        // truncation could hide one), route to `ambiguous_hold` rather than guessing!
+        const allOpenSupplierObls = oblIndex
+          .filter((o) => o.rut === txRut && o.remainingClp > 0)
           .map((o) => ({ obligationId: o.obligation.id, remainingClp: o.remainingClp }));
-        if (otherOpenSupplierObls.length >= 2) {
+        if (allOpenSupplierObls.length >= 2) {
           const competingSubsets = findMatchingSubsets(
-            otherOpenSupplierObls,
+            allOpenSupplierObls,
             mov.amountClp,
             toleranceClp,
           );
-          const otherOpenTotal = otherOpenSupplierObls.reduce((s, o) => s + o.remainingClp, 0);
+          const allOpenTotal = allOpenSupplierObls.reduce((s, o) => s + o.remainingClp, 0);
           if (
             competingSubsets.subsets.length > 0 ||
-            (competingSubsets.searchTruncated && otherOpenTotal >= mov.amountClp - toleranceClp)
+            (competingSubsets.searchTruncated && allOpenTotal >= mov.amountClp - toleranceClp)
           ) {
             const competingIds = competingSubsets.searchTruncated
-              ? otherOpenSupplierObls.map((o) => o.obligationId)
+              ? allOpenSupplierObls.map((o) => o.obligationId)
               : competingSubsets.subsets.flatMap((s) => s.map((i) => i.obligationId));
             const candIds = Array.from(new Set([target.obligation.id, ...competingIds])).sort();
             proposals.push({
@@ -904,7 +917,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         proposals.push({
           movementId: mov.id,
           obligationId: target.obligation.id,
-          batchId: batchIdByObl.get(target.obligation.id) ?? null,
+          batchId: resolveBatchIdForMovement(target.obligation.id, mov.postedAt),
           allocationKind: 'payment_match',
           matchRule: 'unique_exact_net_amount_and_rut',
           allocatedAmountClp: mov.amountClp,
@@ -944,7 +957,7 @@ export function matchStatementMovementsToBatchesAndObligations(
             proposals.push({
               movementId: mov.id,
               obligationId: item.obligationId,
-              batchId: batchIdByObl.get(item.obligationId) ?? null,
+              batchId: resolveBatchIdForMovement(item.obligationId, mov.postedAt),
               allocationKind: 'grouped_payment_split',
               matchRule: 'unique_supplier_grouped_payment',
               allocatedAmountClp: item.remainingClp,
@@ -1030,7 +1043,7 @@ export function matchStatementMovementsToBatchesAndObligations(
     // Rule 5: Unattributed outflow (no RUT) matching one or more exported batch items by exact amount -> ambiguous hold!
     const exportedExactAmountObls = oblIndex.filter(
       (o) =>
-        batchIdByObl.has(o.obligation.id) &&
+        batchesByObl.has(o.obligation.id) &&
         o.remainingClp > 0 &&
         Math.abs(o.remainingClp - mov.amountClp) <= toleranceClp,
     );
@@ -1361,8 +1374,14 @@ export function evaluateBatchReconciliationDossiers(
 
     const appliesToLatestAttempt = (alloc: PersistedAllocationRecord): boolean => {
       if (!latestBatch) return true;
-      if (alloc.batchId === latestBatch.batchId) return true;
-      return alloc.recordedAt.getTime() >= latestBatch.recordedAt.getTime();
+      // When the allocation is explicitly bound to an attempt, it applies ONLY to that attempt
+      // (so a historical rejection linked to an earlier batch never certifies a newer retry!).
+      if (alloc.batchId !== null) {
+        return alloc.batchId === latestBatch.batchId;
+      }
+      const posted = alloc.movementId ? movementPostedAtById.get(alloc.movementId) : undefined;
+      const effTimeMs = posted ? posted.getTime() : alloc.recordedAt.getTime();
+      return effTimeMs >= latestBatch.recordedAt.getTime() - 24 * 60 * 60 * 1000;
     };
 
     for (const alloc of oblAllocs) {

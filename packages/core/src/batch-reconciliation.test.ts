@@ -1216,4 +1216,112 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
       expect(d.mayRepeatPayment).toBe(false);
     }
   });
+
+  it('links a historical rejection imported AFTER a newer retry batch to the original earlier attempt (not the retry)', () => {
+    const june2 = new Date('2026-06-02T12:00:00Z');
+    const june3 = new Date('2026-06-03T12:00:00Z');
+    const june8 = new Date('2026-06-08T12:00:00Z');
+    const june9 = new Date('2026-06-09T12:00:00Z');
+
+    const obl = makeObligation({ id: 'obl-hist-rej', folio: '9951', amountClp: 100_000 });
+    const batch1: ExportedBatchForReconciliation = {
+      batchId: 'batch-june-2',
+      totalAmountClp: 100_000,
+      recordedAt: june2,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-hist-rej', netAmountClp: 100_000 }],
+    };
+    const batch2: ExportedBatchForReconciliation = {
+      batchId: 'batch-june-8',
+      totalAmountClp: 100_000,
+      recordedAt: june8,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-hist-rej', netAmountClp: 100_000 }],
+    };
+
+    // Historical rejection posted June 3 is imported on June 9 (after June 8 retry batch!)
+    const histRejMov = makeMovement({
+      id: 'mov-june3-rej',
+      direction: 'inflow',
+      amountClp: 100_000,
+      referenceFolio: '9951',
+      description: 'Rechazo bancario Factura 9951',
+      postedAt: june3,
+      recordedAt: june9,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch1, batch2],
+      existingAllocations: [],
+      newMovements: [histRejMov],
+    });
+    expect(props).toHaveLength(1);
+    expect(props[0]!.batchId).toBe('batch-june-2'); // MUST link to June 2 attempt, NEVER June 8!
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch1, batch2],
+      snapshots: [
+        makeSnapshot({
+          windowStart: june2,
+          windowEnd: june9,
+          recordedAt: june9,
+          validUntil: new Date('2026-06-15T00:00:00Z'),
+        }),
+      ],
+      movements: [histRejMov],
+      allocations: toPersisted(props, june9),
+      evaluatedAt: june9,
+    });
+    expect(evaluated.dossiers[0]!.status).toBe('unknown');
+    expect(evaluated.dossiers[0]!.mayRepeatPayment).toBe(false);
+  });
+
+  it('includes a partially paid target obligation remaining balance when checking competing supplier subsets (A=100 w/ 60 paid + B=60 vs 100-CLP outflow)', () => {
+    const oblA = makeObligation({ id: 'obl-pp-a', folio: '9961', issuerRut: '76111222-8', amountClp: 100_000 });
+    const oblB = makeObligation({ id: 'obl-pp-b', folio: '9962', issuerRut: '76111222-8', amountClp: 60_000 });
+
+    const priorPartialAlloc: PersistedAllocationRecord = {
+      id: 'alloc-pp-60',
+      movementId: 'mov-pp-60',
+      obligationId: 'obl-pp-a',
+      batchId: null,
+      allocationKind: 'payment_match',
+      matchRule: 'unique_folio_and_rut',
+      allocatedAmountClp: 60_000,
+      candidateObligationIds: ['obl-pp-a'],
+      ambiguityReason: null,
+      resolutionType: null,
+      causeCode: 'MATCHED_BY_UNIQUE_FOLIO_AND_RUT',
+      rationale: null,
+      actorId: 'system',
+      supersedesAllocationId: null,
+      recordedAt: T1,
+    };
+
+    // Outflow of 100,000 CLP without folio: could be duplicate full payment of A (100k)
+    // OR settlement of A's remaining 40k + B's 60k -> MUST route to ambiguous_hold!
+    const mov100 = makeMovement({
+      id: 'mov-pp-100',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin folio',
+      postedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [priorPartialAlloc],
+      newMovements: [mov100],
+    });
+    expect(props).toHaveLength(1);
+    expect(props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[0]!.ambiguityReason).toBe('MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT');
+    expect(props[0]!.candidateObligationIds).toEqual(['obl-pp-a', 'obl-pp-b']);
+  });
 });

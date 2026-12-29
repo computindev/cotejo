@@ -129,6 +129,87 @@ describe('Verified batch v1 — one obligation at the supplied cut-off', () => {
     },
   );
 
+  it('records NO_BALANCE on payments alone and behind cession, duplicate or bank outflow', () => {
+    const zero = { grossAmountClp: 0, latestDecision: { ...approval, amountClp: 0 } };
+    expect(evaluate(zero)).toMatchObject({
+      status: 'held', blockers: ['NO_BALANCE'],
+      controls: { payments: { status: 'conflict', causes: [{ code: 'NO_BALANCE' }] } },
+    });
+    const behindCession = evaluate({ ...zero, confirmedCessionEvidenceCount: 1 });
+    expect(behindCession.controls.payments.causes).toContainEqual({ code: 'NO_BALANCE' });
+    expect(behindCession.blockers).toEqual(expect.arrayContaining(['CESSION_DETECTED', 'NO_BALANCE']));
+    const behindDuplicate = evaluate({
+      ...zero, duplicate: { ...invoice().duplicate!, result: 'exception', reasonCode: 'ECONOMIC_DUPLICATE_CANDIDATE', cleanValidUntil: null },
+    });
+    expect(behindDuplicate.controls.payments.causes).toContainEqual({ code: 'NO_BALANCE' });
+    expect(behindDuplicate.blockers).toEqual(expect.arrayContaining(['ECONOMIC_DUPLICATE_CANDIDATE', 'NO_BALANCE']));
+    const behindPayment = evaluate({ ...zero, creditNoteDeductionClp: 100, grossAmountClp: 100, matchedBankOutflowClp: 1 });
+    expect(behindPayment.controls.payments.causes).toEqual(expect.arrayContaining([
+      { code: 'ALREADY_PAID' }, { code: 'NO_BALANCE' },
+    ]));
+    expect(behindPayment.blockers).toEqual(expect.arrayContaining(['ALREADY_PAID', 'NO_BALANCE', 'LINKED_CREDIT_NOTE']));
+  });
+
+  it('preserves REAPPROVED_AFTER_BATCH in caveats across rules 2 to 7 vetoes', () => {
+    const f = invoice();
+    const vetoes: Partial<VerifiedBatchInput>[] = [
+      { confirmedCessionEvidenceCount: 1 },
+      { duplicate: { ...f.duplicate!, result: 'exception', reasonCode: 'ECONOMIC_DUPLICATE_CANDIDATE', cleanValidUntil: null } },
+      { claimWindow: { ...f.claimWindow!, result: 'exception', reasonCode: 'CREDIT_NOTE_INOPONIBLE_LEY_19983', cleanValidUntil: null } },
+      { matchedBankOutflowClp: 100 },
+      { matchedBankOutflowClp: 1 },
+      { grossAmountClp: 0, latestDecision: { ...approval, amountClp: 0 } },
+    ];
+    for (const veto of vetoes) {
+      const result = evaluate({ latestBatchRecordedAt: at(-5), ...veto });
+      expect(result.status).toBe('held');
+      expect(result.caveats.filter((c) => c === 'REAPPROVED_AFTER_BATCH')).toEqual(['REAPPROVED_AFTER_BATCH']);
+    }
+  });
+
+  it('emits APPROVAL_PREDATES_EVIDENCE only for approve_for_payment and deduplicates identical causes', () => {
+    for (const action of ['hold_payment', 'mark_duplicate', 'redirect_to_cessionaire', 'escalate'] as const) {
+      const result = evaluate({ latestDecision: { ...approval, action, recordedAt: at(-10) } });
+      expect(result.status).toBe('held');
+      expect(result.blockers).not.toContain('APPROVAL_PREDATES_EVIDENCE');
+      expect(result.controls.approval.causes.some((c) => c.code === 'APPROVAL_PREDATES_EVIDENCE')).toBe(false);
+    }
+    const heldResult = evaluate({ latestDecision: { ...approval, action: 'hold_payment', recordedAt: at(-10) } });
+    expect(heldResult.controls.approval.causes).toEqual([
+      { code: 'HELD_BY_DECISION' }, { code: 'APPROVAL_INACTIVE' },
+    ]);
+    const predatingApproval = evaluate({ latestDecision: { ...approval, action: 'approve_for_payment', recordedAt: at(-10) } });
+    expect(predatingApproval.controls.approval.causes).toEqual([
+      { code: 'APPROVAL_PREDATES_EVIDENCE' },
+      { code: 'APPROVAL_PREDATES_EVIDENCE', accountId: 'a' },
+      { code: 'APPROVAL_PREDATES_EVIDENCE', accountId: 'b' },
+    ]);
+  });
+
+  it('uses FUTURE_EVIDENCE when dte_34 has a future claimWindow assessment', () => {
+    const baseClaimWindow = {
+      obligationId: 'invoice-1', assessmentId: 'c4', result: 'not_applicable' as const,
+      reasonCode: 'NON_APPLICABLE_DOCUMENT_TYPE' as const, cleanValidUntil: null,
+    };
+    expect(evaluate({
+      documentType: 'dte_34', claimWindow: { ...baseClaimWindow, recordedAt: approval.recordedAt },
+    })).toMatchObject({ status: 'ready', controls: { claimWindow: { status: 'not_applicable', causes: [] } } });
+    expect(evaluate({
+      documentType: 'dte_34', claimWindow: { ...baseClaimWindow, recordedAt: at(1) },
+    })).toMatchObject({
+      status: 'held', blockers: ['FUTURE_EVIDENCE'],
+      controls: { claimWindow: { status: 'missing', causes: [{ code: 'FUTURE_EVIDENCE' }] } },
+    });
+    const futureAdverse = evaluate({
+      documentType: 'dte_34',
+      claimWindow: { ...invoice().claimWindow!, result: 'exception', reasonCode: 'CLAIM_WINDOW_EXPIRING_URGENT', cleanValidUntil: null, recordedAt: at(1) },
+    });
+    expect(futureAdverse.controls.claimWindow).toMatchObject({
+      status: 'conflict',
+      causes: [{ code: 'FUTURE_EVIDENCE' }, { code: 'ASSESSMENT_MISMATCH' }],
+    });
+  });
+
   it('requires C4 for DTE 33 only, never treats an unsupported document as payable', () => {
     expect(evaluate({ claimWindow: null }).status).toBe('held');
     expect(evaluate({ documentType: 'dte_34', claimWindow: null })).toMatchObject({

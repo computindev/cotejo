@@ -96,7 +96,9 @@ function block(
   code: Reason, detail: { accountId?: string; month?: string } = {},
 ) {
   if (states.indexOf(status) > states.indexOf(control.status)) control.status = status;
-  control.causes.push({ code, ...detail });
+  if (!control.causes.some((cause) => cause.code === code && cause.accountId === detail.accountId && cause.month === detail.month)) {
+    control.causes.push({ code, ...detail });
+  }
 }
 
 /** A stricter projection of the shared gate, never a replacement for its veto. */
@@ -133,13 +135,16 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
   }
   const flags = readinessDecisionFacts(f);
   caveats.push(...readiness.caveats);
+  if (flags.reapproved && !caveats.includes('REAPPROVED_AFTER_BATCH')) caveats.push('REAPPROVED_AFTER_BATCH');
   if (flags.markedDuplicate) block(duplicates, 'conflict', 'MARKED_DUPLICATE');
   if (flags.held) block(approval, 'conflict', 'HELD_BY_DECISION');
   if (batch && !flags.reapproved) block(payments, 'conflict', 'ALREADY_IN_PAYMENT_BATCH');
 
   function visible(control: Control, recordedAt: Date, detail: { accountId?: string } = {}) {
     if (recordedAt > now) block(control, 'missing', 'FUTURE_EVIDENCE', detail);
-    if (decision && recordedAt >= decision.recordedAt) block(approval, 'conflict', 'APPROVAL_PREDATES_EVIDENCE', detail);
+    if (decision?.action === 'approve_for_payment' && recordedAt >= decision.recordedAt) {
+      block(approval, 'conflict', 'APPROVAL_PREDATES_EVIDENCE', detail);
+    }
   }
   function expires(control: Control, until: Date, code: Reason, detail: { accountId?: string } = {}) {
     if (!control.validUntil || until < control.validUntil) control.validUntil = until;
@@ -186,6 +191,7 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
 
   // C2 is a settlement check: its clean means already settled, not permission to pay again.
   if (readiness.paidClp > 0) block(payments, 'conflict', readiness.outstandingClp > 0 ? 'PARTIAL_PAYMENT' : 'ALREADY_PAID');
+  if (readiness.netPayableClp <= 0) block(payments, 'conflict', 'NO_BALANCE');
   if (!reconciliation) block(payments, 'missing', 'RECONCILIATION_MISSING');
   else {
     visible(payments, reconciliation.recordedAt);
@@ -231,8 +237,11 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
       'CLAIM_WINDOW_MISSING', 'CLAIM_WINDOW_EXPIRED');
   } else {
     if (!claimWindow.causes.length) claimWindow.status = 'not_applicable';
-    if (f.claimWindow && (f.claimWindow.result !== 'not_applicable' || f.claimWindow.reasonCode !== 'NON_APPLICABLE_DOCUMENT_TYPE' ||
-      f.claimWindow.cleanValidUntil !== null || f.claimWindow.recordedAt > now)) block(claimWindow, 'conflict', 'ASSESSMENT_MISMATCH');
+    if (f.claimWindow) {
+      if (f.claimWindow.recordedAt > now) block(claimWindow, 'missing', 'FUTURE_EVIDENCE');
+      if (f.claimWindow.result !== 'not_applicable' || f.claimWindow.reasonCode !== 'NON_APPLICABLE_DOCUMENT_TYPE' ||
+        f.claimWindow.cleanValidUntil !== null) block(claimWindow, 'conflict', 'ASSESSMENT_MISMATCH');
+    }
   }
   if (f.creditNoteDeductionClp > 0 || purchases?.hasLinkedCreditNote) block(notes, 'conflict', 'LINKED_CREDIT_NOTE');
   if (!purchases) block(notes, 'missing', 'PURCHASES_MISSING');

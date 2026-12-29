@@ -707,7 +707,8 @@ async function main() {
 
     // (A) Derive execution-relative dates in America/Santiago so the drill stays valid across years:
     //   - RPETC coverage window: [today - 30d, today]
-    //   - 5001 (1.000.000), 5002 (600.000), 5004 (800.000): issued inside the window (today - 10/9/8d)
+    //   - 5001 (1.000.000), 5002 (600.000), 5004 (800.000): issued inside the window (today - 12/11/10d,
+    //     strictly past the 8-day Ley 19.983 claim window at any UTC/CLT hour of day)
     //   - 5003 (450.000): issued outside the window (today - 75d) -> missing mandatory evidence -> MUST block (0 bytes)!
     const drillNow = new Date();
     const todaySantiago = santiagoIsoDay(drillNow);
@@ -717,10 +718,10 @@ async function main() {
     await uploadFile(
       'rcv-period.csv',
       makeRcvCsv([
-        { folio: '5001', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -10)), amount: 1_000_000 },
-        { folio: '5002', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -9)), amount: 600_000 },
+        { folio: '5001', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -12)), amount: 1_000_000 },
+        { folio: '5002', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -11)), amount: 600_000 },
         { folio: '5003', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -75)), amount: 450_000 },
-        { folio: '5004', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -8)), amount: 800_000 },
+        { folio: '5004', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -10)), amount: 800_000 },
       ]),
     );
 

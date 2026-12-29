@@ -26,4 +26,4 @@ Elige un issue, comprueba si tiene responsable o PR y registra el alcance de tu 
 
 ## Distintos puntos de salida
 
-El flujo por archivos requiere reproducir el ciclo local y el rechazo de una revisión vencida. La automatización RPETC y la sincronización opcional se habilitan por separado. Ninguna contribución necesita usar credenciales de clientes. Para información sensible utiliza exclusivamente el [canal privado](../../SECURITY.md).
+El flujo por archivos requiere reproducir el ciclo local y el rechazo de una revisión vencida. La automatización RPETC y la sincronización opcional se habilitan por separado. Ninguna contribución necesita usar credenciales de clientes. No publiques información sensible en issues, PR ni comentarios. Consulta [SECURITY.md](../../SECURITY.md) y, si el canal privado no está disponible, espera a que se habilite antes de enviar detalles.

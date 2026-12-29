@@ -11,4 +11,4 @@ Link the public issue, the observable result and any contract versions or depend
 
 ## Scope and recovery
 
-Describe affected areas, the safe fallback and the rollback plan. For changes to identity, authorization, signing, custody, CI or distribution, record independent human review before merging. Use the [private reporting channel](https://github.com/computindev/cotejo/blob/main/SECURITY.md) for sensitive findings.
+Describe affected areas, the safe fallback and the rollback plan. For changes to identity, authorization, signing, custody, CI or distribution, record independent human review before merging. Do not post sensitive findings in issues, PRs or comments; consult [SECURITY.md](https://github.com/computindev/cotejo/blob/main/SECURITY.md) and, if private reporting is not enabled yet, wait until it is available before sharing details.

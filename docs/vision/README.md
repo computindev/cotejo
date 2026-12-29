@@ -189,7 +189,7 @@ La [base revisada](https://github.com/computindev/cotejo/tree/53bf57d6a0d726920c
 
 ### Ensayar cuatro ciclos por archivos
 
-En el primer ciclo se importa el registro de compras, la evidencia de cesiones y las cartolas. En el segundo falta un periodo. En el tercero llega una cesión después de aprobar y, en el cuarto, se corrige el expediente. Cada ciclo debe mostrar la fuente, el corte y el siguiente paso. Un archivo antiguo no recupera vigencia al volver a cargarlo.
+En el primer ciclo se importa el registro de compras, la evidencia de cesiones y las cartolas. En el segundo falta un periodo. En el tercero llega una cesión después de aprobar y, en el cuarto, se corrige el expediente. Cada ciclo debe mostrar la fuente, el corte y el siguiente paso. Un archivo antiguo no debe recuperar vigencia al volver a cargarlo. Es un requisito pendiente: `POST /api/ingest/rpetc` todavía calcula el vencimiento desde la solicitud, no desde la descarga acreditada.
 
 Vincular cada factura al beneficiario y al maestro de cuentas verificado. Comprobar un cambio de destinatario por un canal independiente. Detener toda la nómina si falta evidencia obligatoria o si cambia una condición material de la revisión.
 

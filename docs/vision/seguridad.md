@@ -1,6 +1,6 @@
 # Seguridad de Cotejo como software abierto
 
-[Visión](./README.md) · [API del SII](./sii-rpetc.md) · [Plan de trabajo](https://github.com/computindev/cotejo/issues/2) · [Divulgación privada](../../SECURITY.md)
+[Visión](./README.md) · [API del SII](./sii-rpetc.md) · [Plan de trabajo](https://github.com/computindev/cotejo/issues/2) · [Política de seguridad](../../SECURITY.md)
 
 **Propuesta de arquitectura · 28 de diciembre de 2026.** El repositorio y los binarios se consideran públicos. Un tercero debe poder inspeccionar cada regla, compilar el producto y comprobar sus decisiones. La instalación de ese tercero carece de autoridad sobre los clientes de otra instalación. La confianza deriva de permisos limitados, identidades verificadas, aislamiento, control de versiones y evidencia.
 
@@ -100,6 +100,6 @@ Separar una evidencia limpia de cesión, la aprobación del usuario, la exportac
 
 Un dispositivo comprometido puede usar una sesión autorizada mientras siga vigente. Un archivo manipulado puede ser coherente en apariencia. Un operador de nube puede ver los datos que recibe. Un instalador firmado también puede contener errores. Reducir los datos compartidos, limitar autorizaciones, contrastar fuentes independientes y ensayar la revocación de dispositivos y versiones.
 
-Antes de un piloto con información real, exigir aislamiento comprobado, revisión independiente, ejecución local desconectada, restauración sin revivir permisos, pausa por conector o empresa y procedimiento de incidentes. Un solo caso que apruebe sin evidencia obligatoria, cruce empresas o exponga material reservado detiene la expansión. Seguir [SECURITY.md](../../SECURITY.md) para la gestión privada. Las pruebas de aceptación en el repositorio usan únicamente datos sintéticos.
+Antes de un piloto con información real, exigir aislamiento comprobado, revisión independiente, ejecución local desconectada, restauración sin revivir permisos, pausa por conector o empresa y procedimiento de incidentes. Un solo caso que apruebe sin evidencia obligatoria, cruce empresas o exponga material reservado detiene la expansión. No publicar hallazgos sensibles en issues, PR ni comentarios; consultar [SECURITY.md](../../SECURITY.md) y, si el canal privado no está disponible, esperar a que se habilite antes de enviar detalles. Las pruebas de aceptación en el repositorio usan únicamente datos sintéticos.
 
 **Referencias de ingeniería** · [OWASP sobre gestión de secretos](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html) · [RFC 9700 sobre OAuth](https://www.rfc-editor.org/rfc/rfc9700.html) · [SLSA sobre procedencia](https://slsa.dev/spec/v1.2/provenance) · [Invariantes de Cotejo](../../AGENTS.md)

@@ -1641,5 +1641,75 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
       }),
     });
     expect(dupOblRes.status).toBe(400);
+
+    // Regression (Codex P1): replaying a legacy-ingested 60k debit ALONGSIDE a new folio-less
+    // 100k outflow in `/api/reconciliation/statements/import` MUST NOT double-count the 60k debit
+    // (making A's paid balance 120k instead of 60k) — it must hold [A, B] as `ambiguous_hold`!
+    const SUPPLIER_E_RUT = '79555666-4';
+    const rcvReplayLeg = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_E_RUT};Proveedor Epsilon Sintetico S.A.;9109;${issueDateStr};100000`,
+          `33;${SUPPLIER_E_RUT};Proveedor Epsilon Sintetico S.A.;9110;${issueDateStr};60000`,
+        ].join('\n'),
+      }),
+    });
+    expect(rcvReplayLeg.status).toBe(200);
+    const epsByFolio = new Map(
+      ((await rcvReplayLeg.json()) as { results: Array<{ obligationId: string; folio: string }> })
+        .results.map((r) => [r.folio, r.obligationId]),
+    );
+    const obl9109 = epsByFolio.get('9109')!;
+    const obl9110 = epsByFolio.get('9110')!;
+
+    // 1) Legacy 60k payment on 9109 via `/api/ingest/bank-statement`
+    expect(
+      (
+        await app.request('/api/ingest/bank-statement', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            format: 'csv',
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${issueDateStr};TEF Factura 9109 abono legacy;60000;0;OP-EPS-60;${SUPPLIER_E_RUT}`,
+            ].join('\n'),
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 2) Import statement via new endpoint containing BOTH replayed `OP-EPS-60` AND new folio-less `OP-EPS-100`
+    const impReplayRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${issueDateStr};TEF Factura 9109 abono legacy;60000;0;OP-EPS-60;${SUPPLIER_E_RUT}`,
+          `${todayDateStr};Transferencia proveedor sin referencia;100000;0;OP-EPS-100;${SUPPLIER_E_RUT}`,
+        ].join('\n'),
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(impReplayRes.status).toBe(200);
+    const impReplayJson = (await impReplayRes.json()) as {
+      unresolvedAmbiguities: Array<{ candidateObligationIds: string[]; ambiguityReason: string | null }>;
+    };
+    const epsHold = impReplayJson.unresolvedAmbiguities.find(
+      (a) =>
+        a.candidateObligationIds.includes(obl9109) &&
+        a.candidateObligationIds.includes(obl9110),
+    );
+    expect(epsHold).toBeDefined();
+    expect(epsHold!.ambiguityReason).toBe('MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT');
   });
 });

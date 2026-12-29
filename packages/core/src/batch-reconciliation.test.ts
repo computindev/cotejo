@@ -2325,4 +2325,37 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(props2[0]!.allocationKind).toBe('ambiguous_hold');
     expect(props2[0]!.candidateObligationIds).toEqual(['obl-dupc-a', 'obl-dupc-b', 'obl-dupc-c']);
   });
+
+  it('retains every eligible candidate (A, B, C, and D) when subset search terminates early after finding 2 subsets', () => {
+    // Regression for Codex P1: 4 same-supplier invoices of 50 CLP each + 100-CLP outflow without folio
+    // MUST include ALL FOUR obligations in `candidateObligationIds` (never dropping D due to early stop!).
+    const oblA = makeObligation({ id: 'obl-es-a', folio: '9841', issuerRut: '76111222-8', amountClp: 50_000 });
+    const oblB = makeObligation({ id: 'obl-es-b', folio: '9842', issuerRut: '76111222-8', amountClp: 50_000 });
+    const oblC = makeObligation({ id: 'obl-es-c', folio: '9843', issuerRut: '76111222-8', amountClp: 50_000 });
+    const oblD = makeObligation({ id: 'obl-es-d', folio: '9844', issuerRut: '76111222-8', amountClp: 50_000 });
+    const mov = makeMovement({
+      id: 'mov-es-100',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin referencia',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC, oblD],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [mov],
+    });
+    expect(props).toHaveLength(1);
+    expect(props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[0]!.candidateObligationIds).toEqual([
+      'obl-es-a',
+      'obl-es-b',
+      'obl-es-c',
+      'obl-es-d',
+    ]);
+  });
 });

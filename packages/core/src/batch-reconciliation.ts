@@ -288,15 +288,16 @@ export function classifyBankMovementKind(input: {
 interface SubsetSearchResult {
   subsets: Array<Array<{ obligationId: string; remainingClp: number }>>;
   searchTruncated: boolean;
+  /** All eligible candidate obligation IDs (`0 < remainingClp <= targetAmountClp + toleranceClp`). */
+  eligibleObligationIds: string[];
 }
 
 /**
  * Finds subsets of `items` (capped at `maxItems` and `maxSubsetSize=6`) whose
  * `remainingClp` sums to `targetAmountClp` (within `toleranceClp`).
- * Stops early as soon as 2 distinct subsets are found (proving ambiguity!).
- * Reports `searchTruncated = true` whenever the candidate list or subset size
- * cap could hide additional matching subsets so the caller NEVER asserts
- * uniqueness from an incomplete search.
+ * Stops early as soon as 2 distinct subsets are found (proving ambiguity!) AND marks
+ * `searchTruncated = true` whenever early termination or cap limits could hide additional
+ * matching subsets/candidates so callers retain every eligible obligation in the hold.
  */
 function findMatchingSubsets(
   items: ReadonlyArray<{ obligationId: string; remainingClp: number }>,
@@ -308,6 +309,7 @@ function findMatchingSubsets(
   const eligible = items.filter(
     (i) => i.remainingClp > 0 && i.remainingClp <= targetAmountClp + toleranceClp,
   );
+  const eligibleObligationIds = eligible.map((e) => e.obligationId);
   let searchTruncated = eligible.length > maxItems;
   const candidates = eligible.slice(0, maxItems);
   const found: Array<Array<{ obligationId: string; remainingClp: number }>> = [];
@@ -317,7 +319,12 @@ function findMatchingSubsets(
     sum: number,
     chosen: Array<{ obligationId: string; remainingClp: number }>,
   ) {
-    if (found.length >= 2) return;
+    if (found.length >= 2) {
+      // Early stop before exploring remaining candidates/subsets: mark truncated so callers
+      // include every eligible obligation rather than omitting unvisited candidates (e.g. D).
+      searchTruncated = true;
+      return;
+    }
     if (chosen.length >= 2 && Math.abs(sum - targetAmountClp) <= toleranceClp) {
       found.push([...chosen]);
       return;
@@ -338,7 +345,7 @@ function findMatchingSubsets(
   }
 
   dfs(0, 0, []);
-  return { subsets: found, searchTruncated };
+  return { subsets: found, searchTruncated, eligibleObligationIds };
 }
 
 export interface MatchBatchMovementsInput {
@@ -1104,7 +1111,7 @@ export function matchStatementMovementsToBatchesAndObligations(
             (check.searchTruncated && openSum >= mov.amountClp - toleranceClp)
           ) {
             subsetIds = check.searchTruncated
-              ? openSupplier.map((o) => o.obligationId)
+              ? check.eligibleObligationIds
               : check.subsets.flatMap((s) => s.map((i) => i.obligationId));
           }
         }
@@ -1187,7 +1194,7 @@ export function matchStatementMovementsToBatchesAndObligations(
           ) {
             hasCompetingSupplierSubset = true;
             competingSupplierSubsetIds = subsetCheck.searchTruncated
-              ? allOpenForSupplier.map((o) => o.obligationId)
+              ? subsetCheck.eligibleObligationIds
               : competing.flatMap((s) => s.map((i) => i.obligationId));
           }
         }
@@ -1329,7 +1336,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         const competingSubsets =
           allOpenSupplierObls.length >= 2
             ? findMatchingSubsets(allOpenSupplierObls, mov.amountClp, toleranceClp)
-            : { subsets: [], searchTruncated: false };
+            : { subsets: [], searchTruncated: false, eligibleObligationIds: [] };
         const allOpenTotal = allOpenSupplierObls.reduce((s, o) => s + o.remainingClp, 0);
         const hasOpenSubsetConflict =
           competingSubsets.subsets.length > 0 ||
@@ -1337,7 +1344,7 @@ export function matchStatementMovementsToBatchesAndObligations(
 
         if (matchingPriorSupplierGroups.length > 0 || hasOpenSubsetConflict) {
           const openCompetingIds = competingSubsets.searchTruncated
-            ? allOpenSupplierObls.map((o) => o.obligationId)
+            ? competingSubsets.eligibleObligationIds
             : competingSubsets.subsets.flatMap((s) => s.map((i) => i.obligationId));
           const priorGroupIds = matchingPriorSupplierGroups.flatMap((g) =>
             g.items.map((i) => i.obligationId),
@@ -1416,12 +1423,12 @@ export function matchStatementMovementsToBatchesAndObligations(
         const subsetCheck =
           openSupplierObls.length >= 2
             ? findMatchingSubsets(openSupplierObls, mov.amountClp, toleranceClp)
-            : { subsets: [], searchTruncated: false };
+            : { subsets: [], searchTruncated: false, eligibleObligationIds: [] };
         const candIds = Array.from(
           new Set([
             ...matchingPriorSupplierGroups.flatMap((g) => g.items.map((i) => i.obligationId)),
             ...(subsetCheck.searchTruncated
-              ? openSupplierObls.map((o) => o.obligationId)
+              ? subsetCheck.eligibleObligationIds
               : subsetCheck.subsets.flatMap((s) => s.map((i) => i.obligationId))),
           ]),
         ).sort();
@@ -1480,7 +1487,7 @@ export function matchStatementMovementsToBatchesAndObligations(
               totalOpenSupplierClp >= mov.amountClp - toleranceClp))
         ) {
           const candIds = subsetResult.searchTruncated
-            ? openSupplierObls.map((o) => o.obligationId).sort()
+            ? [...subsetResult.eligibleObligationIds].sort()
             : Array.from(
                 new Set(subsetResult.subsets.flatMap((s) => s.map((i) => i.obligationId))),
               ).sort();

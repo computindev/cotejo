@@ -779,10 +779,14 @@ async function mirrorBankTxEvidenceInTx(
   },
 ): Promise<void> {
   const fitId = params.movement.fitId.trim();
+  const accountKey = params.movement.accountKey.trim() || 'default';
   const rawHash = params.rawHash?.trim() || null;
   const occurrenceIndex = params.occurrenceIndex ?? null;
   const synthetic = isSyntheticFitId(fitId);
 
+  // Scope dedup by `accountKey` while remaining compatible with legacy `/api/ingest/bank-statement`
+  // rows (which have `payload->>'accountKey' IS NULL`): same-account or legacy rows deduplicate,
+  // whereas distinct bank accounts sharing the same operation ID (e.g. `OP-1`) are preserved.
   if (synthetic && rawHash && occurrenceIndex !== null) {
     const existingByOcc = await client.query<{ id: string }>(
       `SELECT id
@@ -791,8 +795,9 @@ async function mirrorBankTxEvidenceInTx(
           AND obligation_id = $1
           AND payload->>'rawHash' = $2
           AND COALESCE(payload->>'occurrenceIndex', '0') = $3
+          AND (payload->>'accountKey' IS NULL OR payload->>'accountKey' = $4)
         LIMIT 1`,
-      [params.obligationId, rawHash, String(occurrenceIndex)],
+      [params.obligationId, rawHash, String(occurrenceIndex), accountKey],
     );
     if (existingByOcc.rows[0]) return;
   } else {
@@ -802,8 +807,9 @@ async function mirrorBankTxEvidenceInTx(
         WHERE kind = 'bank_tx'
           AND obligation_id = $1
           AND (payload->>'fitId' = $2 OR payload->>'txId' = $2)
+          AND (payload->>'accountKey' IS NULL OR payload->>'accountKey' = $3)
         LIMIT 1`,
-      [params.obligationId, fitId],
+      [params.obligationId, fitId, accountKey],
     );
     if (existingByFit.rows[0]) return;
   }
@@ -811,6 +817,7 @@ async function mirrorBankTxEvidenceInTx(
   const payload: BankTxEvidencePayload = {
     txId: fitId,
     fitId,
+    accountKey,
     ...(rawHash ? { rawHash } : {}),
     ...(occurrenceIndex !== null ? { occurrenceIndex } : {}),
     direction: params.movement.direction,
@@ -1303,21 +1310,37 @@ export async function resolveAmbiguousReconciliationMovement(
         );
         insertedAllocationIds.push(allocId);
       } else {
+        // Preserve latest exported payment-batch attempt linkage on human-assigned allocations
+        // so subsequent auto-matched refunds/rejections offset the right attempt cleanly.
+        const latestBatchRes = await client.query<{ obligation_id: string; batch_id: string }>(
+          `SELECT DISTINCT ON (obligation_id) obligation_id, batch_id
+             FROM payment_batch_items
+            WHERE obligation_id = ANY($1::uuid[])
+              AND recorded_at <= $2
+            ORDER BY obligation_id, recorded_at DESC, id DESC`,
+          [targetOblIds, now],
+        );
+        const latestBatchByObl = new Map(
+          latestBatchRes.rows.map((r) => [r.obligation_id, r.batch_id]),
+        );
+
         for (const alloc of input.allocations) {
           const allocId = crypto.randomUUID();
+          const linkedBatchId = latestBatchByObl.get(alloc.obligationId) ?? null;
           await client.query(
             `INSERT INTO reconciliation_allocations
               (tenant_id, legal_entity_id, id, movement_id, obligation_id, batch_id,
                allocation_kind, match_rule, allocated_amount_clp, candidate_obligation_ids,
                ambiguity_reason, resolution_type, cause_code, rationale, actor_id, supersedes_allocation_id, recorded_at)
-             VALUES ($1, $2, $3, $4, $5, NULL, 'human_resolution', 'human_assigned', $6, $7::uuid[], NULL,
-                     $8, $9, $10, $11, $12, $13)`,
+             VALUES ($1, $2, $3, $4, $5, $6, 'human_resolution', 'human_assigned', $7, $8::uuid[], NULL,
+                     $9, $10, $11, $12, $13, $14)`,
             [
               scope.tenantId,
               scope.legalEntityId,
               allocId,
               movement.id,
               alloc.obligationId,
+              linkedBatchId,
               alloc.amountClp,
               [alloc.obligationId],
               input.resolutionType,

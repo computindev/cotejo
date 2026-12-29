@@ -821,5 +821,63 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     const d9099 = earlyImport2Json.dossiers.find((d) => d.obligationId === obl9099)!;
     expect(d9099.status).toBe('paid');
     expect(d9099.remainingBalanceClp).toBe(0);
+
+    // Regression (Codex P2 #3): two DISTINCT bank accounts paying installments on the same
+    // obligation with the SAME non-synthetic operation ID (`OP-SHARED-1`) MUST both mirror into
+    // `bank_tx` evidence so readiness & dossier both reflect the full 200,000 CLP!
+    const multiAccRcv = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_C_RUT};Proveedor Gamma Sintetico S.A.;9100;${issueDateStr};200000`,
+        ].join('\n'),
+      }),
+    });
+    expect(multiAccRcv.status).toBe(200);
+    const obl9100 = ((await multiAccRcv.json()) as { results: Array<{ obligationId: string }> })
+      .results[0]!.obligationId;
+
+    const sharedOpCsv = [
+      'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+      `${issueDateStr};Abono Factura 9100;100000;0;OP-SHARED-1;${SUPPLIER_C_RUT}`,
+    ].join('\n');
+    const acc1Res = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: sharedOpCsv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(acc1Res.status).toBe(200);
+
+    const acc2Res = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: sharedOpCsv,
+        accountKey: 'cta-clp-02',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(acc2Res.status).toBe(200);
+
+    const semMultiAcc = (await (
+      await app.request('/api/semaforo', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{ obligationId: string; readiness: { paidClp: number } }>;
+    };
+    expect(semMultiAcc.items.find((i) => i.obligationId === obl9100)!.readiness.paidClp).toBe(
+      200_000,
+    );
   });
 });

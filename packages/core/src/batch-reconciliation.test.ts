@@ -764,4 +764,78 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(d.netPaidClp).toBe(100_000);
     expect(d.remainingBalanceClp).toBe(0);
   });
+
+  it('recognizes an auto-matched batch-linked return following a human-assigned unbatched payment', () => {
+    const obl = makeObligation({ id: 'obl-hum-ret', folio: '9601', amountClp: 100_000 });
+    const batch1: ExportedBatchForReconciliation = {
+      batchId: 'batch-hum-1',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-hum-ret', netAmountClp: 100_000 }],
+    };
+
+    const humanPayAlloc: PersistedAllocationRecord = {
+      id: 'alloc-hum-pay',
+      movementId: 'mov-hum-pay',
+      obligationId: 'obl-hum-ret',
+      batchId: null, // simulates unbatched human assignment
+      allocationKind: 'human_resolution',
+      matchRule: 'human_assigned',
+      allocatedAmountClp: 100_000,
+      candidateObligationIds: ['obl-hum-ret'],
+      ambiguityReason: null,
+      resolutionType: 'assign_obligations',
+      causeCode: 'SUPPLIER_CONFIRMATION',
+      rationale: 'Asignado manualmente',
+      actorId: 'cfo@empresa.cl',
+      supersedesAllocationId: null,
+      recordedAt: T1,
+    };
+    const autoReturnAlloc: PersistedAllocationRecord = {
+      id: 'alloc-auto-ret',
+      movementId: 'mov-auto-ret',
+      obligationId: 'obl-hum-ret',
+      batchId: 'batch-hum-1', // auto-matched with exported batchId
+      allocationKind: 'refund_return',
+      matchRule: 'unique_refund_return_match',
+      allocatedAmountClp: 100_000,
+      candidateObligationIds: ['obl-hum-ret'],
+      ambiguityReason: null,
+      resolutionType: null,
+      causeCode: 'BANK_REFUND_RETURN_MATCHED',
+      rationale: null,
+      actorId: 'system',
+      supersedesAllocationId: null,
+      recordedAt: T2,
+    };
+
+    const res = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch1],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [
+        makeMovement({ id: 'mov-hum-pay', amountClp: 100_000, postedAt: T1, recordedAt: T1 }),
+        makeMovement({
+          id: 'mov-auto-ret',
+          direction: 'inflow',
+          movementKind: 'refund_or_return_inflow',
+          amountClp: 100_000,
+          postedAt: T2,
+          recordedAt: T2,
+        }),
+      ],
+      allocations: [humanPayAlloc, autoReturnAlloc],
+      evaluatedAt: T2,
+    });
+
+    const d = res.dossiers[0]!;
+    expect(d.status).toBe('confirmed_rejected');
+    expect(d.grossPaidClp).toBe(100_000);
+    expect(d.refundedClp).toBe(100_000);
+    expect(d.netPaidClp).toBe(0);
+    expect(d.remainingBalanceClp).toBe(100_000);
+    expect(d.mayRepeatPayment).toBe(true);
+  });
 });

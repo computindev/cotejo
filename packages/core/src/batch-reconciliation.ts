@@ -933,12 +933,24 @@ export function computeEffectiveAllocationTotals(
       }
 
       if (alloc.batchId) {
+        let remainingToOffset = alloc.allocatedAmountClp;
         const batchAvail = availableByBatch.get(alloc.batchId) ?? 0;
-        const offset = Math.min(alloc.allocatedAmountClp, batchAvail);
-        if (offset > 0) {
-          refundedClp += offset;
-          totalAvailableClp = Math.max(0, totalAvailableClp - offset);
-          availableByBatch.set(alloc.batchId, batchAvail - offset);
+        const batchOffset = Math.min(remainingToOffset, batchAvail);
+        if (batchOffset > 0) {
+          refundedClp += batchOffset;
+          totalAvailableClp = Math.max(0, totalAvailableClp - batchOffset);
+          availableByBatch.set(alloc.batchId, batchAvail - batchOffset);
+          remainingToOffset -= batchOffset;
+        }
+        // Also allow offsetting prior unbatched/human-assigned payments (never a different batch!)
+        if (remainingToOffset > 0) {
+          const unbatchedAvail = availableByBatch.get('__unbatched__') ?? 0;
+          const unbatchedOffset = Math.min(remainingToOffset, unbatchedAvail);
+          if (unbatchedOffset > 0) {
+            refundedClp += unbatchedOffset;
+            totalAvailableClp = Math.max(0, totalAvailableClp - unbatchedOffset);
+            availableByBatch.set('__unbatched__', unbatchedAvail - unbatchedOffset);
+          }
         }
       } else {
         // Human-resolved or unbatched refund/rejection: offset against observed payments up to this timestamp only

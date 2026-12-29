@@ -44,6 +44,8 @@ export interface BankTxEvidencePayload {
    * `rawHash` it forms the cross-statement dedup key for synthetic (row-index) FITIDs.
    */
   occurrenceIndex?: number;
+  /** Optional bank account scope when mirrored from multi-account batch reconciliation. */
+  accountKey?: string;
 }
 
 export interface IngestBankTransactionRecord

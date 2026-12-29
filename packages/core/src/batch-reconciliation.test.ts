@@ -1,0 +1,470 @@
+import { describe, expect, it } from 'vitest';
+import {
+  classifyBankMovementKind,
+  evaluateBatchReconciliationDossiers,
+  matchStatementMovementsToBatchesAndObligations,
+  type ExportedBatchForReconciliation,
+  type PersistedAllocationRecord,
+  type StatementMovementRecord,
+  type StatementScopeSnapshot,
+} from './batch-reconciliation.js';
+import type { CreditNoteAdjustment } from './reconcile-payments.js';
+import type { Obligation } from './types.js';
+
+const T0 = new Date('2026-06-01T10:00:00Z');
+const T1 = new Date('2026-06-02T12:00:00Z');
+const T2 = new Date('2026-06-03T15:00:00Z');
+const T3 = new Date('2026-06-04T18:00:00Z');
+const VALID_FUTURE = new Date('2026-06-10T00:00:00Z');
+const EXPIRED_PAST = new Date('2026-06-02T00:00:00Z');
+
+function makeObligation(overrides: Partial<Obligation> & { id: string; folio: string }): Obligation {
+  return {
+    issuerRut: '76111222-8',
+    documentType: 'dte_33',
+    amountClp: 500_000,
+    issuedAt: T0,
+    effectiveAt: T0,
+    recordedAt: T0,
+    ...overrides,
+  };
+}
+
+function makeSnapshot(overrides: Partial<StatementScopeSnapshot> = {}): StatementScopeSnapshot {
+  return {
+    id: 'snap-1',
+    accountKey: 'cta-clp-01',
+    currency: 'CLP',
+    status: 'complete',
+    windowStart: T0,
+    windowEnd: T3,
+    effectiveAt: T2,
+    validUntil: VALID_FUTURE,
+    recordedAt: T2,
+    ...overrides,
+  };
+}
+
+function makeMovement(
+  overrides: Partial<StatementMovementRecord> & { id: string; amountClp: number },
+): StatementMovementRecord {
+  const direction = overrides.direction ?? 'outflow';
+  const description = overrides.description ?? 'Transferencia proveedor';
+  return {
+    sourceSnapshotId: 'snap-1',
+    accountKey: 'cta-clp-01',
+    currency: 'CLP',
+    fitId: overrides.id,
+    dedupKey: `fitId:${overrides.id}`,
+    direction,
+    movementKind:
+      overrides.movementKind ?? classifyBankMovementKind({ direction, description }),
+    postedAt: T2,
+    counterpartyRut: '76111222-8',
+    counterpartyName: 'Proveedor Sintetico SpA',
+    description,
+    referenceFolio: null,
+    recordedAt: T2,
+    ...overrides,
+  };
+}
+
+function toPersisted(
+  proposals: ReturnType<typeof matchStatementMovementsToBatchesAndObligations>,
+  recordedAt = T2,
+): PersistedAllocationRecord[] {
+  return proposals.map((p, idx) => ({
+    id: `alloc-${idx + 1}`,
+    movementId: p.movementId,
+    obligationId: p.obligationId,
+    batchId: p.batchId,
+    allocationKind: p.allocationKind,
+    matchRule: p.matchRule,
+    allocatedAmountClp: p.allocatedAmountClp,
+    candidateObligationIds: p.candidateObligationIds,
+    ambiguityReason: p.ambiguityReason,
+    resolutionType: null,
+    causeCode: p.causeCode,
+    rationale: null,
+    actorId: 'system',
+    supersedesAllocationId: null,
+    recordedAt,
+  }));
+}
+
+describe('batch-reconciliation domain engine (Issue #21)', () => {
+  it('distinguishes missing_evidence vs unknown: missing movement in an incomplete/partial/expired/out-of-window statement NEVER proves rejection', () => {
+    const obl = makeObligation({ id: 'obl-1', folio: '1001', amountClp: 500_000 });
+    const batch: ExportedBatchForReconciliation = {
+      batchId: 'batch-1',
+      totalAmountClp: 500_000,
+      recordedAt: T1,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-1', netAmountClp: 500_000 }],
+    };
+
+    // 1. Partial statement with no movement -> missing_evidence (NEVER confirmed_rejected!)
+    const partialRes = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch],
+      snapshots: [makeSnapshot({ status: 'partial' })],
+      movements: [],
+      allocations: [],
+      evaluatedAt: T2,
+    });
+    expect(partialRes.dossiers[0]!.status).toBe('missing_evidence');
+    expect(partialRes.dossiers[0]!.reasonCode).toBe('BANK_STATEMENT_INCOMPLETE');
+    expect(partialRes.dossiers[0]!.mayRepeatPayment).toBe(false);
+    expect(partialRes.dossiers[0]!.paymentInstructionsEmitted).toBe(0);
+
+    // 2. Expired statement -> missing_evidence
+    const expiredRes = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch],
+      snapshots: [makeSnapshot({ status: 'complete', validUntil: EXPIRED_PAST })],
+      movements: [],
+      allocations: [],
+      evaluatedAt: T2,
+    });
+    expect(expiredRes.dossiers[0]!.status).toBe('missing_evidence');
+    expect(expiredRes.dossiers[0]!.reasonCode).toBe('BANK_STATEMENT_EXPIRED');
+    expect(expiredRes.dossiers[0]!.mayRepeatPayment).toBe(false);
+
+    // 3. Complete statement whose window ends BEFORE batch date -> missing_evidence
+    const outOfWindowRes = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch],
+      snapshots: [makeSnapshot({ status: 'complete', windowStart: T0, windowEnd: T0 })],
+      movements: [],
+      allocations: [],
+      evaluatedAt: T2,
+    });
+    expect(outOfWindowRes.dossiers[0]!.status).toBe('missing_evidence');
+    expect(outOfWindowRes.dossiers[0]!.reasonCode).toBe('BANK_STATEMENT_DOES_NOT_COVER_BATCH_DATE');
+    expect(outOfWindowRes.dossiers[0]!.mayRepeatPayment).toBe(false);
+
+    // 4. Complete, fresh statement covering batch date with NO movement & NO rejection -> unknown (still blocks repeat!)
+    const completeMissingRes = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch],
+      snapshots: [makeSnapshot({ status: 'complete', windowStart: T0, windowEnd: T3 })],
+      movements: [],
+      allocations: [],
+      evaluatedAt: T2,
+    });
+    expect(completeMissingRes.dossiers[0]!.status).toBe('unknown');
+    expect(completeMissingRes.dossiers[0]!.reasonCode).toBe('EXPORTED_BATCH_OUTCOME_UNCONFIRMED');
+    expect(completeMissingRes.dossiers[0]!.mayRepeatPayment).toBe(false);
+    expect(completeMissingRes.controlTotalsByAccount[0]!.differenceExportedVsNetObservedClp).toBe(
+      500_000,
+    );
+    expect(completeMissingRes.controlTotalsByAccount[0]!.paymentInstructionsEmitted).toBe(0);
+  });
+
+  it('matches grouped batch payments, multiple partial installments (varios abonos), and net payable after credit notes', () => {
+    const oblA = makeObligation({ id: 'obl-a', folio: '2001', issuerRut: '76111222-8', amountClp: 300_000 });
+    const oblB = makeObligation({ id: 'obl-b', folio: '2002', issuerRut: '77111222-6', amountClp: 200_000 });
+    const oblC = makeObligation({ id: 'obl-c', folio: '2003', issuerRut: '55555555-5', amountClp: 1_000_000 });
+    const cnC: CreditNoteAdjustment = {
+      id: 'cn-c',
+      obligationId: 'obl-c',
+      folio: '6101',
+      issuerRut: '55555555-5',
+      amountClp: 200_000, // net payable = 800_000
+      issuedAt: T0,
+      effectiveAt: T0,
+      recordedAt: T0,
+    };
+    const groupedBatch: ExportedBatchForReconciliation = {
+      batchId: 'batch-grouped',
+      totalAmountClp: 500_000,
+      recordedAt: T1,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-a', netAmountClp: 300_000 },
+        { obligationId: 'obl-b', netAmountClp: 200_000 },
+      ],
+    };
+
+    const movGrouped = makeMovement({
+      id: 'mov-grouped',
+      amountClp: 500_000,
+      counterpartyRut: null,
+      description: 'Pago nomina agrupada lote semanal',
+    });
+    const movAbono1 = makeMovement({
+      id: 'mov-abono-1',
+      amountClp: 300_000,
+      counterpartyRut: '55555555-5',
+      referenceFolio: '2003',
+      description: 'Abono 1 Factura 2003',
+      postedAt: T2,
+    });
+    const movAbono2 = makeMovement({
+      id: 'mov-abono-2',
+      amountClp: 500_000,
+      counterpartyRut: '55555555-5',
+      referenceFolio: '2003',
+      description: 'Abono 2 saldo Factura 2003',
+      postedAt: T3,
+    });
+
+    const proposals1 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [cnC],
+      exportedBatches: [groupedBatch],
+      existingAllocations: [],
+      newMovements: [movGrouped, movAbono1],
+    });
+    const allocs1 = toPersisted(proposals1, T2);
+    const midState = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [cnC],
+      exportedBatches: [groupedBatch],
+      snapshots: [makeSnapshot()],
+      movements: [movGrouped, movAbono1],
+      allocations: allocs1,
+      evaluatedAt: T2,
+    });
+
+    const byIdMid = new Map(midState.dossiers.map((d) => [d.obligationId, d]));
+    expect(byIdMid.get('obl-a')!.status).toBe('paid');
+    expect(byIdMid.get('obl-a')!.remainingBalanceClp).toBe(0);
+    expect(byIdMid.get('obl-b')!.status).toBe('paid');
+    expect(byIdMid.get('obl-b')!.remainingBalanceClp).toBe(0);
+    expect(byIdMid.get('obl-c')!.status).toBe('partially_paid');
+    expect(byIdMid.get('obl-c')!.netPayableClp).toBe(800_000);
+    expect(byIdMid.get('obl-c')!.netPaidClp).toBe(300_000);
+    expect(byIdMid.get('obl-c')!.remainingBalanceClp).toBe(500_000);
+    expect(byIdMid.get('obl-c')!.mayRepeatPayment).toBe(false);
+
+    // Second installment settles remaining 500_000 of obl-c -> paid via multiple installments
+    const proposals2 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [cnC],
+      exportedBatches: [groupedBatch],
+      existingAllocations: allocs1,
+      newMovements: [movAbono2],
+    });
+    const allAllocs = [...allocs1, ...toPersisted(proposals2, T3).map((a) => ({ ...a, id: `p2-${a.id}` }))];
+    const finalState = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [cnC],
+      exportedBatches: [groupedBatch],
+      snapshots: [makeSnapshot()],
+      movements: [movGrouped, movAbono1, movAbono2],
+      allocations: allAllocs,
+      evaluatedAt: T3,
+    });
+
+    const oblCFinal = finalState.dossiers.find((d) => d.obligationId === 'obl-c')!;
+    expect(oblCFinal.status).toBe('paid');
+    expect(oblCFinal.reasonCode).toBe('PAID_VIA_MULTIPLE_INSTALLMENTS');
+    expect(oblCFinal.remainingBalanceClp).toBe(0);
+    expect(oblCFinal.linkedPaymentMovementIds).toEqual(['mov-abono-1', 'mov-abono-2']);
+  });
+
+  it('tracks refunds/returns and explicit bank rejections without overwriting payment history, enabling mayRepeatPayment ONLY on confirmed_rejected', () => {
+    const obl = makeObligation({ id: 'obl-ret', folio: '3001', amountClp: 450_000 });
+    const batch: ExportedBatchForReconciliation = {
+      batchId: 'batch-ret',
+      totalAmountClp: 450_000,
+      recordedAt: T1,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-ret', netAmountClp: 450_000 }],
+    };
+
+    const movPay = makeMovement({
+      id: 'mov-pay',
+      amountClp: 450_000,
+      referenceFolio: '3001',
+      description: 'TEF Factura 3001',
+      postedAt: T2,
+    });
+    const movReturn = makeMovement({
+      id: 'mov-return',
+      direction: 'inflow',
+      amountClp: 450_000,
+      referenceFolio: '3001',
+      description: 'Devolucion por rechazo cuenta destino cerrada Factura 3001',
+      postedAt: T3,
+    });
+    expect(movReturn.movementKind).toBe('bank_rejection_notice');
+
+    const proposals = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch],
+      existingAllocations: [],
+      newMovements: [movPay, movReturn],
+    });
+    const allocs = toPersisted(proposals, T3);
+
+    const res = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch],
+      snapshots: [makeSnapshot()],
+      movements: [movPay, movReturn],
+      allocations: allocs,
+      evaluatedAt: T3,
+    });
+
+    const dossier = res.dossiers[0]!;
+    expect(dossier.status).toBe('confirmed_rejected');
+    expect(dossier.mayRepeatPayment).toBe(true);
+    expect(dossier.grossPaidClp).toBe(450_000);
+    expect(dossier.refundedClp).toBe(450_000);
+    expect(dossier.netPaidClp).toBe(0);
+    expect(dossier.remainingBalanceClp).toBe(450_000);
+    expect(dossier.linkedPaymentMovementIds).toEqual(['mov-pay']);
+    expect(dossier.confirmedRejectionMovementIds).toEqual(['mov-return']);
+    expect(dossier.allocationHistory).toHaveLength(2); // payment + rejection both preserved!
+    expect(dossier.paymentInstructionsEmitted).toBe(0);
+
+    const totals = res.controlTotalsByAccount[0]!;
+    expect(totals.statementOutflowsTotalClp).toBe(450_000);
+    expect(totals.statementRefundsInflowsTotalClp).toBe(450_000);
+    expect(totals.netStatementOutflowsTotalClp).toBe(0);
+    expect(totals.differenceExportedVsNetObservedClp).toBe(450_000);
+    expect(totals.pendingBalanceClp).toBe(450_000);
+  });
+
+  it('routes ambiguous outflows (same amount + same supplier) to ambiguous_hold, blocks repetition, and resolves cleanly via human_resolution preserving history', () => {
+    const obl1 = makeObligation({ id: 'obl-amb-1', folio: '4001', amountClp: 250_000 });
+    const obl2 = makeObligation({ id: 'obl-amb-2', folio: '4002', amountClp: 250_000 });
+
+    const movAmb = makeMovement({
+      id: 'mov-amb',
+      amountClp: 250_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin folio',
+    });
+
+    const proposals = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl1, obl2],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movAmb],
+    });
+    expect(proposals).toHaveLength(1);
+    expect(proposals[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(proposals[0]!.ambiguityReason).toBe('MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT');
+    expect(proposals[0]!.candidateObligationIds).toEqual(['obl-amb-1', 'obl-amb-2']);
+
+    const holdAlloc = toPersisted(proposals, T2);
+    const beforeResolution = evaluateBatchReconciliationDossiers({
+      obligations: [obl1, obl2],
+      creditNotes: [],
+      exportedBatches: [],
+      snapshots: [makeSnapshot()],
+      movements: [movAmb],
+      allocations: holdAlloc,
+      evaluatedAt: T2,
+    });
+
+    expect(beforeResolution.unresolvedAmbiguities).toHaveLength(1);
+    for (const d of beforeResolution.dossiers) {
+      expect(d.status).toBe('unknown');
+      expect(d.mayRepeatPayment).toBe(false);
+      expect(d.unresolvedAmbiguityIds).toEqual(['alloc-1']);
+    }
+
+    // Human resolves ambiguity assigning movement to obl-amb-1 with explicit cause & rationale
+    const humanAlloc: PersistedAllocationRecord = {
+      id: 'alloc-human-1',
+      movementId: 'mov-amb',
+      obligationId: 'obl-amb-1',
+      batchId: null,
+      allocationKind: 'human_resolution',
+      matchRule: 'human_assigned',
+      allocatedAmountClp: 250_000,
+      candidateObligationIds: ['obl-amb-1'],
+      ambiguityReason: null,
+      resolutionType: 'assign_obligations',
+      causeCode: 'SUPPLIER_CONFIRMATION_EMAIL',
+      rationale: 'Comprobante bancario confirmado con proveedor corresponde a factura 4001',
+      actorId: 'cfo@empresa.cl',
+      supersedesAllocationId: 'alloc-1',
+      recordedAt: T3,
+    };
+
+    const afterResolution = evaluateBatchReconciliationDossiers({
+      obligations: [obl1, obl2],
+      creditNotes: [],
+      exportedBatches: [],
+      snapshots: [makeSnapshot()],
+      movements: [movAmb],
+      allocations: [...holdAlloc, humanAlloc],
+      evaluatedAt: T3,
+    });
+
+    expect(afterResolution.unresolvedAmbiguities).toHaveLength(0);
+    const d1 = afterResolution.dossiers.find((d) => d.obligationId === 'obl-amb-1')!;
+    const d2 = afterResolution.dossiers.find((d) => d.obligationId === 'obl-amb-2')!;
+    expect(d1.status).toBe('paid');
+    expect(d1.remainingBalanceClp).toBe(0);
+    expect(d2.unresolvedAmbiguityIds).toEqual([]);
+    expect(d2.remainingBalanceClp).toBe(250_000);
+    expect(afterResolution.controlTotalsByAccount[0]!.allocatedPaymentsClp).toBe(250_000);
+    expect(afterResolution.controlTotalsByAccount[0]!.unallocatedOutflowsClp).toBe(0);
+    expect(afterResolution.controlTotalsByAccount[0]!.paymentInstructionsEmitted).toBe(0);
+  });
+
+  it('keeps multi-account and multi-currency control sums separated and never matches USD movements against CLP invoices', () => {
+    const oblClp = makeObligation({ id: 'obl-clp', folio: '5001', amountClp: 1000 });
+    const movUsd = makeMovement({
+      id: 'mov-usd',
+      sourceSnapshotId: 'snap-usd',
+      accountKey: 'cta-usd-02',
+      currency: 'USD',
+      amountClp: 1000, // numeric amount matches 1000 CLP, MUST NOT auto-match!
+      referenceFolio: '5001',
+      counterpartyRut: '76111222-8',
+      description: 'Wire USD Factura 5001',
+    });
+
+    const proposals = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblClp],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movUsd],
+    });
+    expect(proposals).toHaveLength(0);
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [oblClp],
+      creditNotes: [],
+      exportedBatches: [],
+      snapshots: [
+        makeSnapshot({ id: 'snap-clp', accountKey: 'cta-clp-01', currency: 'CLP', status: 'complete' }),
+        makeSnapshot({ id: 'snap-usd', accountKey: 'cta-usd-02', currency: 'USD', status: 'partial' }),
+      ],
+      movements: [movUsd],
+      allocations: [],
+      evaluatedAt: T2,
+    });
+
+    // Partial USD snapshot MUST NOT taint CLP snapshot coverage
+    expect(evaluated.controlTotalsByAccount).toHaveLength(2);
+    const clpTotals = evaluated.controlTotalsByAccount.find((t) => t.currency === 'CLP')!;
+    const usdTotals = evaluated.controlTotalsByAccount.find((t) => t.currency === 'USD')!;
+    expect(clpTotals.accountKey).toBe('cta-clp-01');
+    expect(clpTotals.statementStatus).toBe('complete');
+    expect(clpTotals.pendingBalanceClp).toBe(1000);
+    expect(clpTotals.statementOutflowsTotalClp).toBe(0);
+
+    expect(usdTotals.accountKey).toBe('cta-usd-02');
+    expect(usdTotals.statementStatus).toBe('partial');
+    expect(usdTotals.statementOutflowsTotalClp).toBe(1000);
+    expect(usdTotals.unallocatedOutflowsClp).toBe(1000);
+    expect(usdTotals.pendingBalanceClp).toBe(0);
+    expect(usdTotals.paymentInstructionsEmitted).toBe(0);
+  });
+});

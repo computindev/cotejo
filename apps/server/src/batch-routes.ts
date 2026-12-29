@@ -21,6 +21,7 @@ import {
   findAlreadyExportedObligations,
   findPaymentBatchByIdempotencyKey,
   findPendingUnapprovedProposalInTx,
+  findUncertainExportedObligationsInTx,
   getBatchProposalInTx,
   getExportedBatchReceiptAndLifecycleInTx,
   getPaymentBatchInTx,
@@ -172,6 +173,12 @@ async function evaluateBatchInTx(
       .filter((item) => item.facts.settledAtBankConfirmed)
       .map((item) => item.obligationId),
   );
+  const uncertainBatchObls = await findUncertainExportedObligationsInTx(
+    client,
+    scope,
+    sortedIds,
+    loaded.evaluatedAt,
+  );
 
   const candidates = sortedIds.map((id): PaymentBatchCandidate => {
     const item = itemById.get(id);
@@ -247,6 +254,16 @@ async function evaluateBatchInTx(
       obligationId: oblId,
       folio: item?.folio ?? 'unknown',
       reason: 'ALREADY_SETTLED_AT_BANK_CONFIRMED',
+    });
+    reported.add(oblId);
+  }
+
+  for (const [oblId, info] of uncertainBatchObls.entries()) {
+    const item = itemById.get(oblId);
+    blockedItems.push({
+      obligationId: oblId,
+      folio: item?.folio ?? 'unknown',
+      reason: `UNCERTAIN_BATCH_RECONCILIATION:${info.status}:${info.reasonCode}`,
     });
     reported.add(oblId);
   }

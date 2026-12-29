@@ -1,0 +1,1185 @@
+import { z } from 'zod';
+import type { DocumentType, Obligation, SourceCoverageStatus } from './types.js';
+import type { CreditNoteAdjustment } from './reconcile-payments.js';
+
+const NON_PAYABLE_TYPES: ReadonlySet<DocumentType> = new Set(['dte_61']);
+
+export const BatchReconciliationStatusSchema = z.enum([
+  'paid',
+  'partially_paid',
+  'confirmed_rejected',
+  'unknown',
+  'missing_evidence',
+]);
+export type BatchReconciliationStatus = z.infer<typeof BatchReconciliationStatusSchema>;
+
+export const BankMovementKindSchema = z.enum([
+  'payment_outflow',
+  'grouped_payment_outflow',
+  'refund_or_return_inflow',
+  'credit_inflow',
+  'bank_rejection_notice',
+]);
+export type BankMovementKind = z.infer<typeof BankMovementKindSchema>;
+
+export const ReconciliationAllocationKindSchema = z.enum([
+  'payment_match',
+  'grouped_payment_split',
+  'refund_return',
+  'confirmed_rejection',
+  'ambiguous_hold',
+  'human_resolution',
+]);
+export type ReconciliationAllocationKind = z.infer<typeof ReconciliationAllocationKindSchema>;
+
+export const ReconciliationMatchRuleSchema = z.enum([
+  'unique_folio_and_rut',
+  'unique_batch_grouped_payment',
+  'unique_supplier_grouped_payment',
+  'unique_exact_net_amount_and_rut',
+  'unique_refund_return_match',
+  'unique_confirmed_rejection',
+  'human_assigned',
+  'ambiguous_hold',
+  'unmatched_outflow',
+]);
+export type ReconciliationMatchRule = z.infer<typeof ReconciliationMatchRuleSchema>;
+
+export const ReconciliationAmbiguityReasonSchema = z.enum([
+  'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
+  'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
+  'MULTIPLE_BATCHES_MATCH_GROUPED_AMOUNT',
+  'MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT',
+  'PARTIAL_PAYMENT_WITHOUT_UNIQUE_OBLIGATION',
+  'MULTIPLE_OUTFLOWS_MATCH_REFUND',
+  'UNATTRIBUTED_OUTFLOW_CANDIDATE_BATCH',
+]);
+export type ReconciliationAmbiguityReason = z.infer<typeof ReconciliationAmbiguityReasonSchema>;
+
+export const ReconciliationResolutionTypeSchema = z.enum([
+  'assign_obligations',
+  'assign_refund',
+  'confirm_rejection',
+  'mark_non_payable_expense',
+]);
+export type ReconciliationResolutionType = z.infer<typeof ReconciliationResolutionTypeSchema>;
+
+export interface StatementScopeSnapshot {
+  id: string;
+  accountKey: string;
+  currency: string;
+  status: SourceCoverageStatus;
+  windowStart: Date | null;
+  windowEnd: Date | null;
+  effectiveAt: Date;
+  validUntil: Date;
+  recordedAt: Date;
+}
+
+export interface StatementMovementRecord {
+  id: string;
+  sourceSnapshotId: string;
+  accountKey: string;
+  currency: string;
+  fitId: string;
+  dedupKey: string;
+  direction: 'outflow' | 'inflow';
+  movementKind: BankMovementKind;
+  amountClp: number;
+  postedAt: Date;
+  counterpartyRut: string | null;
+  counterpartyName: string;
+  description: string;
+  referenceFolio: string | null;
+  recordedAt: Date;
+}
+
+export interface ExportedBatchForReconciliation {
+  batchId: string;
+  totalAmountClp: number;
+  recordedAt: Date;
+  currency: string;
+  items: Array<{
+    obligationId: string;
+    netAmountClp: number;
+  }>;
+}
+
+export interface PersistedAllocationRecord {
+  id: string;
+  movementId: string | null;
+  obligationId: string | null;
+  batchId: string | null;
+  allocationKind: ReconciliationAllocationKind;
+  matchRule: ReconciliationMatchRule;
+  allocatedAmountClp: number;
+  candidateObligationIds: string[];
+  ambiguityReason: string | null;
+  resolutionType: ReconciliationResolutionType | null;
+  causeCode: string;
+  rationale: string | null;
+  actorId: string;
+  supersedesAllocationId: string | null;
+  recordedAt: Date;
+}
+
+export interface ProposedStatementAllocation {
+  movementId: string;
+  obligationId: string | null;
+  batchId: string | null;
+  allocationKind: ReconciliationAllocationKind;
+  matchRule: ReconciliationMatchRule;
+  allocatedAmountClp: number;
+  candidateObligationIds: string[];
+  ambiguityReason: ReconciliationAmbiguityReason | null;
+  causeCode: string;
+}
+
+export interface ObligationReconciliationDossier {
+  obligationId: string;
+  issuerRut: string;
+  folio: string;
+  documentType: DocumentType;
+  currency: string;
+  grossAmountClp: number;
+  creditNotesTotalClp: number;
+  netPayableClp: number;
+  grossPaidClp: number;
+  refundedClp: number;
+  netPaidClp: number;
+  remainingBalanceClp: number;
+  status: BatchReconciliationStatus;
+  reasonCode: string;
+  /** False while paid, partially_paid, unknown, ambiguous, or missing_evidence. */
+  mayRepeatPayment: boolean;
+  /** Always 0: reconciliation NEVER instructs payments. */
+  paymentInstructionsEmitted: 0;
+  exportedBatchIds: string[];
+  linkedPaymentMovementIds: string[];
+  linkedRefundMovementIds: string[];
+  confirmedRejectionMovementIds: string[];
+  unresolvedAmbiguityIds: string[];
+  allocationHistory: PersistedAllocationRecord[];
+}
+
+export interface AccountCurrencyControlTotals {
+  accountKey: string;
+  currency: string;
+  windowStart: string | null;
+  windowEnd: string | null;
+  statementStatus: SourceCoverageStatus | 'missing';
+  snapshotCount: number;
+  latestSnapshotId: string | null;
+  exportedBatchesTotalClp: number;
+  statementOutflowsTotalClp: number;
+  statementRefundsInflowsTotalClp: number;
+  netStatementOutflowsTotalClp: number;
+  allocatedPaymentsClp: number;
+  allocatedRefundsClp: number;
+  netAllocatedClp: number;
+  unallocatedOutflowsClp: number;
+  differenceExportedVsNetObservedClp: number;
+  pendingBalanceClp: number;
+  unresolvedAmbiguityCount: number;
+  countsByStatus: Record<BatchReconciliationStatus, number>;
+  paymentInstructionsEmitted: 0;
+}
+
+// --- Pure normalization & classification helpers ---
+
+function computeRutDv(bodyDigits: string): string {
+  let sum = 0;
+  let multiplier = 2;
+  for (let i = bodyDigits.length - 1; i >= 0; i -= 1) {
+    sum += Number(bodyDigits[i]) * multiplier;
+    multiplier = multiplier === 7 ? 2 : multiplier + 1;
+  }
+  const remainder = 11 - (sum % 11);
+  if (remainder === 11) return '0';
+  if (remainder === 10) return 'K';
+  return String(remainder);
+}
+
+function normalizeRutPure(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/[^0-9kK]/g, '').toUpperCase();
+  if (cleaned.length < 2) return null;
+  const body = cleaned.slice(0, -1).replace(/^0+/, '') || '0';
+  const dv = cleaned.slice(-1);
+  if (!/^\d{1,9}$/.test(body) || !/^[0-9K]$/.test(dv)) return null;
+  return `${body}-${dv}`;
+}
+
+function isValidRutPure(normalized: string): boolean {
+  const [body, dv] = normalized.split('-');
+  if (!body || !dv || !/^\d{1,9}$/.test(body)) return false;
+  return computeRutDv(body) === dv;
+}
+
+function extractRutFromMemo(text: string | undefined): string | null {
+  if (!text) return null;
+  for (const m of text.matchAll(/\b(\d{1,2}\.?\d{3}\.?\d{3}-[\dkK])\b/g)) {
+    const norm = normalizeRutPure(m[1]);
+    if (norm && isValidRutPure(norm)) return norm;
+  }
+  for (const m of text.matchAll(/\bRUT\s*[:#-]?\s*(\d{7,8}[\dkK])\b/gi)) {
+    const norm = normalizeRutPure(m[1]);
+    if (norm && isValidRutPure(norm)) return norm;
+  }
+  return null;
+}
+
+function normalizeFolioPure(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim().replace(/^0+/, '');
+  return trimmed.length > 0 ? trimmed.toUpperCase() : null;
+}
+
+function extractFolioFromMemo(text: string | undefined): string | null {
+  if (!text) return null;
+  const patterns = [
+    /\b(?:folio|fact(?:ura)?|doc(?:umento)?)\s*(?:n[°ºo.]?)?\s*[:#-]?\s*0*(\d{1,12})\b/i,
+    /\bdte\s*(?:33|34|56|61|39)?\s*(?:folio|n[°ºo.]?)?\s*[:#-]?\s*0*(\d{1,12})\b/i,
+    /\bF-0*(\d{1,12})\b/i,
+  ];
+  for (const pat of patterns) {
+    const m = pat.exec(text);
+    if (m?.[1]) return normalizeFolioPure(m[1]);
+  }
+  return null;
+}
+
+const REFUND_OR_RETURN_RE =
+  /\b(?:devoluci[oó]n|devuelto|reversa|reverso|reintegro|retorno|refund|returned|chargeback)\b/i;
+const REJECTION_RE =
+  /\b(?:rechazo|rechazad[oa]|tef\s+rechazad[oa]|pago\s+rechazad[oa]|rejected|bounced)\b/i;
+const GROUPED_BATCH_RE = /\b(?:n[oó]mina|lote|pago\s+agrupado|batch)\b/i;
+
+/**
+ * Classifies an imported bank movement into a reproducible movement kind without
+ * ever mutating raw bank data.
+ */
+export function classifyBankMovementKind(input: {
+  direction: 'outflow' | 'inflow';
+  description: string;
+}): BankMovementKind {
+  if (input.direction === 'inflow') {
+    if (REJECTION_RE.test(input.description)) {
+      return 'bank_rejection_notice';
+    }
+    if (REFUND_OR_RETURN_RE.test(input.description)) {
+      return 'refund_or_return_inflow';
+    }
+    return 'credit_inflow';
+  }
+  if (GROUPED_BATCH_RE.test(input.description)) {
+    return 'grouped_payment_outflow';
+  }
+  return 'payment_outflow';
+}
+
+/**
+ * Finds all subsets of `items` (capped at maxSubsetSize=6 to remain O(n^k) bounded & fast)
+ * whose `netPayableClp` sums exactly to `targetAmountClp` (within `toleranceClp`).
+ * Stops early as soon as 2 distinct subsets are found (proving ambiguity!).
+ */
+function findMatchingSubsets(
+  items: ReadonlyArray<{ obligationId: string; remainingClp: number }>,
+  targetAmountClp: number,
+  toleranceClp: number,
+  maxItems = 12,
+): Array<Array<{ obligationId: string; remainingClp: number }>> {
+  const candidates = items
+    .filter((i) => i.remainingClp > 0 && i.remainingClp <= targetAmountClp + toleranceClp)
+    .slice(0, maxItems);
+  const found: Array<Array<{ obligationId: string; remainingClp: number }>> = [];
+
+  function dfs(
+    idx: number,
+    sum: number,
+    chosen: Array<{ obligationId: string; remainingClp: number }>,
+  ) {
+    if (found.length >= 2) return;
+    if (chosen.length >= 2 && Math.abs(sum - targetAmountClp) <= toleranceClp) {
+      found.push([...chosen]);
+      return;
+    }
+    if (sum > targetAmountClp + toleranceClp || idx >= candidates.length || chosen.length >= 6) {
+      return;
+    }
+    const item = candidates[idx]!;
+    chosen.push(item);
+    dfs(idx + 1, sum + item.remainingClp, chosen);
+    chosen.pop();
+    dfs(idx + 1, sum, chosen);
+  }
+
+  dfs(0, 0, []);
+  return found;
+}
+
+export interface MatchBatchMovementsInput {
+  obligations: readonly Obligation[];
+  creditNotes: readonly CreditNoteAdjustment[];
+  exportedBatches: readonly ExportedBatchForReconciliation[];
+  existingAllocations: readonly PersistedAllocationRecord[];
+  newMovements: readonly StatementMovementRecord[];
+  toleranceClp?: number;
+}
+
+/**
+ * Pure, reproducible matcher that resolves ONLY unique matches and assigns every
+ * ambiguous movement (duplicate candidates, ambiguous grouped payments, ambiguous
+ * partial payments without folio, ambiguous refunds) to `ambiguous_hold` for human
+ * review. Never guesses and never instructs payments.
+ */
+export function matchStatementMovementsToBatchesAndObligations(
+  input: MatchBatchMovementsInput,
+): ProposedStatementAllocation[] {
+  const toleranceClp = input.toleranceClp ?? 0;
+
+  const payableObligations = input.obligations
+    .filter((o) => !NON_PAYABLE_TYPES.has(o.documentType))
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  const cnByObl = new Map<string, number>();
+  for (const cn of input.creditNotes) {
+    cnByObl.set(cn.obligationId, (cnByObl.get(cn.obligationId) ?? 0) + cn.amountClp);
+  }
+
+  // Compute already-allocated net paid per obligation & already-allocated movement IDs
+  const paidByObl = new Map<string, number>();
+  const refundedByObl = new Map<string, number>();
+  const allocatedMovementIds = new Set<string>();
+  const allocatedBatchIds = new Set<string>();
+
+  for (const alloc of input.existingAllocations) {
+    if (alloc.movementId) allocatedMovementIds.add(alloc.movementId);
+    if (alloc.batchId && alloc.allocationKind === 'grouped_payment_split') {
+      allocatedBatchIds.add(alloc.batchId);
+    }
+    if (!alloc.obligationId) continue;
+    if (
+      alloc.allocationKind === 'payment_match' ||
+      alloc.allocationKind === 'grouped_payment_split' ||
+      (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'assign_obligations')
+    ) {
+      paidByObl.set(
+        alloc.obligationId,
+        (paidByObl.get(alloc.obligationId) ?? 0) + alloc.allocatedAmountClp,
+      );
+    } else if (
+      alloc.allocationKind === 'refund_return' ||
+      alloc.allocationKind === 'confirmed_rejection' ||
+      (alloc.allocationKind === 'human_resolution' &&
+        (alloc.resolutionType === 'assign_refund' || alloc.resolutionType === 'confirm_rejection'))
+    ) {
+      refundedByObl.set(
+        alloc.obligationId,
+        (refundedByObl.get(alloc.obligationId) ?? 0) + alloc.allocatedAmountClp,
+      );
+    }
+  }
+
+  const oblIndex = payableObligations.map((obl) => {
+    const cn = cnByObl.get(obl.id) ?? 0;
+    const netPayableClp = Math.max(0, obl.amountClp - cn);
+    const paid = paidByObl.get(obl.id) ?? 0;
+    const refunded = refundedByObl.get(obl.id) ?? 0;
+    return {
+      obligation: obl,
+      rut: normalizeRutPure(obl.issuerRut),
+      folio: normalizeFolioPure(obl.folio),
+      netPayableClp,
+      netPaidClp: Math.max(0, paid - refunded),
+      remainingClp: Math.max(0, netPayableClp - Math.max(0, paid - refunded)),
+    };
+  });
+  const oblById = new Map(oblIndex.map((x) => [x.obligation.id, x]));
+
+  // Map obligation -> latest exported batch ID containing it
+  const batchIdByObl = new Map<string, string>();
+  const sortedBatches = [...input.exportedBatches].sort(
+    (a, b) => b.recordedAt.getTime() - a.recordedAt.getTime() || a.batchId.localeCompare(b.batchId),
+  );
+  for (const batch of sortedBatches) {
+    for (const item of batch.items) {
+      if (!batchIdByObl.has(item.obligationId)) {
+        batchIdByObl.set(item.obligationId, batch.batchId);
+      }
+    }
+  }
+
+  const proposals: ProposedStatementAllocation[] = [];
+  const sortedMovements = [...input.newMovements]
+    .filter((m) => !allocatedMovementIds.has(m.id))
+    .sort(
+      (a, b) =>
+        a.postedAt.getTime() - b.postedAt.getTime() ||
+        (a.direction === 'outflow' ? 0 : 1) - (b.direction === 'outflow' ? 0 : 1) ||
+        a.id.localeCompare(b.id),
+    );
+
+  for (const mov of sortedMovements) {
+    const movCurrency = (mov.currency || 'CLP').toUpperCase();
+    // SII RCV obligations in Cotejo are denominated in CLP; never auto-match foreign-currency movements to CLP invoices.
+    if (movCurrency !== 'CLP') {
+      continue;
+    }
+
+    const txRut = normalizeRutPure(mov.counterpartyRut) ?? extractRutFromMemo(mov.description);
+    const txFolio = normalizeFolioPure(mov.referenceFolio) ?? extractFolioFromMemo(mov.description);
+
+    // ---- A. Refund / return / bank rejection inflows ----
+    if (mov.direction === 'inflow') {
+      const isReturnOrReject =
+        mov.movementKind === 'refund_or_return_inflow' ||
+        mov.movementKind === 'bank_rejection_notice';
+      if (!isReturnOrReject) {
+        continue;
+      }
+
+      const isExplicitRejection = mov.movementKind === 'bank_rejection_notice';
+      const allocKind: ReconciliationAllocationKind = isExplicitRejection
+        ? 'confirmed_rejection'
+        : 'refund_return';
+      const matchRule: ReconciliationMatchRule = isExplicitRejection
+        ? 'unique_confirmed_rejection'
+        : 'unique_refund_return_match';
+
+      // Candidates: obligations that were paid OR exported in a batch
+      let candidates = oblIndex.filter((o) => {
+        const wasPaidOrExported = o.netPaidClp > 0 || batchIdByObl.has(o.obligation.id);
+        if (!wasPaidOrExported) return false;
+        if (txRut && o.rut !== txRut) return false;
+        if (txFolio) return o.folio === txFolio;
+        // Without folio: match exact netPaid or exported netPayable amount
+        const matchesPaid = o.netPaidClp > 0 && Math.abs(o.netPaidClp - mov.amountClp) <= toleranceClp;
+        const matchesExported =
+          batchIdByObl.has(o.obligation.id) &&
+          Math.abs(o.netPayableClp - mov.amountClp) <= toleranceClp;
+        return matchesPaid || matchesExported;
+      });
+
+      // Narrow further if RUT was missing and exact folio matched uniquely
+      if (candidates.length === 0 && !txRut && txFolio) {
+        candidates = oblIndex.filter(
+          (o) => (o.netPaidClp > 0 || batchIdByObl.has(o.obligation.id)) && o.folio === txFolio,
+        );
+      }
+
+      if (candidates.length === 1) {
+        const target = candidates[0]!;
+        proposals.push({
+          movementId: mov.id,
+          obligationId: target.obligation.id,
+          batchId: batchIdByObl.get(target.obligation.id) ?? null,
+          allocationKind: allocKind,
+          matchRule,
+          allocatedAmountClp: mov.amountClp,
+          candidateObligationIds: [target.obligation.id],
+          ambiguityReason: null,
+          causeCode: isExplicitRejection ? 'BANK_REJECTION_CONFIRMED' : 'BANK_REFUND_RETURN_MATCHED',
+        });
+        target.netPaidClp = Math.max(0, target.netPaidClp - mov.amountClp);
+        target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
+      } else if (candidates.length > 1) {
+        proposals.push({
+          movementId: mov.id,
+          obligationId: null,
+          batchId: null,
+          allocationKind: 'ambiguous_hold',
+          matchRule: 'ambiguous_hold',
+          allocatedAmountClp: mov.amountClp,
+          candidateObligationIds: candidates.map((c) => c.obligation.id),
+          ambiguityReason: 'MULTIPLE_OUTFLOWS_MATCH_REFUND',
+          causeCode: 'AMBIGUOUS_REFUND_REQUIRES_HUMAN_REVIEW',
+        });
+      }
+      continue;
+    }
+
+    // ---- B. Outflow movements (single payments, partial installments, grouped batch payments) ----
+
+    // Rule 1: Explicit folio + normalized RUT (handles exact payments AND partial installments / varios abonos!)
+    if (txRut && txFolio) {
+      const folioCandidates = oblIndex.filter((o) => o.rut === txRut && o.folio === txFolio);
+      if (folioCandidates.length === 1) {
+        const target = folioCandidates[0]!;
+        proposals.push({
+          movementId: mov.id,
+          obligationId: target.obligation.id,
+          batchId: batchIdByObl.get(target.obligation.id) ?? null,
+          allocationKind: 'payment_match',
+          matchRule: 'unique_folio_and_rut',
+          allocatedAmountClp: mov.amountClp,
+          candidateObligationIds: [target.obligation.id],
+          ambiguityReason: null,
+          causeCode: 'MATCHED_BY_UNIQUE_FOLIO_AND_RUT',
+        });
+        target.netPaidClp += mov.amountClp;
+        target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
+        continue;
+      }
+      if (folioCandidates.length > 1) {
+        proposals.push({
+          movementId: mov.id,
+          obligationId: null,
+          batchId: null,
+          allocationKind: 'ambiguous_hold',
+          matchRule: 'ambiguous_hold',
+          allocatedAmountClp: mov.amountClp,
+          candidateObligationIds: folioCandidates.map((c) => c.obligation.id),
+          ambiguityReason: 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
+          causeCode: 'AMBIGUOUS_FOLIO_AND_RUT_REQUIRES_HUMAN_REVIEW',
+        });
+        continue;
+      }
+    }
+
+    // Rule 2: Grouped batch payment (single bank outflow matching totalAmountClp of a multi-item exported batch)
+    const batchCandidates = sortedBatches.filter(
+      (b) =>
+        b.currency === mov.currency &&
+        b.items.length >= 2 &&
+        !allocatedBatchIds.has(b.batchId) &&
+        Math.abs(b.totalAmountClp - mov.amountClp) <= toleranceClp &&
+        mov.postedAt.getTime() >= b.recordedAt.getTime() - 2 * 24 * 60 * 60 * 1000,
+    );
+    if (batchCandidates.length === 1 && !txFolio) {
+      const batch = batchCandidates[0]!;
+      allocatedBatchIds.add(batch.batchId);
+      for (const item of batch.items) {
+        proposals.push({
+          movementId: mov.id,
+          obligationId: item.obligationId,
+          batchId: batch.batchId,
+          allocationKind: 'grouped_payment_split',
+          matchRule: 'unique_batch_grouped_payment',
+          allocatedAmountClp: item.netAmountClp,
+          candidateObligationIds: batch.items.map((i) => i.obligationId),
+          ambiguityReason: null,
+          causeCode: 'MATCHED_BY_UNIQUE_GROUPED_BATCH_TOTAL',
+        });
+        const target = oblById.get(item.obligationId);
+        if (target) {
+          target.netPaidClp += item.netAmountClp;
+          target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
+        }
+      }
+      continue;
+    }
+    if (batchCandidates.length > 1 && !txFolio) {
+      const allBatchOblIds = Array.from(
+        new Set(batchCandidates.flatMap((b) => b.items.map((i) => i.obligationId))),
+      ).sort();
+      proposals.push({
+        movementId: mov.id,
+        obligationId: null,
+        batchId: null,
+        allocationKind: 'ambiguous_hold',
+        matchRule: 'ambiguous_hold',
+        allocatedAmountClp: mov.amountClp,
+        candidateObligationIds: allBatchOblIds,
+        ambiguityReason: 'MULTIPLE_BATCHES_MATCH_GROUPED_AMOUNT',
+        causeCode: 'AMBIGUOUS_GROUPED_BATCH_REQUIRES_HUMAN_REVIEW',
+      });
+      continue;
+    }
+
+    // Rule 3: Exact net-payable (or exact remaining installment) amount + normalized RUT (single obligation)
+    if (txRut) {
+      const exactAmountCandidates = oblIndex.filter(
+        (o) =>
+          o.rut === txRut &&
+          (Math.abs(o.netPayableClp - mov.amountClp) <= toleranceClp ||
+            (o.remainingClp > 0 && Math.abs(o.remainingClp - mov.amountClp) <= toleranceClp)),
+      );
+      if (exactAmountCandidates.length === 1) {
+        const target = exactAmountCandidates[0]!;
+        proposals.push({
+          movementId: mov.id,
+          obligationId: target.obligation.id,
+          batchId: batchIdByObl.get(target.obligation.id) ?? null,
+          allocationKind: 'payment_match',
+          matchRule: 'unique_exact_net_amount_and_rut',
+          allocatedAmountClp: mov.amountClp,
+          candidateObligationIds: [target.obligation.id],
+          ambiguityReason: null,
+          causeCode: 'MATCHED_BY_UNIQUE_NET_AMOUNT_AND_RUT',
+        });
+        target.netPaidClp += mov.amountClp;
+        target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
+        continue;
+      }
+      if (exactAmountCandidates.length > 1) {
+        proposals.push({
+          movementId: mov.id,
+          obligationId: null,
+          batchId: null,
+          allocationKind: 'ambiguous_hold',
+          matchRule: 'ambiguous_hold',
+          allocatedAmountClp: mov.amountClp,
+          candidateObligationIds: exactAmountCandidates.map((c) => c.obligation.id),
+          ambiguityReason: 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
+          causeCode: 'AMBIGUOUS_AMOUNT_AND_RUT_REQUIRES_HUMAN_REVIEW',
+        });
+        continue;
+      }
+
+      // Rule 4: Supplier grouped payment (multiple open obligations for same RUT summing to exact outflow amount)
+      const openSupplierObls = oblIndex
+        .filter((o) => o.rut === txRut && o.remainingClp > 0)
+        .map((o) => ({ obligationId: o.obligation.id, remainingClp: o.remainingClp }));
+
+      if (openSupplierObls.length >= 2) {
+        const subsets = findMatchingSubsets(openSupplierObls, mov.amountClp, toleranceClp);
+        if (subsets.length === 1) {
+          const subset = subsets[0]!;
+          for (const item of subset) {
+            proposals.push({
+              movementId: mov.id,
+              obligationId: item.obligationId,
+              batchId: batchIdByObl.get(item.obligationId) ?? null,
+              allocationKind: 'grouped_payment_split',
+              matchRule: 'unique_supplier_grouped_payment',
+              allocatedAmountClp: item.remainingClp,
+              candidateObligationIds: subset.map((s) => s.obligationId),
+              ambiguityReason: null,
+              causeCode: 'MATCHED_BY_UNIQUE_SUPPLIER_GROUPED_SUM',
+            });
+            const target = oblById.get(item.obligationId);
+            if (target) {
+              target.netPaidClp += item.remainingClp;
+              target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
+            }
+          }
+          continue;
+        }
+        if (subsets.length > 1) {
+          const candIds = Array.from(
+            new Set(subsets.flatMap((s) => s.map((i) => i.obligationId))),
+          ).sort();
+          proposals.push({
+            movementId: mov.id,
+            obligationId: null,
+            batchId: null,
+            allocationKind: 'ambiguous_hold',
+            matchRule: 'ambiguous_hold',
+            allocatedAmountClp: mov.amountClp,
+            candidateObligationIds: candIds,
+            ambiguityReason: 'MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT',
+            causeCode: 'AMBIGUOUS_SUPPLIER_GROUPED_SUM_REQUIRES_HUMAN_REVIEW',
+          });
+          continue;
+        }
+      }
+
+      // Partial payment for a supplier that has open obligations without a folio -> ambiguous hold!
+      const supplierOpenIds = oblIndex
+        .filter((o) => o.rut === txRut && o.remainingClp > 0)
+        .map((o) => o.obligation.id);
+      if (supplierOpenIds.length === 1 && mov.amountClp < oblById.get(supplierOpenIds[0]!)!.remainingClp) {
+        // Unique open obligation for that supplier receiving a partial payment (abono) without folio:
+        // Wait — if there is ONLY 1 obligation for this supplier in total, still hold as ambiguous
+        // if another obligation exists for the supplier; if truly 1 single obligation for the supplier
+        // AND it's less than netPayableClp, route to human review unless folio was given so we never guess.
+        proposals.push({
+          movementId: mov.id,
+          obligationId: null,
+          batchId: null,
+          allocationKind: 'ambiguous_hold',
+          matchRule: 'ambiguous_hold',
+          allocatedAmountClp: mov.amountClp,
+          candidateObligationIds: supplierOpenIds,
+          ambiguityReason: 'PARTIAL_PAYMENT_WITHOUT_UNIQUE_OBLIGATION',
+          causeCode: 'PARTIAL_OUTFLOW_WITHOUT_FOLIO_REQUIRES_HUMAN_REVIEW',
+        });
+        continue;
+      }
+      if (supplierOpenIds.length > 1) {
+        proposals.push({
+          movementId: mov.id,
+          obligationId: null,
+          batchId: null,
+          allocationKind: 'ambiguous_hold',
+          matchRule: 'ambiguous_hold',
+          allocatedAmountClp: mov.amountClp,
+          candidateObligationIds: supplierOpenIds,
+          ambiguityReason: 'PARTIAL_PAYMENT_WITHOUT_UNIQUE_OBLIGATION',
+          causeCode: 'AMBIGUOUS_PARTIAL_OUTFLOW_REQUIRES_HUMAN_REVIEW',
+        });
+        continue;
+      }
+    }
+
+    // Rule 5: Unattributed outflow (no RUT) matching one or more exported batch items by exact amount -> ambiguous hold!
+    const exportedExactAmountObls = oblIndex.filter(
+      (o) =>
+        batchIdByObl.has(o.obligation.id) &&
+        o.remainingClp > 0 &&
+        Math.abs(o.remainingClp - mov.amountClp) <= toleranceClp,
+    );
+    if (exportedExactAmountObls.length > 0) {
+      proposals.push({
+        movementId: mov.id,
+        obligationId: null,
+        batchId: null,
+        allocationKind: 'ambiguous_hold',
+        matchRule: 'ambiguous_hold',
+        allocatedAmountClp: mov.amountClp,
+        candidateObligationIds: exportedExactAmountObls.map((o) => o.obligation.id),
+        ambiguityReason: 'UNATTRIBUTED_OUTFLOW_CANDIDATE_BATCH',
+        causeCode: 'UNATTRIBUTED_OUTFLOW_MATCHES_EXPORTED_AMOUNT',
+      });
+    }
+  }
+
+  return proposals;
+}
+
+export interface ComputeDossiersAndTotalsInput {
+  obligations: readonly Obligation[];
+  creditNotes: readonly CreditNoteAdjustment[];
+  exportedBatches: readonly ExportedBatchForReconciliation[];
+  snapshots: readonly StatementScopeSnapshot[];
+  movements: readonly StatementMovementRecord[];
+  allocations: readonly PersistedAllocationRecord[];
+  evaluatedAt: Date;
+  defaultAccountKey?: string;
+  defaultCurrency?: string;
+  toleranceClp?: number;
+}
+
+/**
+ * Pure deterministic dossier + control-totals aggregator per obligation and per (accountKey, currency).
+ *
+ * Hard Invariants:
+ * 1. Missing movement in an incomplete/partial/stale/missing statement NEVER proves rejection -> `missing_evidence`.
+ * 2. Missing movement in a complete statement with an exported batch and NO confirmed rejection notice -> `unknown`.
+ * 3. `confirmed_rejected` requires explicit confirmed rejection or full return/refund evidence with zero active ambiguity.
+ * 4. `mayRepeatPayment` is FALSE whenever `paid`, `partially_paid`, `unknown`, `missing_evidence`, or any ambiguity exists.
+ * 5. `paymentInstructionsEmitted` is ALWAYS 0.
+ */
+export function evaluateBatchReconciliationDossiers(
+  input: ComputeDossiersAndTotalsInput,
+): {
+  dossiers: ObligationReconciliationDossier[];
+  controlTotalsByAccount: AccountCurrencyControlTotals[];
+  unresolvedAmbiguities: PersistedAllocationRecord[];
+} {
+  const toleranceClp = input.toleranceClp ?? 0;
+  const defaultAccountKey = input.defaultAccountKey ?? 'default';
+  const defaultCurrency = input.defaultCurrency ?? 'CLP';
+  const evalMs = input.evaluatedAt.getTime();
+
+  const payableObligations = input.obligations
+    .filter((o) => !NON_PAYABLE_TYPES.has(o.documentType))
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  const cnByObl = new Map<string, number>();
+  for (const cn of input.creditNotes) {
+    cnByObl.set(cn.obligationId, (cnByObl.get(cn.obligationId) ?? 0) + cn.amountClp);
+  }
+
+  // Track which ambiguous_hold allocations have been superseded by a human_resolution
+  const supersededAllocationIds = new Set<string>();
+  for (const alloc of input.allocations) {
+    if (alloc.supersedesAllocationId) {
+      supersededAllocationIds.add(alloc.supersedesAllocationId);
+    }
+  }
+
+  const unresolvedAmbiguities = input.allocations
+    .filter(
+      (a) => a.allocationKind === 'ambiguous_hold' && !supersededAllocationIds.has(a.id),
+    )
+    .sort((a, b) => a.recordedAt.getTime() - b.recordedAt.getTime() || a.id.localeCompare(b.id));
+
+  const ambiguityIdsByObl = new Map<string, string[]>();
+  for (const amb of unresolvedAmbiguities) {
+    for (const candId of amb.candidateObligationIds) {
+      const list = ambiguityIdsByObl.get(candId) ?? [];
+      list.push(amb.id);
+      ambiguityIdsByObl.set(candId, list);
+    }
+  }
+
+  const batchIdsByObl = new Map<string, string[]>();
+  const latestBatchTimeByObl = new Map<string, Date>();
+  for (const b of input.exportedBatches) {
+    for (const item of b.items) {
+      const list = batchIdsByObl.get(item.obligationId) ?? [];
+      if (!list.includes(b.batchId)) list.push(b.batchId);
+      batchIdsByObl.set(item.obligationId, list);
+      const prev = latestBatchTimeByObl.get(item.obligationId);
+      if (!prev || b.recordedAt.getTime() > prev.getTime()) {
+        latestBatchTimeByObl.set(item.obligationId, b.recordedAt);
+      }
+    }
+  }
+
+  // Determine statement completeness/freshness per currency (and across accounts in that currency).
+  // A partial/expired statement in one account for the obligation's currency prevents assuming
+  // complete visibility; statements in a different currency never corrupt CLP coverage.
+  const snapshotsByCurrency = new Map<string, StatementScopeSnapshot[]>();
+  for (const s of input.snapshots) {
+    const cur = (s.currency || defaultCurrency).toUpperCase();
+    const list = snapshotsByCurrency.get(cur) ?? [];
+    list.push(s);
+    snapshotsByCurrency.set(cur, list);
+  }
+
+  const coverageForCurrency = (currency: string) => {
+    const snaps = [...(snapshotsByCurrency.get(currency) ?? [])].sort(
+      (a, b) => b.recordedAt.getTime() - a.recordedAt.getTime() || a.id.localeCompare(b.id),
+    );
+    if (snaps.length === 0) {
+      return {
+        hasCompleteFresh: false,
+        reasonIfIncomplete: 'BANK_STATEMENT_MISSING' as const,
+        maxCompleteWindowEndMs: null as number | null,
+      };
+    }
+    // Latest snapshot per accountKey within this currency
+    const latestByAccount = new Map<string, StatementScopeSnapshot>();
+    for (const s of snaps) {
+      const acc = s.accountKey || defaultAccountKey;
+      if (!latestByAccount.has(acc)) latestByAccount.set(acc, s);
+    }
+    const latestPerAccount = [...latestByAccount.values()];
+    const anyIncomplete = latestPerAccount.some((s) => s.status !== 'complete');
+    if (anyIncomplete) {
+      return {
+        hasCompleteFresh: false,
+        reasonIfIncomplete: 'BANK_STATEMENT_INCOMPLETE' as const,
+        maxCompleteWindowEndMs: null as number | null,
+      };
+    }
+    const anyExpired = latestPerAccount.some((s) => s.validUntil.getTime() < evalMs);
+    if (anyExpired) {
+      return {
+        hasCompleteFresh: false,
+        reasonIfIncomplete: 'BANK_STATEMENT_EXPIRED' as const,
+        maxCompleteWindowEndMs: null as number | null,
+      };
+    }
+    let maxWindowEndMs: number | null = null;
+    for (const s of latestPerAccount) {
+      if (s.windowEnd) {
+        const ms = s.windowEnd.getTime();
+        if (maxWindowEndMs === null || ms > maxWindowEndMs) maxWindowEndMs = ms;
+      }
+    }
+    return {
+      hasCompleteFresh: true,
+      reasonIfIncomplete: null,
+      maxCompleteWindowEndMs: maxWindowEndMs,
+    };
+  };
+
+  const allocsByObl = new Map<string, PersistedAllocationRecord[]>();
+  for (const a of input.allocations) {
+    if (a.obligationId) {
+      const list = allocsByObl.get(a.obligationId) ?? [];
+      list.push(a);
+      allocsByObl.set(a.obligationId, list);
+    }
+  }
+
+  const dossiers: ObligationReconciliationDossier[] = payableObligations.map((obl) => {
+    const cnTotal = cnByObl.get(obl.id) ?? 0;
+    const netPayableClp = Math.max(0, obl.amountClp - cnTotal);
+    const oblAllocs = (allocsByObl.get(obl.id) ?? []).sort(
+      (a, b) => a.recordedAt.getTime() - b.recordedAt.getTime() || a.id.localeCompare(b.id),
+    );
+    const unresolvedAmbIds = ambiguityIdsByObl.get(obl.id) ?? [];
+    const exportedBatchIds = batchIdsByObl.get(obl.id) ?? [];
+
+    let grossPaidClp = 0;
+    let explicitRefundedClp = 0;
+    let confirmedRejectionClp = 0;
+    const paymentMovIds = new Set<string>();
+    const refundMovIds = new Set<string>();
+    const rejectionMovIds = new Set<string>();
+    let hasConfirmedRejection = false;
+
+    for (const alloc of oblAllocs) {
+      if (
+        alloc.allocationKind === 'payment_match' ||
+        alloc.allocationKind === 'grouped_payment_split' ||
+        (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'assign_obligations')
+      ) {
+        grossPaidClp += alloc.allocatedAmountClp;
+        if (alloc.movementId) paymentMovIds.add(alloc.movementId);
+      } else if (
+        alloc.allocationKind === 'refund_return' ||
+        (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'assign_refund')
+      ) {
+        explicitRefundedClp += alloc.allocatedAmountClp;
+        if (alloc.movementId) refundMovIds.add(alloc.movementId);
+      } else if (
+        alloc.allocationKind === 'confirmed_rejection' ||
+        (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'confirm_rejection')
+      ) {
+        hasConfirmedRejection = true;
+        confirmedRejectionClp += alloc.allocatedAmountClp;
+        if (alloc.movementId) rejectionMovIds.add(alloc.movementId);
+      }
+    }
+
+    // Order-independent (immune to same-timestamp UUID tie-breaking):
+    // confirmed rejections offset observed outflows up to grossPaidClp, while explicit refunds accumulate cleanly.
+    const refundedClp =
+      explicitRefundedClp +
+      Math.min(confirmedRejectionClp, Math.max(0, grossPaidClp - explicitRefundedClp));
+    const netPaidClp = Math.max(0, grossPaidClp - refundedClp);
+    const remainingBalanceClp = Math.max(0, netPayableClp - netPaidClp);
+
+    let status: BatchReconciliationStatus;
+    let reasonCode: string;
+
+    const oblCurrency = defaultCurrency.toUpperCase();
+    const curCoverage = coverageForCurrency(oblCurrency);
+
+    if (unresolvedAmbIds.length > 0) {
+      status = 'unknown';
+      reasonCode = 'AMBIGUOUS_BANK_MOVEMENT_PENDING_REVIEW';
+    } else if (netPayableClp === 0 || netPaidClp >= netPayableClp - toleranceClp) {
+      status = 'paid';
+      reasonCode =
+        netPaidClp > netPayableClp + toleranceClp
+          ? 'OVERPAID_OR_DUPLICATE_OBSERVED'
+          : paymentMovIds.size > 1
+            ? 'PAID_VIA_MULTIPLE_INSTALLMENTS'
+            : 'PAID_CONFIRMED_IN_STATEMENT';
+    } else if (netPaidClp > 0) {
+      status = 'partially_paid';
+      reasonCode =
+        refundedClp > 0 ? 'PARTIALLY_PAID_AFTER_REFUND' : 'PARTIALLY_PAID_IN_STATEMENT';
+    } else if (hasConfirmedRejection || (grossPaidClp > 0 && refundedClp >= grossPaidClp)) {
+      status = 'confirmed_rejected';
+      reasonCode = hasConfirmedRejection
+        ? 'BANK_REJECTION_CONFIRMED'
+        : 'FULL_REFUND_OR_RETURN_CONFIRMED';
+    } else if (!curCoverage.hasCompleteFresh) {
+      // Hard invariant: missing movement in an incomplete/stale/missing statement NEVER proves rejection.
+      status = 'missing_evidence';
+      reasonCode = curCoverage.reasonIfIncomplete ?? 'BANK_STATEMENT_MISSING';
+    } else if (exportedBatchIds.length > 0) {
+      // Exported in a batch, complete statement exists, yet no outflow and no rejection notice observed -> unknown!
+      const batchRecordedAt = latestBatchTimeByObl.get(obl.id);
+      const statementCoversBatchDate =
+        curCoverage.maxCompleteWindowEndMs === null ||
+        !batchRecordedAt ||
+        curCoverage.maxCompleteWindowEndMs >= batchRecordedAt.getTime();
+      if (!statementCoversBatchDate) {
+        status = 'missing_evidence';
+        reasonCode = 'BANK_STATEMENT_DOES_NOT_COVER_BATCH_DATE';
+      } else {
+        status = 'unknown';
+        reasonCode = 'EXPORTED_BATCH_OUTCOME_UNCONFIRMED';
+      }
+    } else {
+      status = 'missing_evidence';
+      reasonCode = 'NO_PAYMENT_OR_BATCH_RECORDED';
+    }
+
+    const mayRepeatPayment = status === 'confirmed_rejected' && unresolvedAmbIds.length === 0;
+
+    return {
+      obligationId: obl.id,
+      issuerRut: obl.issuerRut,
+      folio: obl.folio,
+      documentType: obl.documentType,
+      currency: defaultCurrency,
+      grossAmountClp: obl.amountClp,
+      creditNotesTotalClp: cnTotal,
+      netPayableClp,
+      grossPaidClp,
+      refundedClp,
+      netPaidClp,
+      remainingBalanceClp,
+      status,
+      reasonCode,
+      mayRepeatPayment,
+      paymentInstructionsEmitted: 0,
+      exportedBatchIds,
+      linkedPaymentMovementIds: [...paymentMovIds].sort(),
+      linkedRefundMovementIds: [...refundMovIds].sort(),
+      confirmedRejectionMovementIds: [...rejectionMovIds].sort(),
+      unresolvedAmbiguityIds: unresolvedAmbIds,
+      allocationHistory: oblAllocs,
+    };
+  });
+
+  // Group control totals per (accountKey, currency)
+  const accountBuckets = new Map<
+    string,
+    {
+      accountKey: string;
+      currency: string;
+      snapshots: StatementScopeSnapshot[];
+      movements: StatementMovementRecord[];
+    }
+  >();
+
+  const ensureBucket = (accountKey: string, currency: string) => {
+    const key = `${accountKey}|${currency}`;
+    let b = accountBuckets.get(key);
+    if (!b) {
+      b = { accountKey, currency, snapshots: [], movements: [] };
+      accountBuckets.set(key, b);
+    }
+    return b;
+  };
+
+  for (const s of input.snapshots) {
+    ensureBucket(s.accountKey || defaultAccountKey, s.currency || defaultCurrency).snapshots.push(s);
+  }
+  for (const m of input.movements) {
+    ensureBucket(m.accountKey || defaultAccountKey, m.currency || defaultCurrency).movements.push(m);
+  }
+  if (accountBuckets.size === 0) {
+    ensureBucket(defaultAccountKey, defaultCurrency);
+  }
+
+  const totalExportedByCurrency = new Map<string, number>();
+  for (const b of input.exportedBatches) {
+    const cur = (b.currency || defaultCurrency).toUpperCase();
+    totalExportedByCurrency.set(cur, (totalExportedByCurrency.get(cur) ?? 0) + b.totalAmountClp);
+  }
+
+  const controlTotalsByAccount: AccountCurrencyControlTotals[] = [...accountBuckets.values()]
+    .sort((a, b) => a.accountKey.localeCompare(b.accountKey) || a.currency.localeCompare(b.currency))
+    .map((bucket) => {
+      const snaps = [...bucket.snapshots].sort(
+        (a, b) => b.recordedAt.getTime() - a.recordedAt.getTime() || a.id.localeCompare(b.id),
+      );
+      const latest = snaps[0] ?? null;
+
+      let windowStartMs = Infinity;
+      let windowEndMs = -Infinity;
+      for (const s of snaps) {
+        if (s.windowStart && s.windowStart.getTime() < windowStartMs) {
+          windowStartMs = s.windowStart.getTime();
+        }
+        if (s.windowEnd && s.windowEnd.getTime() > windowEndMs) {
+          windowEndMs = s.windowEnd.getTime();
+        }
+      }
+      for (const m of bucket.movements) {
+        if (m.postedAt.getTime() < windowStartMs) windowStartMs = m.postedAt.getTime();
+        if (m.postedAt.getTime() > windowEndMs) windowEndMs = m.postedAt.getTime();
+      }
+
+      let statementOutflowsTotalClp = 0;
+      let statementRefundsInflowsTotalClp = 0;
+      const bucketMovementIds = new Set<string>();
+      for (const m of bucket.movements) {
+        bucketMovementIds.add(m.id);
+        if (m.direction === 'outflow') {
+          statementOutflowsTotalClp += m.amountClp;
+        } else if (
+          m.movementKind === 'refund_or_return_inflow' ||
+          m.movementKind === 'bank_rejection_notice'
+        ) {
+          statementRefundsInflowsTotalClp += m.amountClp;
+        }
+      }
+
+      let allocatedPaymentsClp = 0;
+      let allocatedRefundsClp = 0;
+      const allocatedOutflowIds = new Set<string>();
+      let bucketUnresolvedAmbiguities = 0;
+
+      for (const amb of unresolvedAmbiguities) {
+        if (amb.movementId && bucketMovementIds.has(amb.movementId)) {
+          bucketUnresolvedAmbiguities += 1;
+        }
+      }
+
+      for (const a of input.allocations) {
+        if (!a.movementId || !bucketMovementIds.has(a.movementId)) continue;
+        if (
+          a.allocationKind === 'payment_match' ||
+          a.allocationKind === 'grouped_payment_split' ||
+          (a.allocationKind === 'human_resolution' && a.resolutionType === 'assign_obligations')
+        ) {
+          allocatedPaymentsClp += a.allocatedAmountClp;
+          allocatedOutflowIds.add(a.movementId);
+        } else if (
+          a.allocationKind === 'refund_return' ||
+          a.allocationKind === 'confirmed_rejection' ||
+          (a.allocationKind === 'human_resolution' &&
+            (a.resolutionType === 'assign_refund' || a.resolutionType === 'confirm_rejection'))
+        ) {
+          allocatedRefundsClp += a.allocatedAmountClp;
+        }
+      }
+
+      let unallocatedOutflowsClp = 0;
+      for (const m of bucket.movements) {
+        if (m.direction === 'outflow' && !allocatedOutflowIds.has(m.id)) {
+          const isMarkedExpense = input.allocations.some(
+            (a) =>
+              a.movementId === m.id &&
+              a.allocationKind === 'human_resolution' &&
+              a.resolutionType === 'mark_non_payable_expense',
+          );
+          if (!isMarkedExpense) {
+            unallocatedOutflowsClp += m.amountClp;
+          }
+        }
+      }
+
+      const currencyDossiers = dossiers.filter((d) => d.currency === bucket.currency);
+      const bucketCountsByStatus: Record<BatchReconciliationStatus, number> = {
+        paid: 0,
+        partially_paid: 0,
+        confirmed_rejected: 0,
+        unknown: 0,
+        missing_evidence: 0,
+      };
+      let bucketPendingBalanceClp = 0;
+      for (const d of currencyDossiers) {
+        bucketCountsByStatus[d.status] += 1;
+        bucketPendingBalanceClp += d.remainingBalanceClp;
+      }
+
+      const netStatementOutflowsTotalClp = Math.max(
+        0,
+        statementOutflowsTotalClp - statementRefundsInflowsTotalClp,
+      );
+      const exportedBatchesTotalClp = totalExportedByCurrency.get(bucket.currency) ?? 0;
+
+      return {
+        accountKey: bucket.accountKey,
+        currency: bucket.currency,
+        windowStart: Number.isFinite(windowStartMs) ? new Date(windowStartMs).toISOString() : null,
+        windowEnd: Number.isFinite(windowEndMs) ? new Date(windowEndMs).toISOString() : null,
+        statementStatus: latest ? latest.status : 'missing',
+        snapshotCount: snaps.length,
+        latestSnapshotId: latest?.id ?? null,
+        exportedBatchesTotalClp,
+        statementOutflowsTotalClp,
+        statementRefundsInflowsTotalClp,
+        netStatementOutflowsTotalClp,
+        allocatedPaymentsClp,
+        allocatedRefundsClp,
+        netAllocatedClp: Math.max(0, allocatedPaymentsClp - allocatedRefundsClp),
+        unallocatedOutflowsClp,
+        differenceExportedVsNetObservedClp: exportedBatchesTotalClp - netStatementOutflowsTotalClp,
+        pendingBalanceClp: bucketPendingBalanceClp,
+        unresolvedAmbiguityCount: bucketUnresolvedAmbiguities,
+        countsByStatus: bucketCountsByStatus,
+        paymentInstructionsEmitted: 0,
+      };
+    });
+
+  return {
+    dossiers,
+    controlTotalsByAccount,
+    unresolvedAmbiguities,
+  };
+}

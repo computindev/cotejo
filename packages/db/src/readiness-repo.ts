@@ -33,6 +33,10 @@ import {
   findUnreconciledSupersededBatchesForObligationsInTx,
   resolveEntityRutInTx,
 } from './batch-revalidation-repo.js';
+import {
+  countUnresolvedBatchAmbiguitiesByObligationInTx,
+  loadConfirmedRefundsByObligationInTx,
+} from './batch-reconciliation-repo.js';
 import { loadPendingBankOutflowsInTx } from './reconciliation-repo.js';
 
 /**
@@ -542,6 +546,17 @@ export async function loadReadinessFactsInTx(
     }
   }
 
+  // Also include unresolved `ambiguous_hold` allocations from batch-statement reconciliation
+  // so repeat payment export & approval stay blocked while any ambiguity remains open.
+  const batchAmbiguities = await countUnresolvedBatchAmbiguitiesByObligationInTx(client, scope, ids);
+  for (const [oblId, count] of batchAmbiguities.entries()) {
+    ambiguousCountByObl.set(oblId, (ambiguousCountByObl.get(oblId) ?? 0) + count);
+  }
+
+  // Subtract confirmed refunds/rejections recorded in `reconciliation_allocations`
+  // so refunded/rejected invoices do not stay stuck as `pagada`.
+  const confirmedRefundsByObl = await loadConfirmedRefundsByObligationInTx(client, scope, ids);
+
   // Purchases (sii_rcv) completeness per obligation:
   // Held if the latest entity sii_rcv snapshot is partial/failed, OR if the obligation's
   // latest ingestion was followed by a partial/failed sii_rcv snapshot without a clean re-upload.
@@ -599,7 +614,13 @@ export async function loadReadinessFactsInTx(
     sourcesByAssessment.set(row.assessment_id, list);
   }
   const cnById = new Map(cnRes.rows.map((r) => [r.obligation_id, toSafeInt(r.total_clp)]));
-  const bankById = new Map(bankRes.rows.map((r) => [r.obligation_id, toSafeInt(r.total_clp)]));
+  const bankById = new Map(
+    bankRes.rows.map((r) => {
+      const grossBankPaid = toSafeInt(r.total_clp);
+      const refunded = confirmedRefundsByObl.get(r.obligation_id) ?? 0;
+      return [r.obligation_id, Math.max(0, grossBankPaid - refunded)] as const;
+    }),
+  );
   const cesById = new Map(cesRes.rows.map((r) => [r.obligation_id, r]));
   const decById = new Map(decRes.rows.map((r) => [r.obligation_id, r]));
   const boundStatusByDecId = await evaluateBoundDecisionsStatusInTx(

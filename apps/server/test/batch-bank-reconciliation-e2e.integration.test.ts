@@ -1,0 +1,645 @@
+import crypto from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import pg from 'pg';
+import { assertRuntimeRole, createPool, withTenantTx } from '@cotejo/db';
+import { createCotejoApp } from '../src/app.js';
+import { siiCessionsTxt } from './sii-fixtures.js';
+
+const ADMIN_URL =
+  process.env.DATABASE_ADMIN_URL ??
+  'postgres://postgres:postgres_dev_only@127.0.0.1:5439/cotejo_dev';
+const RUNTIME_URL =
+  process.env.DATABASE_URL ??
+  'postgres://app_runtime:app_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
+
+// Strictly synthetic Chilean RUTs (valid Modulo-11, never real companies)
+const ENTITY_RUT = '11111111-1';
+const SUPPLIER_A_RUT = '76111222-8';
+const SUPPLIER_B_RUT = '77111222-6';
+const SUPPLIER_C_RUT = '55555555-5';
+const WRONG_ENTITY_RUT = '22222222-2';
+
+describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RLS)', () => {
+  let adminPool: pg.Pool;
+  let runtimePool: pg.Pool;
+
+  const tenantA = crypto.randomUUID();
+  const entityA = crypto.randomUUID();
+  const tenantB = crypto.randomUUID();
+  const entityB = crypto.randomUUID();
+  const origin = 'http://localhost:5173';
+  const secret = 'issue21-batch-recon-signing-secret-32-chars!!';
+
+  let app: ReturnType<typeof createCotejoApp>;
+
+  const authA = {
+    authorization: 'Bearer cfo-a',
+    'content-type': 'application/json',
+    origin,
+  };
+  const viewerA = {
+    authorization: 'Bearer viewer-a',
+    'content-type': 'application/json',
+    origin,
+  };
+  const authB = {
+    authorization: 'Bearer cfo-b',
+    'content-type': 'application/json',
+    origin,
+  };
+
+  beforeAll(async () => {
+    adminPool = createPool(ADMIN_URL);
+    runtimePool = createPool(RUNTIME_URL);
+    await assertRuntimeRole(runtimePool);
+
+    await adminPool.query(
+      `INSERT INTO tenants (id, name) VALUES ($1, 'Sintetica A Corp'), ($2, 'Sintetica B Corp')`,
+      [tenantA, tenantB],
+    );
+    await adminPool.query(
+      `INSERT INTO legal_entities (tenant_id, id, legal_name, country_code)
+       VALUES ($1, $2, 'Empresa Sintetica A SpA', 'CL'),
+              ($3, $4, 'Empresa Sintetica B SpA', 'CL')`,
+      [tenantA, entityA, tenantB, entityB],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $5, 'CL_RUT', $6),
+              ($3, $4, $7, 'CL_RUT', '33333333-3')`,
+      [tenantA, entityA, tenantB, entityB, crypto.randomUUID(), ENTITY_RUT, crypto.randomUUID()],
+    );
+
+    app = createCotejoApp({
+      pool: runtimePool,
+      allowedOrigins: [origin],
+      webBaseUrl: origin,
+      draftSigningSecret: secret,
+      resolveSession: async (req) => {
+        const auth = req.headers.get('authorization');
+        if (auth === 'Bearer cfo-a') {
+          return {
+            actorId: 'cfo-a@sintetica.cl',
+            role: 'cfo',
+            scope: { tenantId: tenantA, legalEntityId: entityA },
+          };
+        }
+        if (auth === 'Bearer viewer-a') {
+          return {
+            actorId: 'viewer-a@sintetica.cl',
+            role: 'viewer',
+            scope: { tenantId: tenantA, legalEntityId: entityA },
+          };
+        }
+        if (auth === 'Bearer cfo-b') {
+          return {
+            actorId: 'cfo-b@sintetica.cl',
+            role: 'cfo',
+            scope: { tenantId: tenantB, legalEntityId: entityB },
+          };
+        }
+        return null;
+      },
+    });
+  });
+
+  afterAll(async () => {
+    await runtimePool.end();
+    await adminPool.end();
+  });
+
+  async function approveAllReady(obligationIds: string[]) {
+    const semRes = await app.request('/api/semaforo', {
+      headers: { authorization: 'Bearer cfo-a' },
+    });
+    expect(semRes.status).toBe(200);
+    const sem = (await semRes.json()) as {
+      items: Array<{ obligationId: string; cessionAssessmentId: string | null }>;
+    };
+    const assByObl = new Map(sem.items.map((i) => [i.obligationId, i.cessionAssessmentId]));
+
+    for (const oblId of obligationIds) {
+      const expectedAssessmentId = assByObl.get(oblId);
+      expect(expectedAssessmentId).toBeTruthy();
+      const decRes = await app.request('/api/decisions', {
+        method: 'POST',
+        headers: authA,
+        body: JSON.stringify({
+          obligationId: oblId,
+          expectedAssessmentId,
+          action: 'approve_for_payment',
+          idempotencyKey: `approve-${oblId}-${crypto.randomUUID()}`,
+          rationale: 'Aprobacion sintetica para pruebas Issue 21',
+        }),
+      });
+      expect(decRes.status).toBe(201);
+    }
+  }
+
+  it('enforces CSRF, RBAC, wrong-entity rejection (422), append-only privileges (42501 on UPDATE/DELETE), and cross-tenant FORCE RLS isolation', async () => {
+    // 1. CSRF check
+    const csrfRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer cfo-a',
+        'content-type': 'application/json',
+        origin: 'https://attacker.example',
+      },
+      body: JSON.stringify({ content: 'Fecha;Cargo\n01/06/2026;1000' }),
+    });
+    expect(csrfRes.status).toBe(403);
+    expect(((await csrfRes.json()) as { error: string }).error).toBe('CSRF_BLOCKED');
+
+    // 2. Viewer RBAC check
+    const viewerRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: viewerA,
+      body: JSON.stringify({ content: 'Fecha;Cargo\n01/06/2026;1000' }),
+    });
+    expect(viewerRes.status).toBe(403);
+
+    // 3. Wrong-entity statement upload fails closed with 422 UPLOAD_WRONG_ENTITY
+    const wrongEntityCsv = [
+      `RUT Titular;${WRONG_ENTITY_RUT}`,
+      'Fecha;Descripcion;Cargo;Abono;Nro Operacion',
+      '02/06/2026;TEF Factura 9001;500000;0;OP-WRONG-1',
+    ].join('\n');
+    const wrongRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: wrongEntityCsv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        status: 'complete',
+      }),
+    });
+    expect(wrongRes.status).toBe(422);
+    expect(((await wrongRes.json()) as { error: string }).error).toBe('UPLOAD_WRONG_ENTITY');
+
+    // 4. PG17 least-privilege immutability check: app_runtime MUST receive 42501 on UPDATE/DELETE
+    const tables = [
+      'bank_statement_movements',
+      'reconciliation_allocations',
+      'reconciliation_runs',
+    ] as const;
+
+    for (const table of tables) {
+      await expect(
+        withTenantTx(runtimePool, { tenantId: tenantA, legalEntityId: entityA }, async (client) => {
+          await client.query(`DELETE FROM ${table}`);
+        }),
+      ).rejects.toMatchObject({ code: '42501' });
+
+      await expect(
+        withTenantTx(runtimePool, { tenantId: tenantA, legalEntityId: entityA }, async (client) => {
+          await client.query(`UPDATE ${table} SET recorded_at = now()`);
+        }),
+      ).rejects.toMatchObject({ code: '42501' });
+    }
+  });
+
+  it('proves the complete Issue #21 lifecycle: partial statement -> missing_evidence, complete missing -> unknown, grouped payments, multiple installments + credit notes, re-import idempotency (identical pending balance & 0 payment instructions), confirmed rejection, ambiguity hold -> human resolution, and multi-account/multi-currency control totals', async () => {
+    const now = new Date();
+    const issuedDate = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+    const earlierIssuedDate = new Date(now.getTime() - 18 * 24 * 60 * 60 * 1000);
+    const fmtClDate = (d: Date) =>
+      `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${d.getUTCFullYear()}`;
+    const issueDateStr = fmtClDate(issuedDate);
+    const earlierIssueDateStr = fmtClDate(earlierIssuedDate);
+    const windowStart = new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000).toISOString();
+    const windowEnd = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+
+    // 1. Ingest synthetic RCV (6 payable DTE 33 + 1 DTE 61 credit note)
+    //    obl5 & obl6 are 16 days apart (outside 7-day duplicate window) from same supplier with same amount (250k)
+    const rcvCsv = [
+      'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+      `33;${SUPPLIER_A_RUT};Proveedor Alfa Sintetico SpA;9001;${issueDateStr};500000`,
+      `33;${SUPPLIER_B_RUT};Proveedor Beta Sintetico Ltda;9002;${issueDateStr};300000`,
+      `33;${SUPPLIER_C_RUT};Proveedor Gamma Sintetico S.A.;9003;${issueDateStr};1000000`,
+      `61;${SUPPLIER_C_RUT};Proveedor Gamma Sintetico S.A.;6903;${issueDateStr};200000`,
+      `33;${SUPPLIER_B_RUT};Proveedor Beta Sintetico Ltda;9004;${issueDateStr};450000`,
+      `33;${SUPPLIER_A_RUT};Proveedor Alfa Sintetico SpA;9005;${earlierIssueDateStr};250000`,
+      `33;${SUPPLIER_A_RUT};Proveedor Alfa Sintetico SpA;9006;${issueDateStr};250000`,
+    ].join('\n');
+
+    const rcvRes = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({ csv: rcvCsv }),
+    });
+    expect(rcvRes.status).toBe(200);
+    const rcvJson = (await rcvRes.json()) as {
+      results: Array<{ obligationId: string; folio: string }>;
+    };
+    const byFolio = new Map(rcvJson.results.map((r) => [r.folio, r.obligationId]));
+    const obl1 = byFolio.get('9001')!;
+    const obl2 = byFolio.get('9002')!;
+    const obl3 = byFolio.get('9003')!;
+    const cn3 = byFolio.get('6903')!;
+    const obl4 = byFolio.get('9004')!;
+    const obl5 = byFolio.get('9005')!;
+    const obl6 = byFolio.get('9006')!;
+
+    // Link DTE 61 credit note (200k) to obl3 (1,000k -> net payable 800k)
+    const linkRes = await app.request(`/api/obligations/${obl3}/credit-notes`, {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({ creditNoteObligationId: cn3 }),
+    });
+    expect(linkRes.status).toBe(201);
+
+    // Ingest fresh complete RPETC covering earlierIssuedDate through today so all 6 payables are clean
+    const rpetcCsv = siiCessionsTxt([], {
+      rut: ENTITY_RUT,
+      from: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+      to: new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+    });
+    const rpetcRes = await app.request('/api/ingest/rpetc', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        format: 'csv',
+        content: rpetcCsv,
+        status: 'complete',
+        validForHours: 24,
+        downloadedAt: new Date().toISOString(),
+        attestFreshDownload: true,
+      }),
+    });
+    expect(rpetcRes.status).toBe(200);
+
+    // Approve all 6 payables
+    await approveAllReady([obl1, obl2, obl3, obl4, obl5, obl6]);
+
+    // 2. Export Batch #1 (grouped: obl1 500k + obl2 300k = 800k) & Batch #2 (obl4 450k)
+    const exp1 = await app.request('/api/export/payment-batch', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({ obligationIds: [obl1, obl2] }),
+    });
+    expect(exp1.status).toBe(200);
+
+    const exp2 = await app.request('/api/export/payment-batch', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({ obligationIds: [obl4] }),
+    });
+    expect(exp2.status).toBe(200);
+
+    // 3. Import PARTIAL statement with NO movements -> missing_evidence (NEVER confirmed_rejected!)
+    const emptyHeaderCsv = 'Fecha;Descripcion;Cargo;Abono;Nro Operacion\n';
+    const partialImport = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: emptyHeaderCsv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'partial',
+      }),
+    });
+    expect(partialImport.status).toBe(200);
+    const partialJson = (await partialImport.json()) as {
+      dossiers: Array<{ obligationId: string; status: string; reasonCode: string; mayRepeatPayment: boolean }>;
+      paymentInstructionsEmitted: number;
+    };
+    expect(partialJson.paymentInstructionsEmitted).toBe(0);
+    const d1Partial = partialJson.dossiers.find((d) => d.obligationId === obl1)!;
+    expect(d1Partial.status).toBe('missing_evidence');
+    expect(d1Partial.reasonCode).toBe('BANK_STATEMENT_INCOMPLETE');
+    expect(d1Partial.mayRepeatPayment).toBe(false);
+
+    // Attempt to re-export obl1 with allowReexport: true while statement is partial -> MUST BLOCK (409)!
+    const reexpPartial = await app.request('/api/export/payment-batch', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({ obligationIds: [obl1], allowReexport: true }),
+    });
+    expect(reexpPartial.status).toBe(409);
+    const reexpPartialJson = (await reexpPartial.json()) as {
+      error: string;
+      blockedItems: Array<{ obligationId: string; reason: string }>;
+    };
+    expect(reexpPartialJson.error).toBe('PAYMENT_BATCH_BLOCKED');
+    expect(reexpPartialJson.blockedItems.some((b) => b.reason.startsWith('UNCERTAIN_BATCH_RECONCILIATION:missing_evidence:'))).toBe(true);
+
+    // 4. Import COMPLETE statement covering batch date with only an unrelated bank fee (no movement for obl1/obl2)
+    //    -> exported batch becomes `unknown` (still blocks repeat!)
+    const completeUnrelatedCsv = [
+      'Fecha;Descripcion;Cargo;Abono;Nro Operacion',
+      `${issueDateStr};Comision mantencion mensual cuenta;5000;0;OP-FEE-1`,
+    ].join('\n');
+    const completeEmptyImport = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: completeUnrelatedCsv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(completeEmptyImport.status).toBe(200);
+    const completeEmptyJson = (await completeEmptyImport.json()) as {
+      dossiers: Array<{ obligationId: string; status: string; reasonCode: string; mayRepeatPayment: boolean }>;
+    };
+    const d1Unknown = completeEmptyJson.dossiers.find((d) => d.obligationId === obl1)!;
+    expect(d1Unknown.status).toBe('unknown');
+    expect(d1Unknown.reasonCode).toBe('EXPORTED_BATCH_OUTCOME_UNCONFIRMED');
+    expect(d1Unknown.mayRepeatPayment).toBe(false);
+
+    const reexpUnknown = await app.request('/api/export/payment-batch', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({ obligationIds: [obl1], allowReexport: true }),
+    });
+    expect(reexpUnknown.status).toBe(409);
+    const reexpUnknownJson = (await reexpUnknown.json()) as {
+      blockedItems: Array<{ reason: string }>;
+    };
+    expect(reexpUnknownJson.blockedItems.some((b) => b.reason.startsWith('UNCERTAIN_BATCH_RECONCILIATION:unknown:'))).toBe(true);
+
+    // 5. Import statement with:
+    //    - grouped payment 800,000 CLP (matches Batch #1 -> obl1 + obl2 paid)
+    //    - installment #1 300,000 CLP + installment #2 500,000 CLP for obl3 (net payable 800k after CN 200k -> paid)
+    //    - outflow 450,000 CLP + rejection return 450,000 CLP for obl4 -> confirmed_rejected!
+    //    - ambiguous outflow 250,000 CLP for SUPPLIER_A_RUT (no folio -> matches obl5 & obl6 -> ambiguous_hold!)
+    const fullStatementCsv = [
+      'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+      `${issueDateStr};Pago nomina agrupada lote 1;800000;0;OP-GRP-1;`,
+      `${issueDateStr};Abono 1 Factura 9003;300000;0;OP-AB1-9003;${SUPPLIER_C_RUT}`,
+      `${issueDateStr};Abono 2 saldo Factura 9003;500000;0;OP-AB2-9003;${SUPPLIER_C_RUT}`,
+      `${issueDateStr};TEF Factura 9004;450000;0;OP-PAY-9004;${SUPPLIER_B_RUT}`,
+      `${issueDateStr};Devolucion por rechazo cuenta destino cerrada Factura 9004;0;450000;OP-REJ-9004;${SUPPLIER_B_RUT}`,
+      `${issueDateStr};Transferencia proveedor sin folio;250000;0;OP-AMB-A;${SUPPLIER_A_RUT}`,
+    ].join('\n');
+
+    const batchesBeforeImport = await app.request('/api/payment-batches', {
+      headers: { authorization: 'Bearer cfo-a' },
+    });
+    const batchCountBefore = ((await batchesBeforeImport.json()) as { count: number }).count;
+
+    const import1Res = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: fullStatementCsv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(import1Res.status).toBe(200);
+    const import1 = (await import1Res.json()) as {
+      insertedMovements: number;
+      deduplicatedMovements: number;
+      paymentInstructionsEmitted: number;
+      dossiers: Array<{
+        obligationId: string;
+        status: string;
+        remainingBalanceClp: number;
+        mayRepeatPayment: boolean;
+        grossPaidClp: number;
+        refundedClp: number;
+        linkedPaymentMovementIds: string[];
+        confirmedRejectionMovementIds: string[];
+        allocationHistory: unknown[];
+      }>;
+      controlTotalsByAccount: Array<{
+        accountKey: string;
+        currency: string;
+        statementOutflowsTotalClp: number;
+        statementRefundsInflowsTotalClp: number;
+        netStatementOutflowsTotalClp: number;
+        pendingBalanceClp: number;
+        unresolvedAmbiguityCount: number;
+        paymentInstructionsEmitted: number;
+      }>;
+      unresolvedAmbiguities: Array<{ id: string; movementId: string; candidateObligationIds: string[] }>;
+    };
+
+    expect(import1.insertedMovements).toBe(6);
+    expect(import1.deduplicatedMovements).toBe(0);
+    expect(import1.paymentInstructionsEmitted).toBe(0);
+
+    const dById = new Map(import1.dossiers.map((d) => [d.obligationId, d]));
+    expect(dById.get(obl1)!.status).toBe('paid');
+    expect(dById.get(obl1)!.remainingBalanceClp).toBe(0);
+    expect(dById.get(obl2)!.status).toBe('paid');
+    expect(dById.get(obl2)!.remainingBalanceClp).toBe(0);
+    expect(dById.get(obl3)!.status).toBe('paid');
+    expect(dById.get(obl3)!.remainingBalanceClp).toBe(0);
+    expect(dById.get(obl3)!.linkedPaymentMovementIds).toHaveLength(2);
+
+    // obl4: confirmed_rejected with immutable history preserved (both payment + rejection)
+    expect(dById.get(obl4)!.status).toBe('confirmed_rejected');
+    expect(dById.get(obl4)!.mayRepeatPayment).toBe(true);
+    expect(dById.get(obl4)!.grossPaidClp).toBe(450_000);
+    expect(dById.get(obl4)!.refundedClp).toBe(450_000);
+    expect(dById.get(obl4)!.remainingBalanceClp).toBe(450_000);
+    expect(dById.get(obl4)!.allocationHistory).toHaveLength(2);
+
+    // obl5 & obl6: ambiguous_hold
+    expect(import1.unresolvedAmbiguities).toHaveLength(1);
+    const ambMovementId = import1.unresolvedAmbiguities[0]!.movementId;
+    expect(dById.get(obl5)!.status).toBe('unknown');
+    expect(dById.get(obl6)!.status).toBe('unknown');
+
+    // 6. CLOSURE EVIDENCE: re-importing the EXACT SAME statement file produces IDENTICAL
+    //    pending balances per obligation and per (accountKey, currency), and ZERO payment instructions!
+    const import2Res = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: fullStatementCsv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(import2Res.status).toBe(200);
+    const import2 = (await import2Res.json()) as typeof import1;
+
+    expect(import2.insertedMovements).toBe(0);
+    expect(import2.deduplicatedMovements).toBe(6);
+    expect(import2.paymentInstructionsEmitted).toBe(0);
+    expect(import2.dossiers.map((d) => [d.obligationId, d.status, d.remainingBalanceClp])).toEqual(
+      import1.dossiers.map((d) => [d.obligationId, d.status, d.remainingBalanceClp]),
+    );
+    const clp1 = import1.controlTotalsByAccount.find((c) => c.accountKey === 'cta-clp-01' && c.currency === 'CLP')!;
+    const clp2 = import2.controlTotalsByAccount.find((c) => c.accountKey === 'cta-clp-01' && c.currency === 'CLP')!;
+    expect(clp2.pendingBalanceClp).toBe(clp1.pendingBalanceClp);
+    expect(clp2.statementOutflowsTotalClp).toBe(clp1.statementOutflowsTotalClp);
+    expect(clp2.netStatementOutflowsTotalClp).toBe(clp1.netStatementOutflowsTotalClp);
+    expect(clp2.paymentInstructionsEmitted).toBe(0);
+
+    // Verify ZERO payment batches were emitted automatically by statement imports
+    const batchesAfterImport = await app.request('/api/payment-batches', {
+      headers: { authorization: 'Bearer cfo-a' },
+    });
+    expect(((await batchesAfterImport.json()) as { count: number }).count).toBe(batchCountBefore);
+
+    // 7. Ambiguity blocks export of BOTH obl5 and obl6 EVEN WITH allowReexport: true
+    const blockedAmbExport = await app.request('/api/export/payment-batch', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({ obligationIds: [obl6], allowReexport: true }),
+    });
+    expect(blockedAmbExport.status).toBe(409);
+    const blockedAmbJson = (await blockedAmbExport.json()) as {
+      blockedItems: Array<{ obligationId: string; reason: string }>;
+    };
+    expect(blockedAmbJson.blockedItems.map((b) => b.reason)).toContain('AMBIGUOUS_BANK_PAYMENT');
+
+    // 8. Cross-tenant isolation: Tenant B CANNOT view Tenant A's dossiers or resolve Tenant A's movement
+    const tenantBOverview = await app.request('/api/reconciliation/batches', {
+      headers: { authorization: 'Bearer cfo-b' },
+    });
+    expect(tenantBOverview.status).toBe(200);
+    expect(((await tenantBOverview.json()) as { dossiers: unknown[] }).dossiers).toHaveLength(0);
+
+    const tenantBResolve = await app.request('/api/reconciliation/resolutions', {
+      method: 'POST',
+      headers: authB,
+      body: JSON.stringify({
+        movementId: ambMovementId,
+        resolutionType: 'assign_obligations',
+        allocations: [{ obligationId: obl5, amountClp: 250_000 }],
+        causeCode: 'CROSS_TENANT_ATTEMPT',
+        rationale: 'Intento cruzado que debe fallar por RLS',
+      }),
+    });
+    expect(tenantBResolve.status).toBe(404);
+
+    // 9. Human resolves ambiguity for Tenant A -> assigns movement to obl5 with cause & rationale
+    const resolveRes = await app.request('/api/reconciliation/resolutions', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        movementId: ambMovementId,
+        resolutionType: 'assign_obligations',
+        allocations: [{ obligationId: obl5, amountClp: 250_000 }],
+        causeCode: 'SUPPLIER_CONFIRMATION_EMAIL',
+        rationale: 'Proveedor confirmo aplicacion de transferencia OP-AMB-A a factura 9005',
+      }),
+    });
+    expect(resolveRes.status).toBe(201);
+    const resolved = (await resolveRes.json()) as {
+      unresolvedAmbiguities: unknown[];
+      reevaluatedObligationIds: string[];
+      paymentInstructionsEmitted: number;
+      dossiers: Array<{ obligationId: string; status: string; remainingBalanceClp: number }>;
+    };
+    expect(resolved.paymentInstructionsEmitted).toBe(0);
+    expect(resolved.unresolvedAmbiguities).toHaveLength(0);
+    expect(resolved.reevaluatedObligationIds).toContain(obl5);
+    expect(resolved.reevaluatedObligationIds).toContain(obl6);
+    expect(resolved.dossiers.find((d) => d.obligationId === obl5)!.status).toBe('paid');
+    expect(resolved.dossiers.find((d) => d.obligationId === obl6)!.remainingBalanceClp).toBe(250_000);
+
+    // Re-resolving the same movement fails closed with 409 MOVEMENT_ALREADY_RESOLVED
+    const duplicateResolve = await app.request('/api/reconciliation/resolutions', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        movementId: ambMovementId,
+        resolutionType: 'assign_obligations',
+        allocations: [{ obligationId: obl6, amountClp: 250_000 }],
+        causeCode: 'DUPLICATE_RESOLUTION',
+        rationale: 'Segundo intento que debe fallar 409',
+      }),
+    });
+    expect(duplicateResolve.status).toBe(409);
+
+    // Single-obligation dossier endpoint preserves append-only history
+    const obl5DossierRes = await app.request(`/api/obligations/${obl5}/reconciliation-dossier`, {
+      headers: { authorization: 'Bearer cfo-a' },
+    });
+    expect(obl5DossierRes.status).toBe(200);
+    const obl5Dossier = (await obl5DossierRes.json()) as {
+      status: string;
+      remainingBalanceClp: number;
+      allocationHistory: Array<{ allocationKind: string; causeCode: string }>;
+    };
+    expect(obl5Dossier.status).toBe('paid');
+    expect(obl5Dossier.remainingBalanceClp).toBe(0);
+    expect(obl5Dossier.allocationHistory.some((a) => a.allocationKind === 'human_resolution' && a.causeCode === 'SUPPLIER_CONFIRMATION_EMAIL')).toBe(true);
+
+    // After ambiguity is resolved, obl6 IS now exportable, AND obl4 (confirmed_rejected) CAN be explicitly re-exported!
+    const exportObl6 = await app.request('/api/export/payment-batch', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({ obligationIds: [obl6] }),
+    });
+    expect(exportObl6.status).toBe(200);
+
+    const reexportConfirmedRejected = await app.request('/api/export/payment-batch', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({ obligationIds: [obl4], allowReexport: true }),
+    });
+    expect(reexportConfirmedRejected.status).toBe(200);
+
+    // 10. Multi-account / multi-currency control totals (USD account stays isolated from CLP)
+    const usdCsv = [
+      'Fecha;Descripcion;Cargo;Abono;Nro Operacion',
+      `${issueDateStr};Wire USD servicio internacional;1000;0;OP-USD-1`,
+    ].join('\n');
+    const usdRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: usdCsv,
+        accountKey: 'cta-usd-02',
+        currency: 'USD',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(usdRes.status).toBe(200);
+
+    const overviewRes = await app.request('/api/reconciliation/batches', {
+      headers: { authorization: 'Bearer cfo-a' },
+    });
+    expect(overviewRes.status).toBe(200);
+    const overview = (await overviewRes.json()) as {
+      controlTotalsByAccount: Array<{
+        accountKey: string;
+        currency: string;
+        statementOutflowsTotalClp: number;
+        unallocatedOutflowsClp: number;
+        paymentInstructionsEmitted: number;
+      }>;
+      paymentInstructionsEmitted: number;
+    };
+    expect(overview.paymentInstructionsEmitted).toBe(0);
+    expect(overview.controlTotalsByAccount.map((c) => `${c.accountKey}:${c.currency}`)).toEqual([
+      'cta-clp-01:CLP',
+      'cta-usd-02:USD',
+    ]);
+    const usdTotals = overview.controlTotalsByAccount.find((c) => c.currency === 'USD')!;
+    expect(usdTotals.statementOutflowsTotalClp).toBe(1000);
+    expect(usdTotals.unallocatedOutflowsClp).toBe(1000);
+    expect(usdTotals.paymentInstructionsEmitted).toBe(0);
+
+    // Query filtering by accountKey & currency
+    const filteredRes = await app.request(
+      '/api/reconciliation/batches?accountKey=cta-usd-02&currency=USD',
+      { headers: { authorization: 'Bearer cfo-a' } },
+    );
+    expect(filteredRes.status).toBe(200);
+    const filtered = (await filteredRes.json()) as { controlTotalsByAccount: Array<{ currency: string }> };
+    expect(filtered.controlTotalsByAccount).toHaveLength(1);
+    expect(filtered.controlTotalsByAccount[0]!.currency).toBe('USD');
+  });
+});

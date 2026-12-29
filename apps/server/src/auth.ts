@@ -10,6 +10,7 @@ import {
   type TenantScope,
   type UserMembership,
 } from '@cotejo/db';
+import { REVIEW_PROPOSAL_ROLES } from './http.js';
 
 export const ACTIVE_ENTITY_COOKIE_NAME = 'cotejo_active_entity';
 
@@ -287,11 +288,14 @@ export async function resolveMcpAuth(
     return null;
   }
 
+  const canProposeDrafts = (REVIEW_PROPOSAL_ROLES as readonly string[]).includes(
+    human.activeMembership.role,
+  );
   return {
     actorId: human.user.email,
     userId: human.user.id,
     role: human.activeMembership.role,
-    scopes: ['mcp:read', 'mcp:draft'],
+    scopes: canProposeDrafts ? ['mcp:read', 'mcp:draft'] : ['mcp:read'],
     scope: {
       tenantId: human.activeMembership.tenantId,
       legalEntityId: human.activeMembership.legalEntityId,

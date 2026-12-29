@@ -413,16 +413,26 @@ export function createCotejoApp(options: CreateServerOptions) {
   );
 
   // Explicit CSRF protection on all mutating /api/* routes (including JSON & Better-auth mutations)
-  app.use('/api/*', jsonCsrfGuard(allowedOrigins));
+  const csrfGuard = jsonCsrfGuard(allowedOrigins);
+  app.use('/api/*', csrfGuard);
+
+  // Explicit CSRF protection on mutating cookie-authenticated /mcp requests; non-browser
+  // `Authorization: Bearer ...` MCP API key callers do not rely on ambient cookies/Origin.
+  app.use('/mcp', async (c, next) => {
+    if (/^Bearer\s+\S+/i.test(c.req.header('authorization')?.trim() ?? '')) {
+      await next();
+      return;
+    }
+    return csrfGuard(c, next);
+  });
 
   // 5 MiB files travel as base64 JSON (~7 MB), aligned with PORTABLE_EXPORT_MAX_BYTES (8 MiB).
-  app.use(
-    '/api/*',
-    bodyLimit({
-      maxSize: PORTABLE_EXPORT_MAX_BYTES,
-      onError: (c) => c.json({ error: 'PAYLOAD_TOO_LARGE' }, 413),
-    }),
-  );
+  const payloadBodyLimit = bodyLimit({
+    maxSize: PORTABLE_EXPORT_MAX_BYTES,
+    onError: (c) => c.json({ error: 'PAYLOAD_TOO_LARGE' }, 413),
+  });
+  app.use('/api/*', payloadBodyLimit);
+  app.use('/mcp', payloadBodyLimit);
 
   // Authenticated session + tenant/entity scope resolution for domain /api/* routes
   app.use('/api/*', async (c, next) => {
@@ -1542,15 +1552,28 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
 
     const baseMcpScopes: McpApiKeyScope[] = session.scopes ?? ['mcp:read', 'mcp:draft'];
-    // Enforce invitation capability ceiling on MCP: require a single valid grant with BOTH
-    // a review-capable role and the `review` capability to keep `mcp:draft`.
+    const isScopedMcpApiKey =
+      hasBetterAuth &&
+      !resolveMcpSession &&
+      /^Bearer\s+\S+/i.test(c.req.header('authorization')?.trim() ?? '') &&
+      session.actorId.startsWith('mcp-key:');
+    // Enforce both invitation capability ceiling and direct-membership role boundary on MCP:
+    // - When entity invitations are active, require a single valid grant with BOTH a
+    //   review-capable role and the `review` capability to keep `mcp:draft`.
+    // - For direct-membership cookie/human sessions (non-API-key), require a review-capable role
+    //   (`REVIEW_PROPOSAL_ROLES`) when a role is present.
+    const roleAllowsDraft =
+      isScopedMcpApiKey ||
+      session.role === undefined ||
+      (REVIEW_PROPOSAL_ROLES as readonly string[]).includes(session.role);
     const hasReviewGrant = mcpGuard.effectiveGrants
       ? mcpGuard.effectiveGrants.some(
           (g) =>
             (REVIEW_PROPOSAL_ROLES as readonly string[]).includes(g.role) &&
             g.capabilities.includes('review'),
         )
-      : !mcpGuard.effectiveCapabilities || mcpGuard.effectiveCapabilities.includes('review');
+      : roleAllowsDraft &&
+        (!mcpGuard.effectiveCapabilities || mcpGuard.effectiveCapabilities.includes('review'));
     const mcpScopes: McpApiKeyScope[] = hasReviewGrant
       ? baseMcpScopes
       : baseMcpScopes.filter((s) => s !== 'mcp:draft');

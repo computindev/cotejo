@@ -3,6 +3,7 @@ import type pg from 'pg';
 import { z } from 'zod';
 import { CopilotDecisionActionSchema, formatApprovalDigest } from '@cotejo/core';
 import {
+  evaluateUserEntityInvitation,
   findDecisionByIdempotencyKey,
   getEntityProfile,
   loadSemaforo,
@@ -91,16 +92,25 @@ export function registerReviewRoutes(app: CotejoHono, options: ReviewRoutesOptio
     ) {
       return { ok: true, draft };
     }
-    const membership =
-      authPool && session.userId
-        ? await verifyUserMembership(authPool, session.userId, scope)
-        : null;
+    let switchTo: { tenantId: string; legalEntityId: string; legalName: string } | null = null;
+    if (authPool && session.userId) {
+      const membership = await verifyUserMembership(authPool, session.userId, scope);
+      if (membership) {
+        const invCheck = await evaluateUserEntityInvitation(pool, scope, {
+          userId: session.userId,
+          requiredCapability: 'read',
+        });
+        if (!invCheck || invCheck.evaluation.allowed) {
+          switchTo = { ...scope, legalName: membership.legalName };
+        }
+      }
+    }
     return {
       ok: false,
       status: 403,
       body: {
         error: 'DRAFT_SCOPE_MISMATCH',
-        ...(membership ? { switchTo: { ...scope, legalName: membership.legalName } } : {}),
+        ...(switchTo ? { switchTo } : {}),
       },
     };
   }

@@ -235,6 +235,7 @@ describe('Full Batch Export Revalidation E2E — Vision Scenario 34 -> 31 -> 30 
       app.request('/mcp', {
         method: 'POST',
         headers: {
+          origin: ORIGIN,
           'x-test-actor': 'cfo-lago',
           'content-type': 'application/json',
           accept: 'application/json, text/event-stream',

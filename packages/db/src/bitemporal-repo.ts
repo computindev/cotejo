@@ -16,6 +16,7 @@ import {
   evaluateBoundDecisionsStatusInTx,
   invalidateActiveApprovalBindingsInTx,
 } from './approval-binding-repo.js';
+import { markExportedBatchesSupersededInTx } from './batch-revalidation-repo.js';
 import { loadReadinessFactsInTx } from './readiness-repo.js';
 import { rematchPendingBankOutflowsInTx } from './reconciliation-repo.js';
 
@@ -767,6 +768,21 @@ export async function recordRpetcBatchAtomic(
               causedByAssessmentId: row.id,
             });
           }
+
+          const cededRows = assessmentRows
+            .filter((row) => row.assessment.result === 'exception')
+            .map((row) => ({
+              obligationId: row.obligationId,
+              assessmentId: row.id,
+              reasonCode: row.assessment.reasonCode,
+            }));
+          if (cededRows.length > 0) {
+            await markExportedBatchesSupersededInTx(client, scope, {
+              affected: cededRows,
+              actorId: 'system:cession-recheck',
+              now: evalNow,
+            });
+          }
         }
       } else {
         for (const obligationId of uniqueMatchedIds) {
@@ -1097,6 +1113,14 @@ async function evaluateAndPersistCessionInTx(
     now,
     causedByAssessmentId: assessmentId,
   });
+
+  if (assessment.result === 'exception') {
+    await markExportedBatchesSupersededInTx(client, scope, {
+      affected: [{ obligationId, assessmentId, reasonCode: assessment.reasonCode }],
+      actorId: 'system:cession-recheck',
+      now,
+    });
+  }
 
   return {
     id: assessmentId,

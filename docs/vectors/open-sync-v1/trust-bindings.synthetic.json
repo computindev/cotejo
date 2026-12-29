@@ -1,0 +1,211 @@
+{
+  "schemaVersion": "cotejo.open_sync_conformance_bindings.v1",
+  "syntheticOnly": true,
+  "disclosureContractDigestSha256": "a40ebbd81875cfdb18d0e72bfd2e29f2d41976f89bb12e6751e106a4ce1e69d8",
+  "bindings": [
+    {
+      "protocolVersion": "cotejo.open_sync.v1",
+      "bindingId": "aaaa0001-0000-4000-8000-000000000001",
+      "tenantId": "11111111-1111-4111-8111-111111111111",
+      "legalEntityId": "22222222-2222-4222-8222-222222222222",
+      "deviceId": "dev-alpha-01",
+      "deviceLabel": "Synthetic Phone Alpha 1",
+      "actorId": "owner-alpha@synthetic.example",
+      "environment": "local_simulator",
+      "publicKeyJwk": {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "nh7ikErnt0DuhuMV0x70k5FsZf4R1OnXGJI6bD4F0G0"
+      },
+      "keyThumbprint": "6vA_Yuk53BFqQxkm2P4_jtEdynR-M0Bh9Q18uPGtCLo",
+      "visibleScope": {
+        "allowedFields": [
+          "version",
+          "caseId",
+          "state",
+          "revision",
+          "validUntil"
+        ],
+        "operations": [
+          "sync_status_publish"
+        ],
+        "bindingApprovalRemainsLocal": true,
+        "cloudCanChooseDestination": false,
+        "cloudCanSignForUser": false,
+        "cloudCanOrderExecution": false,
+        "validFrom": "2026-04-01T09:00:00.000Z",
+        "validUntil": "2027-04-01T09:00:00.000Z"
+      },
+      "strongConfirmation": {
+        "method": "passkey_webauthn",
+        "challengeHash": "950629825101f66ce1b5e39c50ccd6f4e8a65e33663c4537784c7a28c962940b",
+        "confirmedByActorId": "owner-alpha@synthetic.example",
+        "confirmedAt": "2026-04-01T09:58:00.000Z",
+        "confirmationDigest": "0f6b13e503d12e5be9debe70c3cc9a82df627d0d1199fb8e8e4382c7643f51b5"
+      },
+      "disclosureAcknowledgement": {
+        "schemaVersion": "cotejo.open_sync_disclosure.v1",
+        "contractDigestSha256": "a40ebbd81875cfdb18d0e72bfd2e29f2d41976f89bb12e6751e106a4ce1e69d8",
+        "acknowledgedByActorId": "owner-alpha@synthetic.example",
+        "acknowledgedAt": "2026-04-01T09:57:00.000Z"
+      },
+      "boundAt": "2026-04-01T10:00:00.000Z",
+      "status": "active",
+      "statusChangedAt": "2026-04-01T10:00:00.000Z",
+      "statusReason": null
+    },
+    {
+      "protocolVersion": "cotejo.open_sync.v1",
+      "bindingId": "aaaa0002-0000-4000-8000-000000000002",
+      "tenantId": "11111111-1111-4111-8111-111111111111",
+      "legalEntityId": "22222222-2222-4222-8222-222222222222",
+      "deviceId": "dev-alpha-02",
+      "deviceLabel": "Synthetic Desktop Alpha 2",
+      "actorId": "owner-alpha@synthetic.example",
+      "environment": "local_simulator",
+      "publicKeyJwk": {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "nzTrD8FhDbohwNKyhqbClLk7Aq8Jn4phHzIES3x3R8w"
+      },
+      "keyThumbprint": "XWElGmrOFbWDmUG1MoSyep4zb7enmZ2CKax5f0a6g6w",
+      "visibleScope": {
+        "allowedFields": [
+          "version",
+          "caseId",
+          "state",
+          "revision",
+          "validUntil"
+        ],
+        "operations": [
+          "sync_status_publish"
+        ],
+        "bindingApprovalRemainsLocal": true,
+        "cloudCanChooseDestination": false,
+        "cloudCanSignForUser": false,
+        "cloudCanOrderExecution": false,
+        "validFrom": "2026-04-01T09:00:00.000Z",
+        "validUntil": "2027-04-01T09:00:00.000Z"
+      },
+      "strongConfirmation": {
+        "method": "passkey_webauthn",
+        "challengeHash": "71552a4fe98b3bde95f5b378872531dc86c685d6dcb6953b6f8d87fd058465a3",
+        "confirmedByActorId": "owner-alpha@synthetic.example",
+        "confirmedAt": "2026-04-01T09:58:00.000Z",
+        "confirmationDigest": "82d74f1c55edebfb3d0cb0ea4c5c1bc4dcfa4102dff941969342307f6de68bfc"
+      },
+      "disclosureAcknowledgement": {
+        "schemaVersion": "cotejo.open_sync_disclosure.v1",
+        "contractDigestSha256": "a40ebbd81875cfdb18d0e72bfd2e29f2d41976f89bb12e6751e106a4ce1e69d8",
+        "acknowledgedByActorId": "owner-alpha@synthetic.example",
+        "acknowledgedAt": "2026-04-01T09:57:00.000Z"
+      },
+      "boundAt": "2026-04-01T10:00:00.000Z",
+      "status": "active",
+      "statusChangedAt": "2026-04-01T10:00:00.000Z",
+      "statusReason": null
+    },
+    {
+      "protocolVersion": "cotejo.open_sync.v1",
+      "bindingId": "bbbb0001-0000-4000-8000-000000000001",
+      "tenantId": "33333333-3333-4333-8333-333333333333",
+      "legalEntityId": "44444444-4444-4444-8444-444444444444",
+      "deviceId": "dev-beta-01",
+      "deviceLabel": "Synthetic Phone Beta 1",
+      "actorId": "owner-beta@synthetic.example",
+      "environment": "local_simulator",
+      "publicKeyJwk": {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "ExYsep0UmviQVrIQBynSybtB--3i87VKyWMG6krQA0o"
+      },
+      "keyThumbprint": "RHUpxgY3EXVYeZhhK3I8Ohh8zSg6ZXkRG4s5SLs7zoE",
+      "visibleScope": {
+        "allowedFields": [
+          "version",
+          "caseId",
+          "state",
+          "revision",
+          "validUntil"
+        ],
+        "operations": [
+          "sync_status_publish"
+        ],
+        "bindingApprovalRemainsLocal": true,
+        "cloudCanChooseDestination": false,
+        "cloudCanSignForUser": false,
+        "cloudCanOrderExecution": false,
+        "validFrom": "2026-04-01T09:00:00.000Z",
+        "validUntil": "2027-04-01T09:00:00.000Z"
+      },
+      "strongConfirmation": {
+        "method": "passkey_webauthn",
+        "challengeHash": "c65886a38c85716458321010e1f95a86015dcc9cd2d0f9843c0e3c77a76e5fa0",
+        "confirmedByActorId": "owner-beta@synthetic.example",
+        "confirmedAt": "2026-04-01T09:58:00.000Z",
+        "confirmationDigest": "72f4a531880ec0d1014043900d1cbf31f416bed03ea27484a7ea1ce7cb2ba890"
+      },
+      "disclosureAcknowledgement": {
+        "schemaVersion": "cotejo.open_sync_disclosure.v1",
+        "contractDigestSha256": "a40ebbd81875cfdb18d0e72bfd2e29f2d41976f89bb12e6751e106a4ce1e69d8",
+        "acknowledgedByActorId": "owner-beta@synthetic.example",
+        "acknowledgedAt": "2026-04-01T09:57:00.000Z"
+      },
+      "boundAt": "2026-04-01T10:00:00.000Z",
+      "status": "active",
+      "statusChangedAt": "2026-04-01T10:00:00.000Z",
+      "statusReason": null
+    },
+    {
+      "protocolVersion": "cotejo.open_sync.v1",
+      "bindingId": "bbbb0002-0000-4000-8000-000000000002",
+      "tenantId": "33333333-3333-4333-8333-333333333333",
+      "legalEntityId": "44444444-4444-4444-8444-444444444444",
+      "deviceId": "dev-beta-02",
+      "deviceLabel": "Synthetic Desktop Beta 2",
+      "actorId": "owner-beta@synthetic.example",
+      "environment": "local_simulator",
+      "publicKeyJwk": {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": "DcXg1QBIJBuNRzKGiae9g4wwFD4loz77P9Mknx-1l4E"
+      },
+      "keyThumbprint": "Lx1r4MdZZXCOEgCGRGEZZncBIluA4lLiT5f27dgFHlQ",
+      "visibleScope": {
+        "allowedFields": [
+          "version",
+          "caseId",
+          "state",
+          "revision",
+          "validUntil"
+        ],
+        "operations": [
+          "sync_status_publish"
+        ],
+        "bindingApprovalRemainsLocal": true,
+        "cloudCanChooseDestination": false,
+        "cloudCanSignForUser": false,
+        "cloudCanOrderExecution": false,
+        "validFrom": "2026-04-01T09:00:00.000Z",
+        "validUntil": "2027-04-01T09:00:00.000Z"
+      },
+      "strongConfirmation": {
+        "method": "passkey_webauthn",
+        "challengeHash": "655fecca380f679b8a9872d66a1d63bb43c3dee275a50cf50e33898e2ff55c67",
+        "confirmedByActorId": "owner-beta@synthetic.example",
+        "confirmedAt": "2026-04-01T09:58:00.000Z",
+        "confirmationDigest": "33c846c7334d89dd245fe1a9e8818e42778c977f02359dcd7c960bcae50039f4"
+      },
+      "disclosureAcknowledgement": {
+        "schemaVersion": "cotejo.open_sync_disclosure.v1",
+        "contractDigestSha256": "a40ebbd81875cfdb18d0e72bfd2e29f2d41976f89bb12e6751e106a4ce1e69d8",
+        "acknowledgedByActorId": "owner-beta@synthetic.example",
+        "acknowledgedAt": "2026-04-01T09:57:00.000Z"
+      },
+      "boundAt": "2026-04-01T10:00:00.000Z",
+      "status": "active",
+      "statusChangedAt": "2026-04-01T10:00:00.000Z",
+      "statusReason": null
+    }
+  ]
+}

@@ -1,61 +1,62 @@
 import crypto from 'node:crypto';
 import type pg from 'pg';
 import {
-  computeEffectiveAllocationTotals,
   evaluateReconciliationControl,
   matchBankTransactionsToObligations,
   type AmbiguousMatchReason,
   type BankTransactionInput,
-  type BankTransactionMatchStrategy,
   type CessionEvidence,
   type ControlResult,
   type CreditNoteAdjustment,
   type DocumentType,
   type Obligation,
   type PriorDecision,
-  type ReconciliationAllocationKind,
-  type ReconciliationAssessment,
-  type ReconciliationResolutionType,
   type SourceCoverageStatus,
-  type SourceSnapshot,
 } from '@cotejo/core';
 import { withTenantTx, type TenantScope } from './client.js';
 import { invalidateActiveApprovalBindingsInTx } from './approval-binding-repo.js';
 import { RECORDED_BY_MAX_LENGTH, normalizeOptionalText } from './bitemporal-repo.js';
+import {
+  BANK_RECONCILIATION_CONTROL_KEY,
+  applyConfirmedRefundOffsetsToBankTxInputs,
+  buildPersistedOccurrenceKeys,
+  coalesceVerifiedInstallmentOutflows,
+  dedupKeyForTx,
+  isSyntheticFitId,
+  loadClpBankSnapshotsInTx,
+  loadEffectiveRefundAttributionInTx,
+  loadEffectiveRefundOffsetsInTx,
+  loadInstallmentBackedObligationIdsInTx,
+  mapBankTxEvidenceToInput,
+  normalizeRutComparable,
+  occurrenceDedupKey,
+  persistReconciliationAssessmentInTx,
+  projectEffectiveBankTxInputsInTx,
+  type BankTxEvidencePayload,
+  type BankTxEvidenceRow,
+  type EffectiveRefundAttribution,
+  type IngestBankTransactionRecord,
+  type LatestBankSnapshotSummary,
+  type PersistedReconciliationAssessment,
+} from './bank-evidence-projection.js';
+
+export {
+  BANK_RECONCILIATION_CONTROL_KEY,
+  applyConfirmedRefundOffsetsToBankTxInputs,
+  coalesceVerifiedInstallmentOutflows,
+  isSyntheticFitId,
+  loadEffectiveRefundAttributionInTx,
+  loadEffectiveRefundOffsetsInTx,
+  loadInstallmentBackedObligationIdsInTx,
+  type BankTxEvidencePayload,
+  type EffectiveRefundAttribution,
+  type IngestBankTransactionRecord,
+  type LatestBankSnapshotSummary,
+  type PersistedReconciliationAssessment,
+};
 
 function normalizeRecordedBy(raw: string | null | undefined): string | null {
   return normalizeOptionalText(raw, RECORDED_BY_MAX_LENGTH);
-}
-
-export const BANK_RECONCILIATION_CONTROL_KEY = 'cl.bank.reconciliation' as const;
-
-export interface BankTxEvidencePayload {
-  txId: string;
-  fitId: string;
-  rawHash?: string;
-  direction: 'outflow' | 'inflow';
-  amountClp: number;
-  postedAt: string;
-  counterpartyRut: string | null;
-  counterpartyName: string;
-  description: string;
-  referenceFolio: string | null;
-  matchStrategy: BankTransactionMatchStrategy;
-  reversed?: boolean;
-  /**
-   * M10: 0-based occurrence of `rawHash` within its source statement. Together with
-   * `rawHash` it forms the cross-statement dedup key for synthetic (row-index) FITIDs.
-   */
-  occurrenceIndex?: number;
-  /** Optional bank account scope when mirrored from multi-account batch reconciliation. */
-  accountKey?: string;
-}
-
-export interface IngestBankTransactionRecord
-  extends Omit<BankTransactionInput, 'sourceSnapshotId' | 'recordedAt'> {
-  sourceSnapshotId?: string | undefined;
-  recordedAt?: Date | undefined;
-  rawHash?: string | undefined;
 }
 
 export interface IngestBankStatementInput {
@@ -66,14 +67,6 @@ export interface IngestBankStatementInput {
   effectiveAt: Date;
   /** M10: optional provenance persisted to `source_snapshots.recorded_by`. */
   recordedBy?: string | null;
-}
-
-export interface PersistedReconciliationAssessment {
-  id: string;
-  obligationId: string;
-  folio: string;
-  assessment: ReconciliationAssessment;
-  recordedAt: Date;
 }
 
 export interface UnmatchedBankTransactionSummary {
@@ -122,14 +115,6 @@ export interface LinkCreditNoteResult {
   targetObligationId: string;
   creditNoteObligationId: string;
   assessment: PersistedReconciliationAssessment;
-}
-
-export interface LatestBankSnapshotSummary {
-  id: string;
-  status: SourceCoverageStatus;
-  effectiveAt: Date;
-  validUntil: Date;
-  recordedAt: Date;
 }
 
 export interface ReconciliationLinkedCreditNote {
@@ -205,15 +190,6 @@ interface CreditNoteLinkRow {
   cn_recorded_at: Date;
 }
 
-interface BankTxEvidenceRow {
-  id: string;
-  obligation_id: string;
-  source_snapshot_id: string;
-  payload: BankTxEvidencePayload;
-  effective_at: Date;
-  recorded_at: Date;
-}
-
 interface CessionEvidenceRow {
   id: string;
   obligation_id: string;
@@ -221,37 +197,6 @@ interface CessionEvidenceRow {
   payload: { cessionaireRut: string; cessionaireName: string };
   effective_at: Date;
   recorded_at: Date;
-}
-
-interface SnapshotRow {
-  id: string;
-  source: SourceSnapshot['source'];
-  status: SourceSnapshot['status'];
-  effective_at: Date;
-  recorded_at: Date;
-  valid_until: Date;
-}
-
-/**
- * Control #2 exceptions representing an active payment conflict that MUST
- * supersede prior `approve_for_payment` decisions (`superseded_by_recheck`).
- * Note: `PAYMENT_NOT_FOUND_IN_STATEMENT` is intentionally excluded because an
- * approved-but-not-yet-paid invoice has not hit the bank statement yet.
- */
-const SUPERSEDING_RECONCILIATION_REASON_CODES: ReadonlySet<string> = new Set([
-  'DUPLICATE_PAYMENT_DETECTED',
-  'OVERPAYMENT_IGNORING_CREDIT_NOTE',
-  'OVERPAYMENT_DETECTED',
-  'CREDIT_NOTE_INOPONIBLE_POST_CESSION',
-  'CREDIT_NOTE_EXCEEDS_OBLIGATION',
-]);
-
-function normalizeRutComparable(raw: string): string {
-  const cleaned = raw.replace(/[^0-9kK]/g, '').toUpperCase();
-  if (cleaned.length < 2) return raw.trim().toUpperCase();
-  const body = cleaned.slice(0, -1).replace(/^0+/, '') || '0';
-  const dv = cleaned.slice(-1);
-  return `${body}-${dv}`;
 }
 
 interface PriorDecisionRow {
@@ -297,651 +242,6 @@ function mapCreditNoteRow(row: CreditNoteLinkRow): CreditNoteAdjustment {
     effectiveAt: row.cn_effective_at,
     recordedAt,
   };
-}
-
-export interface EffectiveRefundAttribution {
-  /** Total effective confirmed refund/rejection offset per obligation. */
-  refundedByObligation: Map<string, number>;
-  /** Movement-specific reversed CLP attributed to each `evidence.id` (`kind = 'bank_tx'`). */
-  reversedAmountByEvidenceId: Map<string, number>;
-}
-
-/**
- * Loads effective confirmed refund/rejection offsets AND movement-specific reversal
- * attribution per `evidence.id` inside an active tenant-scoped transaction, combining
- * `reconciliation_allocations` (ordered by movement `posted_at` chronology) WITH any
- * legacy-only `evidence` (`kind = 'bank_tx'`) debits imported solely through
- * `/api/ingest/bank-statement`.
- */
-export async function loadEffectiveRefundAttributionInTx(
-  client: pg.PoolClient,
-  options: { cutoff?: Date | undefined; obligationIds?: readonly string[] | undefined } = {},
-): Promise<EffectiveRefundAttribution> {
-  const empty = (): EffectiveRefundAttribution => ({
-    refundedByObligation: new Map(),
-    reversedAmountByEvidenceId: new Map(),
-  });
-  const filterIds =
-    options.obligationIds !== undefined ? Array.from(new Set(options.obligationIds)) : null;
-  if (filterIds !== null && filterIds.length === 0) {
-    return empty();
-  }
-
-  const allocParams: unknown[] = [];
-  const allocWhere: string[] = ['ra.obligation_id IS NOT NULL'];
-  if (filterIds !== null) {
-    allocParams.push(filterIds);
-    allocWhere.push(`ra.obligation_id = ANY($${allocParams.length}::uuid[])`);
-  }
-  if (options.cutoff) {
-    allocParams.push(options.cutoff);
-    allocWhere.push(`ra.recorded_at <= $${allocParams.length}`);
-  }
-
-  const allocRes = await client.query<{
-    id: string;
-    movement_id: string | null;
-    obligation_id: string;
-    batch_id: string | null;
-    allocation_kind: ReconciliationAllocationKind;
-    resolution_type: ReconciliationResolutionType | null;
-    allocated_amount_clp: string;
-    recorded_at: Date;
-    effective_at: Date;
-    mov_account_key: string | null;
-    mov_fit_id: string | null;
-    mov_raw_hash: string | null;
-    mov_occurrence_index: number | null;
-  }>(
-    `SELECT ra.id, ra.movement_id, ra.obligation_id, ra.batch_id,
-            ra.allocation_kind, ra.resolution_type, ra.allocated_amount_clp,
-            ra.recorded_at, COALESCE(m.posted_at, ra.recorded_at) AS effective_at,
-            m.account_key AS mov_account_key, m.fit_id AS mov_fit_id,
-            m.raw_hash AS mov_raw_hash, m.occurrence_index AS mov_occurrence_index
-       FROM reconciliation_allocations ra
-       LEFT JOIN bank_statement_movements m
-         ON m.tenant_id = ra.tenant_id
-        AND m.legal_entity_id = ra.legal_entity_id
-        AND m.id = ra.movement_id
-      WHERE ${allocWhere.join(' AND ')}
-      ORDER BY COALESCE(m.posted_at, ra.recorded_at) ASC, ra.recorded_at ASC, ra.id ASC`,
-    allocParams,
-  );
-
-  if (allocRes.rows.length === 0) {
-    return empty();
-  }
-
-  // Only obligations that actually have at least one refund/rejection allocation can produce a refund offset
-  const oblsWithRefunds = new Set<string>();
-  type AllocRowWithMov = (typeof allocRes.rows)[number];
-  const allocRowsByObl = new Map<string, AllocRowWithMov[]>();
-
-  for (const r of allocRes.rows) {
-    const isRef =
-      r.allocation_kind === 'refund_return' ||
-      r.allocation_kind === 'confirmed_rejection' ||
-      (r.allocation_kind === 'human_resolution' &&
-        (r.resolution_type === 'assign_refund' || r.resolution_type === 'confirm_rejection'));
-    if (isRef) oblsWithRefunds.add(r.obligation_id);
-
-    const list = allocRowsByObl.get(r.obligation_id) ?? [];
-    list.push(r);
-    allocRowsByObl.set(r.obligation_id, list);
-  }
-
-  if (oblsWithRefunds.size === 0) {
-    return empty();
-  }
-
-  // Load ALL non-reversed `evidence` (`kind = 'bank_tx'`) outflows for obligations with refunds
-  // so we can (a) link each payment allocation to its mirrored `evidence.id`, and
-  // (b) include legacy-only `/api/ingest/bank-statement` debits cleanly.
-  const evParams: unknown[] = [[...oblsWithRefunds]];
-  const evWhere = [
-    `kind = 'bank_tx'`,
-    `obligation_id = ANY($1::uuid[])`,
-    `COALESCE(payload->>'direction', 'outflow') = 'outflow'`,
-    `COALESCE(payload->>'reversed', 'false') <> 'true'`,
-    `(payload->>'amountClp') ~ '^[0-9]+$'`,
-  ];
-  if (options.cutoff) {
-    evParams.push(options.cutoff);
-    evWhere.push(`recorded_at <= $${evParams.length}`);
-  }
-  const evRes = await client.query<{
-    id: string;
-    obligation_id: string;
-    payload: BankTxEvidencePayload;
-    effective_at: Date;
-    recorded_at: Date;
-  }>(
-    `SELECT id, obligation_id, payload, effective_at, recorded_at
-       FROM evidence
-      WHERE ${evWhere.join(' AND ')}
-      ORDER BY effective_at ASC, recorded_at ASC, id ASC`,
-    evParams,
-  );
-
-  const evRowsByObl = new Map<string, typeof evRes.rows>();
-  for (const ev of evRes.rows) {
-    const list = evRowsByObl.get(ev.obligation_id) ?? [];
-    list.push(ev);
-    evRowsByObl.set(ev.obligation_id, list);
-  }
-
-  const refundedByObligation = new Map<string, number>();
-  const reversedAmountByEvidenceId = new Map<string, number>();
-
-  for (const oblId of oblsWithRefunds) {
-    const oblAllocRows = allocRowsByObl.get(oblId) ?? [];
-    const oblEvRows = evRowsByObl.get(oblId) ?? [];
-    const linkedEvidenceIds = new Set<string>();
-    const evidenceIdByAllocId = new Map<string, string>();
-
-    const oblAllocs: Array<{
-      id: string;
-      movementId: string | null;
-      batchId: string | null;
-      allocationKind: ReconciliationAllocationKind;
-      resolutionType: ReconciliationResolutionType | null;
-      allocatedAmountClp: number;
-      recordedAt: Date;
-      effectiveAt: Date;
-    }> = [];
-
-    for (const r of oblAllocRows) {
-      const isPay =
-        r.allocation_kind === 'payment_match' ||
-        r.allocation_kind === 'grouped_payment_split' ||
-        (r.allocation_kind === 'human_resolution' && r.resolution_type === 'assign_obligations');
-
-      if (isPay) {
-        const movFit = r.mov_fit_id?.trim() ?? '';
-        const movAcct = r.mov_account_key?.trim() || null;
-        const movHash = r.mov_raw_hash?.trim() || null;
-        const movOcc = r.mov_occurrence_index;
-        const synthetic = isSyntheticFitId(movFit);
-
-        const matchesIdentity = (ev: (typeof oblEvRows)[number]): boolean => {
-          if (linkedEvidenceIds.has(ev.id)) return false;
-          const evAcct = ev.payload.accountKey?.trim() || null;
-          if (evAcct && movAcct && evAcct !== movAcct) return false;
-          if (synthetic && movHash && movOcc !== null) {
-            return (
-              (ev.payload.rawHash?.trim() || null) === movHash &&
-              (ev.payload.occurrenceIndex ?? 0) === movOcc
-            );
-          }
-          if (movFit.length > 0) {
-            return (ev.payload.fitId || ev.payload.txId || '').trim() === movFit;
-          }
-          return false;
-        };
-
-        // Prefer exact accountKey match before legacy (null accountKey) match
-        const matchedEv =
-          oblEvRows.find(
-            (ev) =>
-              matchesIdentity(ev) &&
-              movAcct !== null &&
-              (ev.payload.accountKey?.trim() || null) === movAcct,
-          ) ?? oblEvRows.find(matchesIdentity);
-
-        if (matchedEv) {
-          linkedEvidenceIds.add(matchedEv.id);
-          evidenceIdByAllocId.set(r.id, matchedEv.id);
-        }
-      }
-
-      oblAllocs.push({
-        id: r.id,
-        movementId: r.movement_id,
-        batchId: r.batch_id,
-        allocationKind: r.allocation_kind,
-        resolutionType: r.resolution_type,
-        allocatedAmountClp: Number(r.allocated_amount_clp),
-        recordedAt: r.recorded_at,
-        effectiveAt: r.effective_at,
-      });
-    }
-
-    // Append legacy-only `evidence` debits not backed by any payment allocation row
-    for (const ev of oblEvRows) {
-      if (linkedEvidenceIds.has(ev.id)) continue;
-      const postedAt =
-        ev.payload.postedAt && !Number.isNaN(Date.parse(ev.payload.postedAt))
-          ? new Date(ev.payload.postedAt)
-          : ev.effective_at;
-      const legacyAllocId = `legacy-ev:${ev.id}`;
-      evidenceIdByAllocId.set(legacyAllocId, ev.id);
-      oblAllocs.push({
-        id: legacyAllocId,
-        movementId: null,
-        batchId: null,
-        allocationKind: 'payment_match',
-        resolutionType: null,
-        allocatedAmountClp: Number(ev.payload.amountClp),
-        recordedAt: ev.recorded_at,
-        effectiveAt: postedAt,
-      });
-    }
-
-    const eff = computeEffectiveAllocationTotals(oblAllocs);
-    if (eff.refundedClp > 0) {
-      refundedByObligation.set(oblId, eff.refundedClp);
-    }
-    for (const [allocId, reversedClp] of Object.entries(eff.reversedAmountByAllocationId)) {
-      if (reversedClp <= 0) continue;
-      const evId = evidenceIdByAllocId.get(allocId);
-      if (evId) {
-        reversedAmountByEvidenceId.set(
-          evId,
-          (reversedAmountByEvidenceId.get(evId) ?? 0) + reversedClp,
-        );
-      }
-    }
-  }
-
-  return { refundedByObligation, reversedAmountByEvidenceId };
-}
-
-/**
- * Loads effective confirmed refund/rejection offsets per obligation inside an active
- * tenant-scoped transaction (delegates to `loadEffectiveRefundAttributionInTx`).
- */
-export async function loadEffectiveRefundOffsetsInTx(
-  client: pg.PoolClient,
-  options: { cutoff?: Date | undefined; obligationIds?: readonly string[] | undefined } = {},
-): Promise<Map<string, number>> {
-  const { refundedByObligation } = await loadEffectiveRefundAttributionInTx(client, options);
-  return refundedByObligation;
-}
-
-/**
- * Loads the set of obligation IDs that have >= 2 verified payments across
- * `reconciliation_allocations` plus deduplicated legacy `evidence` (`kind = 'bank_tx'`)
- * outflows (with at least 1 row in `reconciliation_allocations`), used to distinguish
- * legitimate partial installments (e.g. 40k legacy + 60k new settling a 100k invoice)
- * from genuine duplicate payments in Control #2.
- */
-export async function loadInstallmentBackedObligationIdsInTx(
-  client: pg.PoolClient,
-  options: { cutoff?: Date | undefined; obligationIds?: readonly string[] | undefined } = {},
-): Promise<Set<string>> {
-  const filterIds =
-    options.obligationIds !== undefined ? Array.from(new Set(options.obligationIds)) : null;
-  if (filterIds !== null && filterIds.length === 0) return new Set();
-
-  const params: unknown[] = [];
-  const where = [
-    'ra.obligation_id IS NOT NULL',
-    `(ra.allocation_kind IN ('payment_match', 'grouped_payment_split') OR (ra.allocation_kind = 'human_resolution' AND ra.resolution_type = 'assign_obligations'))`,
-  ];
-  if (filterIds !== null) {
-    params.push(filterIds);
-    where.push(`ra.obligation_id = ANY($${params.length}::uuid[])`);
-  }
-  if (options.cutoff) {
-    params.push(options.cutoff);
-    where.push(`ra.recorded_at <= $${params.length}`);
-  }
-
-  const res = await client.query<{
-    obligation_id: string;
-    mov_account_key: string | null;
-    mov_fit_id: string | null;
-    mov_raw_hash: string | null;
-    mov_occurrence_index: number | null;
-  }>(
-    `SELECT ra.obligation_id,
-            m.account_key AS mov_account_key,
-            m.fit_id AS mov_fit_id,
-            m.raw_hash AS mov_raw_hash,
-            m.occurrence_index AS mov_occurrence_index
-       FROM reconciliation_allocations ra
-       LEFT JOIN bank_statement_movements m
-         ON m.tenant_id = ra.tenant_id
-        AND m.legal_entity_id = ra.legal_entity_id
-        AND m.id = ra.movement_id
-      WHERE ${where.join(' AND ')}`,
-    params,
-  );
-
-  const rowsByObl = new Map<string, typeof res.rows>();
-  for (const r of res.rows) {
-    const list = rowsByObl.get(r.obligation_id) ?? [];
-    list.push(r);
-    rowsByObl.set(r.obligation_id, list);
-  }
-
-  const backed = new Set<string>();
-  const singleAllocOblIds: string[] = [];
-  for (const [oblId, rows] of rowsByObl.entries()) {
-    if (rows.length >= 2) {
-      backed.add(oblId);
-    } else if (rows.length === 1) {
-      singleAllocOblIds.push(oblId);
-    }
-  }
-
-  if (singleAllocOblIds.length === 0) {
-    return backed;
-  }
-
-  // Check whether any obligation with 1 reconciliation_allocations payment ALSO has a
-  // distinct legacy-only `evidence` (`kind = 'bank_tx'`) outflow from `/api/ingest/bank-statement`.
-  const evParams: unknown[] = [singleAllocOblIds];
-  const evWhere = [
-    `kind = 'bank_tx'`,
-    `obligation_id = ANY($1::uuid[])`,
-    `COALESCE(payload->>'direction', 'outflow') = 'outflow'`,
-    `COALESCE(payload->>'reversed', 'false') <> 'true'`,
-    `(payload->>'amountClp') ~ '^[0-9]+$'`,
-  ];
-  if (options.cutoff) {
-    evParams.push(options.cutoff);
-    evWhere.push(`recorded_at <= $${evParams.length}`);
-  }
-  const evRes = await client.query<{
-    id: string;
-    obligation_id: string;
-    payload: BankTxEvidencePayload;
-  }>(
-    `SELECT id, obligation_id, payload
-       FROM evidence
-      WHERE ${evWhere.join(' AND ')}`,
-    evParams,
-  );
-
-  for (const ev of evRes.rows) {
-    if (backed.has(ev.obligation_id)) continue;
-    const allocRow = rowsByObl.get(ev.obligation_id)?.[0];
-    if (!allocRow) continue;
-
-    const movFit = allocRow.mov_fit_id?.trim() ?? '';
-    const movAcct = allocRow.mov_account_key?.trim() || null;
-    const movHash = allocRow.mov_raw_hash?.trim() || null;
-    const movOcc = allocRow.mov_occurrence_index;
-    const synthetic = isSyntheticFitId(movFit);
-
-    const evAcct = ev.payload.accountKey?.trim() || null;
-    const acctCompatible = !evAcct || !movAcct || evAcct === movAcct;
-    const sameMovement =
-      acctCompatible &&
-      (synthetic && movHash && movOcc !== null
-        ? (ev.payload.rawHash?.trim() || null) === movHash &&
-          (ev.payload.occurrenceIndex ?? 0) === movOcc
-        : movFit.length > 0 && (ev.payload.fitId || ev.payload.txId || '').trim() === movFit);
-
-    if (!sameMovement) {
-      backed.add(ev.obligation_id);
-    }
-  }
-
-  return backed;
-}
-
-/**
- * Coalesces legitimate partial installment outflows (backed by `reconciliation_allocations`)
- * into a single aggregate `BankTransactionInput` per obligation before Control #2 evaluation
- * ONLY when ALL of the following safety conditions hold:
- *   1. The obligation is in `installmentBackedOblIds` (at least 2 verified payment allocations).
- *   2. Every non-reversed matched outflow is strictly smaller than `netPayableClp`.
- *   3. The combined sum does NOT exceed `netPayableClp` (never hides overpayments!).
- *   4. No two outflows share the same `(normalizedCounterpartyRut, amountClp)` within
- *      `duplicateWindowDays` (7 days), preserving detection of genuine duplicate partial transfers.
- */
-/**
- * Tracks each projected `BankTransactionInput`'s original pre-refund debit amount so
- * `coalesceVerifiedInstallmentOutflows` always determines duplicate-transfer identity from
- * original bank debits (e.g., distinct 60k + 40k installments where a 20k partial refund
- * reduces 60k -> 40k are NOT falsely treated as duplicate 40k/40k debits, while genuine
- * duplicate 60k + 60k debits remain uncoalesced even after a 20k partial refund).
- */
-const originalDebitAmountByProjectedTx = new WeakMap<BankTransactionInput, number>();
-
-export function coalesceVerifiedInstallmentOutflows(
-  inputs: readonly BankTransactionInput[],
-  netPayableByObligation: ReadonlyMap<string, number>,
-  installmentBackedOblIds: ReadonlySet<string>,
-  duplicateWindowDays = 7,
-  originalAmountById?: ReadonlyMap<string, number>,
-): BankTransactionInput[] {
-  if (installmentBackedOblIds.size === 0) return [...inputs];
-
-  const groupedByObl = new Map<string, BankTransactionInput[]>();
-  for (const tx of inputs) {
-    if (
-      tx.direction === 'outflow' &&
-      !tx.reversed &&
-      tx.matchedObligationId &&
-      installmentBackedOblIds.has(tx.matchedObligationId)
-    ) {
-      const list = groupedByObl.get(tx.matchedObligationId) ?? [];
-      list.push(tx);
-      groupedByObl.set(tx.matchedObligationId, list);
-    }
-  }
-
-  const windowMs = duplicateWindowDays * 24 * 60 * 60 * 1000;
-  const coalescedByObl = new Map<string, BankTransactionInput>();
-  for (const [oblId, txs] of groupedByObl.entries()) {
-    if (txs.length < 2) continue;
-    const netPayable = netPayableByObligation.get(oblId);
-    if (netPayable === undefined || netPayable <= 0) continue;
-
-    const totalPaid = txs.reduce((s, t) => s + t.amountClp, 0);
-    if (totalPaid > netPayable) continue;
-    if (txs.some((t) => t.amountClp <= 0 || t.amountClp >= netPayable)) continue;
-
-    // Never coalesce if any pair had identical ORIGINAL (counterpartyRut, amountClp) within
-    // duplicateWindowDays — always check pre-refund debit amounts so a partial refund cannot
-    // either manufacture a false duplicate (60k - 20k = 40k vs 40k) OR mask a real duplicate
-    // (60k - 20k = 40k vs 60k).
-    let hasPotentialDuplicatePair = false;
-    for (let i = 0; i < txs.length && !hasPotentialDuplicatePair; i += 1) {
-      for (let j = i + 1; j < txs.length; j += 1) {
-        const a = txs[i]!;
-        const b = txs[j]!;
-        const origAmountA =
-          originalAmountById?.get(a.id) ?? originalDebitAmountByProjectedTx.get(a) ?? a.amountClp;
-        const origAmountB =
-          originalAmountById?.get(b.id) ?? originalDebitAmountByProjectedTx.get(b) ?? b.amountClp;
-        if (origAmountA !== origAmountB) continue;
-        const rutA = a.counterpartyRut ? normalizeRutComparable(a.counterpartyRut) : null;
-        const rutB = b.counterpartyRut ? normalizeRutComparable(b.counterpartyRut) : null;
-        if (
-          rutA &&
-          rutB &&
-          rutA === rutB &&
-          Math.abs(a.postedAt.getTime() - b.postedAt.getTime()) <= windowMs
-        ) {
-          hasPotentialDuplicatePair = true;
-          break;
-        }
-      }
-    }
-    if (hasPotentialDuplicatePair) continue;
-
-    const sorted = [...txs].sort(
-      (a, b) => a.postedAt.getTime() - b.postedAt.getTime() || a.id.localeCompare(b.id),
-    );
-    const latest = sorted[sorted.length - 1]!;
-    coalescedByObl.set(oblId, {
-      ...latest,
-      amountClp: totalPaid,
-    });
-  }
-
-  if (coalescedByObl.size === 0) return [...inputs];
-
-  const emittedObls = new Set<string>();
-  const result: BankTransactionInput[] = [];
-  for (const tx of inputs) {
-    if (
-      tx.direction === 'outflow' &&
-      !tx.reversed &&
-      tx.matchedObligationId &&
-      coalescedByObl.has(tx.matchedObligationId)
-    ) {
-      if (!emittedObls.has(tx.matchedObligationId)) {
-        emittedObls.add(tx.matchedObligationId);
-        result.push(coalescedByObl.get(tx.matchedObligationId)!);
-      }
-      continue;
-    }
-    result.push(tx);
-  }
-  return result;
-}
-
-/**
- * Applies movement-specific confirmed refund/rejection attribution (from
- * `loadEffectiveRefundAttributionInTx`) onto immutable `bank_tx` evidence inputs in-memory
- * without mutating the ledger.
- *
- * When given `{ reversedAmountByEvidenceId }`, reverses ONLY the exact `evidence.id` debits
- * attributed to the refund/rejection (preserving legitimate later installments regardless of
- * statement import order). When given a fallback obligation-level `ReadonlyMap<string, number>`,
- * consumes outflows in chronological `postedAt ASC, id ASC` order rather than import order.
- */
-export function applyConfirmedRefundOffsetsToBankTxInputs(
-  inputs: readonly BankTransactionInput[],
-  refundAttribution:
-    | Pick<EffectiveRefundAttribution, 'reversedAmountByEvidenceId'>
-    | ReadonlyMap<string, number>,
-): BankTransactionInput[] {
-  if ('reversedAmountByEvidenceId' in refundAttribution) {
-    const { reversedAmountByEvidenceId } = refundAttribution;
-    if (reversedAmountByEvidenceId.size === 0) return [...inputs];
-    return inputs.map((tx) => {
-      if (tx.direction !== 'outflow' || tx.reversed) return tx;
-      const rev = reversedAmountByEvidenceId.get(tx.id) ?? 0;
-      if (rev <= 0) return tx;
-      if (rev >= tx.amountClp) return { ...tx, reversed: true };
-      const projected: BankTransactionInput = { ...tx, amountClp: tx.amountClp - rev };
-      originalDebitAmountByProjectedTx.set(
-        projected,
-        originalDebitAmountByProjectedTx.get(tx) ?? tx.amountClp,
-      );
-      return projected;
-    });
-  }
-
-  if (refundAttribution.size === 0) return [...inputs];
-  const remainingRefundByObl = new Map(refundAttribution);
-  const result = [...inputs];
-  const orderedIndices = inputs
-    .map((tx, idx) => ({ tx, idx }))
-    .filter(
-      ({ tx }) => tx.direction === 'outflow' && !tx.reversed && Boolean(tx.matchedObligationId),
-    )
-    .sort(
-      (a, b) =>
-        a.tx.postedAt.getTime() - b.tx.postedAt.getTime() || a.tx.id.localeCompare(b.tx.id),
-    );
-
-  for (const { tx, idx } of orderedIndices) {
-    const oblId = tx.matchedObligationId!;
-    const refAvail = remainingRefundByObl.get(oblId) ?? 0;
-    if (refAvail <= 0) continue;
-    if (refAvail >= tx.amountClp) {
-      remainingRefundByObl.set(oblId, refAvail - tx.amountClp);
-      result[idx] = { ...tx, reversed: true };
-    } else {
-      remainingRefundByObl.set(oblId, 0);
-      const projected: BankTransactionInput = { ...tx, amountClp: tx.amountClp - refAvail };
-      originalDebitAmountByProjectedTx.set(
-        projected,
-        originalDebitAmountByProjectedTx.get(tx) ?? tx.amountClp,
-      );
-      result[idx] = projected;
-    }
-  }
-  return result;
-}
-
-function mapBankTxEvidenceToInput(row: BankTxEvidenceRow): BankTransactionInput {
-  const postedAt =
-    row.payload.postedAt && !Number.isNaN(Date.parse(row.payload.postedAt))
-      ? new Date(row.payload.postedAt)
-      : row.effective_at;
-
-  return {
-    id: row.id,
-    sourceSnapshotId: row.source_snapshot_id,
-    fitId: row.payload.fitId || row.payload.txId || row.id,
-    direction: row.payload.direction ?? 'outflow',
-    amountClp: Number(row.payload.amountClp),
-    postedAt,
-    recordedAt: row.recorded_at,
-    counterpartyRut: row.payload.counterpartyRut ?? null,
-    counterpartyName: row.payload.counterpartyName ?? '',
-    description: row.payload.description ?? '',
-    referenceFolio: row.payload.referenceFolio ?? null,
-    matchedObligationId: row.obligation_id,
-    reversed: Boolean(row.payload.reversed),
-  };
-}
-
-function dedupKeyForTx(tx: { fitId?: string; rawHash?: string; id: string }): string {
-  if (tx.fitId && tx.fitId.trim().length > 0) {
-    return `fitId:${tx.fitId.trim()}`;
-  }
-  if (tx.rawHash && tx.rawHash.trim().length > 0) {
-    return `rawHash:${tx.rawHash.trim()}`;
-  }
-  return `id:${tx.id}`;
-}
-
-/**
- * Synthetic FITIDs generated by `@cotejo/adapters` when the bank export carries no
- * operation id (`csv-<16 hex>` / `ofx-<16 hex>`). They embed the ROW INDEX, so the same
- * movement gets a different FITID in an overlapping export (e.g. Mon–Wed vs Tue–Thu).
- */
-const SYNTHETIC_FITID_PATTERN = /^(?:csv|ofx)-[0-9a-f]{16}$/;
-
-export function isSyntheticFitId(fitId: string | null | undefined): boolean {
-  return typeof fitId === 'string' && SYNTHETIC_FITID_PATTERN.test(fitId.trim());
-}
-
-function occurrenceDedupKey(rawHash: string, occurrenceIndex: number): string {
-  return `rawHash:${rawHash.trim()}#${occurrenceIndex}`;
-}
-
-/**
- * Builds the ENTITY-WIDE set of `(rawHash, occurrenceIndex)` keys already persisted as
- * `bank_tx` evidence. Rows written before M10 carry no `occurrenceIndex`; they are assigned
- * the smallest free occurrence per `rawHash` in deterministic evidence order.
- */
-function buildPersistedOccurrenceKeys(rows: readonly BankTxEvidenceRow[]): Set<string> {
-  const occupied = new Map<string, Set<number>>();
-  const legacy: string[] = [];
-  for (const row of rows) {
-    const rawHash = row.payload.rawHash?.trim();
-    if (!rawHash) continue;
-    const idx = row.payload.occurrenceIndex;
-    if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0) {
-      const set = occupied.get(rawHash) ?? new Set<number>();
-      set.add(idx);
-      occupied.set(rawHash, set);
-    } else {
-      legacy.push(rawHash);
-    }
-  }
-  for (const rawHash of legacy) {
-    const set = occupied.get(rawHash) ?? new Set<number>();
-    let idx = 0;
-    while (set.has(idx)) idx += 1;
-    set.add(idx);
-    occupied.set(rawHash, set);
-  }
-  const keys = new Set<string>();
-  for (const [rawHash, set] of occupied) {
-    for (const idx of set) keys.add(occurrenceDedupKey(rawHash, idx));
-  }
-  return keys;
 }
 
 async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date) {
@@ -1001,15 +301,9 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
       ORDER BY recorded_at ASC, id ASC`,
     [cutoff],
   );
-  const snapRes = await client.query<SnapshotRow & { account_key: string | null }>(
-    `SELECT id, source, status, account_key, effective_at, recorded_at, valid_until
-       FROM source_snapshots
-      WHERE source = 'bank_feed'
-        AND currency = 'CLP'
-        AND recorded_at <= $1
-      ORDER BY recorded_at DESC, id DESC`,
-    [cutoff],
-  );
+  const { snapshotsForControl2: bankSnapshots } = await loadClpBankSnapshotsInTx(client, {
+    cutoff,
+  });
   const decRes = await client.query<PriorDecisionRow>(
     `SELECT DISTINCT ON (d.id)
         d.id,
@@ -1033,10 +327,6 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
       ORDER BY d.id, de.recorded_at DESC`,
     [cutoff],
   );
-  const refundAttribution = await loadEffectiveRefundAttributionInTx(client, { cutoff });
-  const confirmedRefundsByObl = refundAttribution.refundedByObligation;
-  const installmentBackedOblIds = await loadInstallmentBackedObligationIdsInTx(client, { cutoff });
-
   const priorDecisionsByObligation = new Map<string, PriorDecision[]>();
   for (const row of decRes.rows) {
     const list = priorDecisionsByObligation.get(row.obligation_id) ?? [];
@@ -1063,40 +353,6 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
     effectiveAt: e.effective_at,
     recordedAt: e.recorded_at,
   }));
-  // Aggregate per-account latest CLP bank snapshot completeness/expiry onto the newest snapshot
-  // passed to `evaluateReconciliationControl` so a `complete` upload for CLP account B NEVER
-  // clears an incomplete/partial/expired statement on CLP account A.
-  const latestPerClpAccount = new Map<string, SnapshotRow & { account_key: string | null }>();
-  for (const s of snapRes.rows) {
-    const acct = s.account_key?.trim() || 'default';
-    if (!latestPerClpAccount.has(acct)) {
-      latestPerClpAccount.set(acct, s);
-    }
-  }
-  const latestAccountRows = Array.from(latestPerClpAccount.values());
-  const aggregatedBankStatus: SourceCoverageStatus | null =
-    latestAccountRows.length === 0
-      ? null
-      : latestAccountRows.some((r) => r.status === 'failed')
-        ? 'failed'
-        : latestAccountRows.some((r) => r.status === 'partial')
-          ? 'partial'
-          : 'complete';
-  const earliestAccountValidUntil: Date | null =
-    latestAccountRows.length === 0
-      ? null
-      : latestAccountRows.reduce(
-          (min, r) => (r.valid_until.getTime() < min.getTime() ? r.valid_until : min),
-          latestAccountRows[0]!.valid_until,
-        );
-  const bankSnapshots: SourceSnapshot[] = snapRes.rows.map((s, idx) => ({
-    id: s.id,
-    source: s.source,
-    status: idx === 0 && aggregatedBankStatus ? aggregatedBankStatus : s.status,
-    effectiveAt: s.effective_at,
-    recordedAt: s.recorded_at,
-    validUntil: idx === 0 && earliestAccountValidUntil ? earliestAccountValidUntil : s.valid_until,
-  }));
 
   const validSnapshotIds = new Set<string>([
     ...bankSnapshots.map((s) => s.id),
@@ -1117,14 +373,14 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
     netPayableByObl.set(obl.id, Math.max(0, obl.amountClp - (cnTotalByObl.get(obl.id) ?? 0)));
   }
 
-  const effectiveBankTxInputs = coalesceVerifiedInstallmentOutflows(
-    applyConfirmedRefundOffsetsToBankTxInputs(
+  const { effectiveBankTxInputs, refundAttribution, installmentBackedOblIds } =
+    await projectEffectiveBankTxInputsInTx(
+      client,
       bankEvidenceRows.map(mapBankTxEvidenceToInput),
-      refundAttribution,
-    ),
-    netPayableByObl,
-    installmentBackedOblIds,
-  );
+      netPayableByObl,
+      { cutoff },
+    );
+  const confirmedRefundsByObl = refundAttribution.refundedByObligation;
 
   return {
     companyRut,
@@ -1141,86 +397,6 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
     priorDecisionsByObligation,
     validSnapshotIds,
     validEvidenceIds,
-  };
-}
-
-async function persistReconciliationAssessmentInTx(
-  client: pg.PoolClient,
-  scope: TenantScope,
-  now: Date,
-  obligation: Obligation,
-  assessment: ReconciliationAssessment,
-  validSnapshotIds: ReadonlySet<string>,
-  validEvidenceIds: ReadonlySet<string>,
-): Promise<PersistedReconciliationAssessment> {
-  const assessmentId = crypto.randomUUID();
-  await client.query(
-    `INSERT INTO assessments
-      (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at, recorded_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-    [
-      scope.tenantId,
-      scope.legalEntityId,
-      assessmentId,
-      obligation.id,
-      assessment.controlKey,
-      assessment.result,
-      assessment.reasonCode,
-      assessment.summary,
-      assessment.cleanValidUntil,
-      now,
-      now,
-    ],
-  );
-
-  for (const snapId of assessment.snapshotIds) {
-    if (!validSnapshotIds.has(snapId)) continue;
-    await client.query(
-      `INSERT INTO assessment_evidence
-        (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
-       VALUES ($1, $2, $3, $4, NULL)`,
-      [scope.tenantId, scope.legalEntityId, assessmentId, snapId],
-    );
-  }
-
-  for (const evId of assessment.evidenceIds) {
-    if (!validEvidenceIds.has(evId)) continue;
-    await client.query(
-      `INSERT INTO assessment_evidence
-        (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
-       VALUES ($1, $2, $3, NULL, $4)`,
-      [scope.tenantId, scope.legalEntityId, assessmentId, evId],
-    );
-  }
-
-  if (
-    assessment.result === 'exception' &&
-    SUPERSEDING_RECONCILIATION_REASON_CODES.has(assessment.reasonCode)
-  ) {
-    for (const invalidatedDecisionId of assessment.invalidatesPriorDecisionIds) {
-      await client.query(
-        `INSERT INTO decision_events
-          (tenant_id, legal_entity_id, id, decision_id, status, caused_by_assessment_id, reason, recorded_at)
-         VALUES ($1, $2, $3, $4, 'superseded_by_recheck', $5, $6, $7)`,
-        [
-          scope.tenantId,
-          scope.legalEntityId,
-          crypto.randomUUID(),
-          invalidatedDecisionId,
-          assessmentId,
-          `Superseded by reconciliation recheck (${assessment.reasonCode})`,
-          now,
-        ],
-      );
-    }
-  }
-
-  return {
-    id: assessmentId,
-    obligationId: obligation.id,
-    folio: obligation.folio,
-    assessment,
-    recordedAt: now,
   };
 }
 
@@ -1688,16 +864,11 @@ export async function rematchPendingBankOutflowsInTx(
   }
 
   if (touchedObligationIds.size > 0) {
-    const effectiveInstallmentBackedOblIds = await loadInstallmentBackedObligationIdsInTx(client, {
-      cutoff: now,
-    });
-    const effectiveRefundAttribution = await loadEffectiveRefundAttributionInTx(client, {
-      cutoff: now,
-    });
-    const persistedBankTxInputs: BankTransactionInput[] = coalesceVerifiedInstallmentOutflows(
-      applyConfirmedRefundOffsetsToBankTxInputs(rawBankTxInputs, effectiveRefundAttribution),
+    const { effectiveBankTxInputs: persistedBankTxInputs } = await projectEffectiveBankTxInputsInTx(
+      client,
+      rawBankTxInputs,
       ctx.netPayableByObl,
-      effectiveInstallmentBackedOblIds,
+      { cutoff: now },
     );
     const matchedTxIds = new Set(matchResult.matches.map((m) => m.transactionId));
     const stillPendingInputs = pendingInputs.filter((tx) => !matchedTxIds.has(tx.id));
@@ -1723,6 +894,7 @@ export async function rematchPendingBankOutflowsInTx(
         assessment,
         ctx.validSnapshotIds,
         ctx.validEvidenceIds,
+        { actorId: 'system:pending-outflow-rematch' },
       );
     }
   }
@@ -1807,18 +979,10 @@ export async function assignUnmatchedBankOutflow(
           recordedAt: now,
         },
       ];
-      const effectiveInstallmentBackedOblIds = await loadInstallmentBackedObligationIdsInTx(
-        client,
-        { cutoff: now },
-      );
-      const effectiveRefundAttribution = await loadEffectiveRefundAttributionInTx(client, {
-        cutoff: now,
-      });
-      const persistedBankTxInputs: BankTransactionInput[] = coalesceVerifiedInstallmentOutflows(
-        applyConfirmedRefundOffsetsToBankTxInputs(rawBankTxInputs, effectiveRefundAttribution),
-        ctx.netPayableByObl,
-        effectiveInstallmentBackedOblIds,
-      );
+      const { effectiveBankTxInputs: persistedBankTxInputs } =
+        await projectEffectiveBankTxInputsInTx(client, rawBankTxInputs, ctx.netPayableByObl, {
+          cutoff: now,
+        });
       const stillPendingInputs = pending
         .filter((p) => p.id !== outflow.id)
         .map(mapUnmatchedOutflowRowToInput);
@@ -1844,6 +1008,7 @@ export async function assignUnmatchedBankOutflow(
         assessment,
         ctx.validSnapshotIds,
         ctx.validEvidenceIds,
+        { actorId: 'system:pending-outflow-assign' },
       );
 
       return {
@@ -2048,19 +1213,14 @@ export async function ingestBankStatementAndReconcile(
       // Recompute refund attribution & installment backing AFTER inserting incoming payments
       // so mixed-importer installments (e.g. 40k via batch reconciliation + 60k via legacy
       // `/api/ingest/bank-statement`) are coalesced cleanly without phantom DUPLICATE_PAYMENT_DETECTED.
-      const effectiveInstallmentBackedOblIds =
+      const persistedBankTxInputs: BankTransactionInput[] =
         insertedEvidenceCount > 0
-          ? await loadInstallmentBackedObligationIdsInTx(client, { cutoff: now })
-          : ctx.installmentBackedOblIds;
-      const effectiveRefundAttribution =
-        insertedEvidenceCount > 0
-          ? await loadEffectiveRefundAttributionInTx(client, { cutoff: now })
-          : ctx.refundAttribution;
-      const persistedBankTxInputs: BankTransactionInput[] = coalesceVerifiedInstallmentOutflows(
-        applyConfirmedRefundOffsetsToBankTxInputs(rawBankTxInputs, effectiveRefundAttribution),
-        ctx.netPayableByObl,
-        effectiveInstallmentBackedOblIds,
-      );
+          ? (
+              await projectEffectiveBankTxInputsInTx(client, rawBankTxInputs, ctx.netPayableByObl, {
+                cutoff: now,
+              })
+            ).effectiveBankTxInputs
+          : ctx.effectiveBankTxInputs;
 
       // Persist unmatched & ambiguous outflows into append-only `unmatched_bank_outflows`
       // (deduplicated against existing `evidence` and `unmatched_bank_outflows`) so:
@@ -2144,6 +1304,7 @@ export async function ingestBankStatementAndReconcile(
           assessment,
           ctx.validSnapshotIds,
           ctx.validEvidenceIds,
+          { actorId: normalizeRecordedBy(input.recordedBy) ?? 'system:bank-statement-ingest' },
         );
         assessments.push(persisted);
       }
@@ -2224,44 +1385,9 @@ async function queryReconciliationItemsInTx(
   client: pg.PoolClient,
   obligationIdFilter?: string,
 ): Promise<ReconciliationStatusList> {
-  const snapRes = await client.query<{
-    id: string;
-    status: SourceCoverageStatus;
-    effective_at: Date;
-    valid_until: Date;
-    recorded_at: Date;
-  }>(
-    `SELECT DISTINCT ON (COALESCE(NULLIF(btrim(account_key), ''), 'default'))
-        id, status, effective_at, valid_until, recorded_at
-       FROM source_snapshots
-      WHERE source = 'bank_feed'
-        AND currency = 'CLP'
-      ORDER BY COALESCE(NULLIF(btrim(account_key), ''), 'default'), recorded_at DESC, id DESC`,
-  );
-
-  let latestBankSnapshot: LatestBankSnapshotSummary | null = null;
-  if (snapRes.rows.length > 0) {
-    const bankRows = [...snapRes.rows].sort(
-      (a, b) => b.recorded_at.getTime() - a.recorded_at.getTime() || b.id.localeCompare(a.id),
-    );
-    const latest = bankRows[0]!;
-    const status: SourceCoverageStatus = bankRows.some((r) => r.status === 'failed')
-      ? 'failed'
-      : bankRows.some((r) => r.status === 'partial')
-        ? 'partial'
-        : 'complete';
-    const earliestValidUntil = bankRows.reduce(
-      (min, r) => (r.valid_until.getTime() < min.getTime() ? r.valid_until : min),
-      latest.valid_until,
-    );
-    latestBankSnapshot = {
-      id: latest.id,
-      status,
-      effectiveAt: latest.effective_at,
-      validUntil: earliestValidUntil,
-      recordedAt: latest.recorded_at,
-    };
-  }
+  const { latestSummary: latestBankSnapshot } = await loadClpBankSnapshotsInTx(client, {
+    latestPerAccountOnly: true,
+  });
 
   const oblRes = obligationIdFilter
     ? await client.query<ObligationRow>(

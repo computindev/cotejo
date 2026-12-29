@@ -62,8 +62,7 @@ import {
   type CotejoAuth,
   type StepUpAuthVerifier,
 } from './auth.js';
-import { registerBatchRoutes } from './batch-routes.js';
-import { registerBatchReconciliationRoutes } from './batch-reconciliation-routes.js';
+import type { AssistantLlmConfig } from './copilot-routes.js';
 import { jsonCsrfGuard } from './csrf.js';
 import {
   decisionFailure,
@@ -81,20 +80,10 @@ import {
   resolveRpetcDownloadTime,
   WrongEntityUploadError,
 } from './ingest-service.js';
-import { registerCopilotRoutes, type AssistantLlmConfig } from './copilot-routes.js';
-import { registerApprovalRoutes } from './approval-routes.js';
-import { registerMulticompanyRoutes } from './multicompany-routes.js';
-import { registerPermissionRoutes } from './permission-routes.js';
-import { registerPortabilityRoutes } from './portability-routes.js';
-import {
-  registerReviewReceiptRoutes,
-  type ReceiptKeyringResolver,
-} from './review-receipt-routes.js';
-import { registerReviewRoutes } from './review-routes.js';
-import { registerSemaforoRoutes } from './semaforo-routes.js';
+import type { ReceiptKeyringResolver } from './review-receipt-routes.js';
+import { registerFeatureRoutes, type FeatureRouteDeps } from './route-registry.js';
 import { httpTelemetryMiddleware, type TelemetrySink } from './telemetry.js';
-import { registerUploadRoutes } from './upload-routes.js';
-import { registerVaultRoutes, type VaultServicePort } from './vault-routes.js';
+import type { VaultServicePort } from './vault-routes.js';
 
 export { FINANCIAL_MUTATION_ROLES, requireRoles, type SessionContext };
 
@@ -1362,41 +1351,21 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
   });
 
-  registerUploadRoutes(app, { pool });
-  registerSemaforoRoutes(app, { pool });
-  registerBatchRoutes(app, { pool });
-  registerBatchReconciliationRoutes(app, { pool });
-  registerPermissionRoutes(app, { pool });
-  registerMulticompanyRoutes(app, {
-    pool,
-    ...(authPool ? { authPool } : {}),
-    webBaseUrl,
-  });
-  registerReviewReceiptRoutes(app, {
+  const resolvedStepUpVerifier =
+    verifyStepUpAuth ?? (authPool ? createBetterAuthStepUpVerifier(authPool) : undefined);
+  const featureRouteDeps: FeatureRouteDeps = {
     pool,
     webBaseUrl,
     draftSigningSecret,
-    ...(receiptKeyring ? { receiptKeyring } : {}),
-  });
-  const resolvedStepUpVerifier =
-    verifyStepUpAuth ?? (authPool ? createBetterAuthStepUpVerifier(authPool) : undefined);
-  registerApprovalRoutes(app, {
-    pool,
-    draftSigningSecret: draftLinkSecret,
-    ...(resolvedStepUpVerifier ? { verifyStepUpAuth: resolvedStepUpVerifier } : {}),
-  });
-  registerReviewRoutes(app, {
-    pool,
-    webBaseUrl,
-    draftSigningSecret: draftLinkSecret,
+    draftLinkSecret,
     ...(authPool ? { authPool } : {}),
-  });
-  registerCopilotRoutes(app, {
-    pool,
-    webBaseUrl,
-    draftSigningSecret: draftLinkSecret,
     ...(assistantLlm ? { assistantLlm } : {}),
-  });
+    ...(receiptKeyring ? { receiptKeyring } : {}),
+    ...(resolvedStepUpVerifier ? { verifyStepUpAuth: resolvedStepUpVerifier } : {}),
+    ...(vault ? { vault } : {}),
+  };
+
+  registerFeatureRoutes(app, featureRouteDeps, { group: 'core_domain' });
 
   app.get('/api/policies', async (c) => {
     const session = c.get('session');
@@ -1512,14 +1481,8 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
   });
 
-  // Portable single-entity export & atomic restore routes (data & rules only; zero credentials/permissions)
-  registerPortabilityRoutes(app, { pool });
-
-  // Credential Vault metadata & lock policy routes (fail-closed 503 if vault unconfigured)
-  registerVaultRoutes(app, {
-    ...(vault ? { vault } : {}),
-    requireRoles,
-  });
+  // Governance & exit routes (portability + fail-closed Credential Vault metadata routes)
+  registerFeatureRoutes(app, featureRouteDeps, { group: 'governance_and_exit' });
 
   // Read-only + draft-proposal Streamable HTTP MCP surface
   app.all('/mcp', async (c) => {

@@ -618,6 +618,7 @@ export async function ingestRpetc(input: {
   content: string;
   status: SnapshotStatus;
   validForHours: number;
+  downloadedAt: string;
 }): Promise<IngestRpetcResponse> {
   const res = await fetch('/api/ingest/rpetc', {
     method: 'POST',

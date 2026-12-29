@@ -71,6 +71,40 @@ describe('resolveRpetcCoverage', () => {
     expect(resolve('2026-12-02', [nov, dec, badUnknown])).toMatchObject({ covered: false });
   });
 
+  it('orders overlapping files by download time (effectiveAt), not upload time (recordedAt)', () => {
+    const dec = file('2026-12-01', '2026-12-31');
+    // Newer download (1h ago) was partial; older download (3h ago) uploaded AFTER it must NOT clear doubt.
+    const newerPartial = file('2026-11-01', '2026-11-30', {
+      status: 'partial',
+      effectiveAt: new Date(NOW.getTime() - 1 * HOUR),
+      recordedAt: new Date(NOW.getTime() - 10 * 60 * 1000),
+    });
+    const olderCompleteUploadedLater = file('2026-11-01', '2026-11-30', {
+      status: 'complete',
+      effectiveAt: new Date(NOW.getTime() - 3 * HOUR),
+      recordedAt: NOW,
+    });
+    expect(resolve('2026-11-10', [dec, newerPartial, olderCompleteUploadedLater])).toMatchObject({
+      covered: false,
+      gap: 'RPETC_SNAPSHOT_INCOMPLETE',
+    });
+
+    // Conversely, a genuinely newer complete download supersedes an older partial download.
+    const olderPartial = file('2026-11-01', '2026-11-30', {
+      status: 'partial',
+      effectiveAt: new Date(NOW.getTime() - 3 * HOUR),
+      recordedAt: NOW,
+    });
+    const newerComplete = file('2026-11-01', '2026-11-30', {
+      status: 'complete',
+      effectiveAt: new Date(NOW.getTime() - 1 * HOUR),
+      recordedAt: new Date(NOW.getTime() - 10 * 60 * 1000),
+    });
+    expect(resolve('2026-11-10', [dec, olderPartial, newerComplete])).toMatchObject({
+      covered: true,
+    });
+  });
+
   it('reaches the newest download, not just the last day of an older file', () => {
     const now = new Date('2026-12-01T14:00:00Z');
     const nov = file('2026-11-01', '2026-11-30', { effectiveAt: new Date('2026-11-30T18:00:00Z') });

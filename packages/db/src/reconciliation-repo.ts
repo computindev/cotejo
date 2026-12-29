@@ -747,6 +747,387 @@ export async function linkCreditNoteToObligation(
   );
 }
 
+export interface PendingBankOutflow {
+  id: string;
+  sourceSnapshotId: string;
+  fitId: string;
+  rawHash: string | null;
+  occurrenceIndex: number | null;
+  amountClp: number;
+  postedAt: Date;
+  counterpartyRut: string | null;
+  counterpartyName: string;
+  description: string;
+  referenceFolio: string | null;
+  recordedAt: Date;
+}
+
+export interface AssignUnmatchedBankOutflowInput {
+  unmatchedOutflowId: string;
+  obligationId: string;
+}
+
+export interface AssignUnmatchedBankOutflowResult {
+  evidenceId: string;
+  obligationId: string;
+  unmatchedOutflowId: string;
+  assessment: PersistedReconciliationAssessment;
+}
+
+interface UnmatchedBankOutflowRow {
+  id: string;
+  source_snapshot_id: string;
+  fit_id: string;
+  raw_hash: string | null;
+  occurrence_index: number | null;
+  amount_clp: string;
+  posted_at: Date;
+  counterparty_rut: string | null;
+  counterparty_name: string;
+  description: string;
+  reference_folio: string | null;
+  recorded_at: Date;
+}
+
+function mapUnmatchedOutflowRowToInput(row: PendingBankOutflow): BankTransactionInput {
+  return {
+    id: row.id,
+    sourceSnapshotId: row.sourceSnapshotId,
+    fitId: row.fitId,
+    direction: 'outflow',
+    amountClp: row.amountClp,
+    postedAt: row.postedAt,
+    recordedAt: row.recordedAt,
+    counterpartyRut: row.counterpartyRut,
+    counterpartyName: row.counterpartyName,
+    description: row.description,
+    referenceFolio: row.referenceFolio,
+    matchedObligationId: null,
+    reversed: false,
+  };
+}
+
+/**
+ * Loads pending (still-unassigned) bank outflows from `unmatched_bank_outflows` as of `cutoff`,
+ * filtering out any outflow already persisted as matched `bank_tx` evidence.
+ */
+export async function loadPendingBankOutflowsInTx(
+  client: pg.PoolClient,
+  cutoff: Date,
+  existingBankEvidence?: readonly BankTxEvidenceRow[],
+): Promise<PendingBankOutflow[]> {
+  const unmatchedRes = await client.query<UnmatchedBankOutflowRow>(
+    `SELECT id, source_snapshot_id, fit_id, raw_hash, occurrence_index, amount_clp,
+            posted_at, counterparty_rut, counterparty_name, description, reference_folio, recorded_at
+       FROM unmatched_bank_outflows
+      WHERE recorded_at <= $1
+      ORDER BY posted_at ASC, recorded_at ASC, id ASC`,
+    [cutoff],
+  );
+  if (unmatchedRes.rows.length === 0) return [];
+
+  let bankRows = existingBankEvidence;
+  if (!bankRows) {
+    const bankEvRes = await client.query<BankTxEvidenceRow>(
+      `SELECT id, obligation_id, source_snapshot_id, payload, effective_at, recorded_at
+         FROM evidence
+        WHERE kind = 'bank_tx'
+          AND recorded_at <= $1
+        ORDER BY effective_at ASC, recorded_at ASC, id ASC`,
+      [cutoff],
+    );
+    bankRows = bankEvRes.rows;
+  }
+
+  const persistedFitIds = new Set<string>();
+  for (const ev of bankRows) {
+    if (ev.payload.fitId) persistedFitIds.add(ev.payload.fitId.trim());
+    if (ev.payload.txId) persistedFitIds.add(ev.payload.txId.trim());
+  }
+  const persistedOccKeys = buildPersistedOccurrenceKeys(bankRows);
+
+  const pending: PendingBankOutflow[] = [];
+  for (const row of unmatchedRes.rows) {
+    const fitId = row.fit_id.trim();
+    const occKey =
+      isSyntheticFitId(fitId) && row.raw_hash && row.occurrence_index !== null
+        ? occurrenceDedupKey(row.raw_hash, row.occurrence_index)
+        : null;
+    const alreadyMatched = occKey !== null ? persistedOccKeys.has(occKey) : persistedFitIds.has(fitId);
+    if (alreadyMatched) continue;
+    pending.push({
+      id: row.id,
+      sourceSnapshotId: row.source_snapshot_id,
+      fitId,
+      rawHash: row.raw_hash,
+      occurrenceIndex: row.occurrence_index,
+      amountClp: Number(row.amount_clp),
+      postedAt: row.posted_at,
+      counterpartyRut: row.counterparty_rut,
+      counterpartyName: row.counterparty_name,
+      description: row.description,
+      referenceFolio: row.reference_folio,
+      recordedAt: row.recorded_at,
+    });
+  }
+  return pending;
+}
+
+/**
+ * Re-matches previously stored unmatched bank outflows against newly arrived obligations
+ * inside the caller's serialized transaction (statement-before-purchases safety).
+ */
+export async function rematchPendingBankOutflowsInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  now: Date,
+): Promise<{ matchedCount: number }> {
+  const countRes = await client.query<{ n: string }>(
+    `SELECT count(*)::text AS n FROM unmatched_bank_outflows WHERE recorded_at <= $1`,
+    [now],
+  );
+  if (Number(countRes.rows[0]?.n ?? 0) === 0) return { matchedCount: 0 };
+
+  const ctx = await loadReconciliationContextInTx(client, now);
+  const pending = await loadPendingBankOutflowsInTx(client, now, ctx.bankEvidenceRows);
+  if (pending.length === 0) return { matchedCount: 0 };
+
+  const pendingById = new Map(pending.map((p) => [p.id, p]));
+  const pendingInputs = pending.map(mapUnmatchedOutflowRowToInput);
+
+  const matchResult = matchBankTransactionsToObligations({
+    obligations: ctx.obligations,
+    bankTransactions: pendingInputs,
+    creditNotes: ctx.creditNotes,
+    asOfRecordedAt: now,
+  });
+
+  if (matchResult.matches.length === 0) return { matchedCount: 0 };
+
+  const existingDedupByObligation = new Map<string, Set<string>>();
+  for (const ev of ctx.bankEvidenceRows) {
+    const keySet = existingDedupByObligation.get(ev.obligation_id) ?? new Set<string>();
+    keySet.add(
+      dedupKeyForTx({
+        fitId: ev.payload.fitId || ev.payload.txId,
+        ...(ev.payload.rawHash ? { rawHash: ev.payload.rawHash } : {}),
+        id: ev.id,
+      }),
+    );
+    existingDedupByObligation.set(ev.obligation_id, keySet);
+  }
+  const persistedOccurrenceKeys = buildPersistedOccurrenceKeys(ctx.bankEvidenceRows);
+  const persistedBankTxInputs: BankTransactionInput[] =
+    ctx.bankEvidenceRows.map(mapBankTxEvidenceToInput);
+
+  let matchedCount = 0;
+  const touchedObligationIds = new Set<string>();
+
+  for (const match of matchResult.matches) {
+    const row = pendingById.get(match.transactionId);
+    if (!row) continue;
+    const dKey = dedupKeyForTx({
+      fitId: row.fitId,
+      ...(row.rawHash ? { rawHash: row.rawHash } : {}),
+      id: row.id,
+    });
+    const occKey =
+      isSyntheticFitId(row.fitId) && row.rawHash && row.occurrenceIndex !== null
+        ? occurrenceDedupKey(row.rawHash, row.occurrenceIndex)
+        : null;
+    const keySet = existingDedupByObligation.get(match.obligationId) ?? new Set<string>();
+    const alreadyPersisted =
+      occKey !== null ? persistedOccurrenceKeys.has(occKey) : keySet.has(dKey);
+    if (alreadyPersisted) continue;
+
+    const evidenceId = crypto.randomUUID();
+    const payload: BankTxEvidencePayload = {
+      txId: row.fitId,
+      fitId: row.fitId,
+      ...(row.rawHash ? { rawHash: row.rawHash } : {}),
+      ...(row.occurrenceIndex !== null ? { occurrenceIndex: row.occurrenceIndex } : {}),
+      direction: 'outflow',
+      amountClp: row.amountClp,
+      postedAt: row.postedAt.toISOString(),
+      counterpartyRut: row.counterpartyRut,
+      counterpartyName: row.counterpartyName,
+      description: row.description,
+      referenceFolio: row.referenceFolio,
+      matchStrategy: match.matchStrategy,
+    };
+
+    await client.query(
+      `INSERT INTO evidence
+        (tenant_id, legal_entity_id, id, obligation_id, source_snapshot_id, kind, payload, effective_at, recorded_at)
+       VALUES ($1, $2, $3, $4, $5, 'bank_tx', $6::jsonb, $7, $8)`,
+      [
+        scope.tenantId,
+        scope.legalEntityId,
+        evidenceId,
+        match.obligationId,
+        row.sourceSnapshotId,
+        JSON.stringify(payload),
+        row.postedAt,
+        now,
+      ],
+    );
+
+    keySet.add(dKey);
+    existingDedupByObligation.set(match.obligationId, keySet);
+    if (occKey !== null) persistedOccurrenceKeys.add(occKey);
+    ctx.validEvidenceIds.add(evidenceId);
+    ctx.validSnapshotIds.add(row.sourceSnapshotId);
+    persistedBankTxInputs.push({
+      ...mapUnmatchedOutflowRowToInput(row),
+      id: evidenceId,
+      matchedObligationId: match.obligationId,
+      recordedAt: now,
+    });
+    touchedObligationIds.add(match.obligationId);
+    matchedCount += 1;
+  }
+
+  if (touchedObligationIds.size > 0) {
+    const matchedTxIds = new Set(matchResult.matches.map((m) => m.transactionId));
+    const stillPendingInputs = pendingInputs.filter((tx) => !matchedTxIds.has(tx.id));
+    const allBankTxForEval = [...persistedBankTxInputs, ...stillPendingInputs];
+    for (const obligation of ctx.obligations) {
+      if (!touchedObligationIds.has(obligation.id)) continue;
+      const assessment = evaluateReconciliationControl({
+        obligation,
+        asOfRecordedAt: now,
+        evaluatedAt: now,
+        snapshots: ctx.bankSnapshots,
+        bankTransactions: allBankTxForEval,
+        creditNotes: ctx.creditNotes,
+        cessions: ctx.cessions,
+        priorDecisions: ctx.priorDecisionsByObligation.get(obligation.id) ?? [],
+      });
+      await persistReconciliationAssessmentInTx(
+        client,
+        scope,
+        now,
+        obligation,
+        assessment,
+        ctx.validSnapshotIds,
+        ctx.validEvidenceIds,
+      );
+    }
+  }
+
+  return { matchedCount };
+}
+
+/**
+ * Allows an authenticated human to explicitly assign an ambiguous/unmatched bank outflow
+ * to a specific payable obligation inside a serialized transaction, recording immutable
+ * `bank_tx` evidence and re-evaluating Control #2.
+ */
+export async function assignUnmatchedBankOutflow(
+  pool: pg.Pool,
+  scope: TenantScope,
+  input: AssignUnmatchedBankOutflowInput,
+): Promise<AssignUnmatchedBankOutflowResult> {
+  return withTenantTx(
+    pool,
+    scope,
+    async (client) => {
+      const now = await dbNow(client);
+      const ctx = await loadReconciliationContextInTx(client, now);
+      const targetObligation = ctx.obligations.find((o) => o.id === input.obligationId);
+      if (!targetObligation) {
+        throw new Error(`OBLIGATION_NOT_FOUND:Obligation not found in scope: ${input.obligationId}`);
+      }
+      if (targetObligation.documentType === 'dte_61') {
+        throw new Error(
+          'INVALID_TARGET_OBLIGATION_TYPE:Cannot assign a bank payment to a dte_61 credit note',
+        );
+      }
+
+      const pending = await loadPendingBankOutflowsInTx(client, now, ctx.bankEvidenceRows);
+      const outflow = pending.find((p) => p.id === input.unmatchedOutflowId);
+      if (!outflow) {
+        throw new Error(
+          `UNMATCHED_OUTFLOW_NOT_FOUND:Pending bank outflow not found or already assigned: ${input.unmatchedOutflowId}`,
+        );
+      }
+
+      const evidenceId = crypto.randomUUID();
+      const payload: BankTxEvidencePayload = {
+        txId: outflow.fitId,
+        fitId: outflow.fitId,
+        ...(outflow.rawHash ? { rawHash: outflow.rawHash } : {}),
+        ...(outflow.occurrenceIndex !== null ? { occurrenceIndex: outflow.occurrenceIndex } : {}),
+        direction: 'outflow',
+        amountClp: outflow.amountClp,
+        postedAt: outflow.postedAt.toISOString(),
+        counterpartyRut: outflow.counterpartyRut,
+        counterpartyName: outflow.counterpartyName,
+        description: outflow.description,
+        referenceFolio: outflow.referenceFolio,
+        matchStrategy: 'explicit_link',
+      };
+
+      await client.query(
+        `INSERT INTO evidence
+          (tenant_id, legal_entity_id, id, obligation_id, source_snapshot_id, kind, payload, effective_at, recorded_at)
+         VALUES ($1, $2, $3, $4, $5, 'bank_tx', $6::jsonb, $7, $8)`,
+        [
+          scope.tenantId,
+          scope.legalEntityId,
+          evidenceId,
+          targetObligation.id,
+          outflow.sourceSnapshotId,
+          JSON.stringify(payload),
+          outflow.postedAt,
+          now,
+        ],
+      );
+
+      ctx.validEvidenceIds.add(evidenceId);
+      ctx.validSnapshotIds.add(outflow.sourceSnapshotId);
+      const bankTxInputs = [
+        ...ctx.bankEvidenceRows.map(mapBankTxEvidenceToInput),
+        {
+          ...mapUnmatchedOutflowRowToInput(outflow),
+          id: evidenceId,
+          matchedObligationId: targetObligation.id,
+          recordedAt: now,
+        },
+      ];
+
+      const assessment = evaluateReconciliationControl({
+        obligation: targetObligation,
+        asOfRecordedAt: now,
+        evaluatedAt: now,
+        snapshots: ctx.bankSnapshots,
+        bankTransactions: bankTxInputs,
+        creditNotes: ctx.creditNotes,
+        cessions: ctx.cessions,
+        priorDecisions: ctx.priorDecisionsByObligation.get(targetObligation.id) ?? [],
+      });
+
+      const persisted = await persistReconciliationAssessmentInTx(
+        client,
+        scope,
+        now,
+        targetObligation,
+        assessment,
+        ctx.validSnapshotIds,
+        ctx.validEvidenceIds,
+      );
+
+      return {
+        evidenceId,
+        obligationId: targetObligation.id,
+        unmatchedOutflowId: outflow.id,
+        assessment: persisted,
+      };
+    },
+    { serializeEntityWrites: true },
+  );
+}
+
 /**
  * Ingests a `bank_feed` source snapshot, matches bank outflows to obligations in scope,
  * persists newly matched `bank_tx` evidence rows idempotently (deduplicated per obligation),
@@ -934,17 +1315,61 @@ export async function ingestBankStatementAndReconcile(
         });
       }
 
+      // Persist unmatched & ambiguous outflows into append-only `unmatched_bank_outflows`
+      // (deduplicated against existing `evidence` and `unmatched_bank_outflows`) so:
+      // 1. Outflows arriving before purchases match automatically once purchases are uploaded.
+      // 2. Ambiguous outflows hold every candidate invoice until a human assigns them.
+      const existingPending = await loadPendingBankOutflowsInTx(client, now, ctx.bankEvidenceRows);
+      const pendingFitIds = new Set(existingPending.map((p) => p.fitId));
+      const pendingOccKeys = new Set(
+        existingPending
+          .filter((p) => isSyntheticFitId(p.fitId) && p.rawHash && p.occurrenceIndex !== null)
+          .map((p) => occurrenceDedupKey(p.rawHash!, p.occurrenceIndex!)),
+      );
+
       // Include unmatched & ambiguous outflows from this batch (with matchedObligationId = null)
       // so duplicate-payment detection by (counterpartyRut, amountClp, window) catches them too.
       const matchedTxIdSet = new Set(matchResult.matches.map((m) => m.transactionId));
       const unmatchedForEval: BankTransactionInput[] = [];
       for (const tx of normalizedIncoming) {
         if (matchedTxIdSet.has(tx.id)) continue;
-        const txFitId = tx.fitId ?? tx.id;
-        if (persistedFitIds.has(txFitId)) continue;
+        const txFitId = (tx.fitId ?? tx.id).trim();
         const record = incomingById.get(tx.id);
         const occKey = record ? occurrenceKeyFor(record) : null;
-        if (occKey !== null && persistedOccurrenceKeys.has(occKey)) continue;
+        const alreadyInEvidence =
+          occKey !== null ? persistedOccurrenceKeys.has(occKey) : persistedFitIds.has(txFitId);
+        if (alreadyInEvidence) continue;
+
+        if (tx.direction === 'outflow' && !tx.reversed) {
+          const alreadyPending =
+            occKey !== null ? pendingOccKeys.has(occKey) : pendingFitIds.has(txFitId);
+          if (!alreadyPending) {
+            await client.query(
+              `INSERT INTO unmatched_bank_outflows
+                (tenant_id, legal_entity_id, id, source_snapshot_id, fit_id, raw_hash, occurrence_index,
+                 amount_clp, posted_at, counterparty_rut, counterparty_name, description, reference_folio, recorded_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+              [
+                scope.tenantId,
+                scope.legalEntityId,
+                crypto.randomUUID(),
+                snapshotId,
+                txFitId,
+                record?.rawHash ?? null,
+                record?.occurrenceIndex ?? null,
+                tx.amountClp,
+                tx.postedAt,
+                tx.counterpartyRut ?? null,
+                tx.counterpartyName ?? '',
+                tx.description ?? '',
+                tx.referenceFolio ?? null,
+                now,
+              ],
+            );
+            pendingFitIds.add(txFitId);
+            if (occKey !== null) pendingOccKeys.add(occKey);
+          }
+        }
         unmatchedForEval.push({ ...tx, matchedObligationId: null });
       }
 

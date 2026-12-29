@@ -13,7 +13,7 @@ import {
   detectChileanBankProfile,
   type ChileanBankProfileId,
 } from './bank-profiles.js';
-import { sniffFinancialFile } from './file-sniffer.js';
+import { detectBankStatementEntityMismatch, sniffFinancialFile } from './file-sniffer.js';
 import { parseBankStatementCsv, parseBankStatementOfx } from './bank-statement-parser.js';
 import { parseSiiRcvCsv } from './sii-rcv-parser.js';
 import { computeRutDv } from './rut.js';
@@ -415,7 +415,7 @@ describe('SII RCV Compras vs Ventas and RPETC detection', () => {
   const queryLine = (rut = EXPECTED_ENTITY_RUT, role = 'DEUDOR') =>
     `DATOS_CONSULTA; RUT=${rut};TIPO_CONSULTA=${role};DESDE_DDMMAAAA=01112026;HASTA_DDMMAAAA=30112026`;
   // Assigned twice: CEDENTE is already a factoring company, and one mail cell holds two addresses.
-  const siiRow = `${OTHER_COMPANY_RUT};Cesion Vigente;${EXPECTED_ENTITY_RUT};null;33;Factura Electronica;05050;2026-11-01;1000000;96667560-8;PRIMER FACTORING SPA;a@uno.example;96888777-K;SEGUNDO FACTORING SPA;b@dos.example;c@dos.example;2026-11-05 19:56;1000000;2026-12-16`;
+  const siiRow = `${OTHER_COMPANY_RUT};Cesion Vigente;${EXPECTED_ENTITY_RUT};null;33;Factura Electronica;05050;2026-11-01;1000000;88888888-8;PRIMER FACTORING SPA;a@uno.example;96888777-K;SEGUNDO FACTORING SPA;b@dos.example;c@dos.example;2026-11-05 19:56;1000000;2026-12-16`;
 
   it('reads the SII cessions TXT with rows and header-only', () => {
     const full = [queryLine(), SII_TXT_HEADER, siiRow, ''].join('\r\n');
@@ -695,5 +695,64 @@ describe('sniffFinancialFile — precedence, fail-closed rejections and cross-RU
     expect(res.sampleRows).toHaveLength(5);
     expect(res.sampleRows[0]!['description']).toBe("'=HYPERLINK(x) line0");
     expect(res.sampleRows[0]!['amountClp']).toBe(1000);
+  });
+
+  it('refuses non-REGISTRO RCV sections and rows with Fecha Reclamo', () => {
+    const claimedNoTypeCol = [
+      'Nro;Tipo Compra;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Recepcion;Fecha Acuse;Fecha Reclamo;Monto Total',
+      `1;Del Giro;${OTHER_COMPANY_RUT};Proveedor SpA;901;01/11/2026;02/11/2026;;05/11/2026;1000000`,
+    ].join('\n');
+    const claimedWithTypeCol = [
+      'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Reclamo;Monto Total',
+      `33;${OTHER_COMPANY_RUT};Proveedor SpA;901;01/11/2026;05/11/2026;1000000`,
+    ].join('\n');
+
+    for (const filename of [
+      `RCV_COMPRA_RECLAMADO_${EXPECTED_ENTITY_RUT}_202611_33.csv`,
+      `RCV_COMPRA_RECLAMADO_${EXPECTED_ENTITY_RUT}_202611.csv`,
+      `RCV_COMPRA_PENDIENTE_${EXPECTED_ENTITY_RUT}_202611_33.csv`,
+      `RCV_COMPRA_NO_INCLUIR_${EXPECTED_ENTITY_RUT}_202611_33.csv`,
+    ]) {
+      const parsed = parseSiiRcvCsv(claimedWithTypeCol, { filename });
+      expect(parsed.rows).toEqual([]);
+      expect(parsed.error?.code).toBe('RCV_NON_REGISTRO_SECTION');
+      expect(sniffFinancialFile({ filename, contentText: claimedWithTypeCol })).toMatchObject({
+        reasonCode: 'RCV_NON_REGISTRO_SECTION',
+        recordCount: 0,
+        willDowngradeToPartial: true,
+      });
+    }
+
+    // Even when renamed (no RECLAMADO in filename), a row with Fecha Reclamo is refused.
+    const renamed = parseSiiRcvCsv(claimedWithTypeCol, { filename: 'compras.csv' });
+    expect(renamed.rows).toEqual([]);
+    expect(renamed.error?.code).toBe('RCV_CLAIMED_INVOICES_NOT_PAYABLE');
+    expect(sniffFinancialFile({ filename: 'compras.csv', contentText: claimedWithTypeCol })).toMatchObject({
+      reasonCode: 'RCV_CLAIMED_INVOICES_NOT_PAYABLE',
+      recordCount: 0,
+      willDowngradeToPartial: true,
+    });
+
+    // Per-type RECLAMADO file without Tipo Doc column is also refused.
+    expect(
+      sniffFinancialFile({
+        filename: `RCV_COMPRA_RECLAMADO_${EXPECTED_ENTITY_RUT}_202611_33.csv`,
+        contentText: claimedNoTypeCol,
+      }),
+    ).toMatchObject({ reasonCode: 'RCV_NON_REGISTRO_SECTION', recordCount: 0 });
+  });
+
+  it('detectBankStatementEntityMismatch catches another company RUT in preamble', () => {
+    const csv = [
+      'RUT: 77.111.222-6',
+      'Fecha;Descripcion;Cargo;Abono;RUT;Folio;ID Operacion',
+      '03/11/2026;Pago 913;1.000.000;;66.666.666-6;913;OP-913',
+    ].join('\n');
+    expect(
+      detectBankStatementEntityMismatch({ contentText: csv, expectedEntityRut: '76111222-8' }),
+    ).toEqual({ expectedRut: '76111222-8', detectedRut: '77111222-6' });
+    expect(
+      detectBankStatementEntityMismatch({ contentText: csv, expectedEntityRut: '77111222-6' }),
+    ).toBeNull();
   });
 });

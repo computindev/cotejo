@@ -381,7 +381,7 @@ describe('PostgreSQL 17 Payment Batches Ledger (006) & O(1) Bulk Ingest (FORCE R
     await recordSourceSnapshot(runtimePool, scopeA2, {
       source: 'sii_rpetc',
       status: 'partial',
-      effectiveAt: new Date(),
+      effectiveAt: new Date(Date.now() - 72 * 60 * 60 * 1000),
       validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
       payloadSha256: 'sha256:rpetc-partial-a2',
     });

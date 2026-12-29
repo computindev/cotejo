@@ -116,6 +116,8 @@ export const SemaforoResponseSchema = z.object({
 export type SemaforoResponse = z.infer<typeof SemaforoResponseSchema>;
 
 export const UploadPreviewSchema = z.object({
+  tenantId: z.string(),
+  legalEntityId: z.string(),
   entity: z.object({ legalName: z.string(), rut: z.string().nullable() }).nullable(),
   file: z.object({
     kind: z.string(),
@@ -306,6 +308,8 @@ export function commitUpload(
   input: UploadPayload & {
     expectedSha256: string;
     expectedKind: string;
+    expectedTenantId: string;
+    expectedLegalEntityId: string;
     downloadedAt?: string;
     attestComplete?: boolean;
   },

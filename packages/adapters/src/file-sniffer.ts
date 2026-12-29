@@ -47,6 +47,8 @@ export type SniffReasonCode =
   | 'HTML_NOT_SUPPORTED'
   | 'JSON_NOT_SUPPORTED'
   | 'RCV_VENTAS_NOT_SUPPORTED'
+  | 'RCV_NON_REGISTRO_SECTION'
+  | 'RCV_CLAIMED_INVOICES_NOT_PAYABLE'
   | 'RCV_MISSING_REQUIRED_COLUMNS'
   | 'RCV_EMPTY'
   | 'RPETC_QUERY_MISSING'
@@ -277,6 +279,59 @@ function safeNormalizeRut(raw: string | undefined): string | null {
   return normalizeRut(raw);
 }
 
+export interface EntityRutMismatch {
+  expectedRut: string;
+  detectedRut: string;
+}
+
+function resolveCrossRutMismatch(
+  holderCandidates: readonly string[],
+  expectedEntityRut: string | null | undefined,
+): { detectedHolderRut: string | null; crossRutMismatch: EntityRutMismatch | null } {
+  const expectedRut = safeNormalizeRut(expectedEntityRut ?? undefined);
+  const detectedHolderRut =
+    (expectedRut ? holderCandidates.find((r) => r !== expectedRut) : undefined) ??
+    holderCandidates[0] ??
+    null;
+  const crossRutMismatch =
+    expectedRut && detectedHolderRut && detectedHolderRut !== expectedRut
+      ? { expectedRut, detectedRut: detectedHolderRut }
+      : null;
+  return { detectedHolderRut, crossRutMismatch };
+}
+
+/**
+ * Shared entity-RUT check for bank statements (CSV preamble + filename).
+ * Used by both upload preview/commit and `POST /api/ingest/bank-statement`.
+ */
+export function detectBankStatementEntityMismatch(input: {
+  contentText?: string | undefined;
+  filename?: string | undefined;
+  expectedEntityRut: string | null | undefined;
+}): EntityRutMismatch | null {
+  const candidates: string[] = [];
+  if (input.filename) candidates.push(...findValidRuts(input.filename));
+  if (input.contentText) {
+    const lines = splitNonEmptyLines(input.contentText.replace(/^\uFEFF/, ''));
+    const header = locateBankCsvHeader(lines);
+    const preamble = header ? lines.slice(0, header.headerIdx) : lines.slice(0, Math.min(lines.length, 15));
+    candidates.push(...findLabeledHolderRuts(preamble));
+  }
+  return resolveCrossRutMismatch(candidates, input.expectedEntityRut).crossRutMismatch;
+}
+
+/**
+ * Shared entity-RUT check for RCV filenames (e.g. `RCV_COMPRA_REGISTRO_<RUT>_...`).
+ */
+export function detectRcvEntityMismatch(input: {
+  filename?: string | undefined;
+  expectedEntityRut: string | null | undefined;
+}): EntityRutMismatch | null {
+  if (!input.filename) return null;
+  const candidates = findValidRuts(input.filename);
+  return resolveCrossRutMismatch(candidates, input.expectedEntityRut).crossRutMismatch;
+}
+
 /**
  * Sniffs, decodes and dry-run parses an uploaded financial file. Never throws for any
  * user-supplied payload; never writes anything.
@@ -437,14 +492,10 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
         : []),
       ...parserWarnings,
     ];
-    const detectedHolderRut =
-      (expectedRut ? holderCandidates.find((r) => r !== expectedRut) : undefined) ??
-      holderCandidates[0] ??
-      null;
-    const crossRutMismatch =
-      expectedRut && detectedHolderRut && detectedHolderRut !== expectedRut
-        ? { expectedRut, detectedRut: detectedHolderRut }
-        : null;
+    const { detectedHolderRut, crossRutMismatch } = resolveCrossRutMismatch(
+      holderCandidates,
+      expectedRut,
+    );
     return {
       ...base,
       ...extra,

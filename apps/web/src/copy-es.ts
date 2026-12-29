@@ -71,6 +71,10 @@ const BLOCK_REASON_COPY: readonly [prefix: string, label: string][] = [
   ['DUPLICATE_OBLIGATION_BLOCKED', 'Parece duplicada.'],
   ['CLAIM_WINDOW_BLOCKED', 'Tiene un conflicto con el plazo de reclamo o una nota de crédito.'],
   ['RECONCILIATION_BLOCKED', 'La cartola muestra un posible pago doble.'],
+  ['UNLINKED_CREDIT_NOTE', 'Hay una nota de crédito sin vincular de este proveedor.'],
+  ['AMBIGUOUS_BANK_PAYMENT', 'Hay un pago en la cartola que podría corresponder a esta factura.'],
+  ['RCV_SNAPSHOT_PARTIAL', 'El archivo de compras tiene filas que no se pudieron leer.'],
+  ['NET_PAYABLE_CHANGED', 'El monto neto por pagar cambió después de generar la nómina.'],
 ];
 
 export function describeBlockReason(reason: string): string {
@@ -86,6 +90,7 @@ const ERROR_COPY: Record<string, string> = {
   FORBIDDEN_ROLE: 'Tu rol no permite hacer esto. Pídeselo a alguien de finanzas.',
   STALE_ASSESSMENT_CAS: 'La información de esta factura cambió. Actualiza y revísala de nuevo.',
   APPROVAL_REQUIRES_FRESH_CLEAN: 'No se puede aprobar: falta una verificación de cesiones vigente.',
+  APPROVAL_BLOCKED: 'No se puede aprobar esta factura porque tiene una retención pendiente.',
   DRAFT_NOT_APPROVABLE: 'Esta factura ya no se puede aprobar. Revisa su estado.',
   DRAFT_ALREADY_USED: 'Este enlace ya fue respondido.',
   DRAFT_TOKEN_EXPIRED: 'Este enlace venció. Pide uno nuevo.',
@@ -96,6 +101,7 @@ const ERROR_COPY: Record<string, string> = {
   OBLIGATION_NOT_FOUND: 'No encontramos esta factura en la empresa activa.',
   PAYLOAD_TOO_LARGE: 'El archivo es muy grande. El máximo es 5 MB.',
   UPLOAD_PREVIEW_MISMATCH: 'El archivo cambió después de revisarlo. Selecciónalo de nuevo.',
+  UPLOAD_ENTITY_MISMATCH: 'Cambiaste de empresa después de revisar el archivo. Selecciónalo de nuevo en la empresa correcta.',
   UPLOAD_WRONG_ENTITY: 'Este archivo es de otra empresa. No se cargó nada.',
   UPLOAD_NOT_SUPPORTED: 'No podemos cargar este archivo.',
   RPETC_DOWNLOAD_TIME_REQUIRED: 'Indica cuándo descargaste el archivo del SII.',

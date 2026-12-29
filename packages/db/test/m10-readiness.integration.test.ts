@@ -6,12 +6,14 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import {
   assertRuntimeRole,
+  assignUnmatchedBankOutflow,
   createPool,
   evaluateAndPersistCession,
   getPaymentBatch,
   ingestBankStatementAndReconcile,
   ingestObligation,
   ingestObligationsBatchAtomic,
+  linkCreditNoteToObligation,
   loadReadinessFactsInTx,
   loadSemaforo,
   recordDecision,
@@ -286,7 +288,10 @@ describe('PostgreSQL 17 M10 Readiness (007, Semáforo, overlap dedup, batch deta
     const o2 = await seedObligation(scopeA2, '1002', 2_000_000);
     const o3 = await seedObligation(scopeA2, '1003', 3_000_000);
     const o4 = await seedObligation(scopeA2, '1004', 400_000);
-    const o5 = await seedObligation(scopeA2, '1005', 100_000, { documentType: 'dte_61' });
+    const o5 = await seedObligation(scopeA2, '1005', 100_000, {
+      documentType: 'dte_61',
+      issuerRut: '55555555-5',
+    });
     const o6 = await seedObligation(scopeA2, '1006', 500_000);
 
     // Complete RPETC with a cession for folio 1003 -> atomic re-eval to exception.
@@ -303,7 +308,7 @@ describe('PostgreSQL 17 M10 Readiness (007, Semáforo, overlap dedup, batch deta
           issuerRut: '76086428-5',
           documentType: 'dte_33',
           folio: '1003',
-          cessionaireRut: '96667560-8',
+          cessionaireRut: '88888888-8',
           cessionaireName: 'Factoring Andes S.A.',
           effectiveAt: new Date(),
         },
@@ -397,19 +402,24 @@ describe('PostgreSQL 17 M10 Readiness (007, Semáforo, overlap dedup, batch deta
       payloadSha256: `sha256:undated-${crypto.randomUUID()}`,
     });
     const legacyId = crypto.randomUUID();
-    await withTenantTx(runtimePool, scopeA2, async (client) => {
-      await client.query(
-        `INSERT INTO assessments
-           (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at, recorded_at)
-         VALUES ($1, $2, $3, $4, 'cl.sii.rpetc_cession', 'clean', 'NO_CESSION_WITH_COMPLETE_SNAPSHOT', 'legacy', now() + interval '1 day', now(), clock_timestamp())`,
-        [scopeA2.tenantId, scopeA2.legalEntityId, legacyId, o2.obligationId],
-      );
-      await client.query(
-        `INSERT INTO assessment_evidence (tenant_id, legal_entity_id, assessment_id, source_snapshot_id)
-         VALUES ($1, $2, $3, $4)`,
-        [scopeA2.tenantId, scopeA2.legalEntityId, legacyId, undated.id],
-      );
-    });
+    await withTenantTx(
+      runtimePool,
+      scopeA2,
+      async (client) => {
+        await client.query(
+          `INSERT INTO assessments
+             (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at, recorded_at)
+           VALUES ($1, $2, $3, $4, 'cl.sii.rpetc_cession', 'clean', 'NO_CESSION_WITH_COMPLETE_SNAPSHOT', 'legacy', now() + interval '1 day', now(), clock_timestamp())`,
+          [scopeA2.tenantId, scopeA2.legalEntityId, legacyId, o2.obligationId],
+        );
+        await client.query(
+          `INSERT INTO assessment_evidence (tenant_id, legal_entity_id, assessment_id, source_snapshot_id)
+           VALUES ($1, $2, $3, $4)`,
+          [scopeA2.tenantId, scopeA2.legalEntityId, legacyId, undated.id],
+        );
+      },
+      { serializeEntityWrites: true },
+    );
     const afterLegacy = await loadSemaforo(runtimePool, scopeA2);
     expect(afterLegacy.items.find((i) => i.obligationId === o2.obligationId)).toMatchObject({
       cessionAssessmentId: legacyId,
@@ -631,5 +641,200 @@ describe('PostgreSQL 17 M10 Readiness (007, Semáforo, overlap dedup, batch deta
     expect(await getPaymentBatch(runtimePool, scopeA2, recorded.id)).toBeNull();
     expect(await getPaymentBatch(runtimePool, scope, 'not-a-uuid')).toBeNull();
     expect(await getPaymentBatch(runtimePool, scope, crypto.randomUUID())).toBeNull();
+  });
+
+  it('016_unmatched_bank_outflows enforces FORCE RLS, append-only grants, statement-before-purchases rematching, ambiguous payment holds, unlinked CN holds, and live partial RPETC invalidation', async () => {
+    // 1. Migration 016 grants & FORCE RLS
+    const privs = await adminPool.query<Record<string, boolean>>(
+      `SELECT
+         has_table_privilege('app_runtime', 'public.unmatched_bank_outflows', 'SELECT') AS app_select,
+         has_table_privilege('app_runtime', 'public.unmatched_bank_outflows', 'INSERT') AS app_insert,
+         has_table_privilege('app_runtime', 'public.unmatched_bank_outflows', 'UPDATE') AS app_update,
+         has_table_privilege('app_runtime', 'public.unmatched_bank_outflows', 'DELETE') AS app_delete,
+         has_table_privilege('dispatcher_role', 'public.unmatched_bank_outflows', 'SELECT') AS disp_select`,
+    );
+    expect(privs.rows[0]).toEqual({
+      app_select: true,
+      app_insert: true,
+      app_update: false,
+      app_delete: false,
+      disp_select: false,
+    });
+    const rls = await adminPool.query<{ relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      `SELECT relrowsecurity, relforcerowsecurity FROM pg_class
+        WHERE relname = 'unmatched_bank_outflows' AND relnamespace = 'public'::regnamespace`,
+    );
+    expect(rls.rows[0]).toEqual({ relrowsecurity: true, relforcerowsecurity: true });
+
+    // Create a clean entity for this test
+    const entityA4 = crypto.randomUUID();
+    const scopeA4 = { tenantId: tenantA, legalEntityId: entityA4 };
+    await adminPool.query(
+      `INSERT INTO legal_entities (tenant_id, id, legal_name, country_code)
+       VALUES ($1, $2, 'M10 Entity A4 SpA', 'CL')`,
+      [tenantA, entityA4],
+    );
+
+    // 2. Statement BEFORE purchases: outflow for folio 905 arrives first, then purchase 905 arrives -> pagada
+    await ingestBankStatementAndReconcile(runtimePool, scopeA4, {
+      status: 'complete',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + DAY_MS),
+      payloadSha256: `sha256:pre-bank-${crypto.randomUUID()}`,
+      transactions: [
+        {
+          id: 'fit-pre-905',
+          fitId: 'fit-pre-905',
+          direction: 'outflow',
+          amountClp: 1_000_000,
+          postedAt: new Date('2026-12-02T12:00:00Z'),
+          counterpartyRut: '66666666-6',
+          description: 'Pago Factura Folio 905',
+          referenceFolio: '905',
+        },
+      ],
+    });
+    await freshRpetc(scopeA4);
+    const inv905 = await seedObligation(scopeA4, '905', 1_000_000, { issuerRut: '66666666-6' });
+    await evaluateAndPersistCession(runtimePool, scopeA4, inv905.obligationId);
+    let sem = await loadSemaforo(runtimePool, scopeA4);
+    expect(sem.items.find((i) => i.obligationId === inv905.obligationId)?.readiness).toMatchObject({
+      light: 'gris',
+      state: 'pagada',
+      exportable: false,
+    });
+
+    // 3. Ambiguous payment holds both candidate invoices until a human assigns it
+    const amb1 = await seedObligation(scopeA4, '9101', 1_000_000, { issuerRut: '44444444-4' });
+    const amb2 = await seedObligation(scopeA4, '9102', 1_000_000, { issuerRut: '44444444-4' });
+    const ambAss1 = await evaluateAndPersistCession(runtimePool, scopeA4, amb1.obligationId);
+    await evaluateAndPersistCession(runtimePool, scopeA4, amb2.obligationId);
+
+    await ingestBankStatementAndReconcile(runtimePool, scopeA4, {
+      status: 'complete',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + DAY_MS),
+      payloadSha256: `sha256:amb-bank-${crypto.randomUUID()}`,
+      transactions: [
+        {
+          id: 'fit-amb-no-folio',
+          fitId: 'fit-amb-no-folio',
+          direction: 'outflow',
+          amountClp: 1_000_000,
+          postedAt: new Date('2026-12-03T12:00:00Z'),
+          counterpartyRut: '44444444-4',
+          description: 'Transferencia proveedor sin folio',
+          referenceFolio: null,
+        },
+      ],
+    });
+
+    sem = await loadSemaforo(runtimePool, scopeA4);
+    for (const id of [amb1.obligationId, amb2.obligationId]) {
+      expect(sem.items.find((i) => i.obligationId === id)?.readiness).toMatchObject({
+        light: 'amarillo',
+        state: 'retenida',
+        exportable: false,
+        blockers: ['AMBIGUOUS_BANK_PAYMENT'],
+      });
+    }
+    await expect(
+      recordDecision(runtimePool, scopeA4, {
+        obligationId: amb1.obligationId,
+        expectedAssessmentId: ambAss1.id,
+        actorId: 'user-cfo',
+        action: 'approve_for_payment',
+        idempotencyKey: `amb-block-${amb1.obligationId}`,
+        rationale: 'must be refused while ambiguous',
+      }),
+    ).rejects.toThrow(/APPROVAL_BLOCKED:AMBIGUOUS_BANK_PAYMENT/);
+
+    // Once a human assigns the outflow to amb1, amb1 becomes pagada and amb2 is released to verde/por_aprobar.
+    const pendingRow = await withTenantTx(runtimePool, scopeA4, (client) =>
+      client.query<{ id: string }>(`SELECT id FROM unmatched_bank_outflows WHERE fit_id = 'fit-amb-no-folio'`),
+    );
+    await assignUnmatchedBankOutflow(runtimePool, scopeA4, {
+      unmatchedOutflowId: pendingRow.rows[0]!.id,
+      obligationId: amb1.obligationId,
+    });
+    sem = await loadSemaforo(runtimePool, scopeA4);
+    expect(sem.items.find((i) => i.obligationId === amb1.obligationId)?.readiness).toMatchObject({
+      light: 'gris',
+      state: 'pagada',
+    });
+    expect(sem.items.find((i) => i.obligationId === amb2.obligationId)?.readiness).toMatchObject({
+      light: 'verde',
+      state: 'por_aprobar',
+    });
+
+    // 4. Unlinked dte_61 credit note from same supplier holds invoices until linked
+    const inv903 = await seedObligation(scopeA4, '903', 1_000_000, { issuerRut: '33333333-3' });
+    const inv903Peer = await seedObligation(scopeA4, '9032', 500_000, { issuerRut: '33333333-3' });
+    const cn903 = await seedObligation(scopeA4, '6903', 1_000_000, {
+      documentType: 'dte_61',
+      issuerRut: '33333333-3',
+    });
+    const ass903 = await evaluateAndPersistCession(runtimePool, scopeA4, inv903.obligationId);
+    await evaluateAndPersistCession(runtimePool, scopeA4, inv903Peer.obligationId);
+
+    sem = await loadSemaforo(runtimePool, scopeA4);
+    expect(sem.items.find((i) => i.obligationId === inv903.obligationId)?.readiness).toMatchObject({
+      light: 'amarillo',
+      state: 'retenida',
+      blockers: ['UNLINKED_CREDIT_NOTE'],
+    });
+    await expect(
+      recordDecision(runtimePool, scopeA4, {
+        obligationId: inv903.obligationId,
+        expectedAssessmentId: ass903.id,
+        actorId: 'user-cfo',
+        action: 'approve_for_payment',
+        idempotencyKey: `unlinked-cn-${inv903.obligationId}`,
+        rationale: 'must be refused while CN unlinked',
+      }),
+    ).rejects.toThrow(/APPROVAL_BLOCKED:UNLINKED_CREDIT_NOTE/);
+
+    await linkCreditNoteToObligation(runtimePool, scopeA4, {
+      creditNoteObligationId: cn903.obligationId,
+      targetObligationId: inv903.obligationId,
+    });
+    sem = await loadSemaforo(runtimePool, scopeA4);
+    expect(sem.items.find((i) => i.obligationId === inv903.obligationId)?.readiness).toMatchObject({
+      light: 'gris',
+      state: 'sin_saldo',
+    });
+    expect(sem.items.find((i) => i.obligationId === inv903Peer.obligationId)?.readiness).toMatchObject({
+      light: 'verde',
+      state: 'por_aprobar',
+    });
+
+    // 5. A newer partial RPETC snapshot immediately invalidates previously clean verdicts in readiness & approval
+    const assPeer = await evaluateAndPersistCession(runtimePool, scopeA4, inv903Peer.obligationId);
+    expect(assPeer.assessment.result).toBe('clean');
+    await recordSourceSnapshot(runtimePool, scopeA4, {
+      source: 'sii_rpetc',
+      status: 'partial',
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + DAY_MS),
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + DAY_MS),
+      payloadSha256: `sha256:partial-rpetc-${crypto.randomUUID()}`,
+    });
+    sem = await loadSemaforo(runtimePool, scopeA4);
+    expect(sem.items.find((i) => i.obligationId === inv903Peer.obligationId)?.readiness).toMatchObject({
+      light: 'amarillo',
+      state: 'sin_verificar',
+      exportable: false,
+    });
+    await expect(
+      recordDecision(runtimePool, scopeA4, {
+        obligationId: inv903Peer.obligationId,
+        expectedAssessmentId: assPeer.id,
+        actorId: 'user-cfo',
+        action: 'approve_for_payment',
+        idempotencyKey: `partial-rpetc-block-${inv903Peer.obligationId}`,
+        rationale: 'must fail when newer partial RPETC snapshot exists',
+      }),
+    ).rejects.toThrow(/APPROVAL_REQUIRES_FRESH_CLEAN/);
   });
 });

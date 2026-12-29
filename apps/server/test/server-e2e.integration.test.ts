@@ -108,7 +108,12 @@ describe('Cotejo Server + MCP Streamable HTTP End-to-End Integration (Postgres 1
     const rpetc1 = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ format: 'csv', content: cleanRpetc, status: 'complete' }),
+      body: JSON.stringify({
+        format: 'csv',
+        content: cleanRpetc,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      }),
     });
     expect(rpetc1.status).toBe(200);
 
@@ -161,7 +166,12 @@ describe('Cotejo Server + MCP Streamable HTTP End-to-End Integration (Postgres 1
     const rpetc2 = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ format: 'xml', content: lateXml, status: 'complete' }),
+      body: JSON.stringify({
+        format: 'xml',
+        content: lateXml,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      }),
     });
     expect(rpetc2.status).toBe(200);
     const rpetc2Json = (await rpetc2.json()) as {

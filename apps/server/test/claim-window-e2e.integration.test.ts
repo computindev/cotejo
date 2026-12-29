@@ -219,7 +219,12 @@ describe('Cotejo Control #4 Ley 19.983 Claim Window E2E + MCP Integration (PG17 
     const rpetcRes = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ format: 'csv', content: rpetcCsv, status: 'complete' }),
+      body: JSON.stringify({
+        format: 'csv',
+        content: rpetcCsv,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      }),
     });
     expect(rpetcRes.status).toBe(200);
 

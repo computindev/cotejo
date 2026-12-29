@@ -476,14 +476,16 @@ describe('PostgreSQL 17 Scoped Entity Permissions & Delivery Queue (014 FORCE RL
       scope,
       async (client) => {
         const sameTimestamp = new Date('2026-12-01T12:00:00.000Z');
+        const highId = `ff${crypto.randomUUID().slice(2)}`;
+        const lowId = `00${crypto.randomUUID().slice(2)}`;
         await client.query(
           `INSERT INTO scoped_permission_events (
              id, tenant_id, legal_entity_id, permission_id, event_type, actor_id,
              operations, allowed_fields, valid_from, valid_until, reason_code, recorded_at
            )
            VALUES
-             ('ffffffff-ffff-4fff-8fff-ffffffffffff', $1, $2, $3, 'updated', 'owner-a2', $4, $5, $6, $7, 'TIE_UPDATE', $8),
-             ('00000000-0000-4000-8000-000000000001', $1, $2, $3, 'revoked', 'owner-a2', $4, $5, $6, $7, 'TIE_REVOKE', $8)`,
+             ($9, $1, $2, $3, 'updated', 'owner-a2', $4, $5, $6, $7, 'TIE_UPDATE', $8),
+             ($10, $1, $2, $3, 'revoked', 'owner-a2', $4, $5, $6, $7, 'TIE_REVOKE', $8)`,
           [
             scope.tenantId,
             scope.legalEntityId,
@@ -493,6 +495,8 @@ describe('PostgreSQL 17 Scoped Entity Permissions & Delivery Queue (014 FORCE RL
             validFrom,
             validUntil,
             sameTimestamp,
+            highId,
+            lowId,
           ],
         );
       },

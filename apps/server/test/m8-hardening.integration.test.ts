@@ -182,7 +182,12 @@ describe('Milestone 8 P0/P1 Server & MCP Hardening Regression Suite (PG17 + FORC
     const rpetcRes = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ format: 'csv', content: cleanRpetc, status: 'complete' }),
+      body: JSON.stringify({
+        format: 'csv',
+        content: cleanRpetc,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      }),
     });
     expect(rpetcRes.status).toBe(200);
 

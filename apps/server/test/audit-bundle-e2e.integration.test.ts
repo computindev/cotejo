@@ -114,7 +114,12 @@ describe('Tamper-Evident Signed Bitemporal Audit Bundle E2E (Postgres 17 + FORCE
     const rpetc1 = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authA1,
-      body: JSON.stringify({ format: 'csv', content: cleanRpetc, status: 'complete' }),
+      body: JSON.stringify({
+        format: 'csv',
+        content: cleanRpetc,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      }),
     });
     expect(rpetc1.status).toBe(200);
 
@@ -225,7 +230,12 @@ describe('Tamper-Evident Signed Bitemporal Audit Bundle E2E (Postgres 17 + FORCE
     const rpetc2 = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authA1,
-      body: JSON.stringify({ format: 'xml', content: lateXml, status: 'complete' }),
+      body: JSON.stringify({
+        format: 'xml',
+        content: lateXml,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      }),
     });
     expect(rpetc2.status).toBe(200);
 

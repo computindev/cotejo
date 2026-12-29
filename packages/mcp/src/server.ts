@@ -173,8 +173,22 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
       const cessionAssessments = pack.assessments.filter(
         (a) => a.controlKey === 'cl.sii.rpetc_cession',
       );
-      const latestAssessment =
+      const rawLatestAssessment =
         cessionAssessments[cessionAssessments.length - 1] ?? null;
+      // Hard Invariant #1: never report `clean` after `cleanValidUntil` has expired.
+      const latestAssessment =
+        rawLatestAssessment?.result === 'clean' &&
+        (!rawLatestAssessment.cleanValidUntil ||
+          rawLatestAssessment.cleanValidUntil.getTime() <= pack.asOfRecordedAt.getTime())
+          ? {
+              ...rawLatestAssessment,
+              result: 'missing_evidence',
+              reasonCode: 'RPETC_SNAPSHOT_STALE',
+              summary:
+                'RPETC clean verdict has expired; fresh complete RPETC evidence is required.',
+              cleanValidUntil: null,
+            }
+          : rawLatestAssessment;
       const latestDecision = pack.decisions[pack.decisions.length - 1] ?? null;
       const latestDecisionEvent = latestDecision
         ? latestDecision.events[latestDecision.events.length - 1] ?? null

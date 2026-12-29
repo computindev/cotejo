@@ -204,6 +204,7 @@ describe('Milestone 7 Gate 0 Hardening — No False Clean, Unmatched Cessions, H
         format: 'csv',
         content: rpetcWithBadRow,
         status: 'complete',
+        downloadedAt: new Date().toISOString(),
       }),
     });
     expect(rpetcRes.status).toBe(200);
@@ -238,6 +239,7 @@ describe('Milestone 7 Gate 0 Hardening — No False Clean, Unmatched Cessions, H
         format: 'csv',
         content: rpetcCsv,
         status: 'complete',
+        downloadedAt: new Date().toISOString(),
       }),
     });
     expect(rpetcRes.status).toBe(200);

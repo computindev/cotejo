@@ -132,6 +132,9 @@ export const ReadinessBlockerSchema = z.enum([
   'ALREADY_IN_PAYMENT_BATCH',
   'HELD_BY_DECISION',
   'CLAIM_WINDOW_BLOCKING',
+  'UNLINKED_CREDIT_NOTE',
+  'AMBIGUOUS_BANK_PAYMENT',
+  'RCV_SNAPSHOT_PARTIAL',
   'RPETC_MISSING',
   'RPETC_NOT_CLEAN',
   'RPETC_EXPIRED',
@@ -194,6 +197,12 @@ export const PaymentReadinessFactsSchema = z.object({
   /** `recorded_at` of the latest `payment_batch_items` row for this obligation. */
   latestBatchRecordedAt: z.date().nullable(),
   latestBatchId: z.string().min(1).nullable().optional(),
+  /** Unlinked `dte_61` credit notes from the same supplier that could affect this invoice. */
+  unlinkedCreditNoteCount: z.number().int().nonnegative().optional(),
+  /** Unassigned bank outflows that ambiguously match this invoice as a candidate. */
+  ambiguousBankPaymentCount: z.number().int().nonnegative().optional(),
+  /** True when the purchases (`sii_rcv`) evidence covering this invoice is incomplete (`partial`/`failed`). */
+  rcvSnapshotPartial: z.boolean().optional(),
 });
 export type PaymentReadinessFacts = z.infer<typeof PaymentReadinessFactsSchema>;
 
@@ -375,12 +384,32 @@ export function evaluatePaymentReadiness(
     caveats.push('REAPPROVED_AFTER_BATCH');
   }
 
-  // Rule 9 — held by a human decision or by a blocking claim-window exception.
+  // Rule 9 — held by a human decision, a blocking claim-window exception, an unlinked
+  // supplier credit note, an ambiguous bank payment, or incomplete purchases evidence.
+  const holdBlockers: ReadinessBlocker[] = [];
   if (decision && decision.status === 'active' && HOLD_ACTIONS.has(decision.action)) {
-    return build('retenida', ['HELD_BY_DECISION'], 'review_hold');
+    holdBlockers.push('HELD_BY_DECISION');
   }
   if (c4?.result === 'exception') {
-    return build('retenida', ['CLAIM_WINDOW_BLOCKING'], 'review_hold');
+    holdBlockers.push('CLAIM_WINDOW_BLOCKING');
+  }
+  if ((facts.unlinkedCreditNoteCount ?? 0) > 0) {
+    holdBlockers.push('UNLINKED_CREDIT_NOTE');
+  }
+  if ((facts.ambiguousBankPaymentCount ?? 0) > 0) {
+    holdBlockers.push('AMBIGUOUS_BANK_PAYMENT');
+  }
+  if (facts.rcvSnapshotPartial) {
+    holdBlockers.push('RCV_SNAPSHOT_PARTIAL');
+  }
+  if (holdBlockers.length > 0) {
+    const recommendedAction: ReadinessRecommendedAction =
+      holdBlockers.includes('UNLINKED_CREDIT_NOTE')
+        ? 'review_credit_note'
+        : holdBlockers.includes('AMBIGUOUS_BANK_PAYMENT')
+          ? 'reconcile_partial_payment'
+          : 'review_hold';
+    return build('retenida', holdBlockers, recommendedAction);
   }
 
   // Rule 10 — no visible, complete, unexpired RPETC-backed clean (No False Clean).

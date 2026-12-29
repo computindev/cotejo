@@ -12,6 +12,8 @@ import {
   type SourceSnapshot,
 } from '@cotejo/core';
 import { withTenantTx, type TenantScope } from './client.js';
+import { loadReadinessFactsInTx } from './readiness-repo.js';
+import { rematchPendingBankOutflowsInTx } from './reconciliation-repo.js';
 
 export interface RecordSnapshotInput {
   id?: string;
@@ -72,6 +74,11 @@ export interface RecordRpetcBatchAtomicInput {
   /** M10: optional provenance persisted to `source_snapshots.recorded_by`. */
   recordedBy?: string | null;
   cessions: readonly RecordRpetcCessionItem[];
+  /**
+   * When true, re-evaluates EVERY obligation in the entity inside the same serialized
+   * transaction so no invoice keeps a stale green verdict while new RPETC evidence is applied.
+   */
+  reevaluateAll?: boolean;
 }
 
 export interface RecordRpetcBatchAtomicResult {
@@ -82,6 +89,13 @@ export interface RecordRpetcBatchAtomicResult {
   matchedObligationIds: string[];
   unmatchedCessionIds: string[];
   reevaluatedMatched?: Array<{
+    obligationId: string;
+    assessmentId: string;
+    result: CessionAssessment['result'];
+    reasonCode: CessionAssessment['reasonCode'];
+    supersededDecisionIds: string[];
+  }>;
+  reevaluatedAll?: Array<{
     obligationId: string;
     assessmentId: string;
     result: CessionAssessment['result'];
@@ -329,6 +343,8 @@ export async function ingestObligation(
         linkedUnmatchedCessionCount += 1;
       }
 
+      await rematchPendingBankOutflowsInTx(client, scope, recordedAt);
+
       return {
         obligationId,
         ingestionId,
@@ -435,28 +451,295 @@ export async function recordRpetcBatchAtomic(
         }
       }
 
-      // Immediately re-evaluate all matched obligations INSIDE this serialized transaction
-      // so ceded obligations flip to `exception` and prior active approvals are superseded
-      // atomically before commit (zero RPETC-ingest vs. payment-export race window).
+      // Immediately re-evaluate matched obligations (or ALL entity obligations when
+      // `reevaluateAll` is set) INSIDE this serialized transaction so no invoice keeps
+      // an outdated green verdict after the snapshot is committed.
       const uniqueMatchedIds = Array.from(new Set(matchedObligationIds));
+      const matchedIdSet = new Set(uniqueMatchedIds);
       const reevaluatedMatched: NonNullable<
         RecordRpetcBatchAtomicResult['reevaluatedMatched']
       > = [];
-      for (const obligationId of uniqueMatchedIds) {
+      let reevaluatedAll:
+        | NonNullable<RecordRpetcBatchAtomicResult['reevaluatedAll']>
+        | undefined;
+
+      if (input.reevaluateAll) {
         const evalNow = await dbNow(client);
-        const persisted = await evaluateAndPersistCessionInTx(
-          client,
-          scope,
-          obligationId,
-          evalNow,
+        const allOblRes = await client.query<{
+          id: string;
+          issuer_rut: string;
+          folio: string;
+          document_type: DocumentType;
+          amount_clp: string;
+          issued_at: Date;
+          effective_at: Date;
+          recorded_at: Date;
+        }>(
+          `SELECT id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at, recorded_at
+             FROM obligations
+            ORDER BY id ASC`,
         );
-        reevaluatedMatched.push({
-          obligationId,
-          assessmentId: persisted.id,
-          result: persisted.assessment.result,
-          reasonCode: persisted.assessment.reasonCode,
-          supersededDecisionIds: persisted.supersededDecisionIds,
-        });
+
+        reevaluatedAll = [];
+        if (allOblRes.rows.length > 0) {
+          const allObligations: Obligation[] = allOblRes.rows.map((row) => ({
+            id: row.id,
+            issuerRut: row.issuer_rut,
+            folio: row.folio,
+            documentType: row.document_type,
+            amountClp: Number(row.amount_clp),
+            issuedAt: row.issued_at,
+            effectiveAt: row.effective_at,
+            recordedAt: row.recorded_at,
+          }));
+          const allIds = allObligations.map((o) => o.id);
+          const snapshots = await loadRpetcSnapshotsInTx(client, evalNow);
+
+          const evRes = await client.query<{
+            id: string;
+            obligation_id: string;
+            source_snapshot_id: string;
+            payload: { cessionaireRut: string; cessionaireName: string };
+            effective_at: Date;
+            recorded_at: Date;
+          }>(
+            `SELECT id, obligation_id, source_snapshot_id, payload, effective_at, recorded_at
+               FROM evidence
+              WHERE obligation_id = ANY($1::uuid[])
+                AND kind = 'sii_rpetc_cession'
+                AND recorded_at <= $2
+              ORDER BY obligation_id ASC, recorded_at ASC`,
+            [allIds, evalNow],
+          );
+          const cessionsByObl = new Map<string, CessionEvidence[]>();
+          for (const e of evRes.rows) {
+            const list = cessionsByObl.get(e.obligation_id) ?? [];
+            list.push({
+              id: e.id,
+              obligationId: e.obligation_id,
+              sourceSnapshotId: e.source_snapshot_id,
+              cessionaireRut: e.payload.cessionaireRut,
+              cessionaireName: e.payload.cessionaireName,
+              effectiveAt: e.effective_at,
+              recordedAt: e.recorded_at,
+            });
+            cessionsByObl.set(e.obligation_id, list);
+          }
+
+          const decRes = await client.query<{
+            id: string;
+            obligation_id: string;
+            assessment_id: string;
+            assessment_result: PriorDecision['assessmentResult'];
+            action: PriorDecision['action'];
+            status: PriorDecision['status'];
+            recorded_at: Date;
+          }>(
+            `SELECT DISTINCT ON (d.id)
+                d.id,
+                d.obligation_id,
+                d.assessment_id,
+                a.result AS assessment_result,
+                d.action,
+                de.status,
+                d.recorded_at
+               FROM decisions d
+               JOIN assessments a
+                 ON a.tenant_id = d.tenant_id
+                AND a.legal_entity_id = d.legal_entity_id
+                AND a.id = d.assessment_id
+               JOIN decision_events de
+                 ON de.tenant_id = d.tenant_id
+                AND de.legal_entity_id = d.legal_entity_id
+                AND de.decision_id = d.id
+              WHERE d.obligation_id = ANY($1::uuid[])
+                AND de.recorded_at <= $2
+              ORDER BY d.id, de.recorded_at DESC, de.id DESC`,
+            [allIds, evalNow],
+          );
+          const priorDecByObl = new Map<string, PriorDecision[]>();
+          for (const d of decRes.rows) {
+            const list = priorDecByObl.get(d.obligation_id) ?? [];
+            list.push({
+              id: d.id,
+              assessmentId: d.assessment_id,
+              assessmentResult: d.assessment_result,
+              action: d.action,
+              status: d.status,
+              recordedAt: d.recorded_at,
+            });
+            priorDecByObl.set(d.obligation_id, list);
+          }
+
+          const assessmentRows: Array<{
+            id: string;
+            obligationId: string;
+            assessment: CessionAssessment;
+          }> = [];
+          const assessmentEvidenceRows: Array<{
+            assessmentId: string;
+            sourceSnapshotId: string | null;
+            evidenceId: string | null;
+          }> = [];
+          const supersededEventRows: Array<{
+            id: string;
+            decisionId: string;
+            causedByAssessmentId: string;
+            reason: string;
+          }> = [];
+
+          for (const obl of allObligations) {
+            const assessment = evaluateCessionControl({
+              obligation: obl,
+              asOfRecordedAt: evalNow,
+              evaluatedAt: evalNow,
+              snapshots,
+              cessions: cessionsByObl.get(obl.id) ?? [],
+              priorDecisions: priorDecByObl.get(obl.id) ?? [],
+            });
+            const assessmentId = crypto.randomUUID();
+            assessmentRows.push({ id: assessmentId, obligationId: obl.id, assessment });
+            for (const snapId of assessment.snapshotIds) {
+              assessmentEvidenceRows.push({
+                assessmentId,
+                sourceSnapshotId: snapId,
+                evidenceId: null,
+              });
+            }
+            for (const evId of assessment.evidenceIds) {
+              assessmentEvidenceRows.push({
+                assessmentId,
+                sourceSnapshotId: null,
+                evidenceId: evId,
+              });
+            }
+            for (const invalidatedDecisionId of assessment.invalidatesPriorDecisionIds) {
+              supersededEventRows.push({
+                id: crypto.randomUUID(),
+                decisionId: invalidatedDecisionId,
+                causedByAssessmentId: assessmentId,
+                reason: `Superseded by recheck (${assessment.reasonCode})`,
+              });
+            }
+            const entry = {
+              obligationId: obl.id,
+              assessmentId,
+              result: assessment.result,
+              reasonCode: assessment.reasonCode,
+              supersededDecisionIds: assessment.invalidatesPriorDecisionIds,
+            };
+            reevaluatedAll.push(entry);
+            if (matchedIdSet.has(obl.id)) {
+              reevaluatedMatched.push(entry);
+            }
+          }
+
+          await client.query(
+            `INSERT INTO assessments
+               (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at, recorded_at)
+             SELECT
+               $1::uuid,
+               $2::uuid,
+               u.id,
+               u.obligation_id,
+               u.control_key,
+               u.result,
+               u.reason_code,
+               u.summary,
+               u.clean_valid_until,
+               $3::timestamptz,
+               $3::timestamptz
+             FROM unnest(
+               $4::uuid[],
+               $5::uuid[],
+               $6::text[],
+               $7::text[],
+               $8::text[],
+               $9::text[],
+               $10::timestamptz[]
+             ) AS u(id, obligation_id, control_key, result, reason_code, summary, clean_valid_until)`,
+            [
+              scope.tenantId,
+              scope.legalEntityId,
+              evalNow,
+              assessmentRows.map((r) => r.id),
+              assessmentRows.map((r) => r.obligationId),
+              assessmentRows.map((r) => r.assessment.controlKey),
+              assessmentRows.map((r) => r.assessment.result),
+              assessmentRows.map((r) => r.assessment.reasonCode),
+              assessmentRows.map((r) => r.assessment.summary),
+              assessmentRows.map((r) =>
+                r.assessment.cleanValidUntil ? r.assessment.cleanValidUntil.toISOString() : null,
+              ),
+            ],
+          );
+
+          if (assessmentEvidenceRows.length > 0) {
+            await client.query(
+              `INSERT INTO assessment_evidence
+                 (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
+               SELECT
+                 $1::uuid,
+                 $2::uuid,
+                 u.assessment_id,
+                 u.source_snapshot_id,
+                 u.evidence_id
+               FROM unnest($3::uuid[], $4::uuid[], $5::uuid[])
+                 AS u(assessment_id, source_snapshot_id, evidence_id)`,
+              [
+                scope.tenantId,
+                scope.legalEntityId,
+                assessmentEvidenceRows.map((r) => r.assessmentId),
+                assessmentEvidenceRows.map((r) => r.sourceSnapshotId),
+                assessmentEvidenceRows.map((r) => r.evidenceId),
+              ],
+            );
+          }
+
+          if (supersededEventRows.length > 0) {
+            await client.query(
+              `INSERT INTO decision_events
+                 (tenant_id, legal_entity_id, id, decision_id, status, caused_by_assessment_id, reason, recorded_at)
+               SELECT
+                 $1::uuid,
+                 $2::uuid,
+                 u.id,
+                 u.decision_id,
+                 'superseded_by_recheck',
+                 u.caused_by_assessment_id,
+                 u.reason,
+                 $3::timestamptz
+               FROM unnest($4::uuid[], $5::uuid[], $6::uuid[], $7::text[])
+                 AS u(id, decision_id, caused_by_assessment_id, reason)`,
+              [
+                scope.tenantId,
+                scope.legalEntityId,
+                evalNow,
+                supersededEventRows.map((r) => r.id),
+                supersededEventRows.map((r) => r.decisionId),
+                supersededEventRows.map((r) => r.causedByAssessmentId),
+                supersededEventRows.map((r) => r.reason),
+              ],
+            );
+          }
+        }
+      } else {
+        for (const obligationId of uniqueMatchedIds) {
+          const evalNow = await dbNow(client);
+          const persisted = await evaluateAndPersistCessionInTx(
+            client,
+            scope,
+            obligationId,
+            evalNow,
+          );
+          reevaluatedMatched.push({
+            obligationId,
+            assessmentId: persisted.id,
+            result: persisted.assessment.result,
+            reasonCode: persisted.assessment.reasonCode,
+            supersededDecisionIds: persisted.supersededDecisionIds,
+          });
+        }
       }
 
       return {
@@ -467,6 +750,7 @@ export async function recordRpetcBatchAtomic(
         matchedObligationIds,
         unmatchedCessionIds,
         reevaluatedMatched,
+        ...(reevaluatedAll !== undefined ? { reevaluatedAll } : {}),
       };
     },
     { serializeEntityWrites: true },
@@ -572,9 +856,10 @@ export async function loadRpetcSnapshotsInTx(
       WHERE source = 'sii_rpetc'
         AND recorded_at <= $1
         AND (recorded_at >= $2
+             OR effective_at >= $2
              OR recorded_at = (SELECT max(recorded_at) FROM source_snapshots
                                 WHERE source = 'sii_rpetc' AND recorded_at <= $1))
-      ORDER BY recorded_at DESC, id DESC`,
+      ORDER BY effective_at DESC, recorded_at DESC, id DESC`,
     [asOf, new Date(asOf.getTime() - DEFAULT_MAX_SNAPSHOT_AGE_MS)],
   );
   return res.rows.map((s) => ({
@@ -810,7 +1095,8 @@ export async function recordDecision(
       }
 
       // Hard invariant (mirrors bitemporal_coverage.tla.ts): approve_for_payment
-      // strictly requires an unexpired `clean` assessment.
+      // strictly requires an unexpired `clean` assessment backed by current RPETC coverage,
+      // with no unlinked supplier credit notes, ambiguous bank payments, or partial RCV evidence.
       if (input.action === 'approve_for_payment') {
         if (
           latestRow.result !== 'clean' ||
@@ -820,6 +1106,36 @@ export async function recordDecision(
           throw new Error(
             `APPROVAL_REQUIRES_FRESH_CLEAN: cannot approve_for_payment against assessment ${latestRow.id} (result=${latestRow.result}, cleanValidUntil=${latestRow.clean_valid_until?.toISOString() ?? 'null'})`,
           );
+        }
+        const loaded = await loadReadinessFactsInTx(client, scope, {
+          obligationIds: [input.obligationId],
+        });
+        const facts = loaded.items[0]?.facts;
+        if (facts) {
+          if (
+            facts.cession?.result !== 'clean' ||
+            !facts.cession.cleanValidUntil ||
+            facts.cession.cleanValidUntil.getTime() <= loaded.evaluatedAt.getTime()
+          ) {
+            throw new Error(
+              `APPROVAL_REQUIRES_FRESH_CLEAN: latest visible RPETC evidence does not support clean (${facts.cession?.reasonCode ?? 'RPETC_SNAPSHOT_MISSING'})`,
+            );
+          }
+          if ((facts.unlinkedCreditNoteCount ?? 0) > 0) {
+            throw new Error(
+              'APPROVAL_BLOCKED:UNLINKED_CREDIT_NOTE: supplier has an unlinked credit note that may reduce this invoice',
+            );
+          }
+          if ((facts.ambiguousBankPaymentCount ?? 0) > 0) {
+            throw new Error(
+              'APPROVAL_BLOCKED:AMBIGUOUS_BANK_PAYMENT: an unassigned bank payment may already settle this invoice',
+            );
+          }
+          if (facts.rcvSnapshotPartial) {
+            throw new Error(
+              'APPROVAL_BLOCKED:RCV_SNAPSHOT_PARTIAL: purchases evidence for this invoice is partial/incomplete',
+            );
+          }
         }
       }
 
@@ -1005,11 +1321,12 @@ export async function listObligationsQueue(
   } = {},
 ): Promise<QueueObligationItem[]> {
   return withTenantTx(pool, scope, async (client) => {
+    const now = await dbNow(client);
     const hasIdFilter = Boolean(options.obligationIds && options.obligationIds.length > 0);
     const hasResultsFilter = Boolean(options.results && options.results.length > 0);
     const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
 
-    const params: unknown[] = [limit];
+    const params: unknown[] = [limit, now];
     const whereClauses: string[] = [];
 
     if (hasIdFilter) {
@@ -1019,7 +1336,7 @@ export async function listObligationsQueue(
     if (hasResultsFilter) {
       params.push(options.results);
       whereClauses.push(
-        `COALESCE(la.result, 'missing_evidence') = ANY($${params.length}::text[])`,
+        `COALESCE(ea.result, 'missing_evidence') = ANY($${params.length}::text[])`,
       );
     }
 
@@ -1054,6 +1371,37 @@ export async function listObligationsQueue(
          WHERE control_key = 'cl.sii.rpetc_cession'
          ORDER BY obligation_id, recorded_at DESC
        ),
+       effective_assessment AS (
+         SELECT
+           la.id,
+           la.obligation_id,
+           CASE
+             WHEN la.result = 'clean'
+              AND (la.clean_valid_until IS NULL OR la.clean_valid_until <= $2)
+             THEN 'missing_evidence'
+             ELSE la.result
+           END AS result,
+           CASE
+             WHEN la.result = 'clean'
+              AND (la.clean_valid_until IS NULL OR la.clean_valid_until <= $2)
+             THEN 'RPETC_SNAPSHOT_STALE'
+             ELSE la.reason_code
+           END AS reason_code,
+           CASE
+             WHEN la.result = 'clean'
+              AND (la.clean_valid_until IS NULL OR la.clean_valid_until <= $2)
+             THEN 'RPETC clean verdict has expired; fresh complete RPETC evidence is required.'
+             ELSE la.summary
+           END AS summary,
+           CASE
+             WHEN la.result = 'clean'
+              AND (la.clean_valid_until IS NULL OR la.clean_valid_until <= $2)
+             THEN NULL
+             ELSE la.clean_valid_until
+           END AS clean_valid_until,
+           la.recorded_at
+         FROM latest_assessment la
+       ),
        latest_decision_event AS (
          SELECT DISTINCT ON (d.obligation_id)
            d.id,
@@ -1086,12 +1434,12 @@ export async function listObligationsQueue(
          o.issued_at,
          COALESCE(i.ingestion_count, 0) AS ingestion_count,
          COALESCE(i.has_duplicate, false) AS has_duplicate,
-         la.id AS assessment_id,
-         la.result AS assessment_result,
-         la.reason_code AS assessment_reason_code,
-         la.summary AS assessment_summary,
-         la.clean_valid_until,
-         la.recorded_at AS assessment_recorded_at,
+         ea.id AS assessment_id,
+         ea.result AS assessment_result,
+         ea.reason_code AS assessment_reason_code,
+         ea.summary AS assessment_summary,
+         ea.clean_valid_until,
+         ea.recorded_at AS assessment_recorded_at,
          ld.id AS decision_id,
          ld.action AS decision_action,
          ld.status AS decision_status,
@@ -1100,11 +1448,11 @@ export async function listObligationsQueue(
          ld.recorded_at AS decision_recorded_at
        FROM obligations o
        LEFT JOIN ing_stats i ON i.obligation_id = o.id
-       LEFT JOIN latest_assessment la ON la.obligation_id = o.id
+       LEFT JOIN effective_assessment ea ON ea.obligation_id = o.id
        LEFT JOIN latest_decision_event ld ON ld.obligation_id = o.id
        ${whereSql}
        ORDER BY
-         CASE la.result
+         CASE ea.result
            WHEN 'exception' THEN 1
            WHEN 'missing_evidence' THEN 2
            WHEN 'clean' THEN 3
@@ -2408,6 +2756,8 @@ export async function ingestObligationsBatchAtomic(
           supersededDecisionIds: persisted.assessment.invalidatesPriorDecisionIds,
         };
       });
+
+      await rematchPendingBankOutflowsInTx(client, scope, evaluatedAt);
 
       const duplicateCount = results.filter((r) => r.isDuplicate).length;
 

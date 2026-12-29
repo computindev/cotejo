@@ -2,12 +2,17 @@ import type pg from 'pg';
 import {
   CEDIBLE_DOCUMENT_TYPES,
   evaluatePaymentReadiness,
+  matchBankTransactionsToObligations,
   planRpetcPeriods,
+  resolveRpetcCoverage,
   rpetcCoveredDays,
   summarizeReadiness,
   toReadinessSummaryItem,
+  type BankTransactionInput,
   type ControlResult,
+  type CreditNoteAdjustment,
   type DocumentType,
+  type Obligation,
   type PaymentReadinessFacts,
   type PaymentReadinessResult,
   type ReadinessControlFact,
@@ -20,6 +25,7 @@ import {
 } from '@cotejo/core';
 import { loadRpetcSnapshotsInTx } from './bitemporal-repo.js';
 import { withTenantTx, type TenantScope } from './client.js';
+import { loadPendingBankOutflowsInTx } from './reconciliation-repo.js';
 
 /**
  * M10 Semáforo read model. Loads every fact needed by the pure
@@ -382,6 +388,179 @@ export async function loadReadinessFactsInTx(
     params,
   );
 
+  // Unlinked supplier credit notes (dte_61 not referenced in obligation_links)
+  const unlinkedCnRes = await client.query<{ issuer_rut: string; issued_at: Date }>(
+    `SELECT cn.issuer_rut, cn.issued_at
+       FROM obligations cn
+      WHERE cn.tenant_id = $1
+        AND cn.legal_entity_id = $2
+        AND cn.document_type = 'dte_61'
+        AND NOT EXISTS (
+          SELECT 1
+            FROM obligation_links ol
+           WHERE ol.tenant_id = cn.tenant_id
+             AND ol.legal_entity_id = cn.legal_entity_id
+             AND ol.from_obligation_id = cn.id
+             AND ol.link_type = 'credit_note'
+        )`,
+    [scope.tenantId, scope.legalEntityId],
+  );
+  const unlinkedCnDaysByRut = new Map<string, string[]>();
+  for (const r of unlinkedCnRes.rows) {
+    const list = unlinkedCnDaysByRut.get(r.issuer_rut) ?? [];
+    list.push(r.issued_at.toISOString().slice(0, 10));
+    unlinkedCnDaysByRut.set(r.issuer_rut, list);
+  }
+
+  // Pending (unmatched / ambiguous) bank outflows -> hold every ambiguous candidate invoice.
+  // Always match against ALL payable obligations in scope so filtered queries still see peers.
+  const ambiguousCountByObl = new Map<string, number>();
+  const pendingOutflows = await loadPendingBankOutflowsInTx(client, evaluatedAt);
+  if (pendingOutflows.length > 0) {
+    const allPayableRes = await client.query<{
+      id: string;
+      issuer_rut: string;
+      folio: string;
+      document_type: DocumentType;
+      amount_clp: string;
+      issued_at: Date;
+      effective_at: Date;
+      recorded_at: Date;
+    }>(
+      `SELECT id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at, recorded_at
+         FROM obligations
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND document_type <> 'dte_61'
+          AND recorded_at <= $3
+        ORDER BY id ASC`,
+      [scope.tenantId, scope.legalEntityId, evaluatedAt],
+    );
+    const allCnLinksRes = await client.query<{
+      from_obligation_id: string;
+      to_obligation_id: string;
+      link_recorded_at: Date;
+      cn_folio: string;
+      cn_issuer_rut: string;
+      cn_amount_clp: string;
+      cn_issued_at: Date;
+      cn_effective_at: Date;
+      cn_recorded_at: Date;
+    }>(
+      `SELECT
+          ol.from_obligation_id,
+          ol.to_obligation_id,
+          ol.recorded_at AS link_recorded_at,
+          cn.folio AS cn_folio,
+          cn.issuer_rut AS cn_issuer_rut,
+          cn.amount_clp AS cn_amount_clp,
+          cn.issued_at AS cn_issued_at,
+          cn.effective_at AS cn_effective_at,
+          cn.recorded_at AS cn_recorded_at
+         FROM obligation_links ol
+         JOIN obligations cn
+           ON cn.tenant_id = ol.tenant_id
+          AND cn.legal_entity_id = ol.legal_entity_id
+          AND cn.id = ol.from_obligation_id
+        WHERE ol.tenant_id = $1
+          AND ol.legal_entity_id = $2
+          AND ol.link_type = 'credit_note'
+          AND cn.document_type = 'dte_61'
+          AND ol.recorded_at <= $3
+          AND cn.recorded_at <= $3`,
+      [scope.tenantId, scope.legalEntityId, evaluatedAt],
+    );
+    const allPayable: Obligation[] = allPayableRes.rows.map((r) => ({
+      id: r.id,
+      issuerRut: r.issuer_rut,
+      folio: r.folio,
+      documentType: r.document_type,
+      amountClp: Number(r.amount_clp),
+      issuedAt: r.issued_at,
+      effectiveAt: r.effective_at,
+      recordedAt: r.recorded_at,
+    }));
+    const allLinkedCns: CreditNoteAdjustment[] = allCnLinksRes.rows.map((r) => ({
+      id: r.from_obligation_id,
+      obligationId: r.to_obligation_id,
+      folio: r.cn_folio,
+      issuerRut: r.cn_issuer_rut,
+      amountClp: Number(r.cn_amount_clp),
+      issuedAt: r.cn_issued_at,
+      effectiveAt: r.cn_effective_at,
+      recordedAt:
+        r.link_recorded_at.getTime() >= r.cn_recorded_at.getTime()
+          ? r.link_recorded_at
+          : r.cn_recorded_at,
+    }));
+    const pendingInputs: BankTransactionInput[] = pendingOutflows.map((p) => ({
+      id: p.id,
+      sourceSnapshotId: p.sourceSnapshotId,
+      fitId: p.fitId,
+      direction: 'outflow',
+      amountClp: p.amountClp,
+      postedAt: p.postedAt,
+      recordedAt: p.recordedAt,
+      counterpartyRut: p.counterpartyRut,
+      counterpartyName: p.counterpartyName,
+      description: p.description,
+      referenceFolio: p.referenceFolio,
+      matchedObligationId: null,
+      reversed: false,
+    }));
+    const matched = matchBankTransactionsToObligations({
+      obligations: allPayable,
+      bankTransactions: pendingInputs,
+      creditNotes: allLinkedCns,
+      asOfRecordedAt: evaluatedAt,
+    });
+    for (const amb of matched.ambiguous) {
+      for (const candId of amb.candidateObligationIds) {
+        ambiguousCountByObl.set(candId, (ambiguousCountByObl.get(candId) ?? 0) + 1);
+      }
+    }
+    for (const m of matched.matches) {
+      ambiguousCountByObl.set(m.obligationId, (ambiguousCountByObl.get(m.obligationId) ?? 0) + 1);
+    }
+  }
+
+  // Purchases (sii_rcv) completeness per obligation:
+  // Held if the latest entity sii_rcv snapshot is partial/failed, OR if the obligation's
+  // latest ingestion was followed by a partial/failed sii_rcv snapshot without a clean re-upload.
+  const latestRcvPartial = coverage.sii_rcv !== null && coverage.sii_rcv.status !== 'complete';
+  const rcvPartialOblIds = new Set<string>();
+  if (coverage.sii_rcv !== null && !latestRcvPartial) {
+    const rcvSnapsRes = await client.query<{ status: SourceCoverageStatus; recorded_at: Date }>(
+      `SELECT status, recorded_at
+         FROM source_snapshots
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND source = 'sii_rcv'
+          AND recorded_at <= $3
+        ORDER BY recorded_at ASC, id ASC`,
+      [scope.tenantId, scope.legalEntityId, evaluatedAt],
+    );
+    const hasAnyNonCompleteRcv = rcvSnapsRes.rows.some((s) => s.status !== 'complete');
+    if (hasAnyNonCompleteRcv) {
+      const latestIngRes = await client.query<{ obligation_id: string; latest_recorded_at: Date }>(
+        `SELECT obligation_id, max(recorded_at) AS latest_recorded_at
+           FROM obligation_ingestions
+          WHERE tenant_id = $1
+            AND legal_entity_id = $2
+            AND obligation_id = ANY($3::uuid[])
+          GROUP BY obligation_id`,
+        params,
+      );
+      for (const ing of latestIngRes.rows) {
+        const ingMs = ing.latest_recorded_at.getTime();
+        const followingSnap = rcvSnapsRes.rows.find((s) => s.recorded_at.getTime() >= ingMs);
+        if (followingSnap && followingSnap.status !== 'complete') {
+          rcvPartialOblIds.add(ing.obligation_id);
+        }
+      }
+    }
+  }
+
   const assByKey = new Map<string, AssessmentRow>();
   for (const row of assRes.rows) assByKey.set(`${row.obligation_id}|${row.control_key}`, row);
   const sourcesByAssessment = new Map<string, CessionSource[]>();
@@ -412,7 +591,7 @@ export async function loadReadinessFactsInTx(
     const cessionSources = assessed ? (sourcesByAssessment.get(assessed.assessmentId) ?? []) : [];
     // Verdicts recorded before files had to state their dates stay in the ledger, but prove nothing.
     const provesItsDates = cessionSources.length > 0 && cessionSources.every((s) => s.from !== null);
-    const cession: typeof assessed =
+    let cession: typeof assessed =
       assessed?.result === 'clean' && !provesItsDates
         ? {
             ...assessed,
@@ -421,6 +600,33 @@ export async function loadReadinessFactsInTx(
             cleanValidUntil: null,
           }
         : assessed;
+    // Also verify the clean verdict against the latest visible RPETC snapshots so a newer
+    // partial/incomplete snapshot immediately blocks readiness/approval/export even before
+    // any per-invoice re-evaluation finishes.
+    if (cession?.result === 'clean') {
+      const liveCoverage = resolveRpetcCoverage({
+        from: row.issued_at,
+        snapshots: rpetcSnapshots,
+        asOfRecordedAt: evaluatedAt,
+        evaluatedAt,
+      });
+      if (!liveCoverage.covered) {
+        cession = {
+          ...cession,
+          result: 'missing_evidence',
+          reasonCode: liveCoverage.gap,
+          cleanValidUntil: null,
+        };
+      } else if (
+        cession.cleanValidUntil &&
+        liveCoverage.validUntil.getTime() < cession.cleanValidUntil.getTime()
+      ) {
+        cession = {
+          ...cession,
+          cleanValidUntil: liveCoverage.validUntil,
+        };
+      }
+    }
     const ces = cesById.get(row.id);
     const cessionCount = ces ? toSafeInt(ces.evidence_count) : 0;
     const hasUnassessedCessionEvidence =
@@ -430,6 +636,15 @@ export async function loadReadinessFactsInTx(
         ces!.latest_recorded_at.getTime() >= cession.recordedAt.getTime());
     const dec = decById.get(row.id);
     const batch = batchById.get(row.id);
+    const rowDay = row.issued_at.toISOString().slice(0, 10);
+    const unlinkedCreditNoteCount =
+      row.document_type === 'dte_61'
+        ? 0
+        : (unlinkedCnDaysByRut.get(row.issuer_rut) ?? []).filter((cnDay) => cnDay >= rowDay).length;
+    const ambiguousBankPaymentCount =
+      row.document_type === 'dte_61' ? 0 : (ambiguousCountByObl.get(row.id) ?? 0);
+    const rcvSnapshotPartial =
+      row.document_type === 'dte_61' ? false : latestRcvPartial || rcvPartialOblIds.has(row.id);
     const facts: PaymentReadinessFacts = {
       obligationId: row.id,
       documentType: row.document_type,
@@ -454,6 +669,9 @@ export async function loadReadinessFactsInTx(
         : null,
       latestBatchRecordedAt: batch?.recorded_at ?? null,
       latestBatchId: batch?.batch_id ?? null,
+      unlinkedCreditNoteCount,
+      ambiguousBankPaymentCount,
+      rcvSnapshotPartial,
     };
     return {
       obligationId: row.id,

@@ -29,10 +29,10 @@ import {
   commitBankStatement,
   commitRcv,
   commitRpetc,
+  resolveRpetcDownloadTime,
   SNAPSHOT_TTL_MS,
+  WrongEntityUploadError,
 } from './ingest-service.js';
-
-const CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 const UploadPreviewBodySchema = z.object({
   filename: z.string().trim().min(1).max(255),
@@ -42,6 +42,8 @@ const UploadPreviewBodySchema = z.object({
 const UploadCommitBodySchema = UploadPreviewBodySchema.extend({
   expectedSha256: z.string().regex(/^[0-9a-f]{64}$/),
   expectedKind: z.enum(['sii_rcv_csv', 'sii_rpetc_csv', 'sii_rpetc_xml', 'bank_csv', 'bank_ofx']),
+  expectedTenantId: z.string().uuid(),
+  expectedLegalEntityId: z.string().uuid(),
   /** RPETC only: when the user downloaded the file, and whether they attest it is complete. */
   downloadedAt: z.string().datetime({ offset: true }).optional(),
   attestComplete: z.boolean().default(false),
@@ -88,6 +90,8 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
       ...(entity?.rut ? { expectedEntityRut: entity.rut } : {}),
     });
     return c.json({
+      tenantId: scope.tenantId,
+      legalEntityId: scope.legalEntityId,
       entity,
       file,
       canCommit: canCommit({ ...file, decodedText: null, parsedPayloadSha256: null }),
@@ -101,6 +105,14 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
     if (!rawJson.ok) return c.json({ error: 'INVALID_JSON' }, 400);
     const body = UploadCommitBodySchema.safeParse(rawJson.data);
     if (!body.success) return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+
+    // The active company must match the one previewed (prevents cross-tab company switch writes).
+    if (
+      body.data.expectedTenantId !== scope.tenantId ||
+      body.data.expectedLegalEntityId !== scope.legalEntityId
+    ) {
+      return c.json({ error: 'UPLOAD_ENTITY_MISMATCH' }, 409);
+    }
 
     const entity = await getEntityProfile(pool, scope);
     const file = sniffFinancialFile({
@@ -124,15 +136,9 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
     const now = new Date();
     let downloadedAt = now;
     if (isRpetc(file.kind)) {
-      if (!body.data.downloadedAt) {
-        return c.json({ error: 'RPETC_DOWNLOAD_TIME_REQUIRED' }, 400);
-      }
-      downloadedAt = new Date(body.data.downloadedAt);
-      if (downloadedAt.getTime() > now.getTime() + CLOCK_SKEW_MS) {
-        return c.json({ error: 'RPETC_DOWNLOAD_TIME_IN_FUTURE' }, 400);
-      }
-      // Tolerated skew must not extend the 24h validity.
-      if (downloadedAt > now) downloadedAt = now;
+      const resolved = resolveRpetcDownloadTime(body.data.downloadedAt, now);
+      if (!resolved.ok) return c.json({ error: resolved.error }, 400);
+      downloadedAt = resolved.downloadedAt;
     }
 
     const before = await loadFacts(pool, scope);
@@ -143,34 +149,51 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
       recordedBy: actorId,
     };
     let status: string;
-    if (file.kind === 'sii_rcv_csv') {
-      const committed = await commitRcv(pool, scope, {
-        parsed: parseSiiRcvCsv(text, { filename: body.data.filename }),
-        source: 'sii_rcv_csv',
-        recordedBy: actorId,
-        forcePartial: file.willDowngradeToPartial,
-      });
-      status = committed.snapshotStatus;
-    } else if (isRpetc(file.kind)) {
-      const committed = await commitRpetc(pool, scope, {
-        ...common,
-        parsed: file.kind === 'sii_rpetc_xml' ? parseSiiRpetcXml(text) : parseSiiRpetcCsv(text),
-        status: body.data.attestComplete && !file.willDowngradeToPartial ? 'complete' : 'partial',
-      });
-      status = committed.status;
-    } else {
-      const committed = await commitBankStatement(pool, scope, {
-        ...common,
-        parsed:
-          file.kind === 'bank_ofx'
-            ? parseBankStatementOfx(text)
-            : parseBankStatementCsv(
-                text,
-                file.bankProfileId ? { profileId: file.bankProfileId } : {},
-              ),
-        status: file.willDowngradeToPartial ? 'partial' : 'complete',
-      });
-      status = committed.status;
+    try {
+      if (file.kind === 'sii_rcv_csv') {
+        const committed = await commitRcv(pool, scope, {
+          parsed: parseSiiRcvCsv(text, { filename: body.data.filename }),
+          source: 'sii_rcv_csv',
+          recordedBy: actorId,
+          filename: body.data.filename,
+          forcePartial: file.willDowngradeToPartial,
+        });
+        status = committed.snapshotStatus;
+      } else if (isRpetc(file.kind)) {
+        const committed = await commitRpetc(pool, scope, {
+          ...common,
+          parsed: file.kind === 'sii_rpetc_xml' ? parseSiiRpetcXml(text) : parseSiiRpetcCsv(text),
+          status: body.data.attestComplete && !file.willDowngradeToPartial ? 'complete' : 'partial',
+        });
+        status = committed.status;
+      } else {
+        const committed = await commitBankStatement(pool, scope, {
+          ...common,
+          rawContent: text,
+          filename: body.data.filename,
+          parsed:
+            file.kind === 'bank_ofx'
+              ? parseBankStatementOfx(text)
+              : parseBankStatementCsv(
+                  text,
+                  file.bankProfileId ? { profileId: file.bankProfileId } : {},
+                ),
+          status: file.willDowngradeToPartial ? 'partial' : 'complete',
+        });
+        status = committed.status;
+      }
+    } catch (err) {
+      if (err instanceof WrongEntityUploadError) {
+        return c.json(
+          {
+            error: 'UPLOAD_WRONG_ENTITY',
+            expectedRut: err.expectedRut,
+            detectedRut: err.detectedRut,
+          },
+          422,
+        );
+      }
+      throw err;
     }
 
     const after = await loadFacts(pool, scope);

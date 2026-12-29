@@ -296,13 +296,19 @@ test.describe('Milestone 10: normie-first UX', () => {
     };
     const headers = { origin: baseURL! };
     const preview = await page.request.post('/api/uploads/preview', { headers, data: payload });
-    const { file } = (await preview.json()) as { file: { payloadSha256: string; kind: string } };
+    const { file, tenantId, legalEntityId } = (await preview.json()) as {
+      tenantId: string;
+      legalEntityId: string;
+      file: { payloadSha256: string; kind: string };
+    };
     const commit = await page.request.post('/api/uploads/commit', {
       headers,
       data: {
         ...payload,
         expectedSha256: file.payloadSha256,
         expectedKind: file.kind,
+        expectedTenantId: tenantId,
+        expectedLegalEntityId: legalEntityId,
         downloadedAt: new Date().toISOString(),
         attestComplete: true,
       },

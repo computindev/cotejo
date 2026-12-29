@@ -46,6 +46,9 @@ export function SiiIngestPanel({ open, onToggle }: SiiIngestPanelProps) {
   const [rpetcFormat, setRpetcFormat] = useState<'csv' | 'xml'>('csv');
   const [rpetcStatus, setRpetcStatus] = useState<SnapshotStatus>('complete');
   const [validForHours, setValidForHours] = useState<number>(24);
+  const [rpetcDownloadedAt, setRpetcDownloadedAt] = useState<string>(() =>
+    new Date().toISOString(),
+  );
   const [rpetcContent, setRpetcContent] = useState('');
   const [rpetcFileName, setRpetcFileName] = useState<string | null>(null);
   const [rpetcResult, setRpetcResult] = useState<IngestRpetcResponse | null>(null);
@@ -82,6 +85,7 @@ export function SiiIngestPanel({ open, onToggle }: SiiIngestPanelProps) {
     const text = await file.text();
     setRpetcContent(text);
     setRpetcFileName(file.name);
+    setRpetcDownloadedAt(new Date(file.lastModified).toISOString());
     if (file.name.toLowerCase().endsWith('.xml') || text.trimStart().startsWith('<')) {
       setRpetcFormat('xml');
     } else {
@@ -320,6 +324,7 @@ export function SiiIngestPanel({ open, onToggle }: SiiIngestPanelProps) {
                     content: rpetcContent,
                     status: rpetcStatus,
                     validForHours,
+                    downloadedAt: rpetcDownloadedAt,
                   })
                 }
               >

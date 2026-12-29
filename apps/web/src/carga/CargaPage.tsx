@@ -159,6 +159,8 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
             contentBase64,
             expectedSha256: preview.file.payloadSha256,
             expectedKind: preview.file.kind,
+            expectedTenantId: preview.tenantId,
+            expectedLegalEntityId: preview.legalEntityId,
             ...(preview.requiresAttestation
               ? {
                   downloadedAt: new Date(entry.downloadedAt).toISOString(),

@@ -1,36 +1,84 @@
 import type pg from 'pg';
 import {
+  detectBankStatementEntityMismatch,
+  detectRcvEntityMismatch,
   normalizeRut,
   rpetcQueryWindow,
   toBankTransactionInputs,
   type BankStatementParseResult,
+  type EntityRutMismatch,
   type RcvParseResult,
   type RpetcParseResult,
 } from '@cotejo/adapters';
 import type { SourceCoverageStatus } from '@cotejo/core';
 import {
-  evaluateAndPersistCession,
   evaluateAndPersistClaimWindows,
   evaluateAndPersistDuplicates,
   getEntityProfile,
   ingestBankStatementAndReconcile,
   ingestObligationsBatchAtomic,
-  listAllEntityObligationIds,
   recordRpetcBatchAtomic,
   recordSourceSnapshot,
   type TenantScope,
 } from '@cotejo/db';
 
 export const SNAPSHOT_TTL_MS = 24 * 60 * 60 * 1000;
+export const RPETC_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 const DEDUP_WARNING_RE = /duplicate (?:bank operation ID|FITID) .+ deduplicated$/i;
+
+export class WrongEntityUploadError extends Error {
+  readonly expectedRut: string;
+  readonly detectedRut: string;
+
+  constructor(mismatch: EntityRutMismatch) {
+    super(`UPLOAD_WRONG_ENTITY: expected ${mismatch.expectedRut}, got ${mismatch.detectedRut}`);
+    this.name = 'WrongEntityUploadError';
+    this.expectedRut = mismatch.expectedRut;
+    this.detectedRut = mismatch.detectedRut;
+  }
+}
+
+export function resolveRpetcDownloadTime(
+  rawDownloadedAt: string | undefined,
+  now: Date,
+):
+  | { ok: true; downloadedAt: Date }
+  | { ok: false; error: 'RPETC_DOWNLOAD_TIME_REQUIRED' | 'RPETC_DOWNLOAD_TIME_IN_FUTURE' } {
+  if (!rawDownloadedAt) {
+    return { ok: false, error: 'RPETC_DOWNLOAD_TIME_REQUIRED' };
+  }
+  const dt = new Date(rawDownloadedAt);
+  if (Number.isNaN(dt.getTime())) {
+    return { ok: false, error: 'RPETC_DOWNLOAD_TIME_REQUIRED' };
+  }
+  if (dt.getTime() > now.getTime() + RPETC_CLOCK_SKEW_MS) {
+    return { ok: false, error: 'RPETC_DOWNLOAD_TIME_IN_FUTURE' };
+  }
+  // Tolerated skew must not extend the 24h validity.
+  return { ok: true, downloadedAt: dt > now ? now : dt };
+}
 
 export async function commitRcv(
   pool: pg.Pool,
   scope: TenantScope,
-  input: { parsed: RcvParseResult; source: string; recordedBy: string; forcePartial?: boolean },
+  input: {
+    parsed: RcvParseResult;
+    source: string;
+    recordedBy: string;
+    filename?: string;
+    forcePartial?: boolean;
+  },
 ) {
   const { parsed, source } = input;
+  if (input.filename) {
+    const entity = await getEntityProfile(pool, scope);
+    const mismatch = detectRcvEntityMismatch({
+      filename: input.filename,
+      expectedEntityRut: entity?.rut ?? null,
+    });
+    if (mismatch) throw new WrongEntityUploadError(mismatch);
+  }
   const batch = await ingestObligationsBatchAtomic(pool, scope, {
     source,
     items: parsed.rows.map((row) => ({
@@ -121,25 +169,16 @@ export async function commitRpetc(
       cessionaireName: ces.cessionaireName,
       effectiveAt: ces.effectiveAt,
     })),
+    // Store snapshot + cessions + re-evaluate EVERY entity obligation in ONE serialized tx
+    // so no previously green invoice stays exportable while new evidence is applied.
+    reevaluateAll: true,
   });
 
-  // Matched cessions were already re-evaluated atomically with the snapshot; keep those
-  // results (and supersededDecisionIds) and re-evaluate every other obligation.
-  const reevaluated = (batch.reevaluatedMatched ?? []).map((r) => ({
+  const reevaluated = (batch.reevaluatedAll ?? batch.reevaluatedMatched ?? []).map((r) => ({
     obligationId: r.obligationId,
     result: r.result as string,
     supersededDecisionIds: r.supersededDecisionIds,
   }));
-  const done = new Set(reevaluated.map((r) => r.obligationId));
-  for (const obligationId of await listAllEntityObligationIds(pool, scope)) {
-    if (done.has(obligationId)) continue;
-    const ass = await evaluateAndPersistCession(pool, scope, obligationId);
-    reevaluated.push({
-      obligationId,
-      result: ass.assessment.result,
-      supersededDecisionIds: ass.supersededDecisionIds,
-    });
-  }
 
   return { batch, status, warnings, reevaluated };
 }
@@ -149,6 +188,8 @@ export async function commitBankStatement(
   scope: TenantScope,
   input: {
     parsed: BankStatementParseResult;
+    rawContent?: string;
+    filename?: string;
     status: SourceCoverageStatus;
     effectiveAt: Date;
     validUntil: Date;
@@ -156,6 +197,15 @@ export async function commitBankStatement(
   },
 ) {
   const { parsed } = input;
+  const entity = await getEntityProfile(pool, scope);
+  const mismatch = detectBankStatementEntityMismatch({
+    contentText: input.rawContent,
+    filename: input.filename,
+    expectedEntityRut: entity?.rut ?? null,
+  });
+  if (mismatch) {
+    throw new WrongEntityUploadError(mismatch);
+  }
   const hasRealWarnings =
     parsed.warnings.some((w) => !DEDUP_WARNING_RE.test(w)) ||
     (parsed.transactions.length === 0 && parsed.warnings.length > 0);

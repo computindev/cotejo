@@ -72,7 +72,13 @@ export function resolveRpetcCoverage(input: ResolveRpetcCoverageInput): RpetcCov
 
   const files = input.snapshots
     .filter((s) => s.source === 'sii_rpetc' && s.recordedAt.getTime() <= asOfRecordedAt.getTime())
-    .sort((a, b) => b.recordedAt.getTime() - a.recordedAt.getTime())
+    // Most recent download decides for overlapping days, regardless of upload order.
+    .sort(
+      (a, b) =>
+        b.effectiveAt.getTime() - a.effectiveAt.getTime() ||
+        b.recordedAt.getTime() - a.recordedAt.getTime() ||
+        b.id.localeCompare(a.id),
+    )
     .map((s) => {
       const complete = s.status === 'complete';
       const hasPeriod = Boolean(s.windowStart && s.windowEnd);

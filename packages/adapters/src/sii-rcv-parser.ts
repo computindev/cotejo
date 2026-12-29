@@ -30,6 +30,8 @@ export interface RcvParseResult {
 
 export type RcvParseErrorCode =
   | 'RCV_VENTAS_NOT_SUPPORTED'
+  | 'RCV_NON_REGISTRO_SECTION'
+  | 'RCV_CLAIMED_INVOICES_NOT_PAYABLE'
   | 'RCV_MISSING_REQUIRED_COLUMNS'
   | 'RCV_EMPTY';
 
@@ -241,11 +243,31 @@ function normalizeHeader(h: string): string {
     .replace(/^_|_$/g, '');
 }
 
-/** `RCV_COMPRA_REGISTRO_76111222-8_202611_33.csv` -> `33` (tolerates a browser's ` (1)`). */
+/**
+ * Parses SII RCV purchases filenames like `RCV_COMPRA_REGISTRO_76111222-8_202611_33.csv`
+ * or `RCV_COMPRA_RECLAMADO_76111222-8_202611.csv` (tolerating a browser's ` (1)`).
+ * Only the `REGISTRO` section represents payable invoices.
+ */
+function parseRcvFilenameMeta(
+  filename: string | undefined,
+): { section: string; docType: string | null } | null {
+  const m =
+    /^RCV_COMPRA_([A-Z_]+)_\d{7,8}-[\dK]_\d{6}(?:_(\d{2,3}))?(?: ?\(\d+\))?\.csv$/i.exec(
+      filename?.trim() ?? '',
+    );
+  if (!m) return null;
+  return { section: m[1]!.toUpperCase(), docType: m[2] ?? null };
+}
+
+/** `RCV_COMPRA_REGISTRO_76111222-8_202611_33.csv` -> `33` (REGISTRO section only). */
 function docTypeFromFilename(filename: string | undefined): string | null {
-  return (
-    /^RCV_COMPRA_[A-Z_]+_\d{7,8}-[\dK]_\d{6}_(\d{2,3})(?: ?\(\d+\))?\.csv$/i.exec(filename ?? '')?.[1] ?? null
-  );
+  const meta = parseRcvFilenameMeta(filename);
+  return meta && meta.section === 'REGISTRO' ? meta.docType : null;
+}
+
+function isNonEmptyClaimDate(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed !== '-' && !/^null$/i.test(trimmed);
 }
 
 /**
@@ -259,6 +281,22 @@ export function parseSiiRcvCsv(
 ): RcvParseResult {
   const cleanContent = csvContent.replace(/^\uFEFF/, '');
   const payloadSha256 = crypto.createHash('sha256').update(cleanContent).digest('hex');
+
+  const filenameMeta = parseRcvFilenameMeta(options.filename);
+  if (filenameMeta && filenameMeta.section !== 'REGISTRO') {
+    const message = `RCV_NON_REGISTRO_SECTION: SII purchases section "${filenameMeta.section}" is not payable; only the REGISTRO section can be ingested`;
+    return {
+      rows: [],
+      warnings: [message],
+      payloadSha256,
+      error: {
+        code: 'RCV_NON_REGISTRO_SECTION',
+        message,
+        guidanceEs:
+          'Este archivo corresponde a una sección no pagable del Registro de Compras (por ejemplo Reclamado, Pendiente o No Incluir). Sube solo la pestaña "Registro" de Compras.',
+      },
+    };
+  }
 
   const lines = cleanContent
     .split(/\r?\n/)
@@ -334,9 +372,10 @@ export function parseSiiRcvCsv(
     'fecha_acuse',
     'fecha_acuse_recibo',
   ]);
+  const colFechaReclamo = findCol(['fecha_reclamo', 'fecha_reclamo_sii']);
   const colFecha = findCol(
     ['fecha_docto', 'fecha_emision', 'fecha_documento', 'fecha'],
-    colFechaRecepcion >= 0 ? [colFechaRecepcion] : [],
+    [colFechaRecepcion, colFechaReclamo].filter((idx) => idx >= 0),
   );
   const colMonto = findCol(['monto_total', 'total']);
 
@@ -367,11 +406,20 @@ export function parseSiiRcvCsv(
 
   const rows: ParsedRcvObligation[] = [];
   const warnings: string[] = [];
+  let claimedRowsSkipped = 0;
 
   for (let idx = 1; idx < lines.length; idx += 1) {
     const rawLine = lines[idx]!;
     const cells = splitCsvLine(rawLine, delimiter);
     try {
+      const rawClaimDate = colFechaReclamo >= 0 ? (cells[colFechaReclamo] ?? '') : '';
+      if (isNonEmptyClaimDate(rawClaimDate)) {
+        claimedRowsSkipped += 1;
+        warnings.push(
+          `Row ${idx + 1} skipped: RCV_INVOICE_CLAIMED (Fecha Reclamo "${rawClaimDate.trim()}")`,
+        );
+        continue;
+      }
       const issuerRut = normalizeRut(cells[colRut] ?? '');
       const folio = canonicalizeFolio(cells[colFolio] ?? '');
       const rawTipo = fileDocType ?? (cells[colTipo] ?? '').trim();
@@ -409,6 +457,22 @@ export function parseSiiRcvCsv(
         `Row ${idx + 1} skipped: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+  }
+
+  if (rows.length === 0 && claimedRowsSkipped > 0) {
+    const message =
+      'RCV_CLAIMED_INVOICES_NOT_PAYABLE: all rows have a Fecha Reclamo and cannot be ingested as payable obligations';
+    return {
+      rows: [],
+      warnings,
+      payloadSha256,
+      error: {
+        code: 'RCV_CLAIMED_INVOICES_NOT_PAYABLE',
+        message,
+        guidanceEs:
+          'Todas las facturas de este archivo tienen Fecha de Reclamo en el SII y no deben pagarse. Sube solo la pestaña "Registro" del Registro de Compras.',
+      },
+    };
   }
 
   return { rows, warnings, payloadSha256 };

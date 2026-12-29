@@ -133,6 +133,7 @@ describe('Milestone 9 Server Payment Batches Ledger & O(1) Bulk RCV Ingest (PG17
         format: 'csv',
         content: siiCessionsTxt(),
         status: 'complete',
+        downloadedAt: new Date().toISOString(),
       }),
     });
     expect(rpetcRes.status).toBe(200);
@@ -400,7 +401,12 @@ describe('Milestone 9 Server Payment Batches Ledger & O(1) Bulk RCV Ingest (PG17
     const preRpetcRes = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ format: 'csv', content: preRpetcCsv, status: 'complete' }),
+      body: JSON.stringify({
+        format: 'csv',
+        content: preRpetcCsv,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      }),
     });
     expect(preRpetcRes.status).toBe(200);
 

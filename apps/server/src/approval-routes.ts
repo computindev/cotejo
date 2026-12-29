@@ -94,8 +94,8 @@ const StepUpBodySchema = z
   .object({
     revisionId: RevisionIdSchema,
     authMethod: StepUpAuthMethodSchema,
-    /** Explicit user confirmation factor proof (non-empty opaque assertion verified by auth layer). */
-    reauthProof: z.string().trim().min(6).max(256),
+    /** Explicit user confirmation factor proof (preserved verbatim without trimming). */
+    reauthProof: z.string().min(6).max(256),
     ttlSeconds: z.number().int().min(10).max(300).optional(),
   })
   .strict();

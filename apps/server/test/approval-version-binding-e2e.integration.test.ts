@@ -841,7 +841,8 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
       });
 
       const email = `stepup-${crypto.randomUUID()}@synthetic.invalid`;
-      const password = 'Synthetic-StepUp-Password-2026!';
+      // Deliberately includes leading and trailing spaces to prove step-up preserves exact credentials
+      const password = '  Synthetic-StepUp-Password-2026!  ';
       const signUpRes = await authApp.request('/api/auth/sign-up/email', {
         method: 'POST',
         headers: { origin: ORIGIN, 'content-type': 'application/json' },
@@ -858,6 +859,23 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
         legalEntityId: entityA1,
         role: 'cfo',
       });
+
+      // Trimmed password (without the real leading/trailing spaces) MUST fail (403)
+      const trimmedPass = await authApp.request('/api/approvals/step-up', {
+        method: 'POST',
+        headers: {
+          origin: ORIGIN,
+          'content-type': 'application/json',
+          cookie: sessionCookie,
+        },
+        body: JSON.stringify({
+          revisionId: fakeRev,
+          authMethod: 'reauth_password',
+          reauthProof: password.trim(),
+        }),
+      });
+      expect(trimmedPass.status).toBe(403);
+      expect(((await trimmedPass.json()) as { error: string }).error).toBe('STEP_UP_AUTH_FAILED');
 
       // Wrong password MUST fail closed (403)
       const wrongPass = await authApp.request('/api/approvals/step-up', {

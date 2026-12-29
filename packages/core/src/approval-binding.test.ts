@@ -52,6 +52,7 @@ function makeSnapshot(overrides: Partial<ApprovalRevisionSnapshot> = {}): Approv
     unlinkedCreditNoteCount: 0,
     ambiguousBankPaymentCount: 0,
     rcvSnapshotPartial: false,
+    bankSnapshotPartial: false,
     reconciliationAssessmentId: null,
     duplicateAssessmentId: null,
     claimWindowAssessmentId: null,
@@ -294,12 +295,13 @@ describe('Approval version binding pure engine (@cotejo/core)', () => {
       ]),
     );
 
-    // Preserves existing approval evidence blockers: unlinked credit note, ambiguous payment, partial RCV
+    // Preserves existing approval evidence blockers: unlinked credit note, ambiguous payment, partial RCV, partial bank
     const blockedEvBase = {
       ...snap.evidence,
       unlinkedCreditNoteCount: 1,
       ambiguousBankPaymentCount: 1,
       rcvSnapshotPartial: true,
+      bankSnapshotPartial: true,
     };
     const blockedSnap = makeSnapshot({
       evidence: {
@@ -328,7 +330,20 @@ describe('Approval version binding pure engine (@cotejo/core)', () => {
         'UNLINKED_CREDIT_NOTE',
         'AMBIGUOUS_BANK_PAYMENT',
         'RCV_SNAPSHOT_PARTIAL',
+        'BANK_STATEMENT_PARTIAL',
       ]),
+    );
+
+    // Backwards compatibility: bankSnapshotPartial=false preserves the exact pre-existing evidence digest
+    const { bankSnapshotPartial: _omitted, ...legacyEv } = snap.evidence;
+    const legacyDigest = computeEvidenceDigest(
+      legacyEv as unknown as Parameters<typeof computeEvidenceDigest>[0],
+    );
+    expect(computeEvidenceDigest({ ...snap.evidence, bankSnapshotPartial: false })).toBe(
+      legacyDigest,
+    );
+    expect(computeEvidenceDigest({ ...snap.evidence, bankSnapshotPartial: true })).not.toBe(
+      legacyDigest,
     );
   });
 

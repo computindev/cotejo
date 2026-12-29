@@ -29,6 +29,7 @@ import { invalidateActiveApprovalBindingsInTx } from './approval-binding-repo.js
 import { RECORDED_BY_MAX_LENGTH, normalizeOptionalText } from './bitemporal-repo.js';
 import { withTenantTx, type TenantScope } from './client.js';
 import {
+  applyConfirmedRefundOffsetsToBankTxInputs,
   BANK_RECONCILIATION_CONTROL_KEY,
   isSyntheticFitId,
   type BankTxEvidencePayload,
@@ -532,12 +533,18 @@ async function reevaluateAffectedControl2InTx(
     resolution_type: ReconciliationResolutionType | null;
     allocated_amount_clp: string;
     recorded_at: Date;
+    effective_at: Date;
   }>(
-    `SELECT id, movement_id, obligation_id, batch_id, allocation_kind, resolution_type,
-            allocated_amount_clp, recorded_at
-       FROM reconciliation_allocations
-      WHERE obligation_id = ANY($1::uuid[])
-      ORDER BY recorded_at ASC, id ASC`,
+    `SELECT ra.id, ra.movement_id, ra.obligation_id, ra.batch_id, ra.allocation_kind,
+            ra.resolution_type, ra.allocated_amount_clp, ra.recorded_at,
+            COALESCE(m.posted_at, ra.recorded_at) AS effective_at
+       FROM reconciliation_allocations ra
+       LEFT JOIN bank_statement_movements m
+         ON m.tenant_id = ra.tenant_id
+        AND m.legal_entity_id = ra.legal_entity_id
+        AND m.id = ra.movement_id
+      WHERE ra.obligation_id = ANY($1::uuid[])
+      ORDER BY ra.recorded_at ASC, ra.id ASC`,
     [uniqueIds],
   );
 
@@ -549,6 +556,7 @@ async function reevaluateAffectedControl2InTx(
     resolutionType: ReconciliationResolutionType | null;
     allocatedAmountClp: number;
     recordedAt: Date;
+    effectiveAt: Date;
   }>>();
   for (const r of allocRes.rows) {
     const list = allocsByObl.get(r.obligation_id) ?? [];
@@ -560,6 +568,7 @@ async function reevaluateAffectedControl2InTx(
       resolutionType: r.resolution_type,
       allocatedAmountClp: Number(r.allocated_amount_clp),
       recordedAt: r.recorded_at,
+      effectiveAt: r.effective_at,
     });
     allocsByObl.set(r.obligation_id, list);
   }
@@ -598,49 +607,37 @@ async function reevaluateAffectedControl2InTx(
     sourceSnapshotId: r.source_snapshot_id,
   }));
 
-  const remainingRefundByObl = new Map<string, number>();
+  const confirmedRefundsByObl = new Map<string, number>();
   for (const [oblId, oblAllocs] of allocsByObl.entries()) {
     const effective = computeEffectiveAllocationTotals(oblAllocs);
     if (effective.refundedClp > 0) {
-      remainingRefundByObl.set(oblId, effective.refundedClp);
+      confirmedRefundsByObl.set(oblId, effective.refundedClp);
     }
   }
 
-  // Apply confirmed refunds/rejections without mutating immutable `evidence` rows
-  const bankTxInputs: BankTransactionInput[] = evRes.rows.map((r) => {
-    const rawAmount = Number(r.payload.amountClp);
-    let reversed = Boolean(r.payload.reversed);
-    let effectiveAmount = rawAmount;
-    const isOutflow = (r.payload.direction ?? 'outflow') === 'outflow';
-    if (isOutflow && !reversed) {
-      const refAvail = remainingRefundByObl.get(r.obligation_id) ?? 0;
-      if (refAvail >= rawAmount) {
-        reversed = true;
-        remainingRefundByObl.set(r.obligation_id, refAvail - rawAmount);
-      } else if (refAvail > 0) {
-        effectiveAmount = rawAmount - refAvail;
-        remainingRefundByObl.set(r.obligation_id, 0);
-      }
-    }
-    return {
-      id: r.id,
-      sourceSnapshotId: r.source_snapshot_id,
-      fitId: r.payload.fitId || r.payload.txId || r.id,
-      direction: r.payload.direction ?? 'outflow',
-      amountClp: effectiveAmount,
-      postedAt:
-        r.payload.postedAt && !Number.isNaN(Date.parse(r.payload.postedAt))
-          ? new Date(r.payload.postedAt)
-          : r.effective_at,
-      recordedAt: r.recorded_at,
-      counterpartyRut: r.payload.counterpartyRut ?? null,
-      counterpartyName: r.payload.counterpartyName ?? '',
-      description: r.payload.description ?? '',
-      referenceFolio: r.payload.referenceFolio ?? null,
-      matchedObligationId: r.obligation_id,
-      reversed,
-    };
-  });
+  // Apply confirmed refunds/rejections via the shared Control #2 projection helper
+  const rawBankTxInputs: BankTransactionInput[] = evRes.rows.map((r) => ({
+    id: r.id,
+    sourceSnapshotId: r.source_snapshot_id,
+    fitId: r.payload.fitId || r.payload.txId || r.id,
+    direction: r.payload.direction ?? 'outflow',
+    amountClp: Number(r.payload.amountClp),
+    postedAt:
+      r.payload.postedAt && !Number.isNaN(Date.parse(r.payload.postedAt))
+        ? new Date(r.payload.postedAt)
+        : r.effective_at,
+    recordedAt: r.recorded_at,
+    counterpartyRut: r.payload.counterpartyRut ?? null,
+    counterpartyName: r.payload.counterpartyName ?? '',
+    description: r.payload.description ?? '',
+    referenceFolio: r.payload.referenceFolio ?? null,
+    matchedObligationId: r.obligation_id,
+    reversed: Boolean(r.payload.reversed),
+  }));
+  const bankTxInputs = applyConfirmedRefundOffsetsToBankTxInputs(
+    rawBankTxInputs,
+    confirmedRefundsByObl,
+  );
   const validEvidenceIds = new Set(evRes.rows.map((e) => e.id));
 
   const priorByObl = new Map<string, PriorDecision[]>();
@@ -1537,14 +1534,20 @@ export async function loadConfirmedRefundsByObligationInTx(
     resolution_type: ReconciliationResolutionType | null;
     allocated_amount_clp: string;
     recorded_at: Date;
+    effective_at: Date;
   }>(
-    `SELECT id, movement_id, obligation_id, batch_id, allocation_kind, resolution_type,
-            allocated_amount_clp, recorded_at
-       FROM reconciliation_allocations
-      WHERE tenant_id = $1
-        AND legal_entity_id = $2
-        AND obligation_id = ANY($3::uuid[])
-      ORDER BY recorded_at ASC, id ASC`,
+    `SELECT ra.id, ra.movement_id, ra.obligation_id, ra.batch_id, ra.allocation_kind,
+            ra.resolution_type, ra.allocated_amount_clp, ra.recorded_at,
+            COALESCE(m.posted_at, ra.recorded_at) AS effective_at
+       FROM reconciliation_allocations ra
+       LEFT JOIN bank_statement_movements m
+         ON m.tenant_id = ra.tenant_id
+        AND m.legal_entity_id = ra.legal_entity_id
+        AND m.id = ra.movement_id
+      WHERE ra.tenant_id = $1
+        AND ra.legal_entity_id = $2
+        AND ra.obligation_id = ANY($3::uuid[])
+      ORDER BY ra.recorded_at ASC, ra.id ASC`,
     [scope.tenantId, scope.legalEntityId, [...obligationIds]],
   );
   const byObl = new Map<
@@ -1557,6 +1560,7 @@ export async function loadConfirmedRefundsByObligationInTx(
       resolutionType: ReconciliationResolutionType | null;
       allocatedAmountClp: number;
       recordedAt: Date;
+      effectiveAt: Date;
     }>
   >();
   for (const row of res.rows) {
@@ -1569,6 +1573,7 @@ export async function loadConfirmedRefundsByObligationInTx(
       resolutionType: row.resolution_type,
       allocatedAmountClp: Number(row.allocated_amount_clp),
       recordedAt: row.recorded_at,
+      effectiveAt: row.effective_at,
     });
     byObl.set(row.obligation_id, list);
   }

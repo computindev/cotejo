@@ -134,6 +134,7 @@ export const ReadinessBlockerSchema = z.enum([
   'CLAIM_WINDOW_BLOCKING',
   'UNLINKED_CREDIT_NOTE',
   'AMBIGUOUS_BANK_PAYMENT',
+  'BANK_STATEMENT_PARTIAL',
   'RCV_SNAPSHOT_PARTIAL',
   'RPETC_MISSING',
   'RPETC_NOT_CLEAN',
@@ -205,6 +206,8 @@ export const PaymentReadinessFactsSchema = z.object({
   ambiguousBankPaymentCount: z.number().int().nonnegative().optional(),
   /** True when the purchases (`sii_rcv`) evidence covering this invoice is incomplete (`partial`/`failed`). */
   rcvSnapshotPartial: z.boolean().optional(),
+  /** True when the latest bank statement (`bank_feed`) snapshot is incomplete (`partial`/`failed`). */
+  bankSnapshotPartial: z.boolean().optional(),
   /** True when a prior payment batch containing this invoice was confirmed settled at the bank. */
   settledAtBankConfirmed: z.boolean().optional(),
   /** True when a prior payment batch containing this invoice was superseded post-export and still requires reconciliation. */
@@ -420,6 +423,9 @@ export function evaluatePaymentReadiness(
   if (facts.rcvSnapshotPartial) {
     holdBlockers.push('RCV_SNAPSHOT_PARTIAL');
   }
+  if (facts.bankSnapshotPartial) {
+    holdBlockers.push('BANK_STATEMENT_PARTIAL');
+  }
   if (facts.postExportReconciliationRequired) {
     holdBlockers.push('POST_EXPORT_RECONCILIATION_REQUIRED');
   }
@@ -427,7 +433,8 @@ export function evaluatePaymentReadiness(
     const recommendedAction: ReadinessRecommendedAction =
       holdBlockers.includes('UNLINKED_CREDIT_NOTE')
         ? 'review_credit_note'
-        : holdBlockers.includes('AMBIGUOUS_BANK_PAYMENT')
+        : holdBlockers.includes('AMBIGUOUS_BANK_PAYMENT') ||
+            holdBlockers.includes('BANK_STATEMENT_PARTIAL')
           ? 'reconcile_partial_payment'
           : 'review_hold';
     return build('retenida', holdBlockers, recommendedAction);

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type pg from 'pg';
 import {
+  computeEffectiveAllocationTotals,
   evaluateReconciliationControl,
   matchBankTransactionsToObligations,
   type AmbiguousMatchReason,
@@ -12,7 +13,9 @@ import {
   type DocumentType,
   type Obligation,
   type PriorDecision,
+  type ReconciliationAllocationKind,
   type ReconciliationAssessment,
+  type ReconciliationResolutionType,
   type SourceCoverageStatus,
   type SourceSnapshot,
 } from '@cotejo/core';
@@ -296,6 +299,34 @@ function mapCreditNoteRow(row: CreditNoteLinkRow): CreditNoteAdjustment {
   };
 }
 
+/**
+ * Applies effective confirmed refund/rejection offsets (from `reconciliation_allocations`)
+ * onto immutable `bank_tx` evidence inputs in-memory without mutating the ledger, so EVERY
+ * Control #2 evaluation path (`reconciliation-repo.ts` and `batch-reconciliation-repo.ts`)
+ * excludes returned/refunded outflows identically and never raises phantom `DUPLICATE_PAYMENT_DETECTED`
+ * after a valid refund-and-retry sequence.
+ */
+export function applyConfirmedRefundOffsetsToBankTxInputs(
+  inputs: readonly BankTransactionInput[],
+  refundedByObligation: ReadonlyMap<string, number>,
+): BankTransactionInput[] {
+  if (refundedByObligation.size === 0) return [...inputs];
+  const remainingRefundByObl = new Map(refundedByObligation);
+  return inputs.map((tx) => {
+    if (tx.direction !== 'outflow' || tx.reversed || !tx.matchedObligationId) {
+      return tx;
+    }
+    const refAvail = remainingRefundByObl.get(tx.matchedObligationId) ?? 0;
+    if (refAvail <= 0) return tx;
+    if (refAvail >= tx.amountClp) {
+      remainingRefundByObl.set(tx.matchedObligationId, refAvail - tx.amountClp);
+      return { ...tx, reversed: true };
+    }
+    remainingRefundByObl.set(tx.matchedObligationId, 0);
+    return { ...tx, amountClp: tx.amountClp - refAvail };
+  });
+}
+
 function mapBankTxEvidenceToInput(row: BankTxEvidenceRow): BankTransactionInput {
   const postedAt =
     row.payload.postedAt && !Number.isNaN(Date.parse(row.payload.postedAt))
@@ -456,6 +487,62 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
       ORDER BY d.id, de.recorded_at DESC`,
     [cutoff],
   );
+  const allocRes = await client.query<{
+    id: string;
+    movement_id: string | null;
+    obligation_id: string;
+    batch_id: string | null;
+    allocation_kind: ReconciliationAllocationKind;
+    resolution_type: ReconciliationResolutionType | null;
+    allocated_amount_clp: string;
+    recorded_at: Date;
+    effective_at: Date;
+  }>(
+    `SELECT ra.id, ra.movement_id, ra.obligation_id, ra.batch_id,
+            ra.allocation_kind, ra.resolution_type, ra.allocated_amount_clp,
+            ra.recorded_at, COALESCE(m.posted_at, ra.recorded_at) AS effective_at
+       FROM reconciliation_allocations ra
+       LEFT JOIN bank_statement_movements m
+         ON m.tenant_id = ra.tenant_id
+        AND m.legal_entity_id = ra.legal_entity_id
+        AND m.id = ra.movement_id
+      WHERE ra.obligation_id IS NOT NULL
+        AND ra.recorded_at <= $1
+      ORDER BY ra.recorded_at ASC, ra.id ASC`,
+    [cutoff],
+  );
+  const allocsByObl = new Map<
+    string,
+    Array<{
+      id: string;
+      movementId: string | null;
+      batchId: string | null;
+      allocationKind: ReconciliationAllocationKind;
+      resolutionType: ReconciliationResolutionType | null;
+      allocatedAmountClp: number;
+      recordedAt: Date;
+      effectiveAt: Date;
+    }>
+  >();
+  for (const r of allocRes.rows) {
+    const list = allocsByObl.get(r.obligation_id) ?? [];
+    list.push({
+      id: r.id,
+      movementId: r.movement_id,
+      batchId: r.batch_id,
+      allocationKind: r.allocation_kind,
+      resolutionType: r.resolution_type,
+      allocatedAmountClp: Number(r.allocated_amount_clp),
+      recordedAt: r.recorded_at,
+      effectiveAt: r.effective_at,
+    });
+    allocsByObl.set(r.obligation_id, list);
+  }
+  const confirmedRefundsByObl = new Map<string, number>();
+  for (const [oblId, oblAllocs] of allocsByObl.entries()) {
+    const eff = computeEffectiveAllocationTotals(oblAllocs);
+    if (eff.refundedClp > 0) confirmedRefundsByObl.set(oblId, eff.refundedClp);
+  }
 
   const priorDecisionsByObligation = new Map<string, PriorDecision[]>();
   for (const row of decRes.rows) {
@@ -502,10 +589,17 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
     ...cessions.map((c) => c.id),
   ]);
 
+  const effectiveBankTxInputs = applyConfirmedRefundOffsetsToBankTxInputs(
+    bankEvidenceRows.map(mapBankTxEvidenceToInput),
+    confirmedRefundsByObl,
+  );
+
   return {
     obligations,
     creditNotes,
     bankEvidenceRows,
+    effectiveBankTxInputs,
+    confirmedRefundsByObl,
     cessions,
     bankSnapshots,
     priorDecisionsByObligation,
@@ -725,7 +819,7 @@ export async function linkCreditNoteToObligation(
 
       const ctx = await loadReconciliationContextInTx(client, now);
       const targetObligation = mapObligationRow(targetRow);
-      const bankTxInputs = ctx.bankEvidenceRows.map(mapBankTxEvidenceToInput);
+      const bankTxInputs = ctx.effectiveBankTxInputs;
 
       const assessment = evaluateReconciliationControl({
         obligation: targetObligation,
@@ -984,8 +1078,7 @@ export async function rematchPendingBankOutflowsInTx(
     existingDedupByObligation.set(ev.obligation_id, keySet);
   }
   const persistedOccurrenceKeys = buildPersistedOccurrenceKeys(ctx.bankEvidenceRows);
-  const persistedBankTxInputs: BankTransactionInput[] =
-    ctx.bankEvidenceRows.map(mapBankTxEvidenceToInput);
+  const persistedBankTxInputs: BankTransactionInput[] = [...ctx.effectiveBankTxInputs];
 
   let matchedCount = 0;
   const touchedObligationIds = new Set<string>();
@@ -1154,7 +1247,7 @@ export async function assignUnmatchedBankOutflow(
       ctx.validEvidenceIds.add(evidenceId);
       ctx.validSnapshotIds.add(outflow.sourceSnapshotId);
       const bankTxInputs = [
-        ...ctx.bankEvidenceRows.map(mapBankTxEvidenceToInput),
+        ...ctx.effectiveBankTxInputs,
         {
           ...mapUnmatchedOutflowRowToInput(outflow),
           id: evidenceId,
@@ -1289,8 +1382,7 @@ export async function ingestBankStatementAndReconcile(
         if (ev.payload.fitId) persistedFitIds.add(ev.payload.fitId);
       }
 
-      const persistedBankTxInputs: BankTransactionInput[] =
-        ctx.bankEvidenceRows.map(mapBankTxEvidenceToInput);
+      const persistedBankTxInputs: BankTransactionInput[] = [...ctx.effectiveBankTxInputs];
 
       // M10 overlap-safe dedup: synthetic (row-index) FITIDs are deduplicated ENTITY-WIDE by
       // (rawHash, occurrence-within-statement), so an overlapping cartola never re-inserts an

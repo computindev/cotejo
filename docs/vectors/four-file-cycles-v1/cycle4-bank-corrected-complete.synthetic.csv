@@ -1,0 +1,5 @@
+Fecha;Descripcion;N° Operacion;Cargo;Abono;Saldo
+25/12/2026;Abono Cliente Sintetico Norte;SYN-OP-1001;;25000000;35000000
+26/12/2026;Comision Mantencion Cuenta Sintetica;SYN-OP-1002;15000;;34985000
+27/12/2026;Abono Cliente Sintetico Centro;SYN-OP-1004;;3200000;38185000
+28/12/2026;Abono Cliente Sintetico Sur;SYN-OP-1003;;4500000;42685000

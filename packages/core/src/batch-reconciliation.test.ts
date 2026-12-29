@@ -838,4 +838,114 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(d.remainingBalanceClp).toBe(100_000);
     expect(d.mayRepeatPayment).toBe(true);
   });
+
+  it('holds ambiguous_hold when a single invoice and a grouped supplier subset both match the outflow amount (A=100 vs B=40+C=60)', () => {
+    const oblA = makeObligation({ id: 'obl-sg-a', folio: '9701', issuerRut: '76111222-8', amountClp: 100_000 });
+    const oblB = makeObligation({ id: 'obl-sg-b', folio: '9702', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblC = makeObligation({ id: 'obl-sg-c', folio: '9703', issuerRut: '76111222-8', amountClp: 60_000 });
+
+    const mov = makeMovement({
+      id: 'mov-sg-100',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin folio',
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [mov],
+    });
+    expect(props).toHaveLength(1);
+    expect(props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[0]!.ambiguityReason).toBe('MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT');
+    expect(props[0]!.candidateObligationIds).toEqual(['obl-sg-a', 'obl-sg-b', 'obl-sg-c']);
+  });
+
+  it('offsets historical debits imported AFTER their return statement using movement postedAt chronology', () => {
+    const obl = makeObligation({ id: 'obl-ooo', folio: '9801', amountClp: 100_000 });
+    const batch: ExportedBatchForReconciliation = {
+      batchId: 'batch-ooo',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-ooo', netAmountClp: 100_000 }],
+    };
+
+    // Return posted at T2 was imported FIRST (recordedAt = T2);
+    // Original debit posted at T1 was imported SECOND (recordedAt = T3 > T2)!
+    const returnMov = makeMovement({
+      id: 'mov-ooo-ret',
+      direction: 'inflow',
+      movementKind: 'refund_or_return_inflow',
+      amountClp: 100_000,
+      postedAt: T2,
+      recordedAt: T2,
+    });
+    const debitMov = makeMovement({
+      id: 'mov-ooo-pay',
+      direction: 'outflow',
+      movementKind: 'payment_outflow',
+      amountClp: 100_000,
+      postedAt: T1,
+      recordedAt: T3,
+    });
+
+    const allocs: PersistedAllocationRecord[] = [
+      {
+        id: 'alloc-ooo-ret',
+        movementId: 'mov-ooo-ret',
+        obligationId: 'obl-ooo',
+        batchId: 'batch-ooo',
+        allocationKind: 'refund_return',
+        matchRule: 'unique_refund_return_match',
+        allocatedAmountClp: 100_000,
+        candidateObligationIds: ['obl-ooo'],
+        ambiguityReason: null,
+        resolutionType: null,
+        causeCode: 'BANK_REFUND_RETURN_MATCHED',
+        rationale: null,
+        actorId: 'system',
+        supersedesAllocationId: null,
+        recordedAt: T2,
+      },
+      {
+        id: 'alloc-ooo-pay',
+        movementId: 'mov-ooo-pay',
+        obligationId: 'obl-ooo',
+        batchId: 'batch-ooo',
+        allocationKind: 'payment_match',
+        matchRule: 'unique_folio_and_rut',
+        allocatedAmountClp: 100_000,
+        candidateObligationIds: ['obl-ooo'],
+        ambiguityReason: null,
+        resolutionType: null,
+        causeCode: 'MATCHED_BY_UNIQUE_FOLIO_AND_RUT',
+        rationale: null,
+        actorId: 'system',
+        supersedesAllocationId: null,
+        recordedAt: T3,
+      },
+    ];
+
+    const res = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T3, recordedAt: T3 })],
+      movements: [returnMov, debitMov],
+      allocations: allocs,
+      evaluatedAt: T3,
+    });
+
+    const d = res.dossiers[0]!;
+    expect(d.status).toBe('confirmed_rejected');
+    expect(d.grossPaidClp).toBe(100_000);
+    expect(d.refundedClp).toBe(100_000);
+    expect(d.netPaidClp).toBe(0);
+    expect(d.remainingBalanceClp).toBe(100_000);
+    expect(d.mayRepeatPayment).toBe(true);
+  });
 });

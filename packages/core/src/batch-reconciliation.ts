@@ -694,6 +694,50 @@ export function matchStatementMovementsToBatchesAndObligations(
       );
       if (exactAmountCandidates.length === 1) {
         const target = exactAmountCandidates[0]!;
+        // Before asserting uniqueness on a single-invoice amount match (with NO folio),
+        // check whether another subset of open invoices for the same supplier also sums to
+        // `mov.amountClp` (e.g., A=100 vs B=40+C=60). If a competing grouped subset exists
+        // (or the search was truncated while other open invoices could sum to `mov.amountClp`),
+        // route to `ambiguous_hold` rather than guessing!
+        const otherOpenSupplierObls = oblIndex
+          .filter(
+            (o) =>
+              o.rut === txRut &&
+              o.remainingClp > 0 &&
+              o.obligation.id !== target.obligation.id,
+          )
+          .map((o) => ({ obligationId: o.obligation.id, remainingClp: o.remainingClp }));
+        if (otherOpenSupplierObls.length >= 2) {
+          const competingSubsets = findMatchingSubsets(
+            otherOpenSupplierObls,
+            mov.amountClp,
+            toleranceClp,
+          );
+          const otherOpenTotal = otherOpenSupplierObls.reduce((s, o) => s + o.remainingClp, 0);
+          if (
+            competingSubsets.subsets.length > 0 ||
+            (competingSubsets.searchTruncated && otherOpenTotal >= mov.amountClp - toleranceClp)
+          ) {
+            const competingIds = competingSubsets.searchTruncated
+              ? otherOpenSupplierObls.map((o) => o.obligationId)
+              : competingSubsets.subsets.flatMap((s) => s.map((i) => i.obligationId));
+            const candIds = Array.from(new Set([target.obligation.id, ...competingIds])).sort();
+            proposals.push({
+              movementId: mov.id,
+              obligationId: null,
+              batchId: null,
+              allocationKind: 'ambiguous_hold',
+              matchRule: 'ambiguous_hold',
+              allocatedAmountClp: mov.amountClp,
+              candidateObligationIds: candIds,
+              ambiguityReason: 'MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT',
+              causeCode: competingSubsets.searchTruncated
+                ? 'SINGLE_OR_GROUPED_SUBSET_SEARCH_TRUNCATED_REQUIRES_HUMAN_REVIEW'
+                : 'SINGLE_AND_GROUPED_SUBSET_BOTH_MATCH_REQUIRES_HUMAN_REVIEW',
+            });
+            continue;
+          }
+        }
         proposals.push({
           movementId: mov.id,
           obligationId: target.obligation.id,
@@ -872,19 +916,23 @@ export interface EffectiveAllocationTotals {
  * obligation's append-only allocation history.
  *
  * Guarantees:
- * - Same-timestamp payments and rejections/refunds are processed payments-first so random UUID
+ * - Orders events by movement chronology (`movementPostedAtById` when available, falling back to
+ *   `recordedAt`) so importing a return statement before an older debit statement still offsets
+ *   the original debit identically.
+ * - At equal timestamps, processes payments BEFORE refunds/rejections so random UUID
  *   tie-breaking can never invert a same-statement payment + return pair.
- * - A rejection or refund NEVER offsets a future payment recorded at a later timestamp.
- * - A rejection/refund tied to a specific `batchId` offsets ONLY payments from that same batch
- *   (falling back to prior unbatched payments only when `batchId` is null).
+ * - A rejection or refund NEVER offsets a future payment posted at a later timestamp.
+ * - A rejection/refund tied to a specific `batchId` offsets payments from that same batch
+ *   (or prior unbatched payments) and NEVER consumes a different batch.
  */
 export function computeEffectiveAllocationTotals(
   allocations: ReadonlyArray<
     Pick<
       PersistedAllocationRecord,
       'id' | 'movementId' | 'batchId' | 'allocationKind' | 'resolutionType' | 'allocatedAmountClp' | 'recordedAt'
-    >
+    > & { effectiveAt?: Date | undefined }
   >,
+  movementPostedAtById?: ReadonlyMap<string, Date>,
 ): EffectiveAllocationTotals {
   const isPayment = (a: (typeof allocations)[number]) =>
     a.allocationKind === 'payment_match' ||
@@ -897,9 +945,18 @@ export function computeEffectiveAllocationTotals(
     (a.allocationKind === 'human_resolution' &&
       (a.resolutionType === 'assign_refund' || a.resolutionType === 'confirm_rejection'));
 
-  // Sort chronologically by recordedAt, with payments BEFORE refunds/rejections at equal timestamps
+  const effectiveTimeMs = (a: (typeof allocations)[number]): number => {
+    if (a.effectiveAt) return a.effectiveAt.getTime();
+    if (a.movementId && movementPostedAtById) {
+      const posted = movementPostedAtById.get(a.movementId);
+      if (posted) return posted.getTime();
+    }
+    return a.recordedAt.getTime();
+  };
+
+  // Sort chronologically by effective movement time, with payments BEFORE refunds/rejections at equal timestamps
   const ordered = [...allocations].sort((a, b) => {
-    const dt = a.recordedAt.getTime() - b.recordedAt.getTime();
+    const dt = effectiveTimeMs(a) - effectiveTimeMs(b);
     if (dt !== 0) return dt;
     const rankA = isPayment(a) ? 0 : isRefundOrRejection(a) ? 1 : 2;
     const rankB = isPayment(b) ? 0 : isRefundOrRejection(b) ? 1 : 2;
@@ -1120,6 +1177,8 @@ export function evaluateBatchReconciliationDossiers(
     }
   }
 
+  const movementPostedAtById = new Map(input.movements.map((m) => [m.id, m.postedAt]));
+
   const dossiers: ObligationReconciliationDossier[] = payableObligations.map((obl) => {
     const cnTotal = cnByObl.get(obl.id) ?? 0;
     const netPayableClp = Math.max(0, obl.amountClp - cnTotal);
@@ -1130,7 +1189,7 @@ export function evaluateBatchReconciliationDossiers(
     const exportedBatchIds = batchIdsByObl.get(obl.id) ?? [];
     const latestBatch = latestBatchByObl.get(obl.id) ?? null;
 
-    const totals = computeEffectiveAllocationTotals(oblAllocs);
+    const totals = computeEffectiveAllocationTotals(oblAllocs, movementPostedAtById);
     const { grossPaidClp, refundedClp, netPaidClp } = totals;
     const remainingBalanceClp = Math.max(0, netPayableClp - netPaidClp);
 

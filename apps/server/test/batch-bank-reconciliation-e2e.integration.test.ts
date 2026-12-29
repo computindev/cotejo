@@ -879,5 +879,50 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     expect(semMultiAcc.items.find((i) => i.obligationId === obl9100)!.readiness.paidClp).toBe(
       200_000,
     );
+
+    // Regression (Codex P1 #2): after obl4 was refunded/rejected AND successfully retried,
+    // a subsequent `/api/ingest/bank-statement` upload MUST honor the refund projection in
+    // `reconciliation-repo.ts` and NEVER raise a phantom `DUPLICATE_PAYMENT_DETECTED`!
+    const retryPayObl4Csv = [
+      'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+      `${issueDateStr};TEF Reintento Factura 9004;450000;0;OP-RETRY-9004;${SUPPLIER_B_RUT}`,
+    ].join('\n');
+    const retryImportRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: retryPayObl4Csv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(retryImportRes.status).toBe(200);
+
+    // Trigger legacy Control #2 evaluation via `/api/ingest/bank-statement`
+    const legacyAfterRetry = await app.request('/api/ingest/bank-statement', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        format: 'csv',
+        content: retryPayObl4Csv,
+        status: 'complete',
+      }),
+    });
+    expect(legacyAfterRetry.status).toBe(200);
+    const semAfterRetryLegacy = (await (
+      await app.request('/api/semaforo', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{
+        obligationId: string;
+        readiness: { state: string; paidClp: number; blockers: string[] };
+      }>;
+    };
+    const semObl4 = semAfterRetryLegacy.items.find((i) => i.obligationId === obl4)!;
+    expect(semObl4.readiness.state).toBe('pagada');
+    expect(semObl4.readiness.paidClp).toBe(450_000);
+    expect(semObl4.readiness.blockers).not.toContain('DUPLICATE_PAYMENT_DETECTED');
   });
 });

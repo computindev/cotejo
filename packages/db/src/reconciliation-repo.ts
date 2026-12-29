@@ -60,6 +60,28 @@ function normalizeRecordedBy(raw: string | null | undefined): string | null {
 }
 
 /**
+ * Splits a single or comma-separated multi-account bank key string into distinct
+ * individual account keys (preserving `''` for explicitly confirmed unnumbered accounts
+ * and `null` for legacy/unspecified accounts) so multi-account statements persist
+ * coverage per constituent account rather than as a synthetic combined key.
+ */
+export function splitBankAccountKeys(raw: string | null | undefined): Array<string | null> {
+  if (raw === undefined || raw === null) return [null];
+  if (raw === '') return [''];
+  if (raw.trim() === '') return [null];
+  const seen = new Set<string | null>();
+  const keys: Array<string | null> = [];
+  for (const part of raw.split(',')) {
+    const normalized = normalizeOptionalText(part, 160);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      keys.push(normalized);
+    }
+  }
+  return keys.length > 0 ? keys : [null];
+}
+
+/**
  * Mirrors an automatic or explicit legacy bank-outflow match onto `019`'s canonical
  * `reconciliation_allocations` table whenever a matching `bank_statement_movements` row exists,
  * keeping `016`, `019`, and `ui-v1` bank-payment review state strictly unified without
@@ -160,6 +182,8 @@ export interface IngestBankStatementInput {
   windowStart?: Date | null;
   windowEnd?: Date | null;
   accountKey?: string | null;
+  accountKeys?: readonly (string | null)[];
+  attestFreshDownload?: boolean;
   /** M10: optional provenance persisted to `source_snapshots.recorded_by`. */
   recordedBy?: string | null;
 }
@@ -190,8 +214,10 @@ export interface AmbiguousBankTransactionSummary {
 export interface IngestBankStatementResult {
   snapshotId: string;
   status: SourceCoverageStatus;
+  effectiveAt: Date;
   validUntil: Date;
   recordedAt: Date;
+  reimportedFromEffectiveAt?: Date;
   totalTransactions: number;
   matchedCount: number;
   insertedEvidenceCount: number;
@@ -1195,45 +1221,113 @@ export async function ingestBankStatementAndReconcile(
     async (client) => {
       const now = await dbNow(client);
       const snapshotId = crypto.randomUUID();
+      let effectiveStatus: SourceCoverageStatus = input.status;
+      let effectiveAt: Date = input.effectiveAt;
+      let effectiveValidUntil: Date = input.validUntil;
+      let reimportedFromEffectiveAt: Date | undefined;
 
-      const snapshotAccountKey = input.accountKey ?? null;
+      if (!input.attestFreshDownload) {
+        const priorRes = await client.query<{
+          status: SourceCoverageStatus;
+          effective_at: Date;
+          valid_until: Date;
+        }>(
+          `SELECT status, effective_at, valid_until
+             FROM source_snapshots
+            WHERE source = 'bank_feed'
+              AND payload_sha256 = $1
+            ORDER BY (status = 'complete') DESC, effective_at DESC, recorded_at DESC
+            LIMIT 1`,
+          [input.payloadSha256],
+        );
+        if (priorRes.rows[0]) {
+          const prior = priorRes.rows[0];
+          if (prior.effective_at.getTime() < effectiveAt.getTime()) {
+            effectiveAt = prior.effective_at;
+          }
+          if (prior.valid_until.getTime() < effectiveValidUntil.getTime()) {
+            effectiveValidUntil = prior.valid_until;
+          }
+          if (prior.valid_until.getTime() <= now.getTime()) {
+            reimportedFromEffectiveAt = prior.effective_at;
+            if (effectiveStatus === 'complete') {
+              effectiveStatus = 'partial';
+            }
+          }
+        }
+      }
+
+      const resolvedAccountKeys: Array<string | null> =
+        input.accountKeys && input.accountKeys.length > 0
+          ? Array.from(
+              new Set(
+                input.accountKeys.map((k) =>
+                  k === '' ? '' : normalizeOptionalText(k, 160),
+                ),
+              ),
+            )
+          : splitBankAccountKeys(input.accountKey);
+      const primaryAccountKey = resolvedAccountKeys[0] ?? null;
       const movementAccountKey =
-        snapshotAccountKey !== null && snapshotAccountKey.trim().length > 0
-          ? snapshotAccountKey.trim()
+        primaryAccountKey !== null && primaryAccountKey.trim().length > 0
+          ? primaryAccountKey.trim()
           : 'default';
-
-      await client.query(
-        `INSERT INTO source_snapshots
-          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until,
-           payload_sha256, window_start, window_end, account_key, recorded_by)
-         VALUES ($1, $2, $3, 'bank_feed', $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-        [
-          scope.tenantId,
-          scope.legalEntityId,
-          snapshotId,
-          input.status,
-          input.effectiveAt,
-          now,
-          input.validUntil,
-          input.payloadSha256,
-          input.windowStart ?? null,
-          input.windowEnd ?? null,
-          snapshotAccountKey,
-          normalizeRecordedBy(input.recordedBy),
-        ],
-      );
+      const snapshotIdByAccountKey = new Map<string | null, string>();
+      const normalizedRecordedBy = normalizeRecordedBy(input.recordedBy);
+      for (let idx = 0; idx < resolvedAccountKeys.length; idx += 1) {
+        const acctKey = resolvedAccountKeys[idx] ?? null;
+        const acctSnapshotId = idx === 0 ? snapshotId : crypto.randomUUID();
+        snapshotIdByAccountKey.set(acctKey, acctSnapshotId);
+        await client.query(
+          `INSERT INTO source_snapshots
+            (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until,
+             payload_sha256, window_start, window_end, account_key, recorded_by)
+           VALUES ($1, $2, $3, 'bank_feed', $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+          [
+            scope.tenantId,
+            scope.legalEntityId,
+            acctSnapshotId,
+            effectiveStatus,
+            effectiveAt,
+            now,
+            effectiveValidUntil,
+            input.payloadSha256,
+            input.windowStart ?? null,
+            input.windowEnd ?? null,
+            acctKey,
+            normalizedRecordedBy,
+          ],
+        );
+      }
 
       const ctx = await loadReconciliationContextInTx(client, now);
 
       const incomingById = new Map<
         string,
-        { input: BankTransactionInput; rawHash?: string; occurrenceIndex?: number }
+        {
+          input: BankTransactionInput;
+          rawHash?: string;
+          occurrenceIndex?: number;
+          snapshotAccountKey: string | null;
+          movementAccountKey: string;
+        }
       >();
       const rawHashOccurrences = new Map<string, number>();
       const normalizedIncoming: BankTransactionInput[] = input.transactions.map((tx) => {
+        const txAccountKey =
+          tx.accountKey !== undefined
+            ? tx.accountKey === ''
+              ? ''
+              : normalizeOptionalText(tx.accountKey, 160)
+            : primaryAccountKey;
+        const txSnapshotId = snapshotIdByAccountKey.get(txAccountKey) ?? snapshotId;
+        const txMovementAccountKey =
+          txAccountKey !== null && txAccountKey.trim().length > 0
+            ? txAccountKey.trim()
+            : movementAccountKey;
         const stamped: BankTransactionInput = {
           id: tx.id,
-          sourceSnapshotId: snapshotId,
+          sourceSnapshotId: txSnapshotId,
           fitId: tx.fitId ?? tx.id,
           direction: tx.direction,
           amountClp: tx.amountClp,
@@ -1257,6 +1351,8 @@ export async function ingestBankStatementAndReconcile(
         }
         incomingById.set(stamped.id, {
           input: stamped,
+          snapshotAccountKey: txAccountKey,
+          movementAccountKey: txMovementAccountKey,
           ...(rawHash !== undefined ? { rawHash } : {}),
           ...(occurrenceIndex !== undefined ? { occurrenceIndex } : {}),
         });
@@ -1322,7 +1418,8 @@ export async function ingestBankStatementAndReconcile(
           ...(record?.rawHash ? { rawHash: record.rawHash } : {}),
           id: tx.id,
         });
-        if (snapshotAccountKey === null) {
+        const txSnapshotAccountKey = record?.snapshotAccountKey ?? primaryAccountKey;
+        if (txSnapshotAccountKey === null) {
           const isRealFitId = txFitId.length > 0 && !isSyntheticFitId(txFitId);
           const existingAcrossClp = await client.query<{ id: string }>(
             `SELECT id FROM bank_statement_movements
@@ -1340,6 +1437,7 @@ export async function ingestBankStatementAndReconcile(
         const candidateMovId = crypto.randomUUID();
         const movKind =
           tx.direction === 'outflow' ? 'payment_outflow' : 'credit_inflow';
+        const txMovAccountKey = record?.movementAccountKey ?? movementAccountKey;
         const insRes = await client.query<{ id: string }>(
           `INSERT INTO bank_statement_movements
             (tenant_id, legal_entity_id, id, source_snapshot_id, account_key, currency,
@@ -1353,8 +1451,8 @@ export async function ingestBankStatementAndReconcile(
             scope.tenantId,
             scope.legalEntityId,
             candidateMovId,
-            snapshotId,
-            movementAccountKey,
+            tx.sourceSnapshotId,
+            txMovAccountKey,
             txFitId,
             movDedupKey,
             record?.rawHash ?? null,
@@ -1379,7 +1477,7 @@ export async function ingestBankStatementAndReconcile(
           const existingMov = await client.query<{ id: string }>(
             `SELECT id FROM bank_statement_movements
               WHERE account_key = $1 AND currency = 'CLP' AND dedup_key = $2`,
-            [movementAccountKey, movDedupKey],
+            [txMovAccountKey, movDedupKey],
           );
           canonicalMovId = existingMov.rows[0]?.id ?? candidateMovId;
         }
@@ -1421,7 +1519,7 @@ export async function ingestBankStatementAndReconcile(
           ...(record.occurrenceIndex !== undefined
             ? { occurrenceIndex: record.occurrenceIndex }
             : {}),
-          ...(snapshotAccountKey !== null ? { accountKey: snapshotAccountKey } : {}),
+          ...(record.snapshotAccountKey !== null ? { accountKey: record.snapshotAccountKey } : {}),
           ...(tx.ruts ? { ruts: tx.ruts } : {}),
           ...(tx.folios ? { folios: tx.folios } : {}),
           ...(tx.invoiceFolios ? { invoiceFolios: tx.invoiceFolios } : {}),
@@ -1445,7 +1543,7 @@ export async function ingestBankStatementAndReconcile(
             scope.legalEntityId,
             evidenceId,
             match.obligationId,
-            snapshotId,
+            tx.sourceSnapshotId,
             JSON.stringify(payload),
             tx.postedAt,
             now,
@@ -1476,7 +1574,7 @@ export async function ingestBankStatementAndReconcile(
         rawBankTxInputs.push({
           ...tx,
           id: evidenceId,
-          sourceSnapshotId: snapshotId,
+          sourceSnapshotId: tx.sourceSnapshotId,
           matchedObligationId: match.obligationId,
           recordedAt: now,
         });
@@ -1532,7 +1630,7 @@ export async function ingestBankStatementAndReconcile(
                 scope.tenantId,
                 scope.legalEntityId,
                 crypto.randomUUID(),
-                snapshotId,
+                tx.sourceSnapshotId,
                 txFitId,
                 record?.rawHash ?? null,
                 record?.occurrenceIndex ?? null,
@@ -1613,9 +1711,11 @@ export async function ingestBankStatementAndReconcile(
 
       return {
         snapshotId,
-        status: input.status,
-        validUntil: input.validUntil,
+        status: effectiveStatus,
+        effectiveAt,
+        validUntil: effectiveValidUntil,
         recordedAt: now,
+        ...(reimportedFromEffectiveAt ? { reimportedFromEffectiveAt } : {}),
         totalTransactions: normalizedIncoming.length,
         matchedCount: matchResult.matches.length,
         insertedEvidenceCount,

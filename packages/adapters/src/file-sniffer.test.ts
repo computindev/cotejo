@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { decodeChileanText } from './decode-text.js';
@@ -17,6 +20,8 @@ import {
   FILE_FORMAT_COMPATIBILITY_MATRIX,
   SNIFFER_LIMITS,
   detectBankStatementEntityMismatch,
+  extractFileFormatMatrixBlock,
+  renderFileFormatCompatibilityMarkdown,
   sniffFinancialFile,
 } from './file-sniffer.js';
 import { parseBankStatementCsv, parseBankStatementOfx } from './bank-statement-parser.js';
@@ -1395,17 +1400,25 @@ describe('sniffFinancialFile — precedence, fail-closed rejections and cross-RU
     });
 
     // 8. Public compatibility matrix marks zero formats as enabled for pilots before private corroboration
+    //    and stays 100% synchronized byte-for-byte with docs/FILE-COVERAGE-COMPATIBILITY.md
     expect(FILE_FORMAT_COMPATIBILITY_MATRIX.length).toBeGreaterThanOrEqual(6);
     expect(
       FILE_FORMAT_COMPATIBILITY_MATRIX.every(
         (entry) =>
-          entry.pilotStatus === 'uncorroborated_disabled' ||
-          entry.pilotStatus === 'rejected_atomically',
+          (entry.pilotStatus === 'uncorroborated_disabled' ||
+            entry.pilotStatus === 'rejected_atomically') &&
+          entry.pilotCorroboration === entry.pilotStatus &&
+          typeof entry.recognizedFormat === 'boolean',
       ),
     ).toBe(true);
     expect(
-      FILE_FORMAT_COMPATIBILITY_MATRIX.some((entry) => entry.id === 'sii_rpetc_txt_deudor_unfiltered'),
-    ).toBe(true);
+      FILE_FORMAT_COMPATIBILITY_MATRIX.filter((entry) => entry.canEnableClean).map((e) => e.id),
+    ).toEqual(['sii_rpetc_txt_deudor_unfiltered']);
+
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+    const docPath = path.join(repoRoot, 'docs/FILE-COVERAGE-COMPATIBILITY.md');
+    const docBlock = extractFileFormatMatrixBlock(fs.readFileSync(docPath, 'utf8'));
+    expect(docBlock).toBe(renderFileFormatCompatibilityMarkdown(FILE_FORMAT_COMPATIBILITY_MATRIX));
   });
 
   describe('bank CSV heading holder RUT (unlabeled and leading-zero RUTs)', () => {

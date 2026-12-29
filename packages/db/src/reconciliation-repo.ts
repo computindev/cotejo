@@ -818,6 +818,38 @@ export async function loadPendingBankOutflowsInTx(
   }
   const persistedOccKeys = buildPersistedOccurrenceKeys(bankRows);
 
+  // Exclude outflows whose canonical `bank_statement_movements` row already has a human review
+  // in `bank_payment_reviews` (as of `cutoff`): those movements are governed by their latest
+  // review (expense, advance, supplier-only hold, or assigned obligations) rather than raw
+  // legacy pending rematching.
+  const reviewedMovRes = await client.query<{
+    fit_id: string;
+    raw_hash: string | null;
+    occurrence_index: number | null;
+  }>(
+    `SELECT DISTINCT m.fit_id, m.raw_hash, m.occurrence_index
+       FROM bank_statement_movements m
+       JOIN bank_payment_reviews r
+         ON r.tenant_id = m.tenant_id
+        AND r.legal_entity_id = m.legal_entity_id
+        AND r.movement_id = m.id
+      WHERE m.direction = 'outflow'
+        AND m.currency = 'CLP'
+        AND m.recorded_at <= $1
+        AND r.recorded_at <= $1`,
+    [cutoff],
+  );
+  const reviewedFitIds = new Set<string>();
+  const reviewedOccKeys = new Set<string>();
+  for (const rm of reviewedMovRes.rows) {
+    const rFit = rm.fit_id.trim();
+    if (isSyntheticFitId(rFit) && rm.raw_hash && rm.occurrence_index !== null) {
+      reviewedOccKeys.add(occurrenceDedupKey(rm.raw_hash, rm.occurrence_index));
+    } else if (rFit) {
+      reviewedFitIds.add(rFit);
+    }
+  }
+
   const pending: PendingBankOutflow[] = [];
   for (const row of unmatchedRes.rows) {
     const fitId = row.fit_id.trim();
@@ -827,6 +859,8 @@ export async function loadPendingBankOutflowsInTx(
         : null;
     const alreadyMatched = occKey !== null ? persistedOccKeys.has(occKey) : persistedFitIds.has(fitId);
     if (alreadyMatched) continue;
+    const alreadyReviewed = occKey !== null ? reviewedOccKeys.has(occKey) : reviewedFitIds.has(fitId);
+    if (alreadyReviewed) continue;
     pending.push({
       id: row.id,
       sourceSnapshotId: row.source_snapshot_id,

@@ -10,7 +10,11 @@ import {
   type StatementMovementRecord,
   type StatementScopeSnapshot,
 } from './types.js';
-import { computeEffectiveAllocationTotals } from './allocation-totals.js';
+import {
+  computeEffectiveAllocationTotals,
+  isPaymentAllocation,
+  selectEffectiveAllocations,
+} from './allocation-totals.js';
 
 export interface ComputeDossiersAndTotalsInput {
   obligations: readonly Obligation[];
@@ -58,18 +62,13 @@ export function evaluateBatchReconciliationDossiers(
     cnByObl.set(cn.obligationId, (cnByObl.get(cn.obligationId) ?? 0) + cn.amountClp);
   }
 
-  // Track which ambiguous_hold allocations have been superseded by a human_resolution
-  const supersededAllocationIds = new Set<string>();
-  for (const alloc of input.allocations) {
-    if (alloc.supersedesAllocationId) {
-      supersededAllocationIds.add(alloc.supersedesAllocationId);
-    }
-  }
+  // Apply append-only replacement semantics: latest bank-payment review (`reviewSeq`) and
+  // explicit `supersedesAllocationId` replace prior allocations (including all grouped splits
+  // and superseded holds) before calculating dossier balances, ambiguities, and control totals.
+  const effectiveAllocations = selectEffectiveAllocations(input.allocations);
 
-  const unresolvedAmbiguities = input.allocations
-    .filter(
-      (a) => a.allocationKind === 'ambiguous_hold' && !supersededAllocationIds.has(a.id),
-    )
+  const unresolvedAmbiguities = effectiveAllocations
+    .filter((a) => a.allocationKind === 'ambiguous_hold')
     .sort((a, b) => a.recordedAt.getTime() - b.recordedAt.getTime() || a.id.localeCompare(b.id));
 
   const ambiguityIdsByObl = new Map<string, string[]>();
@@ -182,6 +181,15 @@ export function evaluateBatchReconciliationDossiers(
     }
   }
 
+  const effectiveAllocsByObl = new Map<string, PersistedAllocationRecord[]>();
+  for (const a of effectiveAllocations) {
+    if (a.obligationId) {
+      const list = effectiveAllocsByObl.get(a.obligationId) ?? [];
+      list.push(a);
+      effectiveAllocsByObl.set(a.obligationId, list);
+    }
+  }
+
   const movementPostedAtById = new Map<string, Date>(input.movementPostedAtById ?? []);
   for (const m of input.movements) {
     movementPostedAtById.set(m.id, m.postedAt);
@@ -193,11 +201,14 @@ export function evaluateBatchReconciliationDossiers(
     const oblAllocs = (allocsByObl.get(obl.id) ?? []).sort(
       (a, b) => a.recordedAt.getTime() - b.recordedAt.getTime() || a.id.localeCompare(b.id),
     );
+    const effectiveOblAllocs = (effectiveAllocsByObl.get(obl.id) ?? []).sort(
+      (a, b) => a.recordedAt.getTime() - b.recordedAt.getTime() || a.id.localeCompare(b.id),
+    );
     const unresolvedAmbIds = ambiguityIdsByObl.get(obl.id) ?? [];
     const exportedBatchIds = batchIdsByObl.get(obl.id) ?? [];
     const latestBatch = latestBatchByObl.get(obl.id) ?? null;
 
-    const totals = computeEffectiveAllocationTotals(oblAllocs, movementPostedAtById);
+    const totals = computeEffectiveAllocationTotals(effectiveOblAllocs, movementPostedAtById);
     const { grossPaidClp, refundedClp, netPaidClp } = totals;
     const remainingBalanceClp = Math.max(0, netPayableClp - netPaidClp);
 
@@ -217,13 +228,9 @@ export function evaluateBatchReconciliationDossiers(
       return effTimeMs >= latestBatch.recordedAt.getTime() - 24 * 60 * 60 * 1000;
     };
 
-    for (const alloc of oblAllocs) {
+    for (const alloc of effectiveOblAllocs) {
       if (!appliesToLatestAttempt(alloc)) continue;
-      if (
-        alloc.allocationKind === 'payment_match' ||
-        alloc.allocationKind === 'grouped_payment_split' ||
-        (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'assign_obligations')
-      ) {
+      if (isPaymentAllocation(alloc)) {
         latestAttemptGrossPaidClp += alloc.allocatedAmountClp;
       } else if (
         alloc.allocationKind === 'refund_return' ||
@@ -377,7 +384,7 @@ export function evaluateBatchReconciliationDossiers(
   );
   const accountsByBatchId = new Map<string, Set<string>>();
   const accountByBatchAndObl = new Map<string, string>();
-  for (const a of input.allocations) {
+  for (const a of effectiveAllocations) {
     if (!a.batchId || !a.movementId) continue;
     const acct = accountByMovementId.get(a.movementId);
     if (!acct) continue;
@@ -386,10 +393,7 @@ export function evaluateBatchReconciliationDossiers(
     accountsByBatchId.set(a.batchId, set);
     if (a.obligationId) {
       const key = `${a.batchId}|${a.obligationId}`;
-      const isPay =
-        a.allocationKind === 'payment_match' ||
-        a.allocationKind === 'grouped_payment_split' ||
-        (a.allocationKind === 'human_resolution' && a.resolutionType === 'assign_obligations');
+      const isPay = isPaymentAllocation(a);
       if (isPay || !accountByBatchAndObl.has(key)) {
         accountByBatchAndObl.set(key, acct);
       }
@@ -488,13 +492,9 @@ export function evaluateBatchReconciliationDossiers(
         }
       }
 
-      for (const a of input.allocations) {
+      for (const a of effectiveAllocations) {
         if (!a.movementId || !bucketMovementIds.has(a.movementId)) continue;
-        if (
-          a.allocationKind === 'payment_match' ||
-          a.allocationKind === 'grouped_payment_split' ||
-          (a.allocationKind === 'human_resolution' && a.resolutionType === 'assign_obligations')
-        ) {
+        if (isPaymentAllocation(a)) {
           allocatedPaymentsClp += a.allocatedAmountClp;
           allocatedOutflowIds.add(a.movementId);
         } else if (
@@ -510,7 +510,7 @@ export function evaluateBatchReconciliationDossiers(
       let unallocatedOutflowsClp = 0;
       for (const m of bucket.movements) {
         if (m.direction === 'outflow' && !allocatedOutflowIds.has(m.id)) {
-          const isMarkedExpense = input.allocations.some(
+          const isMarkedExpense = effectiveAllocations.some(
             (a) =>
               a.movementId === m.id &&
               a.allocationKind === 'human_resolution' &&

@@ -31,27 +31,119 @@ export interface EffectiveAllocationTotals {
  *   before falling back to chronological FIFO so out-of-order imports reverse the actual
  *   debited transfer rather than nibbling an unrelated installment.
  */
+export function isPaymentAllocation(
+  alloc: Pick<
+    PersistedAllocationRecord,
+    'allocationKind' | 'resolutionType' | 'allocatedAmountClp'
+  > & { obligationId?: string | null | undefined },
+): boolean {
+  if (
+    alloc.allocationKind === 'payment_match' ||
+    alloc.allocationKind === 'grouped_payment_split'
+  ) {
+    return true;
+  }
+  if (alloc.allocationKind === 'human_resolution') {
+    if (alloc.resolutionType === 'assign_obligations') return true;
+    if (
+      alloc.resolutionType === 'assign_advance' &&
+      alloc.allocatedAmountClp > 0 &&
+      (alloc.obligationId === undefined || alloc.obligationId !== null)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Applies append-only replacement semantics to `reconciliation_allocations`:
+ * - Excludes any allocation directly targeted by `supersedesAllocationId`.
+ * - For any movement that has one or more human `bank_payment_reviews` (`reviewSeq != null`),
+ *   ONLY the allocation row(s) belonging to that movement's latest `reviewSeq` remain effective,
+ *   superseding all prior unreviewed allocations (including every split row of a grouped payment
+ *   and any prior `ambiguous_hold`) as well as all earlier review revisions.
+ * - For non-review supersession of a payment/split (without `reviewSeq`), excludes all prior
+ *   non-human-resolution allocations of that same movement (e.g. sibling grouped split rows).
+ */
+export function selectEffectiveAllocations<
+  T extends Pick<PersistedAllocationRecord, 'id' | 'movementId' | 'allocationKind'> & {
+    supersedesAllocationId?: string | null | undefined;
+    reviewSeq?: number | null | undefined;
+  },
+>(allocations: readonly T[]): T[] {
+  const supersededIds = new Set<string>();
+  const latestReviewSeqByMovement = new Map<string, number>();
+
+  for (const alloc of allocations) {
+    if (alloc.supersedesAllocationId) {
+      supersededIds.add(alloc.supersedesAllocationId);
+    }
+    if (
+      alloc.movementId !== null &&
+      alloc.reviewSeq !== null &&
+      alloc.reviewSeq !== undefined
+    ) {
+      const prev = latestReviewSeqByMovement.get(alloc.movementId);
+      if (prev === undefined || alloc.reviewSeq > prev) {
+        latestReviewSeqByMovement.set(alloc.movementId, alloc.reviewSeq);
+      }
+    }
+  }
+
+  const movementsWithSupersededNonHold = new Set<string>();
+  for (const alloc of allocations) {
+    if (
+      alloc.movementId !== null &&
+      supersededIds.has(alloc.id) &&
+      alloc.allocationKind !== 'ambiguous_hold'
+    ) {
+      movementsWithSupersededNonHold.add(alloc.movementId);
+    }
+  }
+
+  return allocations.filter((alloc) => {
+    if (supersededIds.has(alloc.id)) return false;
+    if (alloc.movementId !== null) {
+      const latestSeq = latestReviewSeqByMovement.get(alloc.movementId);
+      if (latestSeq !== undefined) {
+        return alloc.reviewSeq === latestSeq;
+      }
+      if (
+        movementsWithSupersededNonHold.has(alloc.movementId) &&
+        alloc.allocationKind !== 'human_resolution'
+      ) {
+        return false;
+      }
+    }
+    return true;
+  });
+}
+
 export function computeEffectiveAllocationTotals(
   allocations: ReadonlyArray<
     Pick<
       PersistedAllocationRecord,
       'id' | 'movementId' | 'batchId' | 'allocationKind' | 'resolutionType' | 'allocatedAmountClp' | 'recordedAt'
-    > & { effectiveAt?: Date | undefined }
+    > & {
+      obligationId?: string | null | undefined;
+      effectiveAt?: Date | undefined;
+      supersedesAllocationId?: string | null | undefined;
+      reviewSeq?: number | null | undefined;
+    }
   >,
   movementPostedAtById?: ReadonlyMap<string, Date>,
 ): EffectiveAllocationTotals {
-  const isPayment = (a: (typeof allocations)[number]) =>
-    a.allocationKind === 'payment_match' ||
-    a.allocationKind === 'grouped_payment_split' ||
-    (a.allocationKind === 'human_resolution' && a.resolutionType === 'assign_obligations');
+  const effectiveAllocations = selectEffectiveAllocations(allocations);
+  const isPayment = (a: (typeof effectiveAllocations)[number]) => isPaymentAllocation(a);
 
-  const isRefundOrRejection = (a: (typeof allocations)[number]) =>
+  const isRefundOrRejection = (a: (typeof effectiveAllocations)[number]) =>
     a.allocationKind === 'refund_return' ||
     a.allocationKind === 'confirmed_rejection' ||
     (a.allocationKind === 'human_resolution' &&
       (a.resolutionType === 'assign_refund' || a.resolutionType === 'confirm_rejection'));
 
-  const effectiveTimeMs = (a: (typeof allocations)[number]): number => {
+  const effectiveTimeMs = (a: (typeof effectiveAllocations)[number]): number => {
     if (a.effectiveAt) return a.effectiveAt.getTime();
     if (a.movementId && movementPostedAtById) {
       const posted = movementPostedAtById.get(a.movementId);
@@ -61,7 +153,7 @@ export function computeEffectiveAllocationTotals(
   };
 
   // Sort chronologically by effective movement time, with payments BEFORE refunds/rejections at equal timestamps
-  const ordered = [...allocations].sort((a, b) => {
+  const ordered = [...effectiveAllocations].sort((a, b) => {
     const dt = effectiveTimeMs(a) - effectiveTimeMs(b);
     if (dt !== 0) return dt;
     const rankA = isPayment(a) ? 0 : isRefundOrRejection(a) ? 1 : 2;

@@ -3,6 +3,7 @@ import type pg from 'pg';
 import {
   computeEffectiveAllocationTotals,
   evaluateReconciliationControl,
+  selectEffectiveAllocations,
   type BankTransactionInput,
   type BankTransactionMatchStrategy,
   type CessionEvidence,
@@ -227,11 +228,15 @@ export function buildMovementDedupKey(
 export function isPaymentAllocationKind(
   allocationKind: ReconciliationAllocationKind,
   resolutionType: ReconciliationResolutionType | null,
+  allocatedAmountClp?: number,
 ): boolean {
   return (
     allocationKind === 'payment_match' ||
     allocationKind === 'grouped_payment_split' ||
-    (allocationKind === 'human_resolution' && resolutionType === 'assign_obligations')
+    (allocationKind === 'human_resolution' &&
+      (resolutionType === 'assign_obligations' ||
+        (resolutionType === 'assign_advance' &&
+          (allocatedAmountClp === undefined || allocatedAmountClp > 0))))
   );
 }
 
@@ -571,10 +576,11 @@ export function buildCombinedLegacyEvidenceProjection(
 
   const representedEvidenceIds = new Set<string>();
   const evidenceIdByAllocId = new Map<string, string>();
+  const effectiveAllocations = selectEffectiveAllocations(allocations);
 
-  for (const a of allocations) {
+  for (const a of effectiveAllocations) {
     if (!a.obligationId || !a.movementId) continue;
-    if (!isPaymentAllocationKind(a.allocationKind, a.resolutionType)) continue;
+    if (!isPaymentAllocationKind(a.allocationKind, a.resolutionType, a.allocatedAmountClp)) continue;
     const mov = movementsById.get(a.movementId);
     if (!mov || !isClpCurrency(mov.currency)) continue;
     const oblEvs = legacyEvByObl.get(a.obligationId);
@@ -584,6 +590,33 @@ export function buildCombinedLegacyEvidenceProjection(
     if (matchedEv) {
       representedEvidenceIds.add(matchedEv.id);
       evidenceIdByAllocId.set(a.id, matchedEv.id);
+    }
+  }
+
+  // Any movement governed by a human `bank_payment_reviews` (`reviewSeq != null`) or whose prior
+  // allocation was superseded MUST NOT resurrect stale mirrored `evidence(kind='bank_tx')` rows
+  // on previously linked obligations as legacy opening balances.
+  const reviewedOrSupersededMovementIds = new Set<string>();
+  const effectiveIds = new Set(effectiveAllocations.map((a) => a.id));
+  for (const a of allocations) {
+    if (!a.movementId) continue;
+    if (a.reviewSeq !== null && a.reviewSeq !== undefined) {
+      reviewedOrSupersededMovementIds.add(a.movementId);
+    } else if (!effectiveIds.has(a.id) && a.allocationKind !== 'ambiguous_hold') {
+      reviewedOrSupersededMovementIds.add(a.movementId);
+    }
+  }
+  for (const movId of reviewedOrSupersededMovementIds) {
+    const mov = movementsById.get(movId);
+    if (!mov || !isClpCurrency(mov.currency)) continue;
+    while (true) {
+      const matchedEv = matchMovementIdentityToEvidence(
+        mov,
+        legacyEvidenceRows,
+        representedEvidenceIds,
+      );
+      if (!matchedEv) break;
+      representedEvidenceIds.add(matchedEv.id);
     }
   }
 
@@ -668,7 +701,45 @@ export async function loadEffectiveRefundAttributionInTx(
   }
   if (options.cutoff) {
     allocParams.push(options.cutoff);
-    allocWhere.push(`ra.recorded_at <= $${allocParams.length}`);
+    const cutoffParam = `$${allocParams.length}`;
+    allocWhere.push(`ra.recorded_at <= ${cutoffParam}`);
+    allocWhere.push(
+      `(ra.movement_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM bank_payment_reviews r
+         WHERE r.tenant_id = ra.tenant_id
+           AND r.legal_entity_id = ra.legal_entity_id
+           AND r.movement_id = ra.movement_id
+           AND r.recorded_at <= ${cutoffParam}
+           AND (ra.review_seq IS NULL OR r.seq > ra.review_seq)
+      ))`,
+    );
+    allocWhere.push(
+      `NOT EXISTS (
+        SELECT 1 FROM reconciliation_allocations s
+         WHERE s.tenant_id = ra.tenant_id
+           AND s.legal_entity_id = ra.legal_entity_id
+           AND s.supersedes_allocation_id = ra.id
+           AND s.recorded_at <= ${cutoffParam}
+      )`,
+    );
+  } else {
+    allocWhere.push(
+      `(ra.movement_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM bank_payment_reviews r
+         WHERE r.tenant_id = ra.tenant_id
+           AND r.legal_entity_id = ra.legal_entity_id
+           AND r.movement_id = ra.movement_id
+           AND (ra.review_seq IS NULL OR r.seq > ra.review_seq)
+      ))`,
+    );
+    allocWhere.push(
+      `NOT EXISTS (
+        SELECT 1 FROM reconciliation_allocations s
+         WHERE s.tenant_id = ra.tenant_id
+           AND s.legal_entity_id = ra.legal_entity_id
+           AND s.supersedes_allocation_id = ra.id
+      )`,
+    );
   }
 
   const allocRes = await client.query<{
@@ -886,7 +957,7 @@ export async function loadInstallmentBackedObligationIdsInTx(
   const params: unknown[] = [];
   const where = [
     'ra.obligation_id IS NOT NULL',
-    `(ra.allocation_kind IN ('payment_match', 'grouped_payment_split') OR (ra.allocation_kind = 'human_resolution' AND ra.resolution_type = 'assign_obligations'))`,
+    `(ra.allocation_kind IN ('payment_match', 'grouped_payment_split') OR (ra.allocation_kind = 'human_resolution' AND (ra.resolution_type = 'assign_obligations' OR (ra.resolution_type = 'assign_advance' AND ra.allocated_amount_clp > 0))))`,
   ];
   if (filterIds !== null) {
     params.push(filterIds);
@@ -894,7 +965,45 @@ export async function loadInstallmentBackedObligationIdsInTx(
   }
   if (options.cutoff) {
     params.push(options.cutoff);
-    where.push(`ra.recorded_at <= $${params.length}`);
+    const cutoffParam = `$${params.length}`;
+    where.push(`ra.recorded_at <= ${cutoffParam}`);
+    where.push(
+      `(ra.movement_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM bank_payment_reviews r
+         WHERE r.tenant_id = ra.tenant_id
+           AND r.legal_entity_id = ra.legal_entity_id
+           AND r.movement_id = ra.movement_id
+           AND r.recorded_at <= ${cutoffParam}
+           AND (ra.review_seq IS NULL OR r.seq > ra.review_seq)
+      ))`,
+    );
+    where.push(
+      `NOT EXISTS (
+        SELECT 1 FROM reconciliation_allocations s
+         WHERE s.tenant_id = ra.tenant_id
+           AND s.legal_entity_id = ra.legal_entity_id
+           AND s.supersedes_allocation_id = ra.id
+           AND s.recorded_at <= ${cutoffParam}
+      )`,
+    );
+  } else {
+    where.push(
+      `(ra.movement_id IS NULL OR NOT EXISTS (
+        SELECT 1 FROM bank_payment_reviews r
+         WHERE r.tenant_id = ra.tenant_id
+           AND r.legal_entity_id = ra.legal_entity_id
+           AND r.movement_id = ra.movement_id
+           AND (ra.review_seq IS NULL OR r.seq > ra.review_seq)
+      ))`,
+    );
+    where.push(
+      `NOT EXISTS (
+        SELECT 1 FROM reconciliation_allocations s
+         WHERE s.tenant_id = ra.tenant_id
+           AND s.legal_entity_id = ra.legal_entity_id
+           AND s.supersedes_allocation_id = ra.id
+      )`,
+    );
   }
 
   const res = await client.query<{

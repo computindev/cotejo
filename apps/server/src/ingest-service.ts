@@ -479,19 +479,23 @@ export async function commitBankStatement(
 
   let resolvedAccountKey: string | null = parsed.accountKey || null;
   if (input.account) {
-    const key = 'unnumbered' in input.account ? '' : accountKey(input.account.number);
-    if (key === undefined) {
-      throw new UploadValidationError('BANK_ACCOUNT_INVALID', 400);
+    if ('unnumbered' in input.account) {
+      resolvedAccountKey = '';
+    } else {
+      const key = accountKey(input.account.number);
+      if (key === undefined) {
+        throw new UploadValidationError('BANK_ACCOUNT_INVALID', 400);
+      }
+      const isNew = input.account.isNew;
+      const isKnown = (await listBankAccounts(pool, scope)).includes(key);
+      if (isNew === isKnown) {
+        throw new UploadValidationError(
+          isNew ? 'BANK_ACCOUNT_KNOWN' : 'BANK_ACCOUNT_UNKNOWN',
+          400,
+        );
+      }
+      resolvedAccountKey = key;
     }
-    const isNew = 'isNew' in input.account && input.account.isNew;
-    const isKnown = (await listBankAccounts(pool, scope)).includes(key);
-    if (isNew === isKnown) {
-      throw new UploadValidationError(
-        isNew ? 'BANK_ACCOUNT_KNOWN' : 'BANK_ACCOUNT_UNKNOWN',
-        400,
-      );
-    }
-    resolvedAccountKey = key;
   }
 
   const hasUnreadRows = parsed.notRead.length > 0 && !input.notReadAreNotPayments;

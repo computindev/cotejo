@@ -36,6 +36,7 @@ import {
   type BankStatements,
 } from './bitemporal-repo.js';
 import { ambiguousBankPaymentsInTx } from './bank-payment-review-repo.js';
+import { isSyntheticFitId, occurrenceDedupKey } from './bank-evidence-projection.js';
 import { withTenantTx, type TenantScope } from './client.js';
 import { evaluateBoundDecisionsStatusInTx } from './approval-binding-repo.js';
 import {
@@ -647,12 +648,70 @@ export async function loadReadinessFactsInTx(
       creditNotes: allLinkedCns,
       asOfRecordedAt: evaluatedAt,
     });
+    // Map each pending `unmatched_bank_outflows.id` to its canonical `bank_statement_movements.id`
+    // and honor current `review_seq = 0` dismissals in `bank_payment_dismissals` (reviewed
+    // movements are already excluded by `loadPendingBankOutflowsInTx` and governed by `holds`).
+    const movRes = await client.query<{
+      id: string;
+      fit_id: string;
+      raw_hash: string | null;
+      occurrence_index: number | null;
+    }>(
+      `SELECT id, fit_id, raw_hash, occurrence_index
+         FROM bank_statement_movements
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND direction = 'outflow'
+          AND currency = 'CLP'
+          AND recorded_at <= $3
+        ORDER BY recorded_at ASC, id ASC`,
+      [scope.tenantId, scope.legalEntityId, evaluatedAt],
+    );
+    const movIdByFitId = new Map<string, string>();
+    const movIdByOccKey = new Map<string, string>();
+    for (const m of movRes.rows) {
+      const mFit = m.fit_id.trim();
+      if (isSyntheticFitId(mFit) && m.raw_hash && m.occurrence_index !== null) {
+        const key = occurrenceDedupKey(m.raw_hash, m.occurrence_index);
+        if (!movIdByOccKey.has(key)) movIdByOccKey.set(key, m.id);
+      } else if (mFit && !movIdByFitId.has(mFit)) {
+        movIdByFitId.set(mFit, m.id);
+      }
+    }
+    const pendingToMovementId = new Map<string, string>();
+    for (const p of pendingOutflows) {
+      const pFit = p.fitId.trim();
+      const canonicalId =
+        isSyntheticFitId(pFit) && p.rawHash && p.occurrenceIndex !== null
+          ? movIdByOccKey.get(occurrenceDedupKey(p.rawHash, p.occurrenceIndex))
+          : movIdByFitId.get(pFit);
+      pendingToMovementId.set(p.id, canonicalId ?? p.id);
+    }
+    const dismissRes = await client.query<{ obligation_id: string; movement_id: string }>(
+      `SELECT obligation_id, movement_id
+         FROM bank_payment_dismissals
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND review_seq = 0
+          AND recorded_at <= $3`,
+      [scope.tenantId, scope.legalEntityId, evaluatedAt],
+    );
+    const dismissedByObl = new Map<string, Set<string>>();
+    for (const row of dismissRes.rows) {
+      const set = dismissedByObl.get(row.obligation_id) ?? new Set<string>();
+      set.add(row.movement_id);
+      dismissedByObl.set(row.obligation_id, set);
+    }
     for (const amb of matched.ambiguous) {
+      const movId = pendingToMovementId.get(amb.transactionId) ?? amb.transactionId;
       for (const candId of amb.candidateObligationIds) {
+        if (dismissedByObl.get(candId)?.has(movId)) continue;
         ambiguousCountByObl.set(candId, (ambiguousCountByObl.get(candId) ?? 0) + 1);
       }
     }
     for (const m of matched.matches) {
+      const movId = pendingToMovementId.get(m.transactionId) ?? m.transactionId;
+      if (dismissedByObl.get(m.obligationId)?.has(movId)) continue;
       ambiguousCountByObl.set(m.obligationId, (ambiguousCountByObl.get(m.obligationId) ?? 0) + 1);
     }
   }

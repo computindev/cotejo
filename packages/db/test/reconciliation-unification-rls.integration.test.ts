@@ -13,8 +13,11 @@ import {
   dismissBankPayment,
   evaluateAndPersistCession,
   exportPortableEntityBundle,
+  getBatchReconciliationOverview,
+  importStatementForBatchReconciliation,
   ingestBankStatementAndReconcile,
   ingestObligation,
+  loadReadinessFactsInTx,
   loadSemaforo,
   recordDecision,
   recordSourceSnapshot,
@@ -813,5 +816,353 @@ describe('PostgreSQL 17 Unified Bank Payment Reviews, Dismissals, RCV Reading & 
       return r.rows.length;
     });
     expect(restoredLinks).toBe(1);
+  });
+
+  it('applies payment corrections (A->B move & grouped payment -> expense) to reconciliation dossiers and subsequent statement matching', async () => {
+    const scope = await seedEntity('Dossier Correcciones SpA', companyRut);
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 10 * 86_400_000);
+    const postedAt = new Date(now.getTime() - 2 * 86_400_000);
+    const postedNextAt = new Date(now.getTime() - 1 * 86_400_000);
+
+    const oblA = await ingestObligation(runtimePool, scope, {
+      issuerRut: supplierARut,
+      folio: '9601',
+      documentType: 'dte_33',
+      amountClp: 200_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      siiReceivedAt: issuedAt,
+      source: 'sii_rcv',
+      rawHash: '1'.repeat(63) + 'a',
+      issuerName: 'Proveedor Dossier SpA',
+    });
+    const oblB = await ingestObligation(runtimePool, scope, {
+      issuerRut: supplierARut,
+      folio: '9602',
+      documentType: 'dte_33',
+      amountClp: 200_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      siiReceivedAt: issuedAt,
+      source: 'sii_rcv',
+      rawHash: '1'.repeat(63) + 'b',
+      issuerName: 'Proveedor Dossier SpA',
+    });
+    const oblG1 = await ingestObligation(runtimePool, scope, {
+      issuerRut: supplierBRut,
+      folio: '9603',
+      documentType: 'dte_33',
+      amountClp: 150_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      siiReceivedAt: issuedAt,
+      source: 'sii_rcv',
+      rawHash: '1'.repeat(63) + 'c',
+      issuerName: 'Proveedor Agrupado Dos SpA',
+    });
+    const oblG2 = await ingestObligation(runtimePool, scope, {
+      issuerRut: supplierBRut,
+      folio: '9604',
+      documentType: 'dte_33',
+      amountClp: 100_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      siiReceivedAt: issuedAt,
+      source: 'sii_rcv',
+      rawHash: '1'.repeat(63) + 'd',
+      issuerName: 'Proveedor Agrupado Dos SpA',
+    });
+
+    const imp1 = await importStatementForBatchReconciliation(runtimePool, scope, {
+      accountKey: 'acct-dossier-fix',
+      currency: 'CLP',
+      windowStart: new Date(now.getTime() - 30 * 86_400_000),
+      windowEnd: now,
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 12 * 3_600_000),
+      payloadSha256: '2'.repeat(63) + '1',
+      recordedBy: 'cfo@dossier.test',
+      transactions: [
+        {
+          id: 'tx-dos-single',
+          fitId: 'FIT-DOS-SINGLE-1',
+          direction: 'outflow',
+          amountClp: 200_000,
+          postedAt,
+          counterpartyRut: supplierARut,
+          counterpartyName: 'Proveedor Dossier SpA',
+          description: 'Pago factura 9601',
+          referenceFolio: '9601',
+        },
+        {
+          id: 'tx-dos-grouped',
+          fitId: 'FIT-DOS-GROUPED-1',
+          direction: 'outflow',
+          amountClp: 250_000,
+          postedAt,
+          counterpartyRut: supplierBRut,
+          counterpartyName: 'Proveedor Agrupado Dos SpA',
+          description: 'Pago agrupado proveedor dos',
+          referenceFolio: null,
+        },
+      ],
+    });
+    const dBefore = new Map(imp1.dossiers.map((d) => [d.obligationId, d]));
+    expect(dBefore.get(oblA.obligationId)!.status).toBe('paid');
+    expect(dBefore.get(oblB.obligationId)!.netPaidClp).toBe(0);
+    expect(dBefore.get(oblG1.obligationId)!.status).toBe('paid');
+    expect(dBefore.get(oblG2.obligationId)!.status).toBe('paid');
+
+    const movIds = await withTenantTx(
+      runtimePool,
+      scope,
+      async (client) => {
+        const res = await client.query<{ id: string; fit_id: string }>(
+          `SELECT id, fit_id FROM bank_statement_movements
+            WHERE fit_id IN ('FIT-DOS-SINGLE-1', 'FIT-DOS-GROUPED-1')`,
+        );
+        return new Map(res.rows.map((r) => [r.fit_id, r.id]));
+      },
+      { readOnly: true },
+    );
+    const singleMovId = movIds.get('FIT-DOS-SINGLE-1')!;
+    const groupedMovId = movIds.get('FIT-DOS-GROUPED-1')!;
+
+    // Correction 1: move single payment from oblA -> oblB
+    const moved = await reviewBankPayments(runtimePool, scope, {
+      movementIds: [singleMovId],
+      supplierRut: null,
+      allocations: [{ movementId: singleMovId, obligationId: oblB.obligationId, amountClp: 200_000 }],
+      actorId: 'cfo@dossier.test',
+      reason: 'Transferencia correspondia a factura 9602, no 9601',
+      idempotencyKey: crypto.randomUUID(),
+    });
+    expect(moved).not.toBeNull();
+
+    const overviewAfterMove = await getBatchReconciliationOverview(runtimePool, scope);
+    const dAfterMove = new Map(overviewAfterMove.dossiers.map((d) => [d.obligationId, d]));
+    expect(dAfterMove.get(oblA.obligationId)!.netPaidClp).toBe(0);
+    expect(dAfterMove.get(oblA.obligationId)!.remainingBalanceClp).toBe(200_000);
+    expect(dAfterMove.get(oblA.obligationId)!.status).not.toBe('paid');
+    expect(dAfterMove.get(oblB.obligationId)!.netPaidClp).toBe(200_000);
+    expect(dAfterMove.get(oblB.obligationId)!.status).toBe('paid');
+    expect(overviewAfterMove.controlTotalsByAccount[0]!.allocatedPaymentsClp).toBe(450_000);
+
+    // Correction 2: mark grouped payment (oblG1 + oblG2) as non-payable expense
+    const markedExpense = await reviewBankPayments(runtimePool, scope, {
+      movementIds: [groupedMovId],
+      supplierRut: null,
+      actorId: 'cfo@dossier.test',
+      reason: 'Pago agrupado correspondia a gasto operacional sin factura',
+      idempotencyKey: crypto.randomUUID(),
+    });
+    expect(markedExpense).not.toBeNull();
+
+    const overviewAfterExpense = await getBatchReconciliationOverview(runtimePool, scope);
+    const dAfterExpense = new Map(overviewAfterExpense.dossiers.map((d) => [d.obligationId, d]));
+    expect(dAfterExpense.get(oblG1.obligationId)!.netPaidClp).toBe(0);
+    expect(dAfterExpense.get(oblG1.obligationId)!.remainingBalanceClp).toBe(150_000);
+    expect(dAfterExpense.get(oblG1.obligationId)!.status).not.toBe('paid');
+    expect(dAfterExpense.get(oblG2.obligationId)!.netPaidClp).toBe(0);
+    expect(dAfterExpense.get(oblG2.obligationId)!.remainingBalanceClp).toBe(100_000);
+    expect(dAfterExpense.get(oblG2.obligationId)!.status).not.toBe('paid');
+    expect(overviewAfterExpense.controlTotalsByAccount[0]!.allocatedPaymentsClp).toBe(200_000);
+    expect(overviewAfterExpense.controlTotalsByAccount[0]!.unallocatedOutflowsClp).toBe(0);
+
+    // Parity with Semáforo
+    const sem = await loadSemaforo(runtimePool, scope);
+    expect(sem.items.find((i) => i.obligationId === oblA.obligationId)!.readiness.paidClp).toBe(0);
+    expect(sem.items.find((i) => i.obligationId === oblB.obligationId)!.readiness.paidClp).toBe(200_000);
+    expect(sem.items.find((i) => i.obligationId === oblG1.obligationId)!.readiness.paidClp).toBe(0);
+    expect(sem.items.find((i) => i.obligationId === oblG2.obligationId)!.readiness.paidClp).toBe(0);
+
+    // Subsequent statement arrives with real payment for oblA -> matches oblA cleanly!
+    const imp2 = await importStatementForBatchReconciliation(runtimePool, scope, {
+      accountKey: 'acct-dossier-fix',
+      currency: 'CLP',
+      windowStart: new Date(now.getTime() - 30 * 86_400_000),
+      windowEnd: now,
+      status: 'complete',
+      effectiveAt: new Date(now.getTime() + 1000),
+      validUntil: new Date(now.getTime() + 12 * 3_600_000),
+      payloadSha256: '2'.repeat(63) + '2',
+      recordedBy: 'cfo@dossier.test',
+      transactions: [
+        {
+          id: 'tx-dos-repay-a',
+          fitId: 'FIT-DOS-REPAY-A',
+          direction: 'outflow',
+          amountClp: 200_000,
+          postedAt: postedNextAt,
+          counterpartyRut: supplierARut,
+          counterpartyName: 'Proveedor Dossier SpA',
+          description: 'Pago real factura 9601',
+          referenceFolio: '9601',
+        },
+      ],
+    });
+    const dAfterRepay = new Map(imp2.dossiers.map((d) => [d.obligationId, d]));
+    expect(dAfterRepay.get(oblA.obligationId)!.status).toBe('paid');
+    expect(dAfterRepay.get(oblA.obligationId)!.netPaidClp).toBe(200_000);
+    expect(dAfterRepay.get(oblB.obligationId)!.status).toBe('paid');
+    expect(dAfterRepay.get(oblB.obligationId)!.netPaidClp).toBe(200_000);
+    expect(dAfterRepay.get(oblG1.obligationId)!.netPaidClp).toBe(0);
+    expect(dAfterRepay.get(oblG2.obligationId)!.netPaidClp).toBe(0);
+  });
+
+  it('honors review-scoped dismissals in the legacy ambiguity counter so dismissing a legacy ambiguous outflow releases readiness and recordDecision', async () => {
+    const scope = await seedEntity('Descarte Legacy Ambiguo SpA', companyRut);
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 10 * 86_400_000);
+    const postedAt = new Date(now.getTime() - 2 * 86_400_000);
+
+    const obl1 = await ingestObligation(runtimePool, scope, {
+      issuerRut: supplierARut,
+      folio: '9701',
+      documentType: 'dte_33',
+      amountClp: 400_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      siiReceivedAt: issuedAt,
+      source: 'sii_rcv',
+      rawHash: '3'.repeat(63) + '1',
+      issuerName: 'Proveedor Ambiguo SpA',
+    });
+    const obl2 = await ingestObligation(runtimePool, scope, {
+      issuerRut: supplierARut,
+      folio: '9702',
+      documentType: 'dte_33',
+      amountClp: 400_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      siiReceivedAt: issuedAt,
+      source: 'sii_rcv',
+      rawHash: '3'.repeat(63) + '2',
+      issuerName: 'Proveedor Ambiguo SpA',
+    });
+
+    await recordSourceSnapshot(runtimePool, scope, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 12 * 3_600_000),
+      payloadSha256: '3'.repeat(63) + '3',
+      windowStart: new Date(now.getTime() - 30 * 86_400_000),
+      windowEnd: now,
+    });
+    const c1 = await evaluateAndPersistCession(runtimePool, scope, obl1.obligationId);
+    const c2 = await evaluateAndPersistCession(runtimePool, scope, obl2.obligationId);
+    expect(c1.assessment.result).toBe('clean');
+    expect(c2.assessment.result).toBe('clean');
+
+    // Ingest an ambiguous bank outflow via legacy upload path (`unmatched_bank_outflows` + `bank_statement_movements`)
+    await ingestBankStatementAndReconcile(runtimePool, scope, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 12 * 3_600_000),
+      payloadSha256: '3'.repeat(63) + '4',
+      windowStart: new Date(now.getTime() - 30 * 86_400_000),
+      windowEnd: now,
+      accountKey: 'acct-legacy-amb',
+      recordedBy: 'cfo@descarte.test',
+      transactions: [
+        {
+          id: 'tx-legacy-amb',
+          fitId: 'FIT-LEGACY-AMB-1',
+          direction: 'outflow',
+          amountClp: 400_000,
+          postedAt,
+          counterpartyRut: supplierARut,
+          counterpartyName: 'Proveedor Ambiguo SpA',
+          description: 'Transferencia sin folio proveedor ambiguo',
+          ruts: [{ rut: supplierARut, source: 'column' }],
+        },
+      ],
+    });
+
+    const loadFacts = () =>
+      withTenantTx(
+        runtimePool,
+        scope,
+        (client) => loadReadinessFactsInTx(client, scope, { enforceCoverageGates: true }),
+        { readOnly: true },
+      );
+
+    const factsBefore = await loadFacts();
+    const f1Before = factsBefore.items.find((i) => i.obligationId === obl1.obligationId)!;
+    const f2Before = factsBefore.items.find((i) => i.obligationId === obl2.obligationId)!;
+    expect(f1Before.facts.ambiguousBankPaymentCount).toBe(1);
+    expect(f2Before.facts.ambiguousBankPaymentCount).toBe(1);
+    expect(f1Before.facts.ambiguousBankPayments).toHaveLength(1);
+    const movId = f1Before.facts.ambiguousBankPayments![0]!.id;
+
+    // Before dismissal, approving obl1 MUST fail closed with AMBIGUOUS_BANK_PAYMENT
+    await expect(
+      recordDecision(runtimePool, scope, {
+        obligationId: obl1.obligationId,
+        expectedAssessmentId: c1.id,
+        actorId: 'cfo@descarte.test',
+        action: 'approve_for_payment',
+        idempotencyKey: `blocked-amb-${obl1.obligationId}`,
+        rationale: 'Intento antes de descartar movimiento ambiguo',
+      }),
+    ).rejects.toThrow(/AMBIGUOUS_BANK_PAYMENT/);
+
+    // Dismiss the ambiguous legacy movement for obl1 only
+    const dismissed = await dismissBankPayment(runtimePool, scope, {
+      obligationId: obl1.obligationId,
+      movementId: movId,
+      actorId: 'cfo@descarte.test',
+      reason: 'Confirmado que esta transferencia no corresponde a factura 9701',
+    });
+    expect(dismissed).not.toBeNull();
+
+    // After dismissal, obl1 MUST have 0 legacy/new ambiguity holds and approve_for_payment MUST succeed,
+    // while obl2 MUST remain blocked!
+    const factsAfter = await loadFacts();
+    const f1After = factsAfter.items.find((i) => i.obligationId === obl1.obligationId)!;
+    const f2After = factsAfter.items.find((i) => i.obligationId === obl2.obligationId)!;
+    expect(f1After.facts.ambiguousBankPaymentCount).toBe(0);
+    expect(f1After.facts.ambiguousBankPayments).toHaveLength(0);
+    expect(f2After.facts.ambiguousBankPaymentCount).toBe(1);
+    expect(f2After.facts.ambiguousBankPayments).toHaveLength(1);
+
+    const semAfter = await loadSemaforo(runtimePool, scope);
+    expect(semAfter.items.find((i) => i.obligationId === obl1.obligationId)!.readiness.state).toBe(
+      'por_aprobar',
+    );
+    expect(
+      semAfter.items.find((i) => i.obligationId === obl2.obligationId)!.readiness.blockers,
+    ).toContain('AMBIGUOUS_BANK_PAYMENT');
+
+    const approved1 = await recordDecision(runtimePool, scope, {
+      obligationId: obl1.obligationId,
+      expectedAssessmentId: c1.id,
+      actorId: 'cfo@descarte.test',
+      action: 'approve_for_payment',
+      idempotencyKey: `approved-after-dismiss-${obl1.obligationId}`,
+      rationale: 'Aprobada tras descartar pago ambiguo',
+    });
+    expect(approved1.id).toBeTruthy();
+
+    // Subsequent review (`assign_supplier_unidentified`, review_seq = 1) resets the dismissal set
+    // and supersedes the active approval on obl1 cleanly
+    const reReviewed = await reviewBankPayments(runtimePool, scope, {
+      movementIds: [movId],
+      supplierRut: supplierARut,
+      actorId: 'cfo@descarte.test',
+      reason: 'Confirmado proveedor pero factura aun sin identificar',
+      idempotencyKey: crypto.randomUUID(),
+    });
+    expect(reReviewed).not.toBeNull();
+
+    const factsAfterReview = await loadFacts();
+    const f1AfterReview = factsAfterReview.items.find((i) => i.obligationId === obl1.obligationId)!;
+    // Reviewed movement is governed by holds (not legacy unmatched_bank_outflows)
+    expect(f1AfterReview.facts.ambiguousBankPaymentCount).toBe(0);
+    expect(f1AfterReview.facts.ambiguousBankPayments).toHaveLength(1);
+    expect(f1AfterReview.facts.latestDecision?.status).toBe('superseded_by_recheck');
   });
 });

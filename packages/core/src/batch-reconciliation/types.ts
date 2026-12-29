@@ -39,6 +39,7 @@ export const ReconciliationMatchRuleSchema = z.enum([
   'unique_refund_return_match',
   'unique_confirmed_rejection',
   'human_assigned',
+  'human_bank_payment_review',
   'ambiguous_hold',
   'unmatched_outflow',
 ]);
@@ -122,6 +123,7 @@ export interface PersistedAllocationRecord {
   rationale: string | null;
   actorId: string;
   supersedesAllocationId: string | null;
+  reviewSeq?: number | null;
   recordedAt: Date;
 }
 

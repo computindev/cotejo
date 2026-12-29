@@ -3,7 +3,13 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { assertRuntimeRole, createPool, recordSourceSnapshot, withTenantTx } from '@cotejo/db';
+import {
+  assertRuntimeRole,
+  createPool,
+  listBankAccounts,
+  recordSourceSnapshot,
+  withTenantTx,
+} from '@cotejo/db';
 import { createCotejoMcpServer } from '@cotejo/mcp';
 import { createCotejoApp } from '../src/app.js';
 import { siiCessionsTxt } from './sii-fixtures.js';
@@ -544,5 +550,68 @@ describe('Track C E2E: Unified Bank Payment Reviews, Empty-Month Purchases, Uplo
       await client.close();
       await mcpServer.close();
     }
+  });
+
+  it('allows the first explicitly unnumbered bank account upload while still enforcing new-vs-existing checks for numbered accounts', async () => {
+    const { scope, makeFile, commitFile } = await setupCompany();
+    const nowIso = new Date().toISOString();
+
+    const bankCsv1 = makeFile('cartola-sin-numero-1.csv', [
+      BANK_HEADER,
+      '2026-12-01;TEF Pago Proveedor Sin Numero;120000;0;76.086.428-5;7101;OP-UNNUM-1',
+    ]);
+    const first = await commitFile(bankCsv1, {
+      downloadedAt: nowIso,
+      periodFrom: '2026-11-25',
+      periodTo: '2026-12-10',
+      account: { unnumbered: true },
+    });
+    expect(first.preview.status).toBe(200);
+    expect(first.preview.json.bank.accountMissing).toBe(true);
+    expect(first.preview.json.bank.hasUnnumberedAccount).toBe(false);
+    expect(first.commit.status).toBe(200);
+    expect(await listBankAccounts(runtimePool, scope)).toContain('');
+
+    // Subsequent preview reports hasUnnumberedAccount = true and second unnumbered upload succeeds
+    const bankCsv2 = makeFile('cartola-sin-numero-2.csv', [
+      BANK_HEADER,
+      '2026-12-12;TEF Pago Proveedor Sin Numero 2;180000;0;76.086.428-5;7102;OP-UNNUM-2',
+    ]);
+    const second = await commitFile(bankCsv2, {
+      downloadedAt: nowIso,
+      periodFrom: '2026-12-11',
+      periodTo: '2026-12-20',
+      account: { unnumbered: true },
+    });
+    expect(second.preview.status).toBe(200);
+    expect(second.preview.json.bank.hasUnnumberedAccount).toBe(true);
+    expect(second.commit.status).toBe(200);
+
+    // Numbered accounts MUST still enforce new-vs-existing validation fail-closed
+    const unknownNumbered = await commitFile(bankCsv2, {
+      downloadedAt: nowIso,
+      periodFrom: '2026-12-11',
+      periodTo: '2026-12-20',
+      account: { number: '99887766', isNew: false },
+    });
+    expect(unknownNumbered.commit.status).toBe(400);
+    expect(unknownNumbered.commit.json.error).toBe('BANK_ACCOUNT_UNKNOWN');
+
+    const newNumbered = await commitFile(bankCsv2, {
+      downloadedAt: nowIso,
+      periodFrom: '2026-12-11',
+      periodTo: '2026-12-20',
+      account: { number: '99887766', isNew: true },
+    });
+    expect(newNumbered.commit.status).toBe(200);
+
+    const dupNewNumbered = await commitFile(bankCsv2, {
+      downloadedAt: nowIso,
+      periodFrom: '2026-12-11',
+      periodTo: '2026-12-20',
+      account: { number: '99887766', isNew: true },
+    });
+    expect(dupNewNumbered.commit.status).toBe(400);
+    expect(dupNewNumbered.commit.json.error).toBe('BANK_ACCOUNT_KNOWN');
   });
 });

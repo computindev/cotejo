@@ -1,6 +1,15 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@ui-sdk/react/alert-dialog';
+import {
   createMcpApiKey,
   fetchMcpApiKeys,
   fetchServerHealth,
@@ -96,7 +105,6 @@ function KeyForm() {
 
 function KeyRow({ item, canManage }: { item: McpApiKeySummary; canManage: boolean }) {
   const queryClient = useQueryClient();
-  const [asking, setAsking] = useState(false);
   const revoke = useMutation({
     mutationFn: () => revokeMcpApiKey(item.id),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['apiKeys'] }),
@@ -111,20 +119,36 @@ function KeyRow({ item, canManage }: { item: McpApiKeySummary; canManage: boolea
             {' · '}creada el {formatDate(item.createdAt)} · {lifeOf(item)} · <span className="mono">{item.keyPrefix}…</span>
           </p>
         </div>
-        {canManage && !asking && getMcpApiKeyStatus(item) === 'active' && (
-          <button type="button" className="btn btn-sm" aria-label={`Revocar ${item.label}`} onClick={() => setAsking(true)}>Revocar</button>
+        {canManage && getMcpApiKeyStatus(item) === 'active' && (
+          <AlertDialog>
+            <AlertDialogTrigger className="btn btn-sm" aria-label={`Revocar ${item.label}`}>
+              Revocar
+            </AlertDialogTrigger>
+            <AlertDialogBackdrop className="sheet-back" />
+            <AlertDialogContent className="alert-dialog">
+              <AlertDialogTitle className="section-title">Revocar {item.label}</AlertDialogTitle>
+              <AlertDialogDescription className="muted-text">
+                Dejará de funcionar ahora y no se puede deshacer.
+              </AlertDialogDescription>
+              {revoke.isError && (
+                <p className="error-text" role="alert">{describeError(revoke.error)}</p>
+              )}
+              <div className="button-row">
+                <AlertDialogClose className="btn btn-sm btn-ghost" disabled={revoke.isPending}>
+                  Cancelar
+                </AlertDialogClose>
+                <AlertDialogClose
+                  className="btn btn-sm btn-danger"
+                  disabled={revoke.isPending}
+                  action={() => revoke.mutateAsync()}
+                >
+                  {revoke.isPending ? 'Revocando…' : 'Revocar para siempre'}
+                </AlertDialogClose>
+              </div>
+            </AlertDialogContent>
+          </AlertDialog>
         )}
       </div>
-      {asking && !item.revokedAt && (
-        <div className="button-row">
-          <span>Dejará de funcionar ahora y no se puede deshacer.</span>
-          <button type="button" className="btn btn-sm btn-danger" disabled={revoke.isPending} onClick={() => revoke.mutate()}>
-            {revoke.isPending ? 'Revocando…' : 'Revocar para siempre'}
-          </button>
-          <button type="button" className="btn btn-sm btn-ghost" disabled={revoke.isPending} onClick={() => setAsking(false)}>Cancelar</button>
-        </div>
-      )}
-      {revoke.isError && <p className="error-text" role="alert">{describeError(revoke.error)}</p>}
     </li>
   );
 }

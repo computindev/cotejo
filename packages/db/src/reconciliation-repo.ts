@@ -692,11 +692,21 @@ export async function loadInstallmentBackedObligationIdsInTx(
  *   4. No two outflows share the same `(normalizedCounterpartyRut, amountClp)` within
  *      `duplicateWindowDays` (7 days), preserving detection of genuine duplicate partial transfers.
  */
+/**
+ * Tracks each projected `BankTransactionInput`'s original pre-refund debit amount so
+ * `coalesceVerifiedInstallmentOutflows` always determines duplicate-transfer identity from
+ * original bank debits (e.g., distinct 60k + 40k installments where a 20k partial refund
+ * reduces 60k -> 40k are NOT falsely treated as duplicate 40k/40k debits, while genuine
+ * duplicate 60k + 60k debits remain uncoalesced even after a 20k partial refund).
+ */
+const originalDebitAmountByProjectedTx = new WeakMap<BankTransactionInput, number>();
+
 export function coalesceVerifiedInstallmentOutflows(
   inputs: readonly BankTransactionInput[],
   netPayableByObligation: ReadonlyMap<string, number>,
   installmentBackedOblIds: ReadonlySet<string>,
   duplicateWindowDays = 7,
+  originalAmountById?: ReadonlyMap<string, number>,
 ): BankTransactionInput[] {
   if (installmentBackedOblIds.size === 0) return [...inputs];
 
@@ -725,13 +735,20 @@ export function coalesceVerifiedInstallmentOutflows(
     if (totalPaid > netPayable) continue;
     if (txs.some((t) => t.amountClp <= 0 || t.amountClp >= netPayable)) continue;
 
-    // Never coalesce if any pair has identical (counterpartyRut, amountClp) within duplicateWindowDays
+    // Never coalesce if any pair had identical ORIGINAL (counterpartyRut, amountClp) within
+    // duplicateWindowDays — always check pre-refund debit amounts so a partial refund cannot
+    // either manufacture a false duplicate (60k - 20k = 40k vs 40k) OR mask a real duplicate
+    // (60k - 20k = 40k vs 60k).
     let hasPotentialDuplicatePair = false;
     for (let i = 0; i < txs.length && !hasPotentialDuplicatePair; i += 1) {
       for (let j = i + 1; j < txs.length; j += 1) {
         const a = txs[i]!;
         const b = txs[j]!;
-        if (a.amountClp !== b.amountClp) continue;
+        const origAmountA =
+          originalAmountById?.get(a.id) ?? originalDebitAmountByProjectedTx.get(a) ?? a.amountClp;
+        const origAmountB =
+          originalAmountById?.get(b.id) ?? originalDebitAmountByProjectedTx.get(b) ?? b.amountClp;
+        if (origAmountA !== origAmountB) continue;
         const rutA = a.counterpartyRut ? normalizeRutComparable(a.counterpartyRut) : null;
         const rutB = b.counterpartyRut ? normalizeRutComparable(b.counterpartyRut) : null;
         if (
@@ -803,7 +820,12 @@ export function applyConfirmedRefundOffsetsToBankTxInputs(
       const rev = reversedAmountByEvidenceId.get(tx.id) ?? 0;
       if (rev <= 0) return tx;
       if (rev >= tx.amountClp) return { ...tx, reversed: true };
-      return { ...tx, amountClp: tx.amountClp - rev };
+      const projected: BankTransactionInput = { ...tx, amountClp: tx.amountClp - rev };
+      originalDebitAmountByProjectedTx.set(
+        projected,
+        originalDebitAmountByProjectedTx.get(tx) ?? tx.amountClp,
+      );
+      return projected;
     });
   }
 
@@ -829,7 +851,12 @@ export function applyConfirmedRefundOffsetsToBankTxInputs(
       result[idx] = { ...tx, reversed: true };
     } else {
       remainingRefundByObl.set(oblId, 0);
-      result[idx] = { ...tx, amountClp: tx.amountClp - refAvail };
+      const projected: BankTransactionInput = { ...tx, amountClp: tx.amountClp - refAvail };
+      originalDebitAmountByProjectedTx.set(
+        projected,
+        originalDebitAmountByProjectedTx.get(tx) ?? tx.amountClp,
+      );
+      result[idx] = projected;
     }
   }
   return result;

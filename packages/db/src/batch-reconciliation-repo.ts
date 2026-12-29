@@ -511,6 +511,29 @@ async function loadLedgerStateInTx(
 }
 
 /**
+ * Evaluates batch reconciliation dossiers and control totals including deduplicated legacy
+ * `bank_tx` payments and their movement chronology so dossier status & repeat-payment gating
+ * match readiness and Control #2 consistently across both statement importers.
+ */
+function evaluateLedgerDossiers(
+  ledger: Awaited<ReturnType<typeof loadLedgerStateInTx>>,
+  evaluatedAt: Date,
+  defaults: { defaultAccountKey?: string; defaultCurrency?: string } = {},
+) {
+  return evaluateBatchReconciliationDossiers({
+    obligations: ledger.obligations,
+    creditNotes: ledger.creditNotes,
+    exportedBatches: ledger.exportedBatches,
+    snapshots: ledger.snapshots,
+    movements: ledger.movements,
+    allocations: [...ledger.allocations, ...ledger.legacyOpeningAllocations],
+    movementPostedAtById: ledger.legacyPostedAtById,
+    evaluatedAt,
+    ...defaults,
+  });
+}
+
+/**
  * Re-evaluates Control #2 (`cl.bank.reconciliation`) for the affected obligations inside
  * the caller's serialized transaction, persisting immutable `assessments` + `assessment_evidence`
  * and superseding stale `approve_for_payment` decisions on payment conflicts without EVER
@@ -1132,14 +1155,7 @@ export async function importStatementForBatchReconciliation(
       );
 
       const ledgerAfter = await loadLedgerStateInTx(client, now, snapshotCurrencyOverride);
-      const evaluated = evaluateBatchReconciliationDossiers({
-        obligations: ledgerAfter.obligations,
-        creditNotes: ledgerAfter.creditNotes,
-        exportedBatches: ledgerAfter.exportedBatches,
-        snapshots: ledgerAfter.snapshots,
-        movements: ledgerAfter.movements,
-        allocations: ledgerAfter.allocations,
-        evaluatedAt: now,
+      const evaluated = evaluateLedgerDossiers(ledgerAfter, now, {
         defaultAccountKey: accountKey,
         defaultCurrency: 'CLP',
       });
@@ -1480,14 +1496,7 @@ export async function resolveAmbiguousReconciliationMovement(
       );
 
       const ledgerAfter = await loadLedgerStateInTx(client, now);
-      const evaluated = evaluateBatchReconciliationDossiers({
-        obligations: ledgerAfter.obligations,
-        creditNotes: ledgerAfter.creditNotes,
-        exportedBatches: ledgerAfter.exportedBatches,
-        snapshots: ledgerAfter.snapshots,
-        movements: ledgerAfter.movements,
-        allocations: ledgerAfter.allocations,
-        evaluatedAt: now,
+      const evaluated = evaluateLedgerDossiers(ledgerAfter, now, {
         defaultAccountKey: movement.accountKey,
         defaultCurrency: 'CLP',
       });
@@ -1546,15 +1555,7 @@ export async function getBatchReconciliationOverview(
       const now = await dbNow(client);
       const cutoff = options.asOf ?? now;
       const ledger = await loadLedgerStateInTx(client, cutoff);
-      const evaluated = evaluateBatchReconciliationDossiers({
-        obligations: ledger.obligations,
-        creditNotes: ledger.creditNotes,
-        exportedBatches: ledger.exportedBatches,
-        snapshots: ledger.snapshots,
-        movements: ledger.movements,
-        allocations: ledger.allocations,
-        evaluatedAt: cutoff,
-      });
+      const evaluated = evaluateLedgerDossiers(ledger, cutoff);
       return {
         evaluatedAt: cutoff.toISOString(),
         dossiers: evaluated.dossiers,
@@ -1659,15 +1660,7 @@ export async function findUncertainExportedObligationsInTx(
   if (!hasRunsRes.rows[0]?.exists) return blocked;
 
   const ledger = await loadLedgerStateInTx(client, evaluatedAt);
-  const evaluated = evaluateBatchReconciliationDossiers({
-    obligations: ledger.obligations,
-    creditNotes: ledger.creditNotes,
-    exportedBatches: ledger.exportedBatches,
-    snapshots: ledger.snapshots,
-    movements: ledger.movements,
-    allocations: ledger.allocations,
-    evaluatedAt,
-  });
+  const evaluated = evaluateLedgerDossiers(ledger, evaluatedAt);
 
   const targetSet = new Set(obligationIds);
   for (const d of evaluated.dossiers) {

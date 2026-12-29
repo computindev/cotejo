@@ -1369,6 +1369,8 @@ export interface ComputeDossiersAndTotalsInput {
   snapshots: readonly StatementScopeSnapshot[];
   movements: readonly StatementMovementRecord[];
   allocations: readonly PersistedAllocationRecord[];
+  /** Optional postedAt chronology for allocations whose movement is not in `movements` (e.g. legacy `bank_tx` evidence). */
+  movementPostedAtById?: ReadonlyMap<string, Date>;
   evaluatedAt: Date;
   defaultAccountKey?: string;
   defaultCurrency?: string;
@@ -1688,7 +1690,10 @@ export function evaluateBatchReconciliationDossiers(
     }
   }
 
-  const movementPostedAtById = new Map(input.movements.map((m) => [m.id, m.postedAt]));
+  const movementPostedAtById = new Map<string, Date>(input.movementPostedAtById ?? []);
+  for (const m of input.movements) {
+    movementPostedAtById.set(m.id, m.postedAt);
+  }
 
   const dossiers: ObligationReconciliationDossier[] = payableObligations.map((obl) => {
     const cnTotal = cnByObl.get(obl.id) ?? 0;

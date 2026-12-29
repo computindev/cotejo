@@ -998,6 +998,25 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     expect(sem9101After.readiness.paidClp).toBe(0);
     expect(sem9101After.readiness.state).not.toBe('pagada');
 
+    // Regression (Codex P2): Dossier for `obl9101` MUST include the legacy debit so the full
+    // return classifies `obl9101` as `confirmed_rejected` with `mayRepeatPayment: true`!
+    const dossier9101 = (await (
+      await app.request(`/api/obligations/${obl9101}/reconciliation-dossier`, {
+        headers: { authorization: 'Bearer cfo-a' },
+      })
+    ).json()) as {
+      status: string;
+      grossPaidClp: number;
+      refundedClp: number;
+      netPaidClp: number;
+      mayRepeatPayment: boolean;
+    };
+    expect(dossier9101.status).toBe('confirmed_rejected');
+    expect(dossier9101.grossPaidClp).toBe(120_000);
+    expect(dossier9101.refundedClp).toBe(120_000);
+    expect(dossier9101.netPaidClp).toBe(0);
+    expect(dossier9101.mayRepeatPayment).toBe(true);
+
     // Regression (Codex P1): `reevaluateAffectedControl2InTx` MUST load `sii_rpetc_cession`
     // evidence so a post-cession `dte_61` credit note raises `CREDIT_NOTE_INOPONIBLE_POST_CESSION`
     // rather than silently deducting the credit note!
@@ -1466,5 +1485,74 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
       });
       expect(badCurRes.status).toBe(400);
     }
+
+    // Regression (Codex P2): installments split across BOTH importers (40k via legacy
+    // `/api/ingest/bank-statement` + 60k via `/api/reconciliation/statements/import` on a 100k invoice)
+    // MUST be recognized as installment-backed so Control #2 evaluates `clean` (no phantom duplicate)!
+    const rcvSplitImporters = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_D_RUT};Proveedor Delta Sintetico S.A.;9107;${earlierIssueDateStr};100000`,
+        ].join('\n'),
+      }),
+    });
+    expect(rcvSplitImporters.status).toBe(200);
+    const obl9107 = (
+      (await rcvSplitImporters.json()) as { results: Array<{ obligationId: string }> }
+    ).results[0]!.obligationId;
+
+    // 40k via legacy `/api/ingest/bank-statement`
+    expect(
+      (
+        await app.request('/api/ingest/bank-statement', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            format: 'csv',
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus2};TEF Factura 9107 abono legacy;40000;0;OP-9107-LEG-40;${SUPPLIER_D_RUT}`,
+            ].join('\n'),
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 60k via new `/api/reconciliation/statements/import`
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus1};TEF Factura 9107 abono nuevo;60000;0;OP-9107-NEW-60;${SUPPLIER_D_RUT}`,
+            ].join('\n'),
+            accountKey: 'cta-clp-01',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const recon9107AfterNew = (await (
+      await app.request('/api/reconciliation', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{
+        obligationId: string;
+        latestAssessment: { result: string; reasonCode: string } | null;
+      }>;
+    };
+    const r9107 = recon9107AfterNew.items.find((i) => i.obligationId === obl9107)!;
+    expect(r9107.latestAssessment?.result).toBe('clean');
+    expect(r9107.latestAssessment?.reasonCode).not.toBe('DUPLICATE_PAYMENT_DETECTED');
   });
 });

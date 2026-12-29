@@ -559,9 +559,11 @@ export async function loadEffectiveRefundOffsetsInTx(
 }
 
 /**
- * Loads the set of obligation IDs that have >= 2 verified payment allocations in
- * `reconciliation_allocations`, used to distinguish legitimate partial installments
- * (e.g. 40k + 60k settling a 100k invoice) from genuine duplicate payments in Control #2.
+ * Loads the set of obligation IDs that have >= 2 verified payments across
+ * `reconciliation_allocations` plus deduplicated legacy `evidence` (`kind = 'bank_tx'`)
+ * outflows (with at least 1 row in `reconciliation_allocations`), used to distinguish
+ * legitimate partial installments (e.g. 40k legacy + 60k new settling a 100k invoice)
+ * from genuine duplicate payments in Control #2.
  */
 export async function loadInstallmentBackedObligationIdsInTx(
   client: pg.PoolClient,
@@ -573,27 +575,111 @@ export async function loadInstallmentBackedObligationIdsInTx(
 
   const params: unknown[] = [];
   const where = [
-    'obligation_id IS NOT NULL',
-    `(allocation_kind IN ('payment_match', 'grouped_payment_split') OR (allocation_kind = 'human_resolution' AND resolution_type = 'assign_obligations'))`,
+    'ra.obligation_id IS NOT NULL',
+    `(ra.allocation_kind IN ('payment_match', 'grouped_payment_split') OR (ra.allocation_kind = 'human_resolution' AND ra.resolution_type = 'assign_obligations'))`,
   ];
   if (filterIds !== null) {
     params.push(filterIds);
-    where.push(`obligation_id = ANY($${params.length}::uuid[])`);
+    where.push(`ra.obligation_id = ANY($${params.length}::uuid[])`);
   }
   if (options.cutoff) {
     params.push(options.cutoff);
-    where.push(`recorded_at <= $${params.length}`);
+    where.push(`ra.recorded_at <= $${params.length}`);
   }
 
-  const res = await client.query<{ obligation_id: string }>(
-    `SELECT obligation_id
-       FROM reconciliation_allocations
-      WHERE ${where.join(' AND ')}
-      GROUP BY obligation_id
-     HAVING count(*) >= 2`,
+  const res = await client.query<{
+    obligation_id: string;
+    mov_account_key: string | null;
+    mov_fit_id: string | null;
+    mov_raw_hash: string | null;
+    mov_occurrence_index: number | null;
+  }>(
+    `SELECT ra.obligation_id,
+            m.account_key AS mov_account_key,
+            m.fit_id AS mov_fit_id,
+            m.raw_hash AS mov_raw_hash,
+            m.occurrence_index AS mov_occurrence_index
+       FROM reconciliation_allocations ra
+       LEFT JOIN bank_statement_movements m
+         ON m.tenant_id = ra.tenant_id
+        AND m.legal_entity_id = ra.legal_entity_id
+        AND m.id = ra.movement_id
+      WHERE ${where.join(' AND ')}`,
     params,
   );
-  return new Set(res.rows.map((r) => r.obligation_id));
+
+  const rowsByObl = new Map<string, typeof res.rows>();
+  for (const r of res.rows) {
+    const list = rowsByObl.get(r.obligation_id) ?? [];
+    list.push(r);
+    rowsByObl.set(r.obligation_id, list);
+  }
+
+  const backed = new Set<string>();
+  const singleAllocOblIds: string[] = [];
+  for (const [oblId, rows] of rowsByObl.entries()) {
+    if (rows.length >= 2) {
+      backed.add(oblId);
+    } else if (rows.length === 1) {
+      singleAllocOblIds.push(oblId);
+    }
+  }
+
+  if (singleAllocOblIds.length === 0) {
+    return backed;
+  }
+
+  // Check whether any obligation with 1 reconciliation_allocations payment ALSO has a
+  // distinct legacy-only `evidence` (`kind = 'bank_tx'`) outflow from `/api/ingest/bank-statement`.
+  const evParams: unknown[] = [singleAllocOblIds];
+  const evWhere = [
+    `kind = 'bank_tx'`,
+    `obligation_id = ANY($1::uuid[])`,
+    `COALESCE(payload->>'direction', 'outflow') = 'outflow'`,
+    `COALESCE(payload->>'reversed', 'false') <> 'true'`,
+    `(payload->>'amountClp') ~ '^[0-9]+$'`,
+  ];
+  if (options.cutoff) {
+    evParams.push(options.cutoff);
+    evWhere.push(`recorded_at <= $${evParams.length}`);
+  }
+  const evRes = await client.query<{
+    id: string;
+    obligation_id: string;
+    payload: BankTxEvidencePayload;
+  }>(
+    `SELECT id, obligation_id, payload
+       FROM evidence
+      WHERE ${evWhere.join(' AND ')}`,
+    evParams,
+  );
+
+  for (const ev of evRes.rows) {
+    if (backed.has(ev.obligation_id)) continue;
+    const allocRow = rowsByObl.get(ev.obligation_id)?.[0];
+    if (!allocRow) continue;
+
+    const movFit = allocRow.mov_fit_id?.trim() ?? '';
+    const movAcct = allocRow.mov_account_key?.trim() || null;
+    const movHash = allocRow.mov_raw_hash?.trim() || null;
+    const movOcc = allocRow.mov_occurrence_index;
+    const synthetic = isSyntheticFitId(movFit);
+
+    const evAcct = ev.payload.accountKey?.trim() || null;
+    const acctCompatible = !evAcct || !movAcct || evAcct === movAcct;
+    const sameMovement =
+      acctCompatible &&
+      (synthetic && movHash && movOcc !== null
+        ? (ev.payload.rawHash?.trim() || null) === movHash &&
+          (ev.payload.occurrenceIndex ?? 0) === movOcc
+        : movFit.length > 0 && (ev.payload.fitId || ev.payload.txId || '').trim() === movFit);
+
+    if (!sameMovement) {
+      backed.add(ev.obligation_id);
+    }
+  }
+
+  return backed;
 }
 
 /**

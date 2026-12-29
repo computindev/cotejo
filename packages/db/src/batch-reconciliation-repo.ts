@@ -1321,6 +1321,16 @@ export async function resolveAmbiguousReconciliationMovement(
           );
         }
       } else {
+        // Reject duplicate obligation IDs so a movement cannot be split into multiple rows for
+        // the same obligation (which would deduplicate on bank_tx evidence mirroring and cause
+        // dossier vs Control #2 divergence).
+        if (
+          new Set(input.allocations.map((a) => a.obligationId)).size !== input.allocations.length
+        ) {
+          throw new Error(
+            'INVALID_RESOLUTION: duplicate obligationId in allocations; aggregate amounts per obligation',
+          );
+        }
         // SII RCV obligations in Cotejo are denominated in CLP; disallow allocating foreign-currency
         // movements directly onto CLP obligations without explicit FX conversion support.
         if (movement.currency.toUpperCase() !== 'CLP') {

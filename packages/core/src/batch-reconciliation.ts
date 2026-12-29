@@ -1222,6 +1222,18 @@ export function matchStatementMovementsToBatchesAndObligations(
       }
 
       // Rule 4: Supplier grouped payment (multiple open obligations for same RUT within date window summing to exact outflow amount)
+      const matchingPriorSupplierGroups = groupedPaymentMovements.filter(
+        (g) =>
+          !g.alreadyReturned &&
+          g.supplierRuts.size === 1 &&
+          g.supplierRuts.has(txRut) &&
+          Math.abs(g.totalAmountClp - mov.amountClp) <= toleranceClp &&
+          g.items.every((i) => {
+            const obl = oblById.get(i.obligationId);
+            return Boolean(obl && isWithinDateWindow(mov.postedAt, obl.obligation.issuedAt));
+          }),
+      );
+
       const openSupplierObls = oblIndex
         .filter(
           (o) =>
@@ -1230,6 +1242,36 @@ export function matchStatementMovementsToBatchesAndObligations(
             isWithinDateWindow(mov.postedAt, o.obligation.issuedAt),
         )
         .map((o) => ({ obligationId: o.obligation.id, remainingClp: o.remainingClp }));
+
+      // If a distinct outflow matches a previously allocated supplier-grouped payment total,
+      // NEVER silently drop it (and never auto-guess if an open subset also matches): hold all
+      // involved obligations for human duplicate-payment review!
+      if (matchingPriorSupplierGroups.length > 0) {
+        const subsetCheck =
+          openSupplierObls.length >= 2
+            ? findMatchingSubsets(openSupplierObls, mov.amountClp, toleranceClp)
+            : { subsets: [], searchTruncated: false };
+        const candIds = Array.from(
+          new Set([
+            ...matchingPriorSupplierGroups.flatMap((g) => g.items.map((i) => i.obligationId)),
+            ...(subsetCheck.searchTruncated
+              ? openSupplierObls.map((o) => o.obligationId)
+              : subsetCheck.subsets.flatMap((s) => s.map((i) => i.obligationId))),
+          ]),
+        ).sort();
+        proposals.push({
+          movementId: mov.id,
+          obligationId: null,
+          batchId: null,
+          allocationKind: 'ambiguous_hold',
+          matchRule: 'ambiguous_hold',
+          allocatedAmountClp: mov.amountClp,
+          candidateObligationIds: candIds,
+          ambiguityReason: 'MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT',
+          causeCode: 'POSSIBLE_DUPLICATE_SUPPLIER_GROUPED_PAYMENT_REQUIRES_HUMAN_REVIEW',
+        });
+        continue;
+      }
 
       if (openSupplierObls.length >= 2) {
         const subsetResult = findMatchingSubsets(openSupplierObls, mov.amountClp, toleranceClp);

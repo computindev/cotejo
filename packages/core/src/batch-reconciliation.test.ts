@@ -1916,4 +1916,47 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(partProps[1]!.allocationKind).toBe('ambiguous_hold');
     expect(partProps[1]!.candidateObligationIds).toEqual(['obl-late-ret']);
   });
+
+  it('holds a second distinct 100-CLP outflow matching an already-allocated supplier-grouped payment (40 + 60) as ambiguous_hold for duplicate review', () => {
+    const oblA = makeObligation({ id: 'obl-dup-sg-a', folio: '9995', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-dup-sg-b', folio: '9996', issuerRut: '76111222-8', amountClp: 60_000 });
+    const mov1 = makeMovement({
+      id: 'mov-dup-sg-1',
+      fitId: 'OP-DUP-SG-1',
+      dedupKey: 'fitId:OP-DUP-SG-1',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia consolidada proveedor uno',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const mov2 = makeMovement({
+      id: 'mov-dup-sg-2',
+      fitId: 'OP-DUP-SG-2',
+      dedupKey: 'fitId:OP-DUP-SG-2',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia consolidada proveedor dos',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [mov1, mov2],
+    });
+
+    // 1st movement allocates 40k to A and 60k to B; 2nd movement MUST produce an ambiguous_hold!
+    const mov1Props = props.filter((p) => p.movementId === 'mov-dup-sg-1');
+    const mov2Props = props.filter((p) => p.movementId === 'mov-dup-sg-2');
+    expect(mov1Props).toHaveLength(2);
+    expect(mov1Props.every((p) => p.matchRule === 'unique_supplier_grouped_payment')).toBe(true);
+    expect(mov2Props).toHaveLength(1);
+    expect(mov2Props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(mov2Props[0]!.causeCode).toBe('POSSIBLE_DUPLICATE_SUPPLIER_GROUPED_PAYMENT_REQUIRES_HUMAN_REVIEW');
+    expect(mov2Props[0]!.candidateObligationIds).toEqual(['obl-dup-sg-a', 'obl-dup-sg-b']);
+  });
 });

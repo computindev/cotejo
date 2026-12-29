@@ -1069,6 +1069,9 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
     bankEvidenceRows,
     effectiveBankTxInputs,
     confirmedRefundsByObl,
+    refundAttribution,
+    installmentBackedOblIds,
+    netPayableByObl,
     cessions,
     bankSnapshots,
     priorDecisionsByObligation,
@@ -1851,7 +1854,8 @@ export async function ingestBankStatementAndReconcile(
         if (ev.payload.fitId) persistedFitIds.add(ev.payload.fitId);
       }
 
-      const persistedBankTxInputs: BankTransactionInput[] = [...ctx.effectiveBankTxInputs];
+      const rawBankTxInputs: BankTransactionInput[] =
+        ctx.bankEvidenceRows.map(mapBankTxEvidenceToInput);
 
       // M10 overlap-safe dedup: synthetic (row-index) FITIDs are deduplicated ENTITY-WIDE by
       // (rawHash, occurrence-within-statement), so an overlapping cartola never re-inserts an
@@ -1934,7 +1938,7 @@ export async function ingestBankStatementAndReconcile(
         ctx.validEvidenceIds.add(evidenceId);
         insertedEvidenceCount += 1;
 
-        persistedBankTxInputs.push({
+        rawBankTxInputs.push({
           ...tx,
           id: evidenceId,
           sourceSnapshotId: snapshotId,
@@ -1942,6 +1946,23 @@ export async function ingestBankStatementAndReconcile(
           recordedAt: now,
         });
       }
+
+      // Recompute refund attribution & installment backing AFTER inserting incoming payments
+      // so mixed-importer installments (e.g. 40k via batch reconciliation + 60k via legacy
+      // `/api/ingest/bank-statement`) are coalesced cleanly without phantom DUPLICATE_PAYMENT_DETECTED.
+      const effectiveInstallmentBackedOblIds =
+        insertedEvidenceCount > 0
+          ? await loadInstallmentBackedObligationIdsInTx(client, { cutoff: now })
+          : ctx.installmentBackedOblIds;
+      const effectiveRefundAttribution =
+        insertedEvidenceCount > 0
+          ? await loadEffectiveRefundAttributionInTx(client, { cutoff: now })
+          : ctx.refundAttribution;
+      const persistedBankTxInputs: BankTransactionInput[] = coalesceVerifiedInstallmentOutflows(
+        applyConfirmedRefundOffsetsToBankTxInputs(rawBankTxInputs, effectiveRefundAttribution),
+        ctx.netPayableByObl,
+        effectiveInstallmentBackedOblIds,
+      );
 
       // Persist unmatched & ambiguous outflows into append-only `unmatched_bank_outflows`
       // (deduplicated against existing `evidence` and `unmatched_bank_outflows`) so:

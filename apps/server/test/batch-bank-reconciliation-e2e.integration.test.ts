@@ -1554,5 +1554,91 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     const r9107 = recon9107AfterNew.items.find((i) => i.obligationId === obl9107)!;
     expect(r9107.latestAssessment?.result).toBe('clean');
     expect(r9107.latestAssessment?.reasonCode).not.toBe('DUPLICATE_PAYMENT_DETECTED');
+
+    // Regression (Codex P2): reverse mixed-importer order (40k via NEW endpoint FIRST, then
+    // 60k via LEGACY `/api/ingest/bank-statement` SECOND) MUST also evaluate `clean`!
+    const rcvReverseSplit = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_D_RUT};Proveedor Delta Sintetico S.A.;9108;${earlierIssueDateStr};100000`,
+        ].join('\n'),
+      }),
+    });
+    expect(rcvReverseSplit.status).toBe(200);
+    const obl9108 = (
+      (await rcvReverseSplit.json()) as { results: Array<{ obligationId: string }> }
+    ).results[0]!.obligationId;
+
+    // 40k FIRST via new `/api/reconciliation/statements/import`
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus2};TEF Factura 9108 abono nuevo;40000;0;OP-9108-NEW-40;${SUPPLIER_D_RUT}`,
+            ].join('\n'),
+            accountKey: 'cta-clp-01',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 60k SECOND via legacy `/api/ingest/bank-statement`
+    expect(
+      (
+        await app.request('/api/ingest/bank-statement', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            format: 'csv',
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${dMinus1};TEF Factura 9108 abono legacy;60000;0;OP-9108-LEG-60;${SUPPLIER_D_RUT}`,
+            ].join('\n'),
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const recon9108AfterLeg = (await (
+      await app.request('/api/reconciliation', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{
+        obligationId: string;
+        latestAssessment: { result: string; reasonCode: string } | null;
+      }>;
+    };
+    const r9108 = recon9108AfterLeg.items.find((i) => i.obligationId === obl9108)!;
+    expect(r9108.latestAssessment?.result).toBe('clean');
+    expect(r9108.latestAssessment?.reasonCode).not.toBe('DUPLICATE_PAYMENT_DETECTED');
+
+    // Regression (Codex P2): duplicate obligationId entries in `POST /api/reconciliation/resolutions`
+    // MUST be rejected with HTTP 400 (never silently deduplicated on bank_tx mirroring)!
+    const dupOblRes = await app.request('/api/reconciliation/resolutions', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        movementId: crypto.randomUUID(),
+        resolutionType: 'assign_obligations',
+        allocations: [
+          { obligationId: obl9108, amountClp: 50_000 },
+          { obligationId: obl9108, amountClp: 50_000 },
+        ],
+        causeCode: 'DUPLICATE_OBLIGATION_ID_TEST',
+        rationale: 'Intento invalido con obligationId duplicado',
+      }),
+    });
+    expect(dupOblRes.status).toBe(400);
   });
 });

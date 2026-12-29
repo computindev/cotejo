@@ -68,7 +68,11 @@ const ResolveReconciliationBodySchema = z
       .regex(/^[A-Z0-9_.:-]+$/),
     rationale: z.string().trim().min(3).max(1000),
   })
-  .strict();
+  .strict()
+  .refine(
+    (val) => new Set(val.allocations.map((a) => a.obligationId)).size === val.allocations.length,
+    { message: 'DUPLICATE_OBLIGATION_ID_IN_ALLOCATIONS', path: ['allocations'] },
+  );
 
 export function registerBatchReconciliationRoutes(
   app: CotejoHono,

@@ -16,6 +16,7 @@ import {
   type ScopedPermissionState,
 } from '@cotejo/core';
 import { withTenantTx, type TenantScope } from './client.js';
+import { invalidateActiveApprovalBindingsInTx } from './approval-binding-repo.js';
 
 export interface GrantScopedPermissionInput {
   subjectPersonId: string;
@@ -387,6 +388,14 @@ export async function updateScopedPermission(
 
       const updated = await loadScopedPermissionInTx(client, scope, input.permissionId);
       if (!updated) throw new Error('SCOPED_PERMISSION_PERSIST_ERROR');
+      const now = await readDbNow(client);
+      await invalidateActiveApprovalBindingsInTx(client, scope, {
+        permissionId: input.permissionId,
+        reasonCode: input.reasonCode || 'PERMISSION_CHANGED',
+        changeCodes: ['PERMISSION_CHANGED'],
+        actorId: input.actorId,
+        now,
+      });
       return updated;
     },
     { serializeEntityWrites: true },
@@ -476,6 +485,15 @@ export async function revokeScopedPermission(
         );
         cancelledDeliveryIds.push(row.id);
       }
+
+      await invalidateActiveApprovalBindingsInTx(client, scope, {
+        permissionId: input.permissionId,
+        reasonCode: input.reasonCode || 'PERMISSION_REVOKED',
+        changeCodes: ['PERMISSION_REVOKED', 'PERMISSION_CHANGED'],
+        actorId: input.actorId,
+        now: revokedAt,
+        decisionStatus: 'revoked',
+      });
 
       return {
         permissionId: input.permissionId,

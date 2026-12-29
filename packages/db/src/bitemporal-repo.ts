@@ -11,6 +11,7 @@ import {
   type SourceSnapshot,
 } from '@cotejo/core';
 import { withTenantTx, type TenantScope } from './client.js';
+import { invalidateActiveApprovalBindingsInTx } from './approval-binding-repo.js';
 
 export interface RecordSnapshotInput {
   id?: string;
@@ -736,6 +737,18 @@ async function evaluateAndPersistCessionInTx(
       ],
     );
   }
+
+  await invalidateActiveApprovalBindingsInTx(client, scope, {
+    obligationId,
+    reasonCode: assessment.reasonCode,
+    changeCodes:
+      assessment.result === 'exception'
+        ? ['CESSION_CHANGED', 'ASSESSMENT_CHANGED', 'EVIDENCE_CHANGED']
+        : ['ASSESSMENT_CHANGED', 'EVIDENCE_CHANGED'],
+    actorId: 'system:cession-recheck',
+    now,
+    causedByAssessmentId: assessmentId,
+  });
 
   return {
     id: assessmentId,

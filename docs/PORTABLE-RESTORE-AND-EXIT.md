@@ -6,17 +6,18 @@
 
 ## 1. Qué incluye la exportación portable por empresa y versión (`cotejo.portable_export.v1`)
 
-Cada exportación portable corresponde a **una sola empresa (`tenantId`, `legalEntityId`)** sellada con `schemaId: "cotejo.portable_export.v1"`, `formatVersion: { major: 1, minor: 0 }`, conteos exactos en `manifest.counts` e integridad canónica `integrity.payloadSha256` (SHA-256 sobre JSON canónico).
+Cada exportación portable corresponde a **una sola empresa (`tenantId`, `legalEntityId`)** sellada con `schemaId: "cotejo.portable_export.v1"`, `formatVersion: { major: 1, minor: 1 }` (con lectura compatible hacia atrás para paquetes `1.0`), conteos exactos en `manifest.counts` e integridad canónica `integrity.payloadSha256` (SHA-256 sobre JSON canónico).
 
 ### 1.1 Datos y reglas portables (incluidos)
 
 | Categoría | Tablas incluidas | Comportamiento en la instalación destino |
 | --- | --- | --- |
 | **Identidad tributaria de la empresa** | `legal_entities`, `tax_identifiers` | Se preserva razón social, país y RUT de la empresa; se reasignan nuevos `tenant_id` y `legal_entity_id` y se remapean deterministamente todos los UUID internos (`deriveRestoredUuid`). |
-| **Reglas y políticas versionadas** | `rule_versions`, `rule_events` | Se restauran todas las versiones, modos (`shadow`, `propose`, `enforce`, `archived`), contadores (`shadowMatches`, `shadowConflicts`) e historial de eventos con actores históricos anonimizados (`historical-actor:<sha256_16>`). |
-| **Fuentes, cortes y obligaciones** | `source_snapshots`, `obligations`, `obligation_ingestions`, `obligation_links`, `evidence`, `unmatched_cessions`, `unmatched_bank_outflows` | Se preservan fechas originales (`effective_at`, `recorded_at`, `valid_until`, `window_start/end`). **Nunca** se refresca `valid_until`: los cortes vencidos siguen vencidos. |
+| **Reglas, políticas y plantillas declarativas** | `rule_versions`, `rule_events`, `routine_templates` | Se restauran todas las versiones, modos (`shadow`, `propose`, `enforce`, `archived`), contadores (`shadowMatches`, `shadowConflicts`), historial de eventos y plantillas declarativas de rutina (sin datos de empresa) con actores históricos anonimizados (`historical-actor:<sha256_16>`). |
+| **Fuentes, cortes y obligaciones** | `source_snapshots`, `obligations`, `obligation_ingestions`, `obligation_links`, `evidence`, `unmatched_cessions`, `unmatched_bank_outflows` | Se preservan fechas originales (`effective_at`, `recorded_at`, `valid_until`, `window_start/end`) y moneda (`currency`). **Nunca** se refresca `valid_until`: los cortes vencidos siguen vencidos y los cortes en moneda extranjera nunca sobrescriben cobertura CLP. |
 | **Evaluaciones y decisiones** | `assessments`, `assessment_evidence`, `decisions`, `decision_events` | Se preservan `clean_valid_until` originales y el ciclo completo de eventos (`active`, `superseded_by_recheck`, `revoked`). **Nunca** se reactivan decisiones superadas ni revocadas. |
 | **Beneficiarios y comprobantes históricos de exportación** | `payees`, `payee_accounts`, `payee_account_events`, `payment_batches`, `payment_batch_items`, `payment_batch_receipts`, `payment_batch_lifecycle_events` | Se restauran beneficiarios (solo últimos 4 dígitos y huella SHA-256, cero números de cuenta en claro) y comprobantes históricos (`receipt_kind = 'export_file_generated'`, `is_bank_confirmation = false`). |
+| **Conciliación bancaria inmutable (`019`)** | `bank_statement_movements`, `reconciliation_allocations`, `reconciliation_runs` | Se restauran movimientos por cuenta/moneda, asignaciones inmutables en orden topológico (`supersedes_allocation_id`), bloqueos por ambigüedad, devoluciones/rechazos y corridas (`payment_instructions_emitted = 0`) sin perder bloqueos de pago repetido. |
 
 ### 1.2 Credenciales, sesiones y permisos (explícitamente excluidos — reautorización obligatoria en destino)
 
@@ -25,9 +26,9 @@ Cada exportación portable corresponde a **una sola empresa (`tenantId`, `legalE
 | `vault_credentials_and_secrets` | `vault.credentials`, `vault.credential_secrets`, `vault.credential_lock_events`, `vault.credential_access_log`, KEK/DEK | Prohibido en exportación portable; el cliente mantiene conectores apagados o reautoriza en destino. |
 | `auth_identities_and_sessions` | `"user"`, `"session"`, `"account"`, `"verification"`, `tenant_memberships`, `BETTER_AUTH_SECRET`, cookies | La instalación destino crea sus propias cuentas, sesiones y secretos; toda cookie del origen recibe `401`. |
 | `mcp_api_keys` | `mcp_api_keys`, tokens `ctk_...` | Nunca se transfieren; las llaves MCP de solo lectura se emiten nuevamente en destino bajo las nuevas identidades. |
-| `scoped_permissions_and_deliveries` | `scoped_permissions`, `scoped_permission_events`, `permission_deliveries`, `permission_delivery_events` | El destino arranca con `0` permisos acotados heredados; el titular vuelve a autorizar si corresponde. |
-| `step_up_and_pending_review_drafts` | `approval_step_up_challenges`, `approval_bindings`, `payment_batch_proposals`, enlaces firmados `#draft=...`, `DRAFT_SIGNING_SECRET` | Ninguna revisión o propuesta pendiente o vencida ni desafío step-up del origen se reactiva en destino. |
-| `open_sync_device_keys_and_bindings` | Claves privadas Ed25519 de dispositivo, vínculos `open_sync`, accesos temporales de soporte | Los dispositivos retirados o vinculados en origen no se transfieren; la operación local sigue disponible sin sincronización. |
+| `scoped_permissions_and_deliveries` | `scoped_permissions`, `scoped_permission_events`, `permission_deliveries`, `permission_delivery_events`, `entity_invitations`, `entity_invitation_events`, `external_notice_dispatches` | El destino arranca con `0` permisos acotados ni invitaciones de terceros heredadas; el titular vuelve a autorizar si corresponde. |
+| `step_up_and_pending_review_drafts` | `approval_step_up_challenges`, `approval_bindings`, `approval_binding_events`, `payment_batch_proposals`, `payment_batch_proposal_events`, `payment_batch_alerts`, enlaces firmados `#draft=...`, `DRAFT_SIGNING_SECRET` | Ninguna revisión o propuesta pendiente o vencida ni desafío step-up del origen se reactiva en destino. |
+| `open_sync_device_keys_and_bindings` | Claves privadas Ed25519 de dispositivo, vínculos `open_sync`, `entity_sync_heartbeats`, `sync_runs`, accesos temporales de soporte | Los dispositivos retirados o vinculados y sus latidos de sincronización en origen no se transfieren; la operación local sigue disponible sin sincronización. |
 
 ---
 
@@ -37,8 +38,9 @@ Toda restauración se valida fail-closed (`validatePortableExportPackageRaw`) y 
 
 | Caso | `schemaId` / `formatVersion` | Estado | Código esperado | HTTP | Estado previo preservado |
 | --- | --- | --- | --- | --- | --- |
-| Exportación válida v1.0 de una sola empresa | `cotejo.portable_export.v1` / `1.0` | **Soportado** | `OK` | `200` | Sí |
-| Versión menor no soportada (`1.1`) | `cotejo.portable_export.v1` / `1.1` | **Rechazado** | `INCOMPATIBLE_FORMAT_VERSION` | `422` | Sí (atómico) |
+| Exportación válida v1.1 de una sola empresa | `cotejo.portable_export.v1` / `1.1` | **Soportado** | `OK` | `200` | Sí |
+| Exportación legada v1.0 de una sola empresa (compatible hacia atrás) | `cotejo.portable_export.v1` / `1.0` | **Soportado** | `OK` | `200` | Sí |
+| Versión menor no soportada (`1.2`) | `cotejo.portable_export.v1` / `1.2` | **Rechazado** | `INCOMPATIBLE_FORMAT_VERSION` | `422` | Sí (atómico) |
 | Versión mayor incompatible (`2.0`) | `cotejo.portable_export.v1` / `2.0` | **Rechazado** | `INCOMPATIBLE_FORMAT_VERSION` | `422` | Sí (atómico) |
 | Esquema distinto o legado (p. ej. `cotejo.audit_bundle.v1`) | `cotejo.audit_bundle.v1` / `1.0` | **Rechazado** | `UNSUPPORTED_SCHEMA_ID` | `422` | Sí (atómico) |
 | Archivo truncado, vacío, con BOM/NUL o JSON inválido | `cotejo.portable_export.v1` / `1.0` | **Rechazado** | `INVALID_JSON_OR_TRUNCATED` | `400` | Sí (atómico) |

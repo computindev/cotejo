@@ -2,16 +2,11 @@ import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { fetchClaimWindow, scanClaimWindow, type ClaimWindowItem } from './api';
 import { ControlView } from './controles/ControlView';
-import { CLAIM_REASONS, currentReason } from './controles/reasons';
+import { CLAIM_REASONS, deriveClaimWindowReason } from './controles/reasons';
 import { ScanBar } from './controles/ScanBar';
 import { formatWhen } from './copy-es';
 
 const CLAIM_DAYS = 8;
-
-/** Days pass without a new check, so what is urgent now comes before the recorded answer. */
-function reasonOf({ live, latestAssessment }: ClaimWindowItem): string {
-  return live?.result === 'exception' ? live.reasonCode : currentReason(latestAssessment);
-}
 
 function timeLeft(days: number): string {
   if (days < 1) return 'Queda menos de 1 día';
@@ -54,7 +49,7 @@ export function ClaimWindowPanel({ canDecide, onInspectObligation, onUpload }: {
       source="sii_rcv"
       query={query}
       reasons={CLAIM_REASONS}
-      reasonOf={reasonOf}
+      reasonOf={(item) => deriveClaimWindowReason(item, warnDays)}
       drawing={(item) => <Deadline item={item} />}
       onInspect={onInspectObligation}
       onUpload={onUpload}

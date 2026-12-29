@@ -191,6 +191,11 @@ export const CLAIM_REASONS: Reasons = {
     label: 'Por vencer',
     explain: 'Si algo está mal, reclámala en el SII antes de que termine el plazo. Después queda aceptada.',
   },
+  CLAIM_WINDOW_EXPIRED: {
+    tone: 'review',
+    label: 'Plazo vencido sin revisar',
+    explain: 'Pasaron los 8 días desde la última revisión. Revisa de nuevo para actualizar su estado.',
+  },
   SII_RECEIPT_TIMESTAMP_MISSING: {
     tone: 'missing',
     label: 'Falta la fecha de recepción',
@@ -229,4 +234,50 @@ export function currentReason(recorded: RecordedCheck | null, now = Date.now()):
   if (!recorded) return 'NO_ASSESSMENT';
   const expired = recorded.result === 'clean' && !(recorded.cleanValidUntil && Date.parse(recorded.cleanValidUntil) > now);
   return expired ? 'CLEAN_EXPIRED' : recorded.reasonCode;
+}
+
+export interface LiveClaimWindowInput {
+  documentType: string;
+  daysRemaining: number | null;
+  irrevocablyAccepted: boolean;
+  isCeded: boolean;
+  linkedCreditNoteCount: number;
+  latestAssessment: RecordedCheck | null;
+  live?: { result: string; reasonCode: string } | undefined;
+}
+
+/**
+ * Days pass without a new persisted scan, so live deadline fields (`daysRemaining`,
+ * `irrevocablyAccepted`) supersede a stale/clean recorded assessment when an invoice
+ * enters the urgent claim window or its 8-day window has expired.
+ */
+export function deriveClaimWindowReason(
+  item: LiveClaimWindowInput,
+  thresholdDays = 2,
+  now = Date.now(),
+): string {
+  if (item.live?.result === 'exception') return item.live.reasonCode;
+  const recorded = currentReason(item.latestAssessment, now);
+  if (item.documentType.toLowerCase() !== 'dte_33') return recorded;
+  if (item.latestAssessment?.result === 'exception') return recorded;
+  if (item.latestAssessment?.reasonCode === 'CLAIMED_WITHIN_8_DAYS') return recorded;
+
+  if (item.irrevocablyAccepted && item.isCeded && item.linkedCreditNoteCount > 0) {
+    return 'CREDIT_NOTE_INOPONIBLE_LEY_19983';
+  }
+  if (item.daysRemaining !== null) {
+    if (item.daysRemaining <= 0) {
+      if (
+        item.irrevocablyAccepted &&
+        item.latestAssessment?.reasonCode === 'IRREVOCABLY_ACCEPTED_NO_CONFLICT'
+      ) {
+        return recorded;
+      }
+      return 'CLAIM_WINDOW_EXPIRED';
+    }
+    if (!item.irrevocablyAccepted && item.daysRemaining <= thresholdDays) {
+      return 'CLAIM_WINDOW_EXPIRING_URGENT';
+    }
+  }
+  return recorded;
 }

@@ -1465,11 +1465,13 @@ strong {
   transition: translate 0.15s;
 }
 
-.switch[data-checked] {
+.switch[data-checked],
+.switch[aria-checked='true'] {
   background: var(--mark);
 }
 
-.switch[data-checked] > span {
+.switch[data-checked] > span,
+.switch[aria-checked='true'] > span {
   background: var(--on-mark);
   translate: 22px;
 }
@@ -2038,7 +2040,18 @@ label.attestation > input,
 }
 
 .sheet-back {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
   background: rgb(12 18 32 / 0.5);
+}
+
+.sheet-back[data-side='right'] {
+  align-items: stretch;
+  justify-content: flex-end;
 }
 
 .sheet {

@@ -1,6 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Switch, SwitchThumb } from '@ui-sdk/react/switch';
 import {
   fetchSession,
   setActiveEntityGuardScope,
@@ -245,17 +244,21 @@ export function AppShell({
           <b id="dark-mode-label">Modo oscuro</b>
           <p className="muted-text">Se guarda en este navegador.</p>
         </div>
-        <Switch
+        <button
+          type="button"
+          role="switch"
           aria-labelledby="dark-mode-label"
+          aria-checked={dark}
+          data-checked={dark ? '' : undefined}
           className="switch"
-          checked={dark}
-          onCheckedChange={(next) => {
+          onClick={() => {
+            const next = !dark;
             setDark(next);
             saveTheme(next);
           }}
         >
-          <SwitchThumb />
-        </Switch>
+          <span aria-hidden="true" />
+        </button>
       </section>
       <section className="card" aria-label="Cartera y guía móvil">
         <div className="button-row">

@@ -8,7 +8,7 @@ Built **AX-First** ([docs/AX-FIRST-PRINCIPLES.md](docs/AX-FIRST-PRINCIPLES.md)):
 
 [Distribution profiles](docs/DISTRIBUTION-PROFILES.md): `self-hosted` keeps the offline file workflow. `limited-sync` shows local service status only; it sends nothing.
 
-[Visión 2027–2029](docs/vision/README.md) · [Diseño de seguridad](docs/vision/seguridad.md) · [API RPETC del SII](docs/vision/sii-rpetc.md) · [Matriz de compatibilidad de archivos](docs/FILE-COVERAGE-COMPATIBILITY.md) · [Plan de trabajo](https://github.com/computindev/cotejo/issues/2)
+[Visión 2027–2029](docs/vision/README.md) · [Diseño de seguridad](docs/vision/seguridad.md) · [API RPETC del SII](docs/vision/sii-rpetc.md) · [Matriz de compatibilidad de archivos](docs/FILE-COVERAGE-COMPATIBILITY.md) · [Comprobante verificable de revisión](docs/VERIFIABLE-REVIEW-RECEIPT.md) · [Plan de trabajo](https://github.com/computindev/cotejo/issues/2)
 
 ## 30-Second Local Demo (100% Local PostgreSQL 17 — Zero Cloud Dependencies)
 
@@ -62,6 +62,7 @@ pnpm cli claim-window
 pnpm cli audit <obligationId>
 pnpm cli audit-bundle <obligationId> --out audit-4002.json
 pnpm cli verify-bundle audit-4002.json   # 100% offline SHA-256 + optional HMAC-SHA256 verification
+pnpm cli verify-receipt docs/vectors/review-receipt-v1/valid-receipt.synthetic.json --trust-store docs/vectors/review-receipt-v1/trust-store.synthetic.json --as-of 2026-12-28T15:00:00.000Z
 pnpm cli policies
 pnpm cli mcp-tools --api-key ctk_dev_andino_logistica_mcp_readonly_01
 pnpm cli check-file <file> --kind auto   # 100% offline RCV / RPETC / Bank CSV & OFX check

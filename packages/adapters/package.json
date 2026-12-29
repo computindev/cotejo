@@ -25,6 +25,10 @@
       "types": "./src/durable/index.ts",
       "default": "./src/durable/index.ts"
     },
+    "./eval": {
+      "types": "./src/eval/index.ts",
+      "default": "./src/eval/index.ts"
+    },
     "./live": {
       "types": "./src/live/index.ts",
       "default": "./src/live/index.ts"

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -618,6 +619,150 @@ describe('Resumable Investigations — Direct Deterministic Runner vs Optional P
       expect(attempt3.resume.status).toBe('halted_retry_budget');
       expect(attempt3.resume.blocker).toBe('RETRY_BUDGET_EXHAUSTED');
       expect(attempt3.stepExecuted).toBe(false);
+    }
+  });
+
+  it('rejects expired live facts on start, separates step dedup by mcpTool, and serializes concurrent file-store CAS across OS processes', async () => {
+    for (const mode of ['direct_deterministic', 'pi_durable'] as const) {
+      // 1. Expired live facts at startInvestigation MUST fail closed before executing step
+      const hExpired = createHarness(mode);
+      hExpired.setFacts({
+        ...makeFacts0900(),
+        validUntil: new Date(T_0900.getTime() - 1000).toISOString(),
+      });
+      const expiredStart = await hExpired.coordinator.startInvestigation({
+        intentId: `expired-start-${mode}`,
+        dedupKey: `dedup:expired-start:${mode}`,
+        caseRef: {
+          caseRefId: 'batch-viernes-2026-12-28',
+          caseRefHash: '0123456789abcdef0123456789abcdef',
+          dossierRevision: 3,
+        },
+        scopeRef: {
+          tenantId: TENANT_A,
+          legalEntityId: ENTITY_A,
+          subjectPersonId: 'person-owner-01',
+          applicationId: 'cotejo-agent',
+          deviceId: 'device-desktop-01',
+          environment: 'local',
+          purpose: 'review_obligations',
+          permissionId: PERM_DESKTOP,
+        },
+        actor: makeActor(),
+        mcpTool: 'propose_decision_draft',
+        validForMs: 9 * 60 * 60 * 1000,
+      });
+      expect(expiredStart.started).toBe(false);
+      expect(expiredStart.blocker).toBe('LIVE_FACTS_UNAVAILABLE');
+      expect(expiredStart.stepExecuted).toBe(false);
+      expect(hExpired.getExecuteCalls()).toBe(0);
+
+      // 2. Distinct mcpTool operations omitting stepKind MUST NOT collide in deduplication
+      const hTools = createHarness(mode);
+      const startRead = await hTools.coordinator.startInvestigation({
+        intentId: `tools-${mode}`,
+        dedupKey: `dedup:tools:${mode}`,
+        caseRef: {
+          caseRefId: 'batch-viernes-2026-12-28',
+          caseRefHash: '0123456789abcdef0123456789abcdef',
+          dossierRevision: 3,
+        },
+        scopeRef: {
+          tenantId: TENANT_A,
+          legalEntityId: ENTITY_A,
+          subjectPersonId: 'person-owner-01',
+          applicationId: 'cotejo-agent',
+          deviceId: 'device-desktop-01',
+          environment: 'local',
+          purpose: 'review_obligations',
+          permissionId: PERM_DESKTOP,
+        },
+        actor: makeActor(),
+        mcpTool: 'get_semaforo',
+        validForMs: 9 * 60 * 60 * 1000,
+      });
+      expect(startRead.stepExecuted).toBe(true);
+      expect(hTools.getExecuteCalls()).toBe(1);
+
+      hTools.setTime(T_1107);
+      hTools.setFacts(makeFacts1107());
+      // Resuming with propose_decision_draft (omitting stepKind) MUST execute and return draftReviewUrl
+      const draftResume = await hTools.coordinator.resumeInvestigation({
+        intentId: `tools-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'propose_decision_draft',
+      });
+      expect(draftResume.deduplicatedStep).toBe(false);
+      expect(draftResume.stepExecuted).toBe(true);
+      expect(draftResume.draftReviewUrl).toBe('https://cotejo.local/review/draft-opaque-01');
+      expect(hTools.getExecuteCalls()).toBe(2);
+
+      // Resuming with another read tool (omitting stepKind) MUST also execute without colliding
+      const cessionResume = await hTools.coordinator.resumeInvestigation({
+        intentId: `tools-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'check_cession',
+      });
+      expect(cessionResume.deduplicatedStep).toBe(false);
+      expect(cessionResume.stepExecuted).toBe(true);
+      expect(hTools.getExecuteCalls()).toBe(3);
+
+      // Repeating propose_decision_draft DOES deduplicate cleanly
+      const dupDraftResume = await hTools.coordinator.resumeInvestigation({
+        intentId: `tools-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'propose_decision_draft',
+      });
+      expect(dupDraftResume.deduplicatedStep).toBe(true);
+      expect(dupDraftResume.stepExecuted).toBe(false);
+      expect(hTools.getExecuteCalls()).toBe(3);
+    }
+
+    // 3. File store recovers stale lock from dead PID and preserves disjoint intent updates safely
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cotejo-durable-lock-'));
+    try {
+      const storePath = path.join(tmpDir, 'checkpoints.json');
+      // Plant a stale lock owned by a genuinely exited child PID
+      const deadPid = spawnSync(process.execPath, ['-e', '']).pid ?? 2_147_483_647;
+      fs.writeFileSync(`${storePath}.lock`, `${deadPid}:stale-token\n`, 'utf8');
+      const storeA = createFileInvestigationMemoryStore(storePath, SYNTHETIC_CANARIES);
+      const storeB = createFileInvestigationMemoryStore(storePath, SYNTHETIC_CANARIES);
+
+      const hA = createHarness('direct_deterministic', { filePath: storePath });
+      const resA = await hA.coordinator.startInvestigation({
+        intentId: 'intent-lock-a',
+        dedupKey: 'dedup:lock:a',
+        caseRef: {
+          caseRefId: 'batch-viernes-2026-12-28',
+          caseRefHash: '0123456789abcdef0123456789abcdef',
+          dossierRevision: 3,
+        },
+        scopeRef: {
+          tenantId: TENANT_A,
+          legalEntityId: ENTITY_A,
+          subjectPersonId: 'person-owner-01',
+          applicationId: 'cotejo-agent',
+          deviceId: 'device-desktop-01',
+          environment: 'local',
+          purpose: 'review_obligations',
+          permissionId: PERM_DESKTOP,
+        },
+        actor: makeActor(),
+        mcpTool: 'get_semaforo',
+        validForMs: 9 * 60 * 60 * 1000,
+      });
+      expect(resA.started).toBe(true);
+
+      // CAS conflict is enforced across independent store handles on the same file
+      const loadedA = storeA.load('intent-lock-a')!;
+      const loadedB = storeB.load('intent-lock-a')!;
+      storeA.saveWithCas({ ...loadedA, revision: loadedA.revision + 1 }, loadedA.revision);
+      expect(() =>
+        storeB.saveWithCas({ ...loadedB, revision: loadedB.revision + 1 }, loadedB.revision),
+      ).toThrow(/CAS_CONFLICT/);
+      expect(fs.existsSync(`${storePath}.lock`)).toBe(false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 

@@ -425,13 +425,17 @@ export interface InvestigationLiveSummary {
   readonly revisionChanged: boolean;
   readonly cutAt: string;
   readonly validUntil: string;
-  readonly approvedCount: number;
-  readonly approvedTotalClp: number;
-  readonly heldCount: number;
-  readonly heldTotalClp: number;
+  readonly authorizedFields: readonly string[];
+  /** Populated ONLY when `batch.summary` is authorized; otherwise `null`. */
+  readonly approvedCount: number | null;
+  readonly approvedTotalClp: number | null;
+  readonly heldCount: number | null;
+  readonly heldTotalClp: number | null;
   readonly policyVersion: number;
   readonly authorizedPayeeBindingsHash: string;
+  /** Populated ONLY when `cession.delta` or `obligation.status` is authorized; otherwise `[]`. */
   readonly changes: readonly LiveRevisionChange[];
+  readonly changesRedactedByScope: boolean;
 }
 
 export interface EvaluateInvestigationResumeInput {
@@ -860,6 +864,13 @@ export function evaluateInvestigationResume(
     };
   }
 
+  const authorizedFieldSet = new Set(
+    actor.requestedFields.filter((f) => input.livePermission!.allowedFields.includes(f)),
+  );
+  const canSeeBatchSummary = authorizedFieldSet.has('batch.summary');
+  const canSeeChanges =
+    authorizedFieldSet.has('cession.delta') || authorizedFieldSet.has('obligation.status');
+
   const details: InvestigationLiveSummary = {
     caseRefId: facts.caseRefId,
     priorRevision: cp.caseRef.dossierRevision,
@@ -867,13 +878,15 @@ export function evaluateInvestigationResume(
     revisionChanged: facts.dossierRevision !== cp.caseRef.dossierRevision,
     cutAt: facts.cutAt,
     validUntil: facts.validUntil,
-    approvedCount: facts.approvedCount,
-    approvedTotalClp: facts.approvedTotalClp,
-    heldCount: facts.heldCount,
-    heldTotalClp: facts.heldTotalClp,
+    authorizedFields: [...authorizedFieldSet].sort(),
+    approvedCount: canSeeBatchSummary ? facts.approvedCount : null,
+    approvedTotalClp: canSeeBatchSummary ? facts.approvedTotalClp : null,
+    heldCount: canSeeBatchSummary ? facts.heldCount : null,
+    heldTotalClp: canSeeBatchSummary ? facts.heldTotalClp : null,
     policyVersion: facts.policyVersion,
     authorizedPayeeBindingsHash: facts.authorizedPayeeBindingsHash,
-    changes: facts.changes,
+    changes: canSeeChanges ? facts.changes : [],
+    changesRedactedByScope: !canSeeChanges && facts.changes.length > 0,
   };
 
   const factsExpired = Date.parse(facts.validUntil) <= input.evaluatedAt.getTime();
@@ -1004,7 +1017,10 @@ export function runScheduledDeterministicCheck(
     status: resumed.status,
     blocker: resumed.blocker,
     requiresHumanReview:
-      resumed.details.heldCount > 0 || resumed.details.revisionChanged,
+      (resumed.details.heldCount !== null && resumed.details.heldCount > 0) ||
+      resumed.details.changes.length > 0 ||
+      resumed.details.changesRedactedByScope ||
+      resumed.details.revisionChanged,
     details: resumed.details,
     nextCheckpoint: resumed.nextCheckpoint,
   };

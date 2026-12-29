@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -5,6 +6,7 @@ import {
   createInitialInvestigationMemory,
   evaluateInvestigationResume,
   evaluateScopedPermission,
+  LiveInvestigationFactsSchema,
   runScheduledDeterministicCheck,
   validateMinimalMemoryCheckpoint,
   type AgentBoundaryCheckResult,
@@ -105,17 +107,174 @@ export function createInMemoryInvestigationMemoryStore(
   };
 }
 
+function isPidDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  Atomics.wait(view, 0, 0, ms);
+}
+
+export interface FileInvestigationStoreLockOptions {
+  readonly maxLockRetries?: number | undefined;
+  readonly lockRetryDelayMs?: number | undefined;
+  readonly emptyLockGraceMs?: number | undefined;
+}
+
 /**
- * Atomic file-backed minimal checkpoint store (temp file + fsync + rename).
+ * Atomic, interprocess-locked file-backed minimal checkpoint store.
+ * Uses link-based exclusive lockfiles + serialized stale-lock reclamation + atomic
+ * write/fsync/rename so concurrent OS processes cannot race on read-compare-write CAS.
  * Rejects any conversation, document, secret, RUT, or bank data before touching disk.
  */
 export function createFileInvestigationMemoryStore(
   filePath: string,
   canaries?: Readonly<Record<string, string>>,
+  lockOptions: FileInvestigationStoreLockOptions = {},
 ): InvestigationMemoryStore {
+  const resolvedPath = path.resolve(filePath);
+  const lockPath = `${resolvedPath}.lock`;
+  const reclaimPath = `${resolvedPath}.lock.reclaim`;
+  const maxLockRetries = lockOptions.maxLockRetries ?? 500;
+  const lockRetryDelayMs = lockOptions.lockRetryDelayMs ?? 10;
+  const emptyLockGraceMs = lockOptions.emptyLockGraceMs ?? 25;
+
+  function parseLockOwner(raw: string): { readonly pid: number; readonly token: string } | null {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return null;
+    const [pidPart, tokenPart = ''] = trimmed.split(':');
+    const pid = Number.parseInt(pidPart ?? '', 10);
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    return { pid, token: tokenPart };
+  }
+
+  function tryPublishAtomicLock(targetPath: string, ownerContent: string): boolean {
+    const initPath = `${targetPath}.init.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+    const fd = fs.openSync(initPath, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, ownerContent, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.linkSync(initPath, targetPath);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        return false;
+      }
+      throw err;
+    } finally {
+      try {
+        fs.unlinkSync(initPath);
+      } catch {
+        // Ignore ENOENT.
+      }
+    }
+  }
+
+  function unlinkIfOwned(targetPath: string, expectedContent: string): void {
+    try {
+      if (fs.readFileSync(targetPath, 'utf8') === expectedContent) {
+        fs.unlinkSync(targetPath);
+      }
+    } catch {
+      // Ignore ENOENT.
+    }
+  }
+
+  function tryReclaimStaleOrEmptyLock(): void {
+    const reclaimToken = `${process.pid}:${crypto.randomBytes(8).toString('hex')}\n`;
+    let acquiredReclaim = tryPublishAtomicLock(reclaimPath, reclaimToken);
+    if (!acquiredReclaim) {
+      try {
+        const reclaimOwner = parseLockOwner(fs.readFileSync(reclaimPath, 'utf8'));
+        if (reclaimOwner && isPidDead(reclaimOwner.pid)) {
+          fs.unlinkSync(reclaimPath);
+          acquiredReclaim = tryPublishAtomicLock(reclaimPath, reclaimToken);
+        }
+      } catch {
+        // Reclaim lock released concurrently.
+      }
+    }
+    if (!acquiredReclaim) return;
+
+    try {
+      let statBefore: fs.Stats;
+      let rawBefore: string;
+      try {
+        statBefore = fs.statSync(lockPath);
+        rawBefore = fs.readFileSync(lockPath, 'utf8');
+      } catch {
+        return;
+      }
+      const owner = parseLockOwner(rawBefore);
+      if (owner) {
+        if (isPidDead(owner.pid)) {
+          try {
+            fs.unlinkSync(lockPath);
+          } catch {
+            // Ignore ENOENT.
+          }
+        }
+        return;
+      }
+      sleepSyncMs(emptyLockGraceMs);
+      try {
+        const statAfter = fs.statSync(lockPath);
+        const rawAfter = fs.readFileSync(lockPath, 'utf8');
+        if (statAfter.ino === statBefore.ino && parseLockOwner(rawAfter) === null) {
+          fs.unlinkSync(lockPath);
+        }
+      } catch {
+        // Released concurrently.
+      }
+    } finally {
+      unlinkIfOwned(reclaimPath, reclaimToken);
+    }
+  }
+
+  function withFileLock<T>(fn: () => T): T {
+    fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+    const ownerContent = `${process.pid}:${crypto.randomBytes(8).toString('hex')}\n`;
+    let acquired = false;
+    for (let attempt = 0; attempt <= maxLockRetries; attempt += 1) {
+      if (tryPublishAtomicLock(lockPath, ownerContent)) {
+        acquired = true;
+        break;
+      }
+      tryReclaimStaleOrEmptyLock();
+      if (tryPublishAtomicLock(lockPath, ownerContent)) {
+        acquired = true;
+        break;
+      }
+      if (attempt < maxLockRetries) {
+        sleepSyncMs(lockRetryDelayMs);
+      }
+    }
+    if (!acquired) {
+      throw new Error(`INVESTIGATION_STORE_LOCK_TIMEOUT: could not acquire lock ${lockPath}`);
+    }
+    try {
+      return fn();
+    } finally {
+      unlinkIfOwned(lockPath, ownerContent);
+    }
+  }
+
   const loadMap = (): Record<string, InvestigationMemoryCheckpoint> => {
-    if (!fs.existsSync(filePath)) return {};
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>;
+    if (!fs.existsSync(resolvedPath)) return {};
+    const raw = JSON.parse(fs.readFileSync(resolvedPath, 'utf8')) as Record<string, unknown>;
     const out: Record<string, InvestigationMemoryCheckpoint> = {};
     for (const [k, v] of Object.entries(raw)) {
       out[k] = assertValidMinimalCheckpointOrThrow(v, canaries);
@@ -124,51 +283,71 @@ export function createFileInvestigationMemoryStore(
   };
 
   const persistMap = (map: Record<string, InvestigationMemoryCheckpoint>): void => {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const tmpPath = `${filePath}.tmp-${process.pid}`;
+    fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+    const tmpPath = `${resolvedPath}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
     const serialized = `${JSON.stringify(map, null, 2)}\n`;
-    const fd = fs.openSync(tmpPath, 'w', 0o600);
+    const fd = fs.openSync(tmpPath, 'wx', 0o600);
     try {
       fs.writeFileSync(fd, serialized, 'utf8');
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
-    fs.renameSync(tmpPath, filePath);
+    fs.renameSync(tmpPath, resolvedPath);
   };
 
   return {
     load(intentId) {
-      const map = loadMap();
-      const found = map[intentId];
-      return found ? structuredClone(found) : null;
+      return withFileLock(() => {
+        const map = loadMap();
+        const found = map[intentId];
+        return found ? structuredClone(found) : null;
+      });
     },
     findByDedupKey(dedupKey) {
-      const map = loadMap();
-      for (const cp of Object.values(map)) {
-        if (cp.dedupKey === dedupKey) {
-          return structuredClone(cp);
+      return withFileLock(() => {
+        const map = loadMap();
+        for (const cp of Object.values(map)) {
+          if (cp.dedupKey === dedupKey) {
+            return structuredClone(cp);
+          }
         }
-      }
-      return null;
+        return null;
+      });
     },
     saveWithCas(checkpoint, expectedRevision) {
       const validated = assertValidMinimalCheckpointOrThrow(checkpoint, canaries);
-      const map = loadMap();
-      const current = map[validated.intentId] ?? null;
-      const actualRevision = current ? current.revision : null;
-      if (actualRevision !== expectedRevision) {
-        throw new InvestigationCasConflictError(
-          validated.intentId,
-          expectedRevision,
-          actualRevision,
-        );
-      }
-      map[validated.intentId] = structuredClone(validated);
-      persistMap(map);
-      return structuredClone(validated);
+      return withFileLock(() => {
+        const map = loadMap();
+        const current = map[validated.intentId] ?? null;
+        const actualRevision = current ? current.revision : null;
+        if (actualRevision !== expectedRevision) {
+          throw new InvestigationCasConflictError(
+            validated.intentId,
+            expectedRevision,
+            actualRevision,
+          );
+        }
+        map[validated.intentId] = structuredClone(validated);
+        persistMap(map);
+        return structuredClone(validated);
+      });
     },
   };
+}
+
+function resolveStepIdentity(
+  dedupKey: string,
+  mcpTool: string,
+  explicitStepKind?: InvestigationStepKind | undefined,
+): { stepKind: InvestigationStepKind; stepId: string; idempotencyKey: string } {
+  const stepKind: InvestigationStepKind =
+    explicitStepKind ??
+    (mcpTool === 'propose_decision_draft' ? 'prepare_review_draft' : 'fetch_live_facts');
+  const safeTool = mcpTool.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const stepId = `step-${stepKind}-${safeTool}-1`;
+  const idempotencyKey = `${dedupKey}:${stepId}`;
+  return { stepKind, stepId, idempotencyKey };
 }
 
 // ---------------------------------------------------------------------------
@@ -438,9 +617,11 @@ export function createDirectDeterministicRunner(options: {
         throw new InvestigationCrashSimulatedError('before_step');
       }
 
-      const stepKind: InvestigationStepKind = req.stepKind ?? 'fetch_live_facts';
-      const stepId = `step-${stepKind}-1`;
-      const idempotencyKey = `${req.dedupKey}:${stepId}`;
+      const { stepKind, stepId, idempotencyKey } = resolveStepIdentity(
+        req.dedupKey,
+        req.mcpTool,
+        req.stepKind,
+      );
 
       // Mark step_in_flight BEFORE invoking the step so a crash mid-step is always detectable.
       cp = store.saveWithCas(
@@ -469,14 +650,19 @@ export function createDirectDeterministicRunner(options: {
         throw new InvestigationCrashSimulatedError('during_step');
       }
 
-      const liveFacts = await ports.readLiveFacts(req.actor, req.caseRef.caseRefId);
-      if (
-        !liveFacts ||
-        liveFacts.tenantId !== req.actor.tenantId ||
-        liveFacts.legalEntityId !== req.actor.legalEntityId ||
-        liveFacts.caseRefId !== req.caseRef.caseRefId
-      ) {
-        const scopeMismatch = Boolean(liveFacts);
+      const rawLiveFacts = await ports.readLiveFacts(req.actor, req.caseRef.caseRefId);
+      const parsedFacts = rawLiveFacts ? LiveInvestigationFactsSchema.safeParse(rawLiveFacts) : null;
+      const liveFacts = parsedFacts?.success ? parsedFacts.data : null;
+      const scopeMismatch = Boolean(
+        liveFacts &&
+          (liveFacts.tenantId !== req.actor.tenantId ||
+            liveFacts.legalEntityId !== req.actor.legalEntityId ||
+            liveFacts.caseRefId !== req.caseRef.caseRefId),
+      );
+      const factsExpired = Boolean(
+        liveFacts && Date.parse(liveFacts.validUntil) <= ports.clock().getTime(),
+      );
+      if (!liveFacts || scopeMismatch || factsExpired) {
         cp = store.saveWithCas(
           {
             ...cp,
@@ -491,7 +677,7 @@ export function createDirectDeterministicRunner(options: {
         );
         return {
           mode: 'direct_deterministic',
-          started: !scopeMismatch,
+          started: false,
           deduplicated: false,
           blocker: cp.blocker,
           checkpoint: scopeMismatch ? null : cp,
@@ -730,9 +916,11 @@ export function createDirectDeterministicRunner(options: {
       let draftReviewUrl: string | undefined;
 
       if (req.mcpTool && ports.executeReadOrDraftStep) {
-        const stepKind: InvestigationStepKind = req.stepKind ?? 'fetch_live_facts';
-        const stepId = `step-${stepKind}-1`;
-        const idempotencyKey = `${cp.dedupKey}:${stepId}`;
+        const { stepKind, stepId, idempotencyKey } = resolveStepIdentity(
+          cp.dedupKey,
+          req.mcpTool,
+          req.stepKind,
+        );
 
         const alreadyCompleted = cp.stepHistory.some(
           (h) => h.idempotencyKey === idempotencyKey && h.outcome === 'completed',

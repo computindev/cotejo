@@ -248,6 +248,79 @@ describe('Resumable Investigations — Minimal Memory, Live Revalidation & Bound
     expect(entityChangedRes.status).toBe('blocked_entity_changed');
     expect(entityChangedRes.blocker).toBe('ENTITY_MISMATCH');
     expect(entityChangedRes.details).toBeNull();
+
+    // 4. Field-level authorization: grant limited to `batch.summary` MUST redact `changes`
+    const summaryOnlyGrant = makeActiveGrant({
+      allowedFields: ['batch.summary'],
+    });
+    const summaryOnlyRes = evaluateInvestigationResume({
+      checkpoint: cp0900,
+      resumeActor: {
+        tenantId: TENANT_A,
+        legalEntityId: ENTITY_A,
+        authoritativeEntityRut: '76111222-8',
+        subjectPersonId: 'person-cfo-01',
+        applicationId: 'cotejo-agent',
+        deviceId: 'device-desktop-01',
+        environment: 'local',
+        purpose: 'review_obligations',
+        requestedFields: ['batch.summary'],
+      },
+      livePermission: summaryOnlyGrant,
+      liveFacts: makeLiveFactsAt1107(),
+      evaluatedAt: T_1200,
+    });
+    expect(summaryOnlyRes.allowed).toBe(true);
+    expect(summaryOnlyRes.details?.approvedCount).toBe(30);
+    expect(summaryOnlyRes.details?.approvedTotalClp).toBe(17_150_000);
+    expect(summaryOnlyRes.details?.changes).toEqual([]);
+    expect(summaryOnlyRes.details?.changesRedactedByScope).toBe(true);
+
+    // 4b. Grant limited to `cession.delta` omits aggregate batch totals
+    const deltaOnlyRes = evaluateInvestigationResume({
+      checkpoint: cp0900,
+      resumeActor: {
+        tenantId: TENANT_A,
+        legalEntityId: ENTITY_A,
+        authoritativeEntityRut: '76111222-8',
+        subjectPersonId: 'person-cfo-01',
+        applicationId: 'cotejo-agent',
+        deviceId: 'device-desktop-01',
+        environment: 'local',
+        purpose: 'review_obligations',
+        requestedFields: ['cession.delta'],
+      },
+      livePermission: makeActiveGrant({ allowedFields: ['cession.delta'] }),
+      liveFacts: makeLiveFactsAt1107(),
+      evaluatedAt: T_1200,
+    });
+    expect(deltaOnlyRes.allowed).toBe(true);
+    expect(deltaOnlyRes.details?.approvedCount).toBeNull();
+    expect(deltaOnlyRes.details?.approvedTotalClp).toBeNull();
+    expect(deltaOnlyRes.details?.changes).toHaveLength(1);
+    expect(deltaOnlyRes.details?.changesRedactedByScope).toBe(false);
+
+    // 4c. Requesting `cession.delta` on a `batch.summary`-only grant fails closed with ZERO details
+    const fieldEscalationRes = evaluateInvestigationResume({
+      checkpoint: cp0900,
+      resumeActor: {
+        tenantId: TENANT_A,
+        legalEntityId: ENTITY_A,
+        authoritativeEntityRut: '76111222-8',
+        subjectPersonId: 'person-cfo-01',
+        applicationId: 'cotejo-agent',
+        deviceId: 'device-desktop-01',
+        environment: 'local',
+        purpose: 'review_obligations',
+        requestedFields: ['batch.summary', 'cession.delta'],
+      },
+      livePermission: summaryOnlyGrant,
+      liveFacts: makeLiveFactsAt1107(),
+      evaluatedAt: T_1200,
+    });
+    expect(fieldEscalationRes.allowed).toBe(false);
+    expect(fieldEscalationRes.blocker).toBe('FIELD_NOT_PERMITTED');
+    expect(fieldEscalationRes.details).toBeNull();
   });
 
   it('runs scheduled deterministic checks with zero model dependency and enforces MCP/signer/connector boundaries', () => {

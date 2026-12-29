@@ -193,6 +193,95 @@ describe('CLI verify-receipt (standalone account-free verifier + currency lookup
     const mismatchJson = JSON.parse(mismatchOut) as Record<string, any>;
     expect(mismatchJson.currencyVerification.detail).toContain('CURRENCY_CREDENTIAL_ORIGIN_MISMATCH');
 
+    // 0c. P1 regression: explicit --api-key for an external --status-url MUST NOT leak ambient
+    // COTEJO_COOKIE, and explicit --cookie MUST NOT leak ambient COTEJO_API_KEY.
+    const okStatusResponse = () =>
+      new Response(
+        JSON.stringify({
+          schemaVersion: 'cotejo.review_receipt_status.v1',
+          checkedAt: AS_OF,
+          organizationId:
+            'urn:cotejo:org:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222',
+          obligationId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1',
+          assessmentId: 'cccccccc-cccc-4ccc-8ccc-ccccccccccc2',
+          controlKey: 'cl.sii.rpetc_cession',
+          status: 'current',
+          reasonCode: 'RECEIPT_CURRENT',
+          keyStatus: 'active',
+          currentValidUntil: '2026-12-29T13:55:00.000Z',
+          supersededByAssessmentId: null,
+          supersededAt: null,
+          decisionStatus: 'active',
+          mayAuthorizePayment: false,
+          grantsSourceFileAccess: false,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+
+    let capturedHeadersA: Headers | null = null;
+    const codeExplicitKey = await runCli(
+      [
+        'verify-receipt',
+        receiptPath,
+        '--trust-store',
+        TRUST_STORE,
+        '--as-of',
+        AS_OF,
+        '--check-currency',
+        '--status-url',
+        EXPLICIT_STATUS_URL,
+        '--api-key',
+        'ctk_external_issuer_only',
+      ],
+      {
+        env: {
+          COTEJO_URL: 'https://my-own-cotejo.example.test',
+          COTEJO_COOKIE: 'better-auth.session_token=my-own-secret-cookie',
+        },
+        fetchImpl: async (_input, init) => {
+          capturedHeadersA = new Headers(init?.headers);
+          return okStatusResponse();
+        },
+        stdout: () => {},
+        stderr: () => {},
+      },
+    );
+    expect(codeExplicitKey).toBe(EXIT_CODES.OK);
+    expect(capturedHeadersA!.get('authorization')).toBe('Bearer ctk_external_issuer_only');
+    expect(capturedHeadersA!.get('cookie')).toBeNull();
+
+    let capturedHeadersB: Headers | null = null;
+    const codeExplicitCookie = await runCli(
+      [
+        'verify-receipt',
+        receiptPath,
+        '--trust-store',
+        TRUST_STORE,
+        '--as-of',
+        AS_OF,
+        '--check-currency',
+        '--status-url',
+        EXPLICIT_STATUS_URL,
+        '--cookie',
+        'external-session=abc',
+      ],
+      {
+        env: {
+          COTEJO_URL: 'https://my-own-cotejo.example.test',
+          COTEJO_API_KEY: 'ctk_my_own_secret_key_must_not_leak',
+        },
+        fetchImpl: async (_input, init) => {
+          capturedHeadersB = new Headers(init?.headers);
+          return okStatusResponse();
+        },
+        stdout: () => {},
+        stderr: () => {},
+      },
+    );
+    expect(codeExplicitCookie).toBe(EXIT_CODES.OK);
+    expect(capturedHeadersB!.get('cookie')).toBe('external-session=abc');
+    expect(capturedHeadersB!.get('authorization')).toBeNull();
+
     // 1. Disconnected verifier (network failure) -> exit 2, status=unknown, blocked
     const disconnected = await execCli(
       [

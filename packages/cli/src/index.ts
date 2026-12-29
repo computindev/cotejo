@@ -1628,22 +1628,19 @@ export async function runCli(
             }
 
             // Ambient env credentials (COTEJO_API_KEY / COTEJO_COOKIE) are bound to
-            // COTEJO_URL / --url origin and MUST NOT leak to a different --status-url origin
-            // unless the caller passed explicit --api-key / --cookie flags for this call.
-            const hasExplicitCred = Boolean(parsed.global.apiKey || parsed.global.cookie);
-            let envCredOriginMatches = true;
-            if (explicitStatusUrl && !hasExplicitCred) {
-              if (!configuredBaseUrl) {
+            // COTEJO_URL / --url origin and MUST NOT leak to a different --status-url origin.
+            // Evaluate origin match unconditionally so supplying one explicit flag (--api-key
+            // or --cookie) NEVER leaks the other ambient credential across origins.
+            let envCredOriginMatches = !explicitStatusUrl;
+            if (explicitStatusUrl && configuredBaseUrl) {
+              try {
+                envCredOriginMatches = new URL(configuredBaseUrl).origin === targetUrl.origin;
+              } catch {
                 envCredOriginMatches = false;
-              } else {
-                try {
-                  envCredOriginMatches = new URL(configuredBaseUrl).origin === targetUrl.origin;
-                } catch {
-                  envCredOriginMatches = false;
-                }
               }
             }
 
+            const hasExplicitCred = Boolean(parsed.global.apiKey || parsed.global.cookie);
             const hasAmbientCred = Boolean(env['COTEJO_API_KEY'] || env['COTEJO_COOKIE']);
             if (!hasExplicitCred && hasAmbientCred && !envCredOriginMatches) {
               report = applyReceiptCurrencyLookup(report, {

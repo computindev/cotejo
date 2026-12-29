@@ -36,7 +36,7 @@ const RUNTIME_URL =
   process.env.DATABASE_URL ??
   'postgres://app_runtime:app_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
 
-describe('PostgreSQL 17 Approval Version Binding & Payee Master (016 FORCE RLS)', () => {
+describe('PostgreSQL 17 Approval Version Binding & Payee Master (017 FORCE RLS)', () => {
   let adminPool: pg.Pool;
   let runtimePool: pg.Pool;
 
@@ -74,6 +74,8 @@ describe('PostgreSQL 17 Approval Version Binding & Payee Master (016 FORCE RLS)'
     await recordSourceSnapshot(runtimePool, scope, {
       source: 'sii_rpetc',
       status: 'complete',
+      windowStart: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(now.getTime() - 60_000),
       validUntil: new Date(now.getTime() + 6 * 60 * 60 * 1000),
       payloadSha256: crypto.randomBytes(32).toString('hex'),
@@ -362,6 +364,8 @@ describe('PostgreSQL 17 Approval Version Binding & Payee Master (016 FORCE RLS)'
     const lateSnap = await recordSourceSnapshot(runtimePool, scopeA1, {
       source: 'sii_rpetc',
       status: 'complete',
+      windowStart: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(),
       validUntil: new Date(Date.now() + 6 * 60 * 60 * 1000),
       payloadSha256: crypto.randomBytes(32).toString('hex'),

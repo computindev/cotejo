@@ -534,8 +534,11 @@ export function registerApprovalRoutes(app: CotejoHono, options: ApprovalRoutesO
     return c.json(record);
   });
 
-  app.post('/api/approvals/:id/revalidate', async (c) => {
-    const session = c.get('session');
+  app.post(
+    '/api/approvals/:id/revalidate',
+    requireRoles(FINANCIAL_MUTATION_ROLES),
+    async (c) => {
+      const session = c.get('session');
     const bindingId = UuidSchema.safeParse(c.req.param('id'));
     if (!bindingId.success) return c.json({ error: 'INVALID_APPROVAL_ID' }, 400);
 

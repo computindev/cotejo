@@ -4,7 +4,7 @@ Esta entrega conecta el maestro de beneficiarios con verificación humana indepe
 
 ## 1. Maestro de beneficiarios y verificación humana independiente
 
-- Tablas append-only en `016_approval_version_binding.sql`: `payees`, `payee_accounts` y `payee_account_events` (con `FORCE ROW LEVEL SECURITY` y privilegios `SELECT, INSERT` exclusivos para `app_runtime`).
+- Tablas append-only en `017_approval_version_binding.sql`: `payees`, `payee_accounts` y `payee_account_events` (con `FORCE ROW LEVEL SECURITY` y privilegios `SELECT, INSERT` exclusivos para `app_runtime`).
 - Nunca se persisten números de cuenta bancaria en claro: únicamente `bank_code`, `account_type`, `account_last4` y `account_fingerprint_sha256`.
 - Cada cuenta nueva o corregida crea una nueva fila inmutable en `payee_accounts` (`account_seq` monotónico) en estado `pending_verification`, marca la cuenta previa como `superseded` e invalida inmediatamente cualquier aprobación vinculada activa (`ACCOUNT_CHANGED`).
 - `verifyPayeeAccount` exige comprobación humana independiente (`verifiedByActorId !== proposedByActorId`, `verifierIsHuman === true`), canal conocido (`known_callback`, `verified_email_domain`, `signed_bank_certificate`, `in_person_validation`, `micro_deposit`), referencia y vigencia explícita.

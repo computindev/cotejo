@@ -726,6 +726,20 @@ export async function recordRpetcBatchAtomic(
               ],
             );
           }
+
+          for (const row of assessmentRows) {
+            await invalidateActiveApprovalBindingsInTx(client, scope, {
+              obligationId: row.obligationId,
+              reasonCode: row.assessment.reasonCode,
+              changeCodes:
+                row.assessment.result === 'exception'
+                  ? ['CESSION_CHANGED', 'ASSESSMENT_CHANGED', 'EVIDENCE_CHANGED']
+                  : ['ASSESSMENT_CHANGED', 'EVIDENCE_CHANGED'],
+              actorId: 'system:cession-recheck',
+              now: evalNow,
+              causedByAssessmentId: row.id,
+            });
+          }
         }
       } else {
         for (const obligationId of uniqueMatchedIds) {

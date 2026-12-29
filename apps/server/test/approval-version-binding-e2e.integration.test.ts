@@ -12,6 +12,7 @@ import {
 import { createDecisionDraft, signDecisionDraftToken } from '@cotejo/mcp';
 import { createCotejoApp } from '../src/app.js';
 import { createCotejoAuth } from '../src/auth.js';
+import { siiCessionsTxt } from './sii-fixtures.js';
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -81,6 +82,8 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
     await recordSourceSnapshot(runtimePool, scopeA1, {
       source: 'sii_rpetc',
       status: 'complete',
+      windowStart: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(now.getTime() - 60_000),
       validUntil: new Date(now.getTime() + 6 * 60 * 60 * 1000),
       payloadSha256: crypto.randomBytes(32).toString('hex'),
@@ -446,6 +449,13 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
     });
     expect(revokeRes.status).toBe(200);
 
+    // Viewer MUST NOT be allowed to trigger mutating revalidation (403 FORBIDDEN_ROLE)
+    const viewerReval = await req(`/api/approvals/${confPerm.id}/revalidate`, {
+      actor: 'viewer-1',
+      method: 'POST',
+    });
+    expect(viewerReval.status).toBe(403);
+
     const revalRes = await req(`/api/approvals/${confPerm.id}/revalidate`, {
       actor: 'cfo-1',
       method: 'POST',
@@ -491,13 +501,23 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
     expect(confCesRes.status).toBe(201);
     const confCes = (await confCesRes.json()) as { id: string };
 
-    const cessionCsv = [
-      'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion',
-      `${supplierRut};33;${folioCes};99111222-3;Factoring Sintetico S.A.;2026-12-28`,
-    ].join('\n');
+    const cessionCsv = siiCessionsTxt(
+      [{ issuerRut: supplierRut, folio: folioCes, cessionaire: 'Factoring Sintetico S.A.' }],
+      {
+        rut: entityRutA1,
+        from: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+        to: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+      },
+    );
     const ingestCes = await req('/api/ingest/rpetc', {
       actor: 'cfo-1',
-      body: { format: 'csv', content: cessionCsv, status: 'complete', validForHours: 24 },
+      body: {
+        format: 'csv',
+        content: cessionCsv,
+        status: 'complete',
+        validForHours: 24,
+        downloadedAt: new Date().toISOString(),
+      },
     });
     expect(ingestCes.status).toBe(200);
     const ingestCesJson = (await ingestCes.json()) as { matchedCessions: number };

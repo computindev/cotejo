@@ -1,4 +1,4 @@
--- 016_approval_version_binding.sql
+-- 017_approval_version_binding.sql
 -- PostgreSQL 17 Append-Only Payee Master, Independent Verification, Step-Up Auth,
 -- and Version-Bound Approval Ledger with FORCE ROW LEVEL SECURITY.
 --

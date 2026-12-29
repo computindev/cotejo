@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolvePurchasesCoverage } from './purchases-coverage.js';
+import { purchasesDeadlineMs, resolvePurchasesCoverage } from './purchases-coverage.js';
 import type { RecordedRcvReading } from './purchases-hold.js';
 
 const file = (month: string, downloadedAt = '2026-12-28T12:00:00.000Z', documentCount = 1): RecordedRcvReading => ({
@@ -47,6 +47,36 @@ describe('resolvePurchasesCoverage', () => {
     expect(resolve('2026-12-01', [file('202612', undefined, 0)]).covered).toBe(true);
     expect(resolve('2026-12-01', [file('202612', '2026-12-20T12:00:00.000Z'), file('202612', undefined, 0)])).toMatchObject({ covered: false });
     expect(resolve('2027-03-01', [])).toMatchObject({ months: ['202612'] });
-    expect(resolve('2026-12-01', [{ recordedAt: new Date(), reading: null }]).covered).toBe(false);
+    expect(resolve('2026-12-01', [{ recordedAt: new Date('2026-12-28T12:00:00Z'), reading: null }]).covered).toBe(false);
+  });
+
+  it('ignores readings recorded or downloaded after evaluatedAt (bitemporal as-of)', () => {
+    const dec29 = file('202612', '2026-12-29T12:00:00.000Z');
+    // Evaluating Dec 28 with a Dec 29 recorded & downloaded file must not grant coverage.
+    expect(resolve('2026-12-01', [dec29], '2026-12-28T15:00:00Z')).toMatchObject({
+      covered: false,
+      months: ['202612'],
+    });
+    // Recorded after evaluatedAt even if downloaded earlier.
+    const recordedLater: RecordedRcvReading = {
+      ...file('202612', '2026-12-28T12:00:00.000Z'),
+      recordedAt: new Date('2026-12-29T12:00:00.000Z'),
+    };
+    expect(resolve('2026-12-01', [recordedLater], '2026-12-28T15:00:00Z')).toMatchObject({
+      covered: false,
+      months: ['202612'],
+    });
+    // Downloaded after evaluatedAt even if recordedAt <= evaluatedAt.
+    const downloadedLater: RecordedRcvReading = {
+      ...dec29,
+      recordedAt: new Date('2026-12-28T12:00:00.000Z'),
+    };
+    expect(resolve('2026-12-01', [downloadedLater], '2026-12-28T15:00:00Z')).toMatchObject({
+      covered: false,
+      months: ['202612'],
+    });
+    expect(purchasesDeadlineMs(dec29.reading!, new Date('2026-12-28T15:00:00Z'))).toBeNull();
+    // Same file covers Dec 2026 once evaluatedAt reaches Dec 29.
+    expect(resolve('2026-12-01', [dec29], '2026-12-29T15:00:00Z').covered).toBe(true);
   });
 });

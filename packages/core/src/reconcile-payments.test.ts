@@ -110,6 +110,42 @@ describe('Feature 6: Control #2 — Bank Reconciliation, Duplicate Payments & Pa
     expect(batch.ambiguous).toMatchObject([{ candidateObligationIds: ['exempt', 'obl-1042'] }]);
   });
 
+  it('preserves a confirmedAllocation in findBankPaymentHolds even when another DTE shares the same supplier/folio without a review entry', () => {
+    const second = { ...baseObligation, id: 'exempt', documentType: 'dte_34' as const };
+    const confirmedTx = makeOutflow({
+      id: 'confirmed-prior',
+      amountClp: baseObligation.amountClp,
+      confirmedAllocation: true,
+    });
+    const result = findBankPaymentHolds({
+      obligations: [baseObligation, second],
+      asOfRecordedAt: T1,
+      bankTransactions: [confirmedTx],
+    });
+    expect(result.paid.get(baseObligation.id)).toBe(baseObligation.amountClp);
+    expect(result.transactions).toMatchObject([
+      { id: 'confirmed-prior', matchedObligationId: baseObligation.id, confirmedAllocation: true },
+    ]);
+    expect(result.held.has(baseObligation.id)).toBe(false);
+    expect(result.held.has('exempt')).toBe(false);
+
+    // By contrast, an unconfirmed provisional link on a colliding folio is still cleared and holds both.
+    const provisionalTx = makeOutflow({
+      id: 'provisional-prior',
+      amountClp: baseObligation.amountClp,
+    });
+    const provisional = findBankPaymentHolds({
+      obligations: [baseObligation, second],
+      asOfRecordedAt: T1,
+      bankTransactions: [provisionalTx],
+    });
+    expect(provisional.paid.get(baseObligation.id)).toBeUndefined();
+    expect(provisional.transactions).toMatchObject([
+      { id: 'provisional-prior', matchedObligationId: null },
+    ]);
+    expect([...provisional.held.keys()].sort()).toEqual(['exempt', baseObligation.id]);
+  });
+
   it('holds only open balances, including a partial provisional allocation itself', () => {
     const other = { ...baseObligation, id: 'other', folio: '1043', amountClp: 500_000 };
     const tx = makeOutflow({ id: 'payment', amountClp: 4_000_000 });

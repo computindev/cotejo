@@ -58,11 +58,17 @@ export function purchasesCoverageGap(missing: readonly string[], expired: readon
  * Documents may enter a month during the 8 days to claim them, so a file downloaded from the 9th of
  * the next month covers it for good (`Infinity`), and an earlier one for 24 hours.
  */
-export function purchasesDeadlineMs({ scope, downloadedAt, notReadCount, answered }: RcvReading): number | null {
+export function purchasesDeadlineMs(
+  { scope, downloadedAt, notReadCount, answered }: RcvReading,
+  evaluatedAt?: Date,
+): number | null {
   if (scope?.section !== 'REGISTRO' || scope.documentType !== null || !downloadedAt) return null;
   if (notReadCount > 0 && !answered) return null;
-  const downloaded = new Date(downloadedAt);
-  return chileDayMs(downloaded) >= monthStartMs(scope.month, 1) + 8 * DAY_MS ? Infinity : downloaded.getTime() + DAY_MS;
+  const downloadedMs = Date.parse(downloadedAt);
+  if (!Number.isFinite(downloadedMs)) return null;
+  if (evaluatedAt !== undefined && downloadedMs > evaluatedAt.getTime()) return null;
+  const downloaded = new Date(downloadedMs);
+  return chileDayMs(downloaded) >= monthStartMs(scope.month, 1) + 8 * DAY_MS ? Infinity : downloadedMs + DAY_MS;
 }
 
 /**
@@ -75,8 +81,17 @@ export function resolvePurchasesCoverage(input: {
   evaluatedAt: Date;
 }): PurchasesCoverage {
   const { issuedAt, evaluatedAt } = input;
+  const evaluatedAtMs = evaluatedAt.getTime();
   const current = chileMonth(evaluatedAt);
-  const files = input.readings.flatMap(({ reading }) => (reading?.scope?.section === 'REGISTRO' ? [reading] : []));
+  const files = input.readings.flatMap(({ recordedAt, reading }) => {
+    if (!reading || reading.scope?.section !== 'REGISTRO') return [];
+    if (recordedAt.getTime() > evaluatedAtMs) return [];
+    if (reading.downloadedAt !== undefined) {
+      const downloadedMs = Date.parse(reading.downloadedAt);
+      if (!Number.isFinite(downloadedMs) || downloadedMs > evaluatedAtMs) return [];
+    }
+    return [reading];
+  });
   const withDocuments = new Set(files.filter((f) => f.documentCount !== 0).map((f) => f.scope!.month));
 
   const missing: string[] = [];
@@ -87,9 +102,9 @@ export function resolvePurchasesCoverage(input: {
   const issued = monthOf(issuedAt.getTime());
   for (let month = issued < current ? issued : current; month <= current; month = monthOf(monthStartMs(month, 1))) {
     const deadlines = files.flatMap((f) =>
-      f.scope!.month !== month || (f.documentCount === 0 && withDocuments.has(month)) ? [] : (purchasesDeadlineMs(f) ?? []));
+      f.scope!.month !== month || (f.documentCount === 0 && withDocuments.has(month)) ? [] : (purchasesDeadlineMs(f, evaluatedAt) ?? []));
     const deadlineMs = Math.max(-Infinity, ...deadlines);
-    if (deadlineMs > evaluatedAt.getTime()) validUntilMs = Math.min(validUntilMs, deadlineMs);
+    if (deadlineMs > evaluatedAtMs) validUntilMs = Math.min(validUntilMs, deadlineMs);
     else (deadlines.length > 0 ? expired : missing).push(month);
   }
   return missing.length + expired.length > 0

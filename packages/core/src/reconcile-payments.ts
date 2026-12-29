@@ -808,7 +808,9 @@ export function effectiveBankTransactions(
   return movements.flatMap((tx) => {
     const answer = reviews.get(tx.id);
     if (!answer || answer.recordedAt > asOf) {
-      return tx.matchedObligationId && ambiguous.has(tx.matchedObligationId) ? [{ ...tx, matchedObligationId: null }] : [tx];
+      return tx.matchedObligationId && !tx.confirmedAllocation && ambiguous.has(tx.matchedObligationId)
+        ? [{ ...tx, matchedObligationId: null }]
+        : [tx];
     }
     return (answer.allocations ?? []).map(({ obligationId, amountClp }) => ({
       ...tx, matchedObligationId: obligationId, amountClp, recordedAt: answer.recordedAt, confirmedAllocation: true,
@@ -877,13 +879,20 @@ export function findBankPaymentHolds(input: Omit<BatchMatchInput, 'bankTransacti
   const paymentReviews: ReviewablePayment[] = [];
   const automaticPayments: ReviewablePayment[] = [];
   for (const tx of payments) {
-    const allocation = tx.matchedObligationId && !ambiguous.has(tx.matchedObligationId) ? byId.get(tx.matchedObligationId) : undefined;
+    const allocation =
+      tx.matchedObligationId && (tx.confirmedAllocation || !ambiguous.has(tx.matchedObligationId))
+        ? byId.get(tx.matchedObligationId)
+        : undefined;
     const stated = movementRut(tx, input.companyRut);
     const rut = stated && isValidRutCore(stated) && suppliers.has(stated) ? stated : null;
     const description = tx.description || tx.counterpartyName || '';
     const latest = input.reviews?.get(tx.id);
     const review = latest && latest.recordedAt <= input.asOfRecordedAt ? latest : null;
-    const assigned = review?.allocations?.reduce((sum, line) => sum + line.amountClp, 0) ?? 0;
+    const assigned = review
+      ? (review.allocations?.reduce((sum, line) => sum + line.amountClp, 0) ?? 0)
+      : tx.confirmedAllocation && allocation
+        ? tx.amountClp
+        : 0;
     const remaining = tx.amountClp - assigned;
     const movement = { id: tx.id, postedAt: tx.postedAt, amountClp: remaining, description };
     const text = `${tx.counterpartyName ?? ''} ${description}`;

@@ -6,13 +6,14 @@ import {
   TemplateRuleSpecSchema,
 } from './multicompany-isolation.js';
 import { RuleDefinitionSchema, RuleModeSchema } from './policy-engine.js';
+import { RcvReadingSchema } from './purchases-hold.js';
 import { DEFAULT_MAX_SNAPSHOT_AGE_MS, resolveRpetcCoverage } from './rpetc-coverage.js';
 import { ControlResultSchema, DocumentTypeSchema, type SourceSnapshot } from './types.js';
 
 export const PORTABLE_EXPORT_SCHEMA_ID = 'cotejo.portable_export.v1' as const;
 export const PORTABLE_EXPORT_FORMAT_MAJOR = 1 as const;
-export const PORTABLE_EXPORT_FORMAT_MINOR = 1 as const;
-export const PORTABLE_EXPORT_SUPPORTED_MINORS = [0, 1] as const;
+export const PORTABLE_EXPORT_FORMAT_MINOR = 2 as const;
+export const PORTABLE_EXPORT_SUPPORTED_MINORS = [0, 1, 2] as const;
 export const PORTABLE_EXPORT_MAX_BYTES = 8 * 1024 * 1024;
 
 export const PORTABLE_EXPORT_EXCLUDED_CATEGORIES = [
@@ -58,9 +59,19 @@ export const PORTABLE_EXPORT_V1_1_ADDED_SECTION_KEYS = [
   'routineTemplates',
 ] as const;
 
-export const PORTABLE_EXPORT_SECTION_KEYS = [
+export const PORTABLE_EXPORT_V1_1_SECTION_KEYS = [
   ...PORTABLE_EXPORT_V1_0_SECTION_KEYS,
   ...PORTABLE_EXPORT_V1_1_ADDED_SECTION_KEYS,
+] as const;
+
+export const PORTABLE_EXPORT_V1_2_ADDED_SECTION_KEYS = [
+  'bankPaymentReviews',
+  'bankPaymentDismissals',
+] as const;
+
+export const PORTABLE_EXPORT_SECTION_KEYS = [
+  ...PORTABLE_EXPORT_V1_1_SECTION_KEYS,
+  ...PORTABLE_EXPORT_V1_2_ADDED_SECTION_KEYS,
 ] as const;
 
 export type PortableExportSectionKey = (typeof PORTABLE_EXPORT_SECTION_KEYS)[number];
@@ -134,11 +145,13 @@ export const PORTABLE_EXPORT_SCOPE_MANIFEST: readonly PortableScopeManifestEntry
     includedInPortableExport: true,
     tablesOrArtifacts: [
       'bank_statement_movements',
+      'bank_payment_reviews',
+      'bank_payment_dismissals',
       'reconciliation_allocations',
       'reconciliation_runs',
     ],
     destinationBehaviorEs:
-      'Se restauran movimientos por cuenta/moneda, asignaciones inmutables, bloqueos por ambiguedad, devoluciones/rechazos y corridas de conciliacion (payment_instructions_emitted=0) en orden topologico.',
+      'Se restauran movimientos por cuenta/moneda (con RUTs, folios y reversiones), revisiones y descartes humanos de pagos bancarios, asignaciones inmutables, bloqueos por ambiguedad, devoluciones/rechazos y corridas de conciliacion (payment_instructions_emitted=0) en orden topologico.',
   },
   {
     category: 'vault_credentials_and_secrets',
@@ -244,14 +257,24 @@ export interface PortableCompatibilityMatrixRow {
 
 export const PORTABLE_EXPORT_COMPATIBILITY_MATRIX: readonly PortableCompatibilityMatrixRow[] = [
   {
-    caseId: 'v1_1_valid_single_entity',
+    caseId: 'v1_2_valid_single_entity',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '1.2',
+    expectedStatus: 'supported',
+    expectedCode: 'OK',
+    priorStatePreserved: true,
+    notesEs:
+      'Formato vigente v1.2 de una sola empresa (incluye lectura mensual RCV, revisiones y descartes humanos de pagos bancarios, conciliacion inmutable y plantillas declarativas) con integridad SHA-256 valida, referencias completas y cero credenciales/permisos.',
+  },
+  {
+    caseId: 'v1_1_backward_compatible_single_entity',
     schemaId: PORTABLE_EXPORT_SCHEMA_ID,
     formatVersion: '1.1',
     expectedStatus: 'supported',
     expectedCode: 'OK',
     priorStatePreserved: true,
     notesEs:
-      'Formato vigente v1.1 de una sola empresa (incluye moneda de cortes, conciliacion bancaria inmutable y plantillas declarativas de rutina) con integridad SHA-256 valida, referencias completas y cero credenciales/permisos.',
+      'Formato legado v1.1 (25 secciones) aceptado con compatibilidad hacia atras y verificacion estricta del SHA-256 original.',
   },
   {
     caseId: 'v1_0_backward_compatible_single_entity',
@@ -266,7 +289,7 @@ export const PORTABLE_EXPORT_COMPATIBILITY_MATRIX: readonly PortableCompatibilit
   {
     caseId: 'v1_minor_unsupported',
     schemaId: PORTABLE_EXPORT_SCHEMA_ID,
-    formatVersion: '1.2',
+    formatVersion: '1.3',
     expectedStatus: 'rejected',
     expectedCode: 'INCOMPATIBLE_FORMAT_VERSION',
     priorStatePreserved: true,
@@ -427,9 +450,17 @@ export const PortableSourceSnapshotRowV10Schema = EntityScopedMetaSchema.extend(
   recordedByRef: z.string().max(160).nullable(),
 }).strict();
 
-export const PortableSourceSnapshotRowSchema = PortableSourceSnapshotRowV10Schema.extend({
+export const PortableSourceSnapshotRowV11Schema = PortableSourceSnapshotRowV10Schema.extend({
   currency: CurrencyCodeSchema,
 }).strict();
+
+export const PortableSourceSnapshotRowSchema = PortableSourceSnapshotRowV11Schema.extend({
+  rcvReading: RcvReadingSchema.nullable(),
+})
+  .strict()
+  .refine((row) => row.rcvReading === null || row.source === 'sii_rcv', {
+    message: 'rcvReading is only allowed on sii_rcv source snapshots',
+  });
 
 export const PortableObligationRowSchema = EntityScopedMetaSchema.extend({
   id: UuidSchema,
@@ -680,7 +711,7 @@ export const PortablePaymentBatchLifecycleEventRowSchema = EntityScopedMetaSchem
   recordedAt: IsoTimestampSchema,
 }).strict();
 
-export const PortableBankStatementMovementRowSchema = EntityScopedMetaSchema.extend({
+export const PortableBankStatementMovementRowV11Schema = EntityScopedMetaSchema.extend({
   id: UuidSchema,
   sourceSnapshotId: UuidSchema,
   accountKey: z.string().min(1).max(160),
@@ -706,7 +737,24 @@ export const PortableBankStatementMovementRowSchema = EntityScopedMetaSchema.ext
   recordedAt: IsoTimestampSchema,
 }).strict();
 
-export const PortableReconciliationAllocationRowSchema = EntityScopedMetaSchema.extend({
+export const PortableBankStatementMovementRowSchema =
+  PortableBankStatementMovementRowV11Schema.extend({
+    ruts: z
+      .array(
+        z
+          .object({
+            rut: z.string().max(64),
+            source: z.string().max(64),
+          })
+          .strict(),
+      )
+      .nullable(),
+    folios: z.array(z.string().max(128)),
+    invoiceFolios: z.array(z.string().max(128)),
+    reversed: z.boolean(),
+  }).strict();
+
+export const PortableReconciliationAllocationRowV11Schema = EntityScopedMetaSchema.extend({
   id: UuidSchema,
   movementId: UuidSchema.nullable(),
   obligationId: UuidSchema.nullable(),
@@ -735,6 +783,72 @@ export const PortableReconciliationAllocationRowSchema = EntityScopedMetaSchema.
   rationale: z.string().max(1000).nullable(),
   actorRef: HistoricalActorRefSchema,
   supersedesAllocationId: UuidSchema.nullable(),
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableReconciliationAllocationRowSchema =
+  PortableReconciliationAllocationRowV11Schema.extend({
+    resolutionType: z
+      .enum([
+        'assign_obligations',
+        'assign_refund',
+        'confirm_rejection',
+        'mark_non_payable_expense',
+        'assign_supplier_unidentified',
+        'assign_advance',
+      ])
+      .nullable(),
+    reviewSeq: z.number().int().positive().nullable(),
+  })
+    .strict()
+    .refine((row) => row.reviewSeq === null || row.movementId !== null, {
+      message: 'reconciliationAllocations.reviewSeq requires non-null movementId',
+    });
+
+const BankPaymentReasonSchema = z
+  .string()
+  .refine((v) => {
+    const t = v.trim();
+    return t.length >= 3 && t.length <= 500;
+  }, 'Reason must have 3 to 500 non-whitespace characters');
+
+export const PortableBankPaymentReviewRowSchema = EntityScopedMetaSchema.extend({
+  movementId: UuidSchema,
+  seq: z.number().int().positive(),
+  idempotencyKey: UuidSchema,
+  actorRef: HistoricalActorRefSchema,
+  reason: BankPaymentReasonSchema,
+  supplierRut: z.string().max(64).nullable(),
+  remainderReason: BankPaymentReasonSchema.nullable(),
+  isAdvance: z.boolean(),
+  unlistedAdvance: z.boolean(),
+  confirmedDifferentRut: z.boolean(),
+  recordedAt: IsoTimestampSchema,
+})
+  .strict()
+  .refine(
+    (row) =>
+      !row.isAdvance ||
+      (row.supplierRut !== null &&
+        /^[1-9][0-9]{0,8}-[0-9K]$/.test(row.supplierRut) &&
+        row.remainderReason === null),
+    {
+      message: 'Advance bank payment review requires canonical supplierRut and null remainderReason',
+    },
+  )
+  .refine((row) => !row.unlistedAdvance || row.isAdvance, {
+    message: 'unlistedAdvance requires isAdvance = true',
+  })
+  .refine((row) => !row.confirmedDifferentRut || row.isAdvance, {
+    message: 'confirmedDifferentRut requires isAdvance = true',
+  });
+
+export const PortableBankPaymentDismissalRowSchema = EntityScopedMetaSchema.extend({
+  obligationId: UuidSchema,
+  movementId: UuidSchema,
+  reviewSeq: z.number().int().nonnegative(),
+  actorRef: HistoricalActorRefSchema,
+  reason: BankPaymentReasonSchema,
   recordedAt: IsoTimestampSchema,
 }).strict();
 
@@ -794,11 +908,16 @@ const SectionCountsV10Schema = z
   })
   .strict();
 
-const SectionCountsSchema = SectionCountsV10Schema.extend({
+const SectionCountsV11Schema = SectionCountsV10Schema.extend({
   bankStatementMovements: z.number().int().nonnegative(),
   reconciliationAllocations: z.number().int().nonnegative(),
   reconciliationRuns: z.number().int().nonnegative(),
   routineTemplates: z.number().int().nonnegative(),
+}).strict();
+
+const SectionCountsSchema = SectionCountsV11Schema.extend({
+  bankPaymentReviews: z.number().int().nonnegative(),
+  bankPaymentDismissals: z.number().int().nonnegative(),
 }).strict();
 
 const SourceScopeSchema = z
@@ -906,6 +1025,55 @@ export const PortableEntityExportBundleV10Schema = z
   })
   .strict();
 
+const SectionsV11Schema = SectionsV10Schema.extend({
+  sourceSnapshots: z.array(PortableSourceSnapshotRowV11Schema),
+  bankStatementMovements: z.array(PortableBankStatementMovementRowV11Schema),
+  reconciliationAllocations: z.array(PortableReconciliationAllocationRowV11Schema),
+  reconciliationRuns: z.array(PortableReconciliationRunRowSchema),
+  routineTemplates: z.array(PortableRoutineTemplateRowSchema),
+}).strict();
+
+export const PortableEntityExportPayloadV11Schema = z
+  .object({
+    schemaId: z.literal(PORTABLE_EXPORT_SCHEMA_ID),
+    formatVersion: z
+      .object({
+        major: z.literal(PORTABLE_EXPORT_FORMAT_MAJOR),
+        minor: z.literal(1),
+      })
+      .strict(),
+    appVersion: z.string().min(1).max(64),
+    exportedAt: IsoTimestampSchema,
+    sourceScope: SourceScopeSchema,
+    portabilityBoundary: PortabilityBoundarySchema,
+    manifest: z
+      .object({
+        counts: SectionCountsV11Schema,
+      })
+      .strict(),
+    sections: SectionsV11Schema,
+  })
+  .strict();
+
+export const PortableEntityExportBundleV11Schema = z
+  .object({
+    schemaId: z.literal(PORTABLE_EXPORT_SCHEMA_ID),
+    formatVersion: z
+      .object({
+        major: z.literal(PORTABLE_EXPORT_FORMAT_MAJOR),
+        minor: z.literal(1),
+      })
+      .strict(),
+    payload: PortableEntityExportPayloadV11Schema,
+    integrity: z
+      .object({
+        algorithm: z.literal('SHA-256'),
+        payloadSha256: Sha256HexSchema,
+      })
+      .strict(),
+  })
+  .strict();
+
 export const PortableEntityExportPayloadSchema = z
   .object({
     schemaId: z.literal(PORTABLE_EXPORT_SCHEMA_ID),
@@ -924,12 +1092,12 @@ export const PortableEntityExportPayloadSchema = z
         counts: SectionCountsSchema,
       })
       .strict(),
-    sections: SectionsV10Schema.extend({
+    sections: SectionsV11Schema.extend({
       sourceSnapshots: z.array(PortableSourceSnapshotRowSchema),
       bankStatementMovements: z.array(PortableBankStatementMovementRowSchema),
       reconciliationAllocations: z.array(PortableReconciliationAllocationRowSchema),
-      reconciliationRuns: z.array(PortableReconciliationRunRowSchema),
-      routineTemplates: z.array(PortableRoutineTemplateRowSchema),
+      bankPaymentReviews: z.array(PortableBankPaymentReviewRowSchema),
+      bankPaymentDismissals: z.array(PortableBankPaymentDismissalRowSchema),
     }).strict(),
   })
   .strict();
@@ -955,6 +1123,8 @@ export const PortableEntityExportBundleSchema = z
 
 export type PortableEntityExportPayloadV10 = z.infer<typeof PortableEntityExportPayloadV10Schema>;
 export type PortableEntityExportBundleV10 = z.infer<typeof PortableEntityExportBundleV10Schema>;
+export type PortableEntityExportPayloadV11 = z.infer<typeof PortableEntityExportPayloadV11Schema>;
+export type PortableEntityExportBundleV11 = z.infer<typeof PortableEntityExportBundleV11Schema>;
 export type PortableEntityExportPayload = z.infer<typeof PortableEntityExportPayloadSchema>;
 export type PortableEntityExportBundle = z.infer<typeof PortableEntityExportBundleSchema>;
 export type PortableSectionCounts = z.infer<typeof SectionCountsSchema>;
@@ -1252,7 +1422,7 @@ export type PortableBundleValidationResult =
       readonly ok: true;
       readonly bundle: PortableEntityExportBundle;
       readonly payloadSha256: string;
-      readonly sourceFormatVersion: { readonly major: 1; readonly minor: 0 | 1 };
+      readonly sourceFormatVersion: { readonly major: 1; readonly minor: 0 | 1 | 2 };
     }
   | {
       readonly ok: false;
@@ -1359,14 +1529,14 @@ export function validatePortableExportPackageRaw(
   }
   if (
     fv.major !== PORTABLE_EXPORT_FORMAT_MAJOR ||
-    (fv.minor !== 0 && fv.minor !== PORTABLE_EXPORT_FORMAT_MINOR)
+    (fv.minor !== 0 && fv.minor !== 1 && fv.minor !== PORTABLE_EXPORT_FORMAT_MINOR)
   ) {
     return failValidation(
       'INCOMPATIBLE_FORMAT_VERSION',
-      `Incompatible portable export formatVersion ${fv.major}.${fv.minor} (supported: ${PORTABLE_EXPORT_FORMAT_MAJOR}.0, ${PORTABLE_EXPORT_FORMAT_MAJOR}.${PORTABLE_EXPORT_FORMAT_MINOR}).`,
+      `Incompatible portable export formatVersion ${fv.major}.${fv.minor} (supported: ${PORTABLE_EXPORT_FORMAT_MAJOR}.0, ${PORTABLE_EXPORT_FORMAT_MAJOR}.1, ${PORTABLE_EXPORT_FORMAT_MAJOR}.${PORTABLE_EXPORT_FORMAT_MINOR}).`,
     );
   }
-  const sourceFormatMinor: 0 | 1 = fv.minor === 0 ? 0 : 1;
+  const sourceFormatMinor: 0 | 1 | 2 = fv.minor === 0 ? 0 : fv.minor === 1 ? 1 : 2;
 
   // 2. Scan for forbidden non-portable credentials, sessions, permissions, keys, secrets
   const forbiddenHit = containsForbiddenNonPortableMaterial(root);
@@ -1412,7 +1582,11 @@ export function validatePortableExportPackageRaw(
   }
 
   const requiredSectionKeys =
-    sourceFormatMinor === 0 ? PORTABLE_EXPORT_V1_0_SECTION_KEYS : PORTABLE_EXPORT_SECTION_KEYS;
+    sourceFormatMinor === 0
+      ? PORTABLE_EXPORT_V1_0_SECTION_KEYS
+      : sourceFormatMinor === 1
+        ? PORTABLE_EXPORT_V1_1_SECTION_KEYS
+        : PORTABLE_EXPORT_SECTION_KEYS;
   for (const key of requiredSectionKeys) {
     if (!Array.isArray(rawSections[key])) {
       return failValidation(
@@ -1428,7 +1602,7 @@ export function validatePortableExportPackageRaw(
     }
   }
 
-  // 4. Strict Zod validation (preserving exact raw v1.0 payload for SHA-256 verification before upgrading to internal v1.1 representation)
+  // 4. Strict Zod validation (preserving exact raw v1.0/v1.1 payload for SHA-256 verification before upgrading to internal v1.2 representation)
   let bundle: PortableEntityExportBundle;
   let payloadForIntegrityHash: unknown;
   if (sourceFormatMinor === 0) {
@@ -1461,6 +1635,8 @@ export function validatePortableExportPackageRaw(
             reconciliationAllocations: 0,
             reconciliationRuns: 0,
             routineTemplates: 0,
+            bankPaymentReviews: 0,
+            bankPaymentDismissals: 0,
           },
         },
         sections: {
@@ -1468,14 +1644,70 @@ export function validatePortableExportPackageRaw(
           sourceSnapshots: v10.payload.sections.sourceSnapshots.map((snap) => ({
             ...snap,
             currency: 'CLP',
+            rcvReading: null,
           })),
           bankStatementMovements: [],
           reconciliationAllocations: [],
           reconciliationRuns: [],
           routineTemplates: [],
+          bankPaymentReviews: [],
+          bankPaymentDismissals: [],
         },
       },
       integrity: v10.integrity,
+    };
+  } else if (sourceFormatMinor === 1) {
+    const zodResV11 = PortableEntityExportBundleV11Schema.safeParse(root);
+    if (!zodResV11.success) {
+      const firstIssue = zodResV11.error.issues[0];
+      return failValidation(
+        'INVALID_SCHEMA',
+        `Portable export v1.1 failed strict schema validation at ${firstIssue?.path.join('.') || 'root'}: ${firstIssue?.message ?? 'invalid schema'}`,
+      );
+    }
+    const v11 = zodResV11.data;
+    payloadForIntegrityHash = v11.payload;
+    bundle = {
+      schemaId: v11.schemaId,
+      formatVersion: {
+        major: PORTABLE_EXPORT_FORMAT_MAJOR,
+        minor: PORTABLE_EXPORT_FORMAT_MINOR,
+      },
+      payload: {
+        ...v11.payload,
+        formatVersion: {
+          major: PORTABLE_EXPORT_FORMAT_MAJOR,
+          minor: PORTABLE_EXPORT_FORMAT_MINOR,
+        },
+        manifest: {
+          counts: {
+            ...v11.payload.manifest.counts,
+            bankPaymentReviews: 0,
+            bankPaymentDismissals: 0,
+          },
+        },
+        sections: {
+          ...v11.payload.sections,
+          sourceSnapshots: v11.payload.sections.sourceSnapshots.map((snap) => ({
+            ...snap,
+            rcvReading: null,
+          })),
+          bankStatementMovements: v11.payload.sections.bankStatementMovements.map((mov) => ({
+            ...mov,
+            ruts: null,
+            folios: [],
+            invoiceFolios: [],
+            reversed: false,
+          })),
+          reconciliationAllocations: v11.payload.sections.reconciliationAllocations.map((alloc) => ({
+            ...alloc,
+            reviewSeq: null,
+          })),
+          bankPaymentReviews: [],
+          bankPaymentDismissals: [],
+        },
+      },
+      integrity: v11.integrity,
     };
   } else {
     const zodRes = PortableEntityExportBundleSchema.safeParse(root);
@@ -1896,12 +2128,84 @@ export function validatePortableExportPackageRaw(
     seenMovementDedupKeys.add(compositeKey);
   }
 
+  // v1.2 bank payment reviews & dismissals referential integrity checks
+  const nonCreditNoteSuppliers = new Set(
+    sections.obligations.filter((o) => o.documentType !== 'dte_61').map((o) => o.issuerRut),
+  );
+  const reviewMovementSeqKeys = new Set<string>();
+  const reviewIdemKeys = new Set<string>();
+  for (const row of sections.bankPaymentReviews) {
+    if (!movementIds.has(row.movementId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'bankPaymentReviews references missing movementId.',
+      );
+    }
+    const seqKey = `${row.movementId}\u0000${row.seq}`;
+    if (reviewMovementSeqKeys.has(seqKey)) {
+      return failValidation(
+        'INVALID_SCHEMA',
+        'Duplicate (movementId, seq) in bankPaymentReviews.',
+      );
+    }
+    reviewMovementSeqKeys.add(seqKey);
+
+    const idemKey = `${row.idempotencyKey}\u0000${row.movementId}`;
+    if (reviewIdemKeys.has(idemKey)) {
+      return failValidation(
+        'INVALID_SCHEMA',
+        'Duplicate (idempotencyKey, movementId) in bankPaymentReviews.',
+      );
+    }
+    reviewIdemKeys.add(idemKey);
+
+    if (row.supplierRut !== null && !row.isAdvance && !nonCreditNoteSuppliers.has(row.supplierRut)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'bankPaymentReviews supplierRut does not match any non-credit-note obligation in bundle.',
+      );
+    }
+  }
+
+  const seenDismissalKeys = new Set<string>();
+  for (const row of sections.bankPaymentDismissals) {
+    if (!obligationIds.has(row.obligationId) || !movementIds.has(row.movementId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'bankPaymentDismissals references missing obligationId or movementId.',
+      );
+    }
+    if (row.reviewSeq > 0 && !reviewMovementSeqKeys.has(`${row.movementId}\u0000${row.reviewSeq}`)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'bankPaymentDismissals references missing (movementId, reviewSeq) in bankPaymentReviews.',
+      );
+    }
+    const dismissalKey = `${row.obligationId}\u0000${row.movementId}\u0000${row.reviewSeq}`;
+    if (seenDismissalKeys.has(dismissalKey)) {
+      return failValidation(
+        'INVALID_SCHEMA',
+        'Duplicate (obligationId, movementId, reviewSeq) in bankPaymentDismissals.',
+      );
+    }
+    seenDismissalKeys.add(dismissalKey);
+  }
+
   const allocationSupersedesMap = new Map<string, string>();
   for (const row of sections.reconciliationAllocations) {
     if (row.movementId && !movementIds.has(row.movementId)) {
       return failValidation(
         'DANGLING_REFERENCE',
         'reconciliationAllocations references missing movementId.',
+      );
+    }
+    if (
+      row.reviewSeq !== null &&
+      (!row.movementId || !reviewMovementSeqKeys.has(`${row.movementId}\u0000${row.reviewSeq}`))
+    ) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'reconciliationAllocations references missing (movementId, reviewSeq) in bankPaymentReviews.',
       );
     }
     if (row.obligationId && !obligationIds.has(row.obligationId)) {
@@ -2018,6 +2322,7 @@ export interface InstallationSourceCutSummary {
   readonly windowStart: string | null;
   readonly windowEnd: string | null;
   readonly accountKey: string | null;
+  readonly rcvReadingDigestSha256?: string | null;
 }
 
 export interface InstallationReconciliationMovementSummary {
@@ -2028,6 +2333,7 @@ export interface InstallationReconciliationMovementSummary {
   readonly movementKind: string;
   readonly amountClp: number;
   readonly postedAt: string;
+  readonly reversed?: boolean;
 }
 
 export interface InstallationReconciliationAllocationSummary {
@@ -2039,6 +2345,27 @@ export interface InstallationReconciliationAllocationSummary {
   readonly obligationBusinessKey: string | null;
   readonly movementDedupKey: string | null;
   readonly hasSupersedes: boolean;
+  readonly hasReviewSeq?: boolean;
+}
+
+export interface InstallationBankPaymentReviewSummary {
+  readonly movementDedupKey: string;
+  readonly idempotencyKey: string;
+  readonly reason: string;
+  readonly supplierRut: string | null;
+  readonly remainderReason: string | null;
+  readonly isAdvance: boolean;
+  readonly unlistedAdvance: boolean;
+  readonly confirmedDifferentRut: boolean;
+  readonly recordedAt: string;
+}
+
+export interface InstallationBankPaymentDismissalSummary {
+  readonly obligationBusinessKey: string;
+  readonly movementDedupKey: string;
+  readonly hasReviewSeq: boolean;
+  readonly reason: string;
+  readonly recordedAt: string;
 }
 
 export interface InstallationReconciliationRunSummary {
@@ -2109,6 +2436,8 @@ export interface InstallationDomainSnapshot {
   readonly reconciliationAllocations?: readonly InstallationReconciliationAllocationSummary[];
   readonly reconciliationRuns?: readonly InstallationReconciliationRunSummary[];
   readonly routineTemplates?: readonly InstallationRoutineTemplateSummary[];
+  readonly bankPaymentReviews?: readonly InstallationBankPaymentReviewSummary[];
+  readonly bankPaymentDismissals?: readonly InstallationBankPaymentDismissalSummary[];
   readonly activePermissionsCount: number;
   readonly activeMcpKeysCount: number;
 }
@@ -2125,6 +2454,8 @@ export interface CrossInstallationParityResult {
     readonly reconciliationAllocations: number;
     readonly reconciliationRuns: number;
     readonly routineTemplates: number;
+    readonly bankPaymentReviews: number;
+    readonly bankPaymentDismissals: number;
   };
 }
 
@@ -2163,11 +2494,15 @@ export function compareInstallationSnapshots(
 
   const sortCuts = (cuts: readonly InstallationSourceCutSummary[]) =>
     [...cuts]
-      .map((c) => ({ ...c, currency: c.currency ?? 'CLP' }))
+      .map((c) => ({
+        ...c,
+        currency: c.currency ?? 'CLP',
+        rcvReadingDigestSha256: c.rcvReadingDigestSha256 ?? null,
+      }))
       .sort((a, b) =>
         compareCodeUnits(
-          `${a.source}|${a.currency}|${a.effectiveAt}|${a.payloadSha256}|${a.validUntil}`,
-          `${b.source}|${b.currency}|${b.effectiveAt}|${b.payloadSha256}|${b.validUntil}`,
+          `${a.source}|${a.currency}|${a.effectiveAt}|${a.payloadSha256}|${a.validUntil}|${a.rcvReadingDigestSha256 ?? ''}`,
+          `${b.source}|${b.currency}|${b.effectiveAt}|${b.payloadSha256}|${b.validUntil}|${b.rcvReadingDigestSha256 ?? ''}`,
         ),
       );
   const sCuts = sortCuts(source.sourcesAndCuts);
@@ -2217,12 +2552,14 @@ export function compareInstallationSnapshots(
   }
 
   const sortMovements = (rows: readonly InstallationReconciliationMovementSummary[] = []) =>
-    [...rows].sort((a, b) =>
-      compareCodeUnits(
-        `${a.accountKey}|${a.currency}|${a.dedupKey}`,
-        `${b.accountKey}|${b.currency}|${b.dedupKey}`,
-      ),
-    );
+    [...rows]
+      .map((m) => ({ ...m, reversed: m.reversed ?? false }))
+      .sort((a, b) =>
+        compareCodeUnits(
+          `${a.accountKey}|${a.currency}|${a.dedupKey}`,
+          `${b.accountKey}|${b.currency}|${b.dedupKey}`,
+        ),
+      );
   const sMovements = sortMovements(source.reconciliationMovements);
   const rMovements = sortMovements(restored.reconciliationMovements);
   if (canonicalizePortableJson(sMovements) !== canonicalizePortableJson(rMovements)) {
@@ -2232,12 +2569,14 @@ export function compareInstallationSnapshots(
   }
 
   const sortAllocations = (rows: readonly InstallationReconciliationAllocationSummary[] = []) =>
-    [...rows].sort((a, b) =>
-      compareCodeUnits(
-        `${a.movementDedupKey ?? ''}|${a.obligationBusinessKey ?? ''}|${a.allocationKind}|${a.matchRule}|${a.allocatedAmountClp}|${a.resolutionType ?? ''}|${a.causeCode}|${a.hasSupersedes}`,
-        `${b.movementDedupKey ?? ''}|${b.obligationBusinessKey ?? ''}|${b.allocationKind}|${b.matchRule}|${b.allocatedAmountClp}|${b.resolutionType ?? ''}|${b.causeCode}|${b.hasSupersedes}`,
-      ),
-    );
+    [...rows]
+      .map((a) => ({ ...a, hasReviewSeq: a.hasReviewSeq ?? false }))
+      .sort((a, b) =>
+        compareCodeUnits(
+          `${a.movementDedupKey ?? ''}|${a.obligationBusinessKey ?? ''}|${a.allocationKind}|${a.matchRule}|${a.allocatedAmountClp}|${a.resolutionType ?? ''}|${a.causeCode}|${a.hasSupersedes}|${a.hasReviewSeq}`,
+          `${b.movementDedupKey ?? ''}|${b.obligationBusinessKey ?? ''}|${b.allocationKind}|${b.matchRule}|${b.allocatedAmountClp}|${b.resolutionType ?? ''}|${b.causeCode}|${b.hasSupersedes}|${b.hasReviewSeq}`,
+        ),
+      );
   const sAllocations = sortAllocations(source.reconciliationAllocations);
   const rAllocations = sortAllocations(restored.reconciliationAllocations);
   if (canonicalizePortableJson(sAllocations) !== canonicalizePortableJson(rAllocations)) {
@@ -2277,6 +2616,36 @@ export function compareInstallationSnapshots(
     );
   }
 
+  const sortReviews = (rows: readonly InstallationBankPaymentReviewSummary[] = []) =>
+    [...rows].sort((a, b) =>
+      compareCodeUnits(
+        `${a.movementDedupKey}|${a.recordedAt}|${a.idempotencyKey}`,
+        `${b.movementDedupKey}|${b.recordedAt}|${b.idempotencyKey}`,
+      ),
+    );
+  const sReviews = sortReviews(source.bankPaymentReviews);
+  const rReviews = sortReviews(restored.bankPaymentReviews);
+  if (canonicalizePortableJson(sReviews) !== canonicalizePortableJson(rReviews)) {
+    differences.push(
+      `bankPaymentReviews mismatch (source=${sReviews.length}, restored=${rReviews.length})`,
+    );
+  }
+
+  const sortDismissals = (rows: readonly InstallationBankPaymentDismissalSummary[] = []) =>
+    [...rows].sort((a, b) =>
+      compareCodeUnits(
+        `${a.obligationBusinessKey}|${a.movementDedupKey}|${a.hasReviewSeq}|${a.recordedAt}`,
+        `${b.obligationBusinessKey}|${b.movementDedupKey}|${b.hasReviewSeq}|${b.recordedAt}`,
+      ),
+    );
+  const sDismissals = sortDismissals(source.bankPaymentDismissals);
+  const rDismissals = sortDismissals(restored.bankPaymentDismissals);
+  if (canonicalizePortableJson(sDismissals) !== canonicalizePortableJson(rDismissals)) {
+    differences.push(
+      `bankPaymentDismissals mismatch (source=${sDismissals.length}, restored=${rDismissals.length})`,
+    );
+  }
+
   return {
     parityPassed: differences.length === 0,
     differences,
@@ -2289,6 +2658,8 @@ export function compareInstallationSnapshots(
       reconciliationAllocations: sAllocations.length,
       reconciliationRuns: sRuns.length,
       routineTemplates: sTemplates.length,
+      bankPaymentReviews: sReviews.length,
+      bankPaymentDismissals: sDismissals.length,
     },
   };
 }

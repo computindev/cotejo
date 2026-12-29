@@ -751,7 +751,7 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
     const bundle = await exportPortableEntityBundle(runtimePool, scopeSrc, {
       appVersion: '0.2.0-test',
     });
-    expect(bundle.formatVersion).toEqual({ major: 1, minor: 1 });
+    expect(bundle.formatVersion).toEqual({ major: 1, minor: 2 });
     expect(bundle.payload.sections.sourceSnapshots.some((s) => s.currency === 'USD')).toBe(true);
     expect(bundle.payload.sections.bankStatementMovements.length).toBe(1);
     expect(bundle.payload.sections.reconciliationAllocations.length).toBe(2);

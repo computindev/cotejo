@@ -41,6 +41,8 @@ export interface ClaimWindowItem {
   isCeded: boolean;
   linkedCreditNoteCount: number;
   latestAssessment: ClaimWindowLatestAssessment | null;
+  /** Verdict recalculated now; `latestAssessment` is the one last recorded. */
+  live: Pick<ClaimWindowAssessment, 'result' | 'reasonCode' | 'summary'>;
 }
 
 export interface ClaimWindowStatusList {
@@ -560,6 +562,11 @@ async function queryClaimWindowItemsInTx(
       isCeded: evaluated.isCeded,
       linkedCreditNoteCount: evaluated.linkedCreditNoteIds.length,
       latestAssessment: assByObligation.get(obligation.id) ?? null,
+      live: {
+        result: evaluated.result,
+        reasonCode: evaluated.reasonCode,
+        summary: evaluated.summary,
+      },
     };
 
     return { item, liveResult: evaluated.result };

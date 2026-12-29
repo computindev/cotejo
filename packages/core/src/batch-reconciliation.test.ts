@@ -5,6 +5,7 @@ import {
   computeEffectiveAllocationTotals,
   evaluateBatchReconciliationDossiers,
   matchStatementMovementsToBatchesAndObligations,
+  selectEffectiveAllocations,
   type ExportedBatchForReconciliation,
   type PersistedAllocationRecord,
   type StatementMovementRecord,
@@ -4709,5 +4710,218 @@ describe('Property-based invariants for batch-reconciliation (fast-check)', () =
       ),
       { numRuns: 150 },
     );
+  });
+
+  it('applies bank-payment review replacement semantics (A->B move, expense, grouped splits) across dossiers, control totals, and subsequent statement matching', () => {
+    const oblA = makeObligation({ id: 'obl-a', folio: '101', amountClp: 100_000 });
+    const oblB = makeObligation({ id: 'obl-b', folio: '102', amountClp: 100_000 });
+    const oblG1 = makeObligation({ id: 'obl-g1', folio: '201', amountClp: 60_000 });
+    const oblG2 = makeObligation({ id: 'obl-g2', folio: '202', amountClp: 40_000 });
+
+    const snap: StatementScopeSnapshot = {
+      id: 'snap-1',
+      accountKey: 'acct-1',
+      currency: 'CLP',
+      status: 'complete',
+      windowStart: T0,
+      windowEnd: T3,
+      effectiveAt: T2,
+      validUntil: VALID_FUTURE,
+      recordedAt: T2,
+    };
+
+    const movSingle: StatementMovementRecord = {
+      id: 'mov-single',
+      sourceSnapshotId: 'snap-1',
+      accountKey: 'acct-1',
+      currency: 'CLP',
+      fitId: 'FIT-SINGLE',
+      dedupKey: 'fitId:FIT-SINGLE',
+      direction: 'outflow',
+      movementKind: 'payment_outflow',
+      amountClp: 100_000,
+      postedAt: T1,
+      counterpartyRut: '76111222-8',
+      counterpartyName: 'Proveedor Test',
+      description: 'TEF 101',
+      referenceFolio: '101',
+      recordedAt: T1,
+    };
+
+    const movGrouped: StatementMovementRecord = {
+      id: 'mov-grouped',
+      sourceSnapshotId: 'snap-1',
+      accountKey: 'acct-1',
+      currency: 'CLP',
+      fitId: 'FIT-GROUPED',
+      dedupKey: 'fitId:FIT-GROUPED',
+      direction: 'outflow',
+      movementKind: 'grouped_payment_outflow',
+      amountClp: 100_000,
+      postedAt: T1,
+      counterpartyRut: '76111222-8',
+      counterpartyName: 'Proveedor Test',
+      description: 'TEF agrupada 201+202',
+      referenceFolio: null,
+      recordedAt: T1,
+    };
+
+    // Initial auto allocations: movSingle -> oblA; movGrouped -> oblG1 (60k) + oblG2 (40k)
+    const initialAllocs: PersistedAllocationRecord[] = [
+      {
+        id: 'alloc-a',
+        movementId: movSingle.id,
+        obligationId: oblA.id,
+        batchId: null,
+        allocationKind: 'payment_match',
+        matchRule: 'unique_folio_and_rut',
+        allocatedAmountClp: 100_000,
+        candidateObligationIds: [oblA.id],
+        ambiguityReason: null,
+        resolutionType: null,
+        causeCode: 'AUTO_MATCH',
+        rationale: null,
+        actorId: 'system',
+        supersedesAllocationId: null,
+        reviewSeq: null,
+        recordedAt: T1,
+      },
+      {
+        id: 'alloc-g1',
+        movementId: movGrouped.id,
+        obligationId: oblG1.id,
+        batchId: null,
+        allocationKind: 'grouped_payment_split',
+        matchRule: 'unique_supplier_grouped_payment',
+        allocatedAmountClp: 60_000,
+        candidateObligationIds: [oblG1.id],
+        ambiguityReason: null,
+        resolutionType: null,
+        causeCode: 'AUTO_GROUPED',
+        rationale: null,
+        actorId: 'system',
+        supersedesAllocationId: null,
+        reviewSeq: null,
+        recordedAt: T1,
+      },
+      {
+        id: 'alloc-g2',
+        movementId: movGrouped.id,
+        obligationId: oblG2.id,
+        batchId: null,
+        allocationKind: 'grouped_payment_split',
+        matchRule: 'unique_supplier_grouped_payment',
+        allocatedAmountClp: 40_000,
+        candidateObligationIds: [oblG2.id],
+        ambiguityReason: null,
+        resolutionType: null,
+        causeCode: 'AUTO_GROUPED',
+        rationale: null,
+        actorId: 'system',
+        supersedesAllocationId: null,
+        reviewSeq: null,
+        recordedAt: T1,
+      },
+    ];
+
+    // Human reviews:
+    // 1) Move movSingle from oblA -> oblB (reviewSeq = 1)
+    // 2) Mark movGrouped (both splits G1 & G2) as mark_non_payable_expense (reviewSeq = 1;
+    //    supersedesAllocationId only links to one of the splits, matching reviewBankPayments)
+    const afterReviews: PersistedAllocationRecord[] = [
+      ...initialAllocs,
+      {
+        id: 'alloc-move-b',
+        movementId: movSingle.id,
+        obligationId: oblB.id,
+        batchId: null,
+        allocationKind: 'human_resolution',
+        matchRule: 'human_bank_payment_review',
+        allocatedAmountClp: 100_000,
+        candidateObligationIds: [],
+        ambiguityReason: null,
+        resolutionType: 'assign_obligations',
+        causeCode: 'BANK_REVIEW_ASSIGNED',
+        rationale: 'Corregido a factura 102',
+        actorId: 'cfo@test',
+        supersedesAllocationId: 'alloc-a',
+        reviewSeq: 1,
+        recordedAt: T2,
+      },
+      {
+        id: 'alloc-grouped-expense',
+        movementId: movGrouped.id,
+        obligationId: null,
+        batchId: null,
+        allocationKind: 'human_resolution',
+        matchRule: 'human_bank_payment_review',
+        allocatedAmountClp: 0,
+        candidateObligationIds: [],
+        ambiguityReason: null,
+        resolutionType: 'mark_non_payable_expense',
+        causeCode: 'BANK_REVIEW_NON_INVOICE_EXPENSE',
+        rationale: 'Gasto no facturable',
+        actorId: 'cfo@test',
+        supersedesAllocationId: 'alloc-g2',
+        reviewSeq: 1,
+        recordedAt: T2,
+      },
+    ];
+
+    const effective = selectEffectiveAllocations(afterReviews);
+    expect(effective.map((a) => a.id).sort()).toEqual(['alloc-grouped-expense', 'alloc-move-b']);
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB, oblG1, oblG2],
+      creditNotes: [],
+      exportedBatches: [],
+      snapshots: [snap],
+      movements: [movSingle, movGrouped],
+      allocations: afterReviews,
+      evaluatedAt: T2,
+    });
+    const byId = new Map(evaluated.dossiers.map((d) => [d.obligationId, d]));
+    expect(byId.get(oblA.id)!.netPaidClp).toBe(0);
+    expect(byId.get(oblA.id)!.remainingBalanceClp).toBe(100_000);
+    expect(byId.get(oblA.id)!.status).not.toBe('paid');
+    expect(byId.get(oblB.id)!.netPaidClp).toBe(100_000);
+    expect(byId.get(oblB.id)!.status).toBe('paid');
+    expect(byId.get(oblG1.id)!.netPaidClp).toBe(0);
+    expect(byId.get(oblG1.id)!.status).not.toBe('paid');
+    expect(byId.get(oblG2.id)!.netPaidClp).toBe(0);
+    expect(byId.get(oblG2.id)!.status).not.toBe('paid');
+    expect(evaluated.controlTotalsByAccount[0]!.allocatedPaymentsClp).toBe(100_000);
+    expect(evaluated.controlTotalsByAccount[0]!.unallocatedOutflowsClp).toBe(0);
+
+    // Subsequent statement arrives paying oblA -> matcher MUST recognize oblA is unpaid and match it
+    // while NOT re-matching movSingle or movGrouped!
+    const movRepayA: StatementMovementRecord = {
+      id: 'mov-repay-a',
+      sourceSnapshotId: 'snap-1',
+      accountKey: 'acct-1',
+      currency: 'CLP',
+      fitId: 'FIT-REPAY-A',
+      dedupKey: 'fitId:FIT-REPAY-A',
+      direction: 'outflow',
+      movementKind: 'payment_outflow',
+      amountClp: 100_000,
+      postedAt: T3,
+      counterpartyRut: '76111222-8',
+      counterpartyName: 'Proveedor Test',
+      description: 'TEF 101 nuevo pago',
+      referenceFolio: '101',
+      recordedAt: T3,
+    };
+    const nextProposals = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblG1, oblG2],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: afterReviews,
+      newMovements: [movSingle, movGrouped, movRepayA],
+    });
+    expect(nextProposals).toHaveLength(1);
+    expect(nextProposals[0]!.movementId).toBe(movRepayA.id);
+    expect(nextProposals[0]!.obligationId).toBe(oblA.id);
+    expect(nextProposals[0]!.allocatedAmountClp).toBe(100_000);
   });
 });

@@ -751,6 +751,7 @@ export function createCotejoApp(options: CreateServerOptions) {
         source: body.data.source,
         recordedBy: session.actorId,
         ...(body.data.filename ? { filename: body.data.filename } : {}),
+        ...(body.data.downloadedAt ? { downloadedAt: body.data.downloadedAt } : {}),
         effectiveAt: downloadTime.effectiveAt,
         validUntil: new Date(downloadTime.effectiveAt.getTime() + SNAPSHOT_TTL_MS),
         attestFreshDownload: body.data.attestFreshDownload,

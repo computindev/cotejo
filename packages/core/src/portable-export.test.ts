@@ -79,6 +79,8 @@ function buildValidPayload(): PortableEntityExportPayload {
         reconciliationAllocations: 0,
         reconciliationRuns: 0,
         routineTemplates: 0,
+        bankPaymentReviews: 0,
+        bankPaymentDismissals: 0,
       },
     },
     sections: {
@@ -138,6 +140,7 @@ function buildValidPayload(): PortableEntityExportPayload {
           windowEnd: '2026-12-28T23:59:59.000Z',
           accountKey: null,
           recordedByRef: anonymizeHistoricalActorRef('upload:owner-a'),
+          rcvReading: null,
         },
       ],
       obligations: [
@@ -244,6 +247,8 @@ function buildValidPayload(): PortableEntityExportPayload {
       reconciliationAllocations: [],
       reconciliationRuns: [],
       routineTemplates: [],
+      bankPaymentReviews: [],
+      bankPaymentDismissals: [],
     },
   };
 }
@@ -304,8 +309,8 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
       ok: false,
       code: 'INCOMPATIBLE_FORMAT_VERSION',
     });
-    const v12 = { ...sealed, formatVersion: { major: 1, minor: 2 } };
-    expect(validatePortableExportPackageRaw(JSON.stringify(v12))).toMatchObject({
+    const v13 = { ...sealed, formatVersion: { major: 1, minor: 3 } };
+    expect(validatePortableExportPackageRaw(JSON.stringify(v13))).toMatchObject({
       ok: false,
       code: 'INCOMPATIBLE_FORMAT_VERSION',
     });
@@ -466,6 +471,7 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
       windowEnd: '2026-12-28T23:59:59.000Z',
       accountKey: null,
       recordedByRef: anonymizeHistoricalActorRef('upload:owner-a'),
+      rcvReading: null,
     });
     invalidatedByNewerPartial.manifest.counts.sourceSnapshots = 2;
     expect(
@@ -478,30 +484,36 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
     expect(PORTABLE_EXPORT_MAX_BYTES).toBe(8 * 1024 * 1024);
   });
 
-  it('supports backward-compatible v1.0 bundles and enforces 019/020 integrity, cycles, and forbidden keys in v1.1', () => {
-    // 1. Legacy v1.0 bundle (21 sections, no sourceSnapshots[].currency) passes SHA-256 & normalizes cleanly
-    const v11Payload = buildValidPayload();
+  it('supports backward-compatible v1.0 and v1.1 bundles and enforces 019/020/v1.2 integrity, cycles, and forbidden keys', () => {
+    // 1. Legacy v1.0 bundle (21 sections, no sourceSnapshots[].currency or rcvReading) passes SHA-256 & normalizes cleanly
+    const v12Payload = buildValidPayload();
     const {
       bankStatementMovements: _m,
       reconciliationAllocations: _a,
       reconciliationRuns: _r,
       routineTemplates: _t,
+      bankPaymentReviews: _br,
+      bankPaymentDismissals: _bd,
       ...v10SectionsBase
-    } = v11Payload.sections;
+    } = v12Payload.sections;
     const {
       bankStatementMovements: _mc,
       reconciliationAllocations: _ac,
       reconciliationRuns: _rc,
       routineTemplates: _tc,
+      bankPaymentReviews: _brc,
+      bankPaymentDismissals: _bdc,
       ...v10Counts
-    } = v11Payload.manifest.counts;
+    } = v12Payload.manifest.counts;
     const v10Payload = {
-      ...v11Payload,
+      ...v12Payload,
       formatVersion: { major: 1, minor: 0 },
       manifest: { counts: v10Counts },
       sections: {
         ...v10SectionsBase,
-        sourceSnapshots: v10SectionsBase.sourceSnapshots.map(({ currency: _c, ...rest }) => rest),
+        sourceSnapshots: v10SectionsBase.sourceSnapshots.map(
+          ({ currency: _c, rcvReading: _rr, ...rest }) => rest,
+        ),
       },
     };
     const v10Bundle = {
@@ -518,10 +530,53 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
     if (v10Res.ok) {
       expect(v10Res.sourceFormatVersion).toEqual({ major: 1, minor: 0 });
       expect(v10Res.bundle.payload.sections.sourceSnapshots[0]!.currency).toBe('CLP');
+      expect(v10Res.bundle.payload.sections.sourceSnapshots[0]!.rcvReading).toBeNull();
       expect(v10Res.bundle.payload.sections.bankStatementMovements).toEqual([]);
       expect(v10Res.bundle.payload.sections.reconciliationAllocations).toEqual([]);
       expect(v10Res.bundle.payload.sections.reconciliationRuns).toEqual([]);
       expect(v10Res.bundle.payload.sections.routineTemplates).toEqual([]);
+      expect(v10Res.bundle.payload.sections.bankPaymentReviews).toEqual([]);
+      expect(v10Res.bundle.payload.sections.bankPaymentDismissals).toEqual([]);
+    }
+
+    // 1b. Legacy v1.1 bundle (25 sections, no rcvReading / bankPaymentReviews / bankPaymentDismissals) passes SHA-256 & normalizes cleanly
+    const {
+      bankPaymentReviews: _br11,
+      bankPaymentDismissals: _bd11,
+      ...v11SectionsBase
+    } = v12Payload.sections;
+    const {
+      bankPaymentReviews: _brc11,
+      bankPaymentDismissals: _bdc11,
+      ...v11Counts
+    } = v12Payload.manifest.counts;
+    const v11Payload = {
+      ...v12Payload,
+      formatVersion: { major: 1, minor: 1 },
+      manifest: { counts: v11Counts },
+      sections: {
+        ...v11SectionsBase,
+        sourceSnapshots: v11SectionsBase.sourceSnapshots.map(
+          ({ rcvReading: _rr, ...rest }) => rest,
+        ),
+      },
+    };
+    const v11Bundle = {
+      schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+      formatVersion: { major: 1, minor: 1 },
+      payload: v11Payload,
+      integrity: {
+        algorithm: 'SHA-256' as const,
+        payloadSha256: sha256HexPure(canonicalizePortableJson(v11Payload)),
+      },
+    };
+    const v11Res = validatePortableExportPackageRaw(JSON.stringify(v11Bundle));
+    expect(v11Res.ok).toBe(true);
+    if (v11Res.ok) {
+      expect(v11Res.sourceFormatVersion).toEqual({ major: 1, minor: 1 });
+      expect(v11Res.bundle.payload.sections.sourceSnapshots[0]!.rcvReading).toBeNull();
+      expect(v11Res.bundle.payload.sections.bankPaymentReviews).toEqual([]);
+      expect(v11Res.bundle.payload.sections.bankPaymentDismissals).toEqual([]);
     }
 
     // 2. 019 reconciliationAllocations supersedesAllocationId cycle is rejected
@@ -548,6 +603,10 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
       counterpartyName: 'Proveedor Sintetico SpA '.repeat(20),
       description: 'Pago factura 8001 '.repeat(40),
       referenceFolio: '8001',
+      ruts: [{ rut: '76555444-6', source: 'column' }],
+      folios: ['8001'],
+      invoiceFolios: ['8001'],
+      reversed: false,
       recordedAt: '2026-12-28T09:31:00.000Z',
     });
     cyclicAlloc.sections.reconciliationAllocations.push(
@@ -564,6 +623,7 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
         candidateObligationIds: [OBL_1],
         ambiguityReason: 'two_candidates',
         resolutionType: null,
+        reviewSeq: null,
         causeCode: 'AMBIGUOUS_OUTFLOW',
         rationale: null,
         actorRef: anonymizeHistoricalActorRef('system'),
@@ -583,6 +643,7 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
         candidateObligationIds: [OBL_1],
         ambiguityReason: null,
         resolutionType: 'assign_obligations',
+        reviewSeq: null,
         causeCode: 'HUMAN_ASSIGNED',
         rationale: 'Verified',
         actorRef: anonymizeHistoricalActorRef('owner-a@install-a.test'),
@@ -618,6 +679,10 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
         counterpartyName: '',
         description: '',
         referenceFolio: null,
+        ruts: null,
+        folios: [],
+        invoiceFolios: [],
+        reversed: false,
         recordedAt: '2026-12-28T09:31:00.000Z',
       },
       {
@@ -639,6 +704,10 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
         counterpartyName: '',
         description: '',
         referenceFolio: null,
+        ruts: null,
+        folios: [],
+        invoiceFolios: [],
+        reversed: false,
         recordedAt: '2026-12-28T09:32:00.000Z',
       },
     );
@@ -646,6 +715,49 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
     expect(
       validatePortableExportPackageRaw(JSON.stringify(sealPortableExportPayload(dupMov))),
     ).toMatchObject({ ok: false, code: 'INVALID_SCHEMA' });
+
+    // 3b. v1.2 dangling reviewSeq on bankPaymentDismissals & reconciliationAllocations rejected
+    const danglingDismissal = buildValidPayload();
+    danglingDismissal.sections.bankStatementMovements.push({
+      sourceTenantId: TENANT_A,
+      sourceLegalEntityId: ENTITY_A,
+      id: movId,
+      sourceSnapshotId: SNAP_1,
+      accountKey: 'acct-clp',
+      currency: 'CLP',
+      fitId: 'FIT-1',
+      dedupKey: 'dedup-1',
+      rawHash: null,
+      occurrenceIndex: 0,
+      direction: 'outflow',
+      movementKind: 'payment_outflow',
+      amountClp: 1_250_000,
+      postedAt: '2026-12-28T09:30:00.000Z',
+      counterpartyRut: '76555444-6',
+      counterpartyName: 'Proveedor Sintetico SpA',
+      description: 'Pago factura 8001',
+      referenceFolio: '8001',
+      ruts: [{ rut: '76555444-6', source: 'column' }],
+      folios: ['8001'],
+      invoiceFolios: ['8001'],
+      reversed: false,
+      recordedAt: '2026-12-28T09:31:00.000Z',
+    });
+    danglingDismissal.sections.bankPaymentDismissals.push({
+      sourceTenantId: TENANT_A,
+      sourceLegalEntityId: ENTITY_A,
+      obligationId: OBL_1,
+      movementId: movId,
+      reviewSeq: 99,
+      actorRef: anonymizeHistoricalActorRef('owner-a@install-a.test'),
+      reason: 'No corresponde a esta factura',
+      recordedAt: '2026-12-28T09:35:00.000Z',
+    });
+    danglingDismissal.manifest.counts.bankStatementMovements = 1;
+    danglingDismissal.manifest.counts.bankPaymentDismissals = 1;
+    expect(
+      validatePortableExportPackageRaw(JSON.stringify(sealPortableExportPayload(danglingDismissal))),
+    ).toMatchObject({ ok: false, code: 'DANGLING_REFERENCE' });
 
     // 4. 020 non-portable keys (entity_invitations, entity_sync_heartbeats, external_notice_dispatches) rejected
     const baseBundle = sealPortableExportPayload(buildValidPayload());

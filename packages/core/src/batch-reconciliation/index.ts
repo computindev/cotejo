@@ -22,6 +22,8 @@ export {
 export { classifyBankMovementKind } from './helpers.js';
 export {
   computeEffectiveAllocationTotals,
+  isPaymentAllocation,
+  selectEffectiveAllocations,
   type EffectiveAllocationTotals,
 } from './allocation-totals.js';
 export {

@@ -1,6 +1,9 @@
 import type { Obligation } from '../types.js';
 import type { CreditNoteAdjustment } from '../reconcile-payments.js';
-import { computeEffectiveAllocationTotals } from './allocation-totals.js';
+import {
+  computeEffectiveAllocationTotals,
+  selectEffectiveAllocations,
+} from './allocation-totals.js';
 import {
   GROUPED_BATCH_RE,
   extractFolioFromMemo,
@@ -173,20 +176,13 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
   const runningAllocsByObl = new Map<string, RunningAlloc[]>();
   const allocatedMovementIds = new Set<string>();
   const allocatedBatchIds = new Set<string>();
-  const supersededAllocationIds = new Set<string>();
-  for (const alloc of input.existingAllocations) {
-    if (alloc.supersedesAllocationId) {
-      supersededAllocationIds.add(alloc.supersedesAllocationId);
-    }
-  }
+  const effectiveExistingAllocations = selectEffectiveAllocations(input.existingAllocations);
   const activeHoldByMovementId = new Map<string, PersistedAllocationRecord>();
 
-  for (const alloc of input.existingAllocations) {
+  for (const alloc of effectiveExistingAllocations) {
     if (alloc.movementId) {
       if (alloc.allocationKind === 'ambiguous_hold') {
-        if (!supersededAllocationIds.has(alloc.id)) {
-          activeHoldByMovementId.set(alloc.movementId, alloc);
-        }
+        activeHoldByMovementId.set(alloc.movementId, alloc);
       } else {
         allocatedMovementIds.add(alloc.movementId);
       }
@@ -429,7 +425,7 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
   const baseAllocs: Array<{ alloc: RunningAlloc; rawAlloc: PersistedAllocationRecord }> = [];
   const reimportedAllocs: ReimportedAllocEntry[] = [];
 
-  for (const alloc of input.existingAllocations) {
+  for (const alloc of effectiveExistingAllocations) {
     if (!alloc.obligationId) continue;
     const matchedMov = alloc.movementId ? newMovementsById.get(alloc.movementId) : undefined;
     if (!matchedMov) {
@@ -506,7 +502,8 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
       const isGroupedSplit =
         rawAlloc.allocationKind === 'grouped_payment_split' ||
         (rawAlloc.allocationKind === 'human_resolution' &&
-          rawAlloc.resolutionType === 'assign_obligations');
+          (rawAlloc.resolutionType === 'assign_obligations' ||
+            (rawAlloc.resolutionType === 'assign_advance' && rawAlloc.allocatedAmountClp > 0)));
       recordOne(alloc, rawAlloc.obligationId, isGroupedSplit);
     }
 

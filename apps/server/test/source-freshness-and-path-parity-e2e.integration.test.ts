@@ -483,16 +483,19 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
     const expired26hAgo = new Date(now.getTime() - 26 * HOUR_MS).toISOString();
     const freshNow = now.toISOString();
 
+    const issuedMonth = issuedDate.toISOString().slice(0, 7).replace('-', '');
+
     // --- A. RPETC expired -> re-upload old bytes without fresh attestation -> 409 (0 bytes CSV) on BOTH paths ---
     for (const mode of ['guided', 'api'] as const) {
       const rut = mode === 'guided' ? '77.520.001-4' : '77.520.002-2';
       const rutPlain = rut.replace(/\./g, '');
       const co = await createSyntheticCompany(`Expired RPETC ${mode}`, rut);
       const rcvCsv = buildRcvCsv('7910', 800_000, issuedDate);
+      const rcvFile = `RCV_COMPRA_REGISTRO_${rutPlain}_${issuedMonth}.csv`;
       const rpetcTxt = buildRpetcTxt({ holderRut: rutPlain, from: fromDate, to: toDate });
 
       if (mode === 'guided') {
-        await co.guidedUpload('compras.csv', rcvCsv, { downloadedAt: freshNow });
+        await co.guidedUpload(rcvFile, rcvCsv, { downloadedAt: freshNow });
         await co.guidedUpload('cesiones.txt', rpetcTxt, {
           downloadedAt: expired26hAgo,
           attestComplete: true,
@@ -509,7 +512,9 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
           (reupload.json.warnings as string[]).some((w) => w.startsWith('RPETC_REIMPORTED_PAYLOAD')),
         ).toBe(true);
       } else {
-        await co.req('/api/ingest/rcv', { body: { csv: rcvCsv, downloadedAt: freshNow } });
+        await co.req('/api/ingest/rcv', {
+          body: { csv: rcvCsv, filename: rcvFile, downloadedAt: freshNow },
+        });
         await co.req('/api/ingest/rpetc', {
           body: { format: 'csv', content: rpetcTxt, status: 'complete', downloadedAt: expired26hAgo },
         });
@@ -577,7 +582,10 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
       const bankCsv = buildBankCsv(bankDay1, bankDay2, mode === 'guided' ? '02' : '03');
 
       // Start with fresh RCV + fresh RPETC and approve Folio 7920
-      await co.req('/api/ingest/rcv', { body: { csv: rcvCsv, downloadedAt: freshNow } });
+      const bankRcvFile = `RCV_COMPRA_REGISTRO_${rutPlain}_${issuedMonth}.csv`;
+      await co.req('/api/ingest/rcv', {
+        body: { csv: rcvCsv, filename: bankRcvFile, downloadedAt: freshNow },
+      });
       await co.req('/api/ingest/rpetc', {
         body: { format: 'csv', content: rpetcTxt, status: 'complete', downloadedAt: freshNow },
       });
@@ -707,9 +715,13 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
     const legacyCo = await createSyntheticCompany('Legacy Bank Null Key SpA', '77.520.006-5');
     const otherCo = await createSyntheticCompany('RLS Isolation Peer SpA', '77.520.007-3');
     const rcvCsv = buildRcvCsv('7940', 700_000, issuedRecent);
+    const currMonthYyyyMm = issuedRecent.toISOString().slice(0, 7).replace('-', '');
+    const legacyRcvFile = `RCV_COMPRA_REGISTRO_77520006-5_${currMonthYyyyMm}.csv`;
     const rpetcTxt = buildRpetcTxt({ holderRut: '77520006-5', from: fromDate, to: toDate });
 
-    await legacyCo.req('/api/ingest/rcv', { body: { csv: rcvCsv, downloadedAt: freshNow } });
+    await legacyCo.req('/api/ingest/rcv', {
+      body: { csv: rcvCsv, filename: legacyRcvFile, downloadedAt: freshNow },
+    });
     await legacyCo.req('/api/ingest/rpetc', {
       body: { format: 'csv', content: rpetcTxt, status: 'complete', downloadedAt: freshNow },
     });
@@ -788,6 +800,30 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
     expect(closedRcvUpload.status).toBe(200);
     expect(closedRcvUpload.json.status).toBe('complete');
 
+    // Cover subsequent months (after closedYyyyMm through today) with fresh empty SII RCV CSVs
+    // so contiguous purchases coverage is satisfied while closedYyyyMm itself remains 48h old
+    // (>24h, proving permanent closure!).
+    const coverSubsequentMonths = async (
+      co: Awaited<ReturnType<typeof createSyntheticCompany>>,
+      rutPlain: string,
+      skipMonths: ReadonlySet<string> = new Set(),
+    ) => {
+      let mc = new Date(Date.UTC(closedMonthDate.getUTCFullYear(), closedMonthDate.getUTCMonth() + 1, 1));
+      while (mc.getTime() <= now.getTime()) {
+        const ym = mc.toISOString().slice(0, 7).replace('-', '');
+        if (!skipMonths.has(ym)) {
+          const emptyRes = await co.guidedUpload(
+            `RCV_COMPRA_REGISTRO_${rutPlain}_${ym}.csv`,
+            RCV_HEADER,
+            { downloadedAt: freshNow },
+          );
+          expect(emptyRes.status).toBe(200);
+        }
+        mc = new Date(Date.UTC(mc.getUTCFullYear(), mc.getUTCMonth() + 1, 1));
+      }
+    };
+    await coverSubsequentMonths(closedRcvCo, '77520008-1');
+
     // Provide contiguous fresh RPETC covering from closedMonthDate through today (split by month if needed)
     let cursor = new Date(Date.UTC(closedMonthDate.getUTCFullYear(), closedMonthDate.getUTCMonth(), 1));
     while (cursor.getTime() <= now.getTime()) {
@@ -815,12 +851,12 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
     // 3. Per-month RCV isolation (Codex Round 2 P1):
     //    Uploading a complete closed historical month MUST NOT clear an expired current-month RCV!
     const perMonthCo = await createSyntheticCompany('Per-Month RCV Isolation SpA', '77.520.009-K');
-    const currMonthYyyyMm = issuedRecent.toISOString().slice(0, 7).replace('-', '');
     const expired26hAgo = new Date(now.getTime() - 26 * HOUR_MS).toISOString();
+    const currRcvCsvPm = buildRcvCsv('7960', 300_000, issuedRecent);
 
     await perMonthCo.guidedUpload(
       `RCV_COMPRA_REGISTRO_77520009-K_${currMonthYyyyMm}.csv`,
-      buildRcvCsv('7960', 300_000, issuedRecent),
+      currRcvCsvPm,
       { downloadedAt: expired26hAgo },
     );
     await perMonthCo.guidedUpload(
@@ -828,6 +864,7 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
       buildRcvCsv('7961', 420_000, closedMonthDate),
       { downloadedAt: downloaded48hAgo },
     );
+    await coverSubsequentMonths(perMonthCo, '77520009-K', new Set([currMonthYyyyMm]));
     let mCursor = new Date(Date.UTC(closedMonthDate.getUTCFullYear(), closedMonthDate.getUTCMonth(), 1));
     while (mCursor.getTime() <= now.getTime()) {
       const mEnd = new Date(Date.UTC(mCursor.getUTCFullYear(), mCursor.getUTCMonth() + 1, 0));
@@ -847,10 +884,8 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
     const semPerMonth = await perMonthCo.semaforo();
     expect(semPerMonth.coverage.sii_rcv?.fresh).toBe(false);
     const currItem = semPerMonth.items.find((i) => i.folio === '7960')!;
-    const histItem = semPerMonth.items.find((i) => i.folio === '7961')!;
     expect(currItem.readiness.exportable).toBe(false);
     expect(currItem.readiness.blockers).toContain('PURCHASES_MONTH_MISSING');
-    expect(histItem.readiness.state).toBe('por_aprobar');
 
     // Current-month obligation remains blocked with 0 CSV bytes even after closed historical upload
     const blockedCurr = await perMonthCo.req('/api/export/payment-batch', {
@@ -859,7 +894,15 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
     expect(blockedCurr.status).toBe(409);
     expect(blockedCurr.headers.get('content-disposition')).toBeNull();
 
-    // Closed historical-month obligation remains exportable after approval
+    // Once current-month RCV is refreshed (attested), BOTH current-month AND 48h-old closed-month
+    // obligations unblock and export cleanly without ever re-uploading the closed historical month!
+    const refreshedCurrPm = await perMonthCo.guidedUpload(
+      `RCV_COMPRA_REGISTRO_77520009-K_${currMonthYyyyMm}.csv`,
+      currRcvCsvPm,
+      { downloadedAt: freshNow, attestFreshDownload: true },
+    );
+    expect(refreshedCurrPm.status).toBe(200);
+    expect(refreshedCurrPm.json.status).toBe('complete');
     const histOblId = await perMonthCo.approveFolio('7961');
     const okHist = await perMonthCo.req('/api/export/payment-batch', {
       body: { obligationIds: [histOblId] },
@@ -984,7 +1027,9 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
     expect(blockedCrossExport.status).toBe(409);
     expect(blockedCrossExport.headers.get('content-disposition')).toBeNull();
 
-    // Step 3: Upload a genuinely fresh scoped RCV for the received month (`currMonthYyyyMm`) -> unblocks 7980!
+    // Step 3: Upload a genuinely fresh scoped RCV for the received month (`currMonthYyyyMm`)
+    // and cover any intervening month -> unblocks 7980!
+    await coverSubsequentMonths(crossCo, '77520011-1', new Set([currMonthYyyyMm]));
     const freshCurrMonthRcv = await crossCo.guidedUpload(
       `RCV_COMPRA_REGISTRO_77520011-1_${currMonthYyyyMm}.csv`,
       crossRcvCsv,

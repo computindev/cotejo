@@ -106,6 +106,12 @@ export function decisionFailure(err: unknown): {
     'STALE_ASSESSMENT_CAS',
     'APPROVAL_REQUIRES_FRESH_CLEAN',
     'APPROVAL_BLOCKED',
+    'APPROVAL_REQUIRES_BANK_STATEMENT',
+    'APPROVAL_REQUIRES_PURCHASES',
+    'AMBIGUOUS_BANK_PAYMENT',
+    'BANK_PAYMENT_ALLOCATED',
+    'UNLINKED_CREDIT_NOTE',
+    'PURCHASES_INCOMPLETE',
   ]) {
     if (detail.includes(error)) return { status: 409, body: { error, detail } };
   }

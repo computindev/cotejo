@@ -92,6 +92,8 @@ const REPORTED_BY_CSV_GATE: ReadonlySet<ReadinessBlocker> = new Set([
   'RPETC_NOT_CLEAN',
   'RPETC_EXPIRED',
   'RPETC_EXPIRES_SOON',
+  'BANK_STATEMENT_EXPIRES_SOON',
+  'PURCHASES_EXPIRE_SOON',
   'APPROVAL_MISSING',
   'DOCUMENT_NOT_PAYABLE',
 ]);
@@ -117,6 +119,7 @@ function describeBlocker(
     case 'AMBIGUOUS_BANK_PAYMENT':
     case 'BANK_STATEMENT_PARTIAL':
     case 'RCV_SNAPSHOT_PARTIAL':
+    case 'PURCHASES_INCOMPLETE':
       return blocker;
     default:
       return blocker;

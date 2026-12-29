@@ -10,27 +10,42 @@ import {
   sniffFinancialFile,
   type SniffedFinancialFile,
 } from '@cotejo/adapters';
-import { diffReadiness, evaluatePaymentReadiness, toReadinessSummaryItem } from '@cotejo/core';
+import {
+  chileMonth,
+  diffReadiness,
+  evaluatePaymentReadiness,
+  toReadinessSummaryItem,
+  type BankPaymentSummary,
+} from '@cotejo/core';
 import {
   evaluateLoadedReadiness,
   getEntityProfile,
   listPendingBankOutflows,
   loadReadinessFactsInTx,
   planLoadedRpetcPeriods,
+  resolveLoadedBankCoverage,
+  resolveLoadedCoverage,
   withTenantTx,
   type LoadedReadinessFacts,
   type TenantScope,
 } from '@cotejo/db';
 import {
   DOCUMENT_CONTRIBUTION_ROLES,
+  FINANCIAL_MUTATION_ROLES,
   parseJsonBody,
   requireRoles,
   type CotejoHono,
 } from './http.js';
 import {
+  BankConfirmationSchema,
+  PurchasesAnswerSchema,
+  UploadValidationError,
   commitBankStatement,
   commitRcv,
   commitRpetc,
+  describeBankFile,
+  describePurchasesFile,
+  recordMonthWithoutPurchases,
   resolveSourceDownloadTime,
   SNAPSHOT_TTL_MS,
   WrongEntityUploadError,
@@ -41,17 +56,27 @@ const UploadPreviewBodySchema = z.object({
   contentBase64: z.string().min(1),
 });
 
-const UploadCommitBodySchema = UploadPreviewBodySchema.extend({
-  expectedSha256: z.string().regex(/^[0-9a-f]{64}$/),
-  expectedKind: z.enum(['sii_rcv_csv', 'sii_rpetc_csv', 'sii_rpetc_xml', 'bank_csv', 'bank_ofx']),
-  expectedTenantId: z.string().uuid(),
-  expectedLegalEntityId: z.string().uuid(),
-  /** Required for RPETC, optional for RCV / bank statements: attested download timestamp. */
-  downloadedAt: z.string().datetime({ offset: true }).optional(),
-  attestComplete: z.boolean().default(false),
-  /** Optional explicit override for fresh-download attestation on identical byte re-imports. */
-  attestFreshDownload: z.boolean().optional(),
-});
+const UploadCommitBodySchema = UploadPreviewBodySchema.merge(BankConfirmationSchema)
+  .merge(PurchasesAnswerSchema)
+  .extend({
+    expectedSha256: z.string().regex(/^[0-9a-f]{64}$/),
+    expectedKind: z.enum(['sii_rcv_csv', 'sii_rpetc_csv', 'sii_rpetc_xml', 'bank_csv', 'bank_ofx']),
+    expectedTenantId: z.string().uuid(),
+    expectedLegalEntityId: z.string().uuid(),
+    /** Optional explicit override for fresh-download attestation on identical byte re-imports. */
+    attestFreshDownload: z.boolean().optional(),
+  });
+
+const EmptyMonthBodySchema = z
+  .object({
+    expectedTenantId: z.string().uuid(),
+    expectedLegalEntityId: z.string().uuid(),
+    month: z
+      .string()
+      .regex(/^20\d{2}(0[1-9]|1[0-2])$/)
+      .refine((m) => m <= chileMonth(new Date()), 'Future month cannot be declared empty'),
+  })
+  .strict();
 
 function isRpetc(kind: SniffedFinancialFile['kind']): boolean {
   return kind === 'sii_rpetc_csv' || kind === 'sii_rpetc_xml';
@@ -89,16 +114,29 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
     if (!body.success) return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
 
     const entity = await getEntityProfile(pool, scope);
-    const { decodedText: _text, parsedPayloadSha256: _sha, ...file } = sniffFinancialFile({
+    const sniffed = sniffFinancialFile({
       ...body.data,
       ...(entity?.rut ? { expectedEntityRut: entity.rut } : {}),
     });
+    const [bank, purchases] = [
+      await describeBankFile(pool, scope, sniffed),
+      describePurchasesFile(sniffed),
+    ];
+    const {
+      decodedText: _text,
+      parsedPayloadSha256: _sha,
+      bank: _rawBank,
+      purchases: _rawPurchases,
+      ...file
+    } = sniffed;
     return c.json({
       tenantId: scope.tenantId,
       legalEntityId: scope.legalEntityId,
       entity,
+      bank,
+      purchases,
       file,
-      canCommit: canCommit({ ...file, decodedText: null, parsedPayloadSha256: null }),
+      canCommit: canCommit(sniffed),
       requiresAttestation: isRpetc(file.kind),
     });
   });
@@ -157,16 +195,20 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
     };
     let status: string;
     let finalEffectiveAt: Date = common.effectiveAt;
-    let finalValidUntil: Date = common.validUntil;
+    let finalValidUntil: Date | null = common.validUntil;
     let coveredPeriod: { from: string; to: string } | null = file.coveredPeriod;
     let commitWarnings: string[] = [];
+    let unmatchedTransactions: BankPaymentSummary[] = [];
     try {
       if (file.kind === 'sii_rcv_csv') {
         const committed = await commitRcv(pool, scope, {
-          parsed: parseSiiRcvCsv(text, { filename: body.data.filename }),
+          parsed: file.purchases ?? parseSiiRcvCsv(text, { filename: body.data.filename }),
           source: 'sii_rcv_csv',
           recordedBy: actorId,
           filename: body.data.filename,
+          sha256: file.payloadSha256,
+          downloadedAt: body.data.downloadedAt,
+          notReadAreNotCreditNotes: body.data.notReadAreNotCreditNotes,
           forcePartial: file.willDowngradeToPartial,
           effectiveAt: common.effectiveAt,
           validUntil: common.validUntil,
@@ -195,21 +237,36 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
           ...common,
           rawContent: text,
           filename: body.data.filename,
+          payloadSha256: file.payloadSha256,
           parsed:
-            file.kind === 'bank_ofx'
+            file.bank ??
+            (file.kind === 'bank_ofx'
               ? parseBankStatementOfx(text)
               : parseBankStatementCsv(
                   text,
                   file.bankProfileId ? { profileId: file.bankProfileId } : {},
-                ),
+                )),
           status: file.willDowngradeToPartial ? 'partial' : 'complete',
           attestFreshDownload: body.data.attestFreshDownload ?? false,
+          periodFrom: body.data.periodFrom,
+          periodTo: body.data.periodTo,
+          confirmedReading: body.data.confirmedReading,
+          notReadAreNotPayments: body.data.notReadAreNotPayments,
+          account: body.data.account,
         });
         status = committed.status;
         finalEffectiveAt = committed.effectiveAt;
         finalValidUntil = committed.validUntil;
         coveredPeriod = committed.coveredPeriod;
         commitWarnings = committed.warnings;
+        unmatchedTransactions = committed.unmatchedTransactions
+          .filter((tx) => tx.direction === 'outflow')
+          .map((tx) => ({
+            id: tx.id,
+            postedAt: tx.postedAt,
+            amountClp: tx.amountClp,
+            description: tx.description,
+          }));
       }
     } catch (err) {
       if (err instanceof WrongEntityUploadError) {
@@ -221,6 +278,9 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
           },
           422,
         );
+      }
+      if (err instanceof UploadValidationError) {
+        return c.json({ error: err.code }, err.status);
       }
       throw err;
     }
@@ -235,11 +295,37 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
       coveredPeriod,
       downloadTimestampOrigin: resolvedTime.origin,
       warnings: Array.from(new Set([...file.warnings, ...commitWarnings])),
+      unmatchedTransactions,
       delta: diffReadiness(
         summarizeAt(before, after.evaluatedAt),
         summarizeAt(after, after.evaluatedAt),
       ),
     });
+  });
+
+  app.post('/api/purchases-months/none', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
+    const session = c.get('session');
+    if (!session.userId || c.req.header('authorization')) {
+      return c.json({ error: 'UNAUTHENTICATED' }, 401);
+    }
+    const rawJson = await parseJsonBody(c);
+    if (!rawJson.ok) return c.json({ error: 'INVALID_JSON' }, 400);
+    const body = EmptyMonthBodySchema.safeParse(rawJson.data);
+    if (!body.success) return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+    if (
+      body.data.expectedTenantId !== session.scope.tenantId ||
+      body.data.expectedLegalEntityId !== session.scope.legalEntityId
+    ) {
+      return c.json({ error: 'UPLOAD_COMPANY_CHANGED' }, 409);
+    }
+    const saved = await recordMonthWithoutPurchases(pool, session.scope, {
+      month: body.data.month,
+      recordedBy: session.actorId,
+    });
+    if (!saved) {
+      return c.json({ error: 'PURCHASES_MONTH_NOT_EMPTY' }, 409);
+    }
+    return c.json(saved);
   });
 
   app.get('/api/connections', async (c) => {
@@ -248,10 +334,15 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
       loadFacts(pool, scope),
       listPendingBankOutflows(pool, scope),
     ]);
+    const evaluated = evaluateLoadedReadiness(loaded);
     return c.json({
+      tenantId: scope.tenantId,
+      legalEntityId: scope.legalEntityId,
       evaluatedAt: loaded.evaluatedAt,
-      coverage: loaded.coverage,
-      rpetcPeriods: planLoadedRpetcPeriods(loaded, evaluateLoadedReadiness(loaded)),
+      coverage: resolveLoadedCoverage(loaded, evaluated),
+      rpetcPeriods: planLoadedRpetcPeriods(loaded, evaluated),
+      bankCoverage: resolveLoadedBankCoverage(loaded, evaluated),
+      purchasesHold: loaded.purchasesHold,
       pendingBankOutflowsCount: pendingOutflows.length,
       limits: SNIFFER_LIMITS,
       // Live adapters are fixture_only until M11: never offer them, never ask for credentials.

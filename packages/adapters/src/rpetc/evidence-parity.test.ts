@@ -448,6 +448,36 @@ describe('Criterion 1: Pre-normalization metadata, limits, format & classificati
     );
     expect(truncXml.classification).toBe('incomplete');
     expect(truncXml.reasons).toContain('TRUNCATED_XML_PAYLOAD');
+
+    // Malformed XML with unclosed inner <Cesiones> tag must NEVER attest empty or yield complete
+    const unclosedInnerXml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<RpetcDeudorReporte>',
+      `<DatosConsulta><RutDeudor>${DEBTOR_RUT}</RutDeudor><TipoConsulta>DEUDOR</TipoConsulta><Desde>2026-11-01</Desde><Hasta>2026-11-25</Hasta><FechaCorte>${facts.reportCutoffAt}</FechaCorte></DatosConsulta>`,
+      '<Cesiones>',
+      '</RpetcDeudorReporte>',
+    ].join('\n');
+    const malformedEmptyXml = validateAndNormalizeRpetcDownload(
+      {
+        metadata: {
+          segmentId: 'seg-xml-unclosed-cesiones',
+          legalEntityId: 'entity-01',
+          expectedDebtorRut: DEBTOR_RUT,
+          channel: 'rpetc_api',
+          declaredFormat: 'api_xml',
+          fileName: 'unclosed-cesiones.xml',
+          sourceRef: 'api:unclosed-cesiones.xml',
+          reportCutoffAt: facts.reportCutoffAt,
+          downloadedAt: facts.downloadedAt,
+          ingestedAt: facts.ingestedAt,
+        },
+        payload: unclosedInnerXml,
+      },
+      { enforceCorroboratedFormat: false },
+    );
+    expect(malformedEmptyXml.classification).toBe('incomplete');
+    expect(malformedEmptyXml.coverageStatus).toBe('partial');
+    expect(malformedEmptyXml.reasons).toContain('TRUNCATED_XML_PAYLOAD');
   });
 
   it('treats unrecognized query parameters (e.g. ESTADO=VIGENTE) as filters and rejects unconfirmed 6-column TXT layouts for absence proof', () => {
@@ -798,6 +828,117 @@ describe('Criterion 2 & 3: Local dossier provenance, cross-entity & contradictor
       expect(step3.rejectionCode).toBe('CONTRADICTORY_OVERLAP_REJECTED');
       expect(step3.contradictions[0]?.code).toBe('NEWER_COMPLETE_DROPPED_CESSION');
     }
+
+    // Reverse scenario: empty complete segment A at T1, followed by contradictory same-cutoff
+    // segment B containing a cession (rejected), followed by later empty complete segment C at T3.
+    // B's positive cession MUST stay blocking (`exception`) and C MUST NOT restore `clean`!
+    const emptyAFacts = makeSegmentFacts({ segmentId: 'seg-empty-a', records: [] });
+    const emptyATxt = renderSyntheticRpetcPayload(DEBTOR_RUT, emptyAFacts, 'portal_txt');
+    const segEmptyA = validateAndNormalizeRpetcDownload({
+      metadata: {
+        segmentId: 'seg-empty-a',
+        legalEntityId: 'entity-01',
+        expectedDebtorRut: DEBTOR_RUT,
+        channel: 'portal_file',
+        declaredFormat: 'portal_txt',
+        fileName: emptyATxt.fileName,
+        sourceRef: 'portal:empty-a.txt',
+        reportCutoffAt: emptyAFacts.reportCutoffAt,
+        downloadedAt: emptyAFacts.downloadedAt,
+        ingestedAt: '2026-11-25T15:02:00.000Z',
+      },
+      payload: emptyATxt.payload,
+    });
+    const rev1 = appendSegmentToDossier(baseDossier, segEmptyA);
+    expect(rev1.ok).toBe(true);
+    if (!rev1.ok) throw new Error('expected empty segment A to append');
+
+    const cededBFacts = makeSegmentFacts({
+      segmentId: 'seg-ceded-b',
+      ingestedAt: '2026-11-25T15:04:00.000Z',
+    });
+    const cededBJson = renderSyntheticRpetcPayload(DEBTOR_RUT, cededBFacts, 'api_json');
+    const segCededB = validateAndNormalizeRpetcDownload(
+      {
+        metadata: {
+          segmentId: 'seg-ceded-b',
+          legalEntityId: 'entity-01',
+          expectedDebtorRut: DEBTOR_RUT,
+          channel: 'rpetc_api',
+          declaredFormat: 'api_json',
+          fileName: cededBJson.fileName,
+          sourceRef: 'api:ceded-b.json',
+          reportCutoffAt: cededBFacts.reportCutoffAt,
+          downloadedAt: cededBFacts.downloadedAt,
+          ingestedAt: cededBFacts.ingestedAt,
+        },
+        payload: cededBJson.payload,
+      },
+      { enforceCorroboratedFormat: false },
+    );
+    const rev2 = appendSegmentToDossier(rev1.dossier, segCededB);
+    expect(rev2.ok).toBe(false);
+    if (rev2.ok) throw new Error('expected contradictory segment B to be rejected');
+    expect(rev2.rejectionCode).toBe('CONTRADICTORY_OVERLAP_REJECTED');
+
+    // Append a later empty complete segment C at T3 (1 day later)
+    const emptyCFacts = makeSegmentFacts({
+      segmentId: 'seg-empty-c',
+      periodTo: '2026-11-26',
+      reportCutoffAt: '2026-11-26T15:00:00.000Z',
+      downloadedAt: '2026-11-26T15:01:00.000Z',
+      ingestedAt: '2026-11-26T15:02:00.000Z',
+      records: [],
+    });
+    const emptyCTxt = renderSyntheticRpetcPayload(DEBTOR_RUT, emptyCFacts, 'portal_txt');
+    const segEmptyC = validateAndNormalizeRpetcDownload({
+      metadata: {
+        segmentId: 'seg-empty-c',
+        legalEntityId: 'entity-01',
+        expectedDebtorRut: DEBTOR_RUT,
+        channel: 'portal_file',
+        declaredFormat: 'portal_txt',
+        fileName: emptyCTxt.fileName,
+        sourceRef: 'portal:empty-c.txt',
+        reportCutoffAt: emptyCFacts.reportCutoffAt,
+        downloadedAt: emptyCFacts.downloadedAt,
+        ingestedAt: emptyCFacts.ingestedAt,
+      },
+      payload: emptyCTxt.payload,
+    });
+    const rev3 = appendSegmentToDossier(rev2.dossier, segEmptyC);
+    expect(rev3.ok).toBe(true);
+    if (!rev3.ok) throw new Error('expected non-contradictory empty C against A to append');
+
+    // Historical AS OF T1 (before B was seen at 15:04Z) remains clean
+    const revHistT1 = evaluateDossierWithSingleEngine({
+      dossier: rev3.dossier,
+      obligations: [makeObligation({ id: 'obl-2001', folio: '2001' })],
+      asOfRecordedAt: new Date('2026-11-25T15:03:00.000Z'),
+    });
+    expect(revHistT1.documents[0]?.assessment.result).toBe('clean');
+
+    // At T3 (after B's contradiction and C's ingestion):
+    // - Folio 2001 (present in quarantined B) MUST be blocked as `exception`!
+    // - Unrelated Folio 2999 MUST NOT be restored to `clean` while contradiction is unresolved!
+    const revAtT3 = evaluateDossierWithSingleEngine({
+      dossier: rev3.dossier,
+      obligations: [
+        makeObligation({ id: 'obl-2001', folio: '2001' }),
+        makeObligation({ id: 'obl-2999', folio: '2999' }),
+      ],
+      asOfRecordedAt: new Date('2026-11-26T15:30:00.000Z'),
+    });
+    expect(revAtT3.documents.find((d) => d.obligationId === 'obl-2001')?.assessment.result).toBe(
+      'exception',
+    );
+    expect(revAtT3.documents.find((d) => d.obligationId === 'obl-2999')?.assessment.result).toBe(
+      'missing_evidence',
+    );
+    expect(revAtT3.documents.find((d) => d.obligationId === 'obl-2999')?.assessment.reasonCode).toBe(
+      'RPETC_SNAPSHOT_INCOMPLETE',
+    );
+    expect(revAtT3.automationState).toBe('observation');
   });
 
   it('explains covered days/roles/documents and blocks clean when a 1-day gap exists in split months', () => {

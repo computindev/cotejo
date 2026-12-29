@@ -1061,6 +1061,185 @@ function extractXmlTag(block: string, tag: string): string | null {
   return m?.[1]?.trim() ?? null;
 }
 
+function validateXmlWellFormedness(
+  xml: string,
+): { readonly ok: true; readonly rootTag: string } | { readonly ok: false; readonly error: string } {
+  let i = 0;
+  const n = xml.length;
+  const stack: string[] = [];
+  let rootTag: string | null = null;
+  let rootClosed = false;
+  let hasDatosConsultaChild = false;
+  let hasCesionesChild = false;
+
+  const skipWhitespace = () => {
+    while (i < n && /\s/.test(xml[i]!)) i += 1;
+  };
+
+  skipWhitespace();
+  if (xml.startsWith('<?', i)) {
+    const endDecl = xml.indexOf('?>', i + 2);
+    if (endDecl < 0) return { ok: false, error: 'unclosed XML declaration' };
+    i = endDecl + 2;
+  }
+
+  while (i < n) {
+    if (xml[i] === '<') {
+      if (xml.startsWith('<!--', i)) {
+        const endComment = xml.indexOf('-->', i + 4);
+        if (endComment < 0) return { ok: false, error: 'unclosed XML comment' };
+        if (xml.slice(i + 4, endComment).includes('--')) {
+          return { ok: false, error: 'invalid -- inside XML comment' };
+        }
+        i = endComment + 3;
+        continue;
+      }
+      if (xml.startsWith('<![CDATA[', i)) {
+        if (stack.length === 0) return { ok: false, error: 'CDATA outside root element' };
+        const endCdata = xml.indexOf(']]>', i + 9);
+        if (endCdata < 0) return { ok: false, error: 'unclosed CDATA section' };
+        i = endCdata + 3;
+        continue;
+      }
+      if (xml.startsWith('<?', i)) {
+        const endPi = xml.indexOf('?>', i + 2);
+        if (endPi < 0) return { ok: false, error: 'unclosed processing instruction' };
+        i = endPi + 2;
+        continue;
+      }
+      if (xml.startsWith('<!', i)) {
+        return { ok: false, error: 'DOCTYPE or entity declarations are not allowed' };
+      }
+
+      if (xml[i + 1] === '/') {
+        const closeEnd = xml.indexOf('>', i + 2);
+        if (closeEnd < 0) return { ok: false, error: 'unclosed closing tag' };
+        const closeName = xml.slice(i + 2, closeEnd).trim();
+        if (!/^[A-Za-z_][A-Za-z0-9_.:-]*$/.test(closeName)) {
+          return { ok: false, error: `invalid closing tag name: ${closeName}` };
+        }
+        const expected = stack.pop();
+        if (expected !== closeName) {
+          return {
+            ok: false,
+            error: `mismatched closing tag </${closeName}> (expected </${expected ?? 'none'}>)`,
+          };
+        }
+        if (stack.length === 0) rootClosed = true;
+        i = closeEnd + 1;
+        continue;
+      }
+
+      if (rootClosed) {
+        return { ok: false, error: 'unexpected second root element' };
+      }
+      i += 1;
+      const nameStart = i;
+      while (i < n && /[A-Za-z0-9_.:-]/.test(xml[i]!)) i += 1;
+      const tagName = xml.slice(nameStart, i);
+      if (!/^[A-Za-z_][A-Za-z0-9_.:-]*$/.test(tagName)) {
+        return { ok: false, error: `invalid opening tag name at offset ${nameStart}` };
+      }
+
+      let selfClosing = false;
+      let tagTerminated = false;
+      while (i < n) {
+        skipWhitespace();
+        if (xml[i] === '>') {
+          tagTerminated = true;
+          i += 1;
+          break;
+        }
+        if (xml[i] === '/' && xml[i + 1] === '>') {
+          selfClosing = true;
+          tagTerminated = true;
+          i += 2;
+          break;
+        }
+        const attrStart = i;
+        while (i < n && /[A-Za-z0-9_.:-]/.test(xml[i]!)) i += 1;
+        if (i === attrStart) return { ok: false, error: `malformed attribute in <${tagName}>` };
+        skipWhitespace();
+        if (xml[i] !== '=') return { ok: false, error: `expected = in attribute of <${tagName}>` };
+        i += 1;
+        skipWhitespace();
+        const quote = xml[i];
+        if (quote !== '"' && quote !== "'") {
+          return { ok: false, error: `unquoted attribute in <${tagName}>` };
+        }
+        i += 1;
+        while (i < n && xml[i] !== quote) {
+          if (xml[i] === '<') return { ok: false, error: `unescaped < in attribute of <${tagName}>` };
+          i += 1;
+        }
+        if (i >= n) return { ok: false, error: `unclosed attribute quote in <${tagName}>` };
+        i += 1;
+      }
+      if (!tagTerminated) {
+        return { ok: false, error: `unclosed opening tag <${tagName}>` };
+      }
+
+      if (rootTag === null) {
+        if (tagName !== 'RpetcDeudorReporte' && tagName !== 'Cesiones') {
+          return { ok: false, error: `unrecognized root element <${tagName}>` };
+        }
+        rootTag = tagName;
+      } else if (stack.length === 1 && stack[0] === 'RpetcDeudorReporte') {
+        if (tagName === 'DatosConsulta') hasDatosConsultaChild = true;
+        else if (tagName === 'Cesiones') hasCesionesChild = true;
+        else {
+          return { ok: false, error: `unexpected child <${tagName}> inside <RpetcDeudorReporte>` };
+        }
+      } else if (stack[stack.length - 1] === 'Cesiones') {
+        if (tagName !== 'Cesion' && !(rootTag === 'Cesiones' && tagName === 'DatosConsulta')) {
+          return { ok: false, error: `unexpected child <${tagName}> inside <Cesiones>` };
+        }
+        if (rootTag === 'Cesiones' && tagName === 'DatosConsulta') hasDatosConsultaChild = true;
+      }
+
+      if (!selfClosing) {
+        stack.push(tagName);
+      } else if (stack.length === 0) {
+        rootClosed = true;
+      }
+      continue;
+    }
+
+    const textStart = i;
+    while (i < n && xml[i] !== '<') {
+      if (xml[i] === '>') return { ok: false, error: `stray > in text at offset ${i}` };
+      i += 1;
+    }
+    const textChunk = xml.slice(textStart, i);
+    if ((stack.length === 0 || rootClosed) && textChunk.trim().length > 0) {
+      return { ok: false, error: 'unexpected text outside root element' };
+    }
+    if (
+      (stack[stack.length - 1] === 'RpetcDeudorReporte' || stack[stack.length - 1] === 'Cesiones') &&
+      textChunk.trim().length > 0
+    ) {
+      return {
+        ok: false,
+        error: `unexpected non-whitespace text inside <${stack[stack.length - 1]}>`,
+      };
+    }
+  }
+
+  if (!rootTag || !rootClosed || stack.length > 0) {
+    return {
+      ok: false,
+      error: `unclosed XML element(s): ${stack.join(', ') || 'missing root'}`,
+    };
+  }
+  if (rootTag === 'RpetcDeudorReporte' && (!hasDatosConsultaChild || !hasCesionesChild)) {
+    return {
+      ok: false,
+      error: 'RpetcDeudorReporte requires both <DatosConsulta> and <Cesiones> elements',
+    };
+  }
+  return { ok: true, rootTag };
+}
+
 function parseXmlPayload(
   text: string,
   expectedDebtorRut: string,
@@ -1070,8 +1249,9 @@ function parseXmlPayload(
   const warnings: string[] = [];
   const records: UnifiedRpetcCessionRecord[] = [];
 
-  const rootOpen = /<(RpetcDeudorReporte|Cesiones)\b[^>]*>/i.exec(text);
-  if (!rootOpen) {
+  const structureCheck = validateXmlWellFormedness(text);
+  if (!structureCheck.ok) {
+    const isUnrecognizedRoot = structureCheck.error.startsWith('unrecognized root element');
     return {
       payloadDebtorRut: null,
       payloadRole: null,
@@ -1081,24 +1261,8 @@ function parseXmlPayload(
       payloadFilters: [],
       attestedEmptyFromPayload: false,
       records: [],
-      reasons: ['MALFORMED_HEADER'],
-      warnings: ['XML payload missing recognized <RpetcDeudorReporte> or <Cesiones> root'],
-    };
-  }
-  const rootTag = rootOpen[1]!;
-  const rootCloseRe = new RegExp(`</${rootTag}>\\s*$`, 'i');
-  if (!rootCloseRe.test(text)) {
-    return {
-      payloadDebtorRut: null,
-      payloadRole: null,
-      payloadPeriodFrom: null,
-      payloadPeriodTo: null,
-      payloadCutoffAt: null,
-      payloadFilters: [],
-      attestedEmptyFromPayload: false,
-      records: [],
-      reasons: ['TRUNCATED_XML_PAYLOAD'],
-      warnings: [`XML payload truncated: missing closing </${rootTag}> tag`],
+      reasons: [isUnrecognizedRoot ? 'MALFORMED_HEADER' : 'TRUNCATED_XML_PAYLOAD'],
+      warnings: [`Malformed or truncated XML payload: ${structureCheck.error}`],
     };
   }
 
@@ -1771,6 +1935,11 @@ export interface RpetcLocalDossier {
   readonly legalEntityId: string;
   readonly debtorRut: string;
   readonly segments: readonly NormalizedRpetcSegment[];
+  /**
+   * Segments rejected due to contradictory overlap whose positive debtor cessions
+   * MUST still be retained as blocking evidence once visible at `asOfRecordedAt`.
+   */
+  readonly quarantinedSegments: readonly NormalizedRpetcSegment[];
   readonly priorDecisions: readonly DossierPriorDecision[];
   readonly contradictions: readonly RpetcOverlapContradiction[];
   readonly automationState: 'manual_only' | 'observation';
@@ -1801,6 +1970,7 @@ export function createLocalRpetcDossier(input: {
     legalEntityId: OpaqueIdSchema.parse(input.legalEntityId),
     debtorRut: NormalizedRutSchema.parse(input.debtorRut),
     segments: [],
+    quarantinedSegments: [],
     priorDecisions: [...(input.priorDecisions ?? [])],
     contradictions: [],
     automationState: 'manual_only',
@@ -2047,6 +2217,7 @@ export function appendSegmentToDossier(
       message: idContradiction.detail,
       dossier: {
         ...dossier,
+        quarantinedSegments: [...dossier.quarantinedSegments, segment],
         contradictions: [...dossier.contradictions, idContradiction],
         automationState: 'observation',
       },
@@ -2065,6 +2236,7 @@ export function appendSegmentToDossier(
   if (foundContradictions.length > 0) {
     const updatedDossier: RpetcLocalDossier = {
       ...dossier,
+      quarantinedSegments: [...dossier.quarantinedSegments, segment],
       contradictions: [...dossier.contradictions, ...foundContradictions],
       automationState: 'observation',
     };
@@ -2205,10 +2377,12 @@ export function evaluateDossierWithSingleEngine(input: {
   const visibleContradictions = dossier.contradictions.filter(
     (c) => Date.parse(c.detectedAt) <= asOfRecordedAt.getTime(),
   );
-  const disputedSegmentIds = new Set(visibleContradictions.map((c) => c.existingSegmentId));
+  // Once any unresolved contradiction is visible at `asOfRecordedAt`, NO segment (not even a
+  // later empty segment) may restore `clean` coverage until the contradiction is explicitly resolved.
+  const hasVisibleContradiction = visibleContradictions.length > 0;
   const snapshots: SourceSnapshot[] = dossier.segments.map((seg) => {
     const snap = segmentToCoreSnapshot(seg);
-    return disputedSegmentIds.has(seg.segmentId) ? { ...snap, status: 'partial' } : snap;
+    return hasVisibleContradiction ? { ...snap, status: 'partial' } : snap;
   });
   const obligationByTuple = new Map<string, Obligation>();
   for (const obl of obligations) {
@@ -2219,7 +2393,9 @@ export function evaluateDossierWithSingleEngine(input: {
   const coreCessions: CessionEvidence[] = [];
   const recordsByObligationId = new Map<string, UnifiedRpetcCessionRecord[]>();
 
-  for (const seg of dossier.segments) {
+  // Include positive debtor cessions from both accepted segments AND quarantined contradictory
+  // segments (once historically visible) so an observed cession can never be erased.
+  for (const seg of [...dossier.segments, ...dossier.quarantinedSegments]) {
     if (Date.parse(seg.ingestedAt) > asOfRecordedAt.getTime()) continue;
     for (const rec of seg.records) {
       const tupleKey = `${rec.issuerRut}|${rec.documentType}|${rec.folio}`;
@@ -2254,7 +2430,7 @@ export function evaluateDossierWithSingleEngine(input: {
     const expired = deadlineMs < nowMs;
     const usableForCoverage =
       seg.coverageStatus === 'complete' &&
-      !disputedSegmentIds.has(seg.segmentId) &&
+      !hasVisibleContradiction &&
       seg.role === 'DEUDOR' &&
       seg.filtersApplied.length === 0 &&
       !expired &&

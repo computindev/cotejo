@@ -179,6 +179,7 @@ function mapApprovalError(err: unknown): {
     code === 'CLAIM_WINDOW_BLOCKING' ||
     code === 'UNLINKED_CREDIT_NOTE' ||
     code === 'AMBIGUOUS_BANK_PAYMENT' ||
+    code === 'BANK_STATEMENT_PARTIAL' ||
     code === 'RCV_SNAPSHOT_PARTIAL' ||
     code === 'ALREADY_PAID' ||
     code === 'PARTIAL_PAYMENT' ||

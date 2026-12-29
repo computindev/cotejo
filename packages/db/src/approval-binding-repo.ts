@@ -1046,6 +1046,7 @@ export async function loadApprovalPreviewInTx(
     unlinkedCreditNoteCount: facts.unlinkedCreditNoteCount ?? 0,
     ambiguousBankPaymentCount: facts.ambiguousBankPaymentCount ?? 0,
     rcvSnapshotPartial: Boolean(facts.rcvSnapshotPartial),
+    bankSnapshotPartial: Boolean(facts.bankSnapshotPartial),
     reconciliationAssessmentId: facts.reconciliation?.assessmentId ?? null,
     duplicateAssessmentId: facts.duplicate?.assessmentId ?? null,
     claimWindowAssessmentId: facts.claimWindow?.assessmentId ?? null,
@@ -1117,6 +1118,7 @@ export async function loadApprovalPreviewInTx(
   if (evidence.unlinkedCreditNoteCount > 0) previewBlockers.push('UNLINKED_CREDIT_NOTE');
   if (evidence.ambiguousBankPaymentCount > 0) previewBlockers.push('AMBIGUOUS_BANK_PAYMENT');
   if (evidence.rcvSnapshotPartial) previewBlockers.push('RCV_SNAPSHOT_PARTIAL');
+  if (evidence.bankSnapshotPartial) previewBlockers.push('BANK_STATEMENT_PARTIAL');
   if (evidence.matchedBankOutflowClp > 0) {
     previewBlockers.push(
       evidence.matchedBankOutflowClp >= docSummary.netPayableClp ? 'ALREADY_PAID' : 'PARTIAL_PAYMENT',

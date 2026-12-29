@@ -1,0 +1,3 @@
+Fecha;Descripcion;N° Operacion;Cargo;Abono;Saldo
+25/12/2026;Abono Cliente Sintetico Norte;SYN-OP-1001;;25000000;35000000
+26/12/2026;Tramo faltante miercoles fila corrupta;SYN-OP-2001;MONTO_NO_LEGIBLE;;

@@ -1272,6 +1272,62 @@ describe('Criterion 4 & Closing Evidence: Portal vs API parity matrix & observat
     );
     expect(accepted.classification).toBe('complete_with_records');
     expect(accepted.formatCorroborated).toBe(true);
+
+    // XML entity & numeric character reference decoding preserves exact cessionaireName across formats
+    const escapedName = 'Factoring A & B "Norte" S.A.';
+    const escapedScenario: SyntheticParityScenario = {
+      scenarioId: 'xml_escaped_cessionaire_name',
+      title: 'Decodificación de entidades XML en razón social del cesionario',
+      legalEntityId: 'entity-01',
+      debtorRut: DEBTOR_RUT,
+      obligations: [makeObligation({ id: 'obl-esc', folio: '2055' })],
+      segments: [
+        makeSegmentFacts({
+          segmentId: 'seg-esc',
+          records: [makeRecord({ folio: '2055', cessionaireName: escapedName })],
+        }),
+      ],
+      asOfRecordedAt: new Date('2026-11-25T15:30:00.000Z'),
+    };
+    const escapedMatrix = runRpetcParityMatrix([escapedScenario]);
+    expect(escapedMatrix.totalMaterialDivergences).toBe(0);
+    const xmlCmp = escapedMatrix.comparisons.find((c) => c.format === 'api_xml')!;
+    expect(xmlCmp.matched).toBe(true);
+    expect(xmlCmp.apiExplanation.documents[0]?.matchingCessions[0]?.cessionaireName).toBe(
+      escapedName,
+    );
+    expect(xmlCmp.apiExplanation.documents[0]?.assessment.summary).toBe(
+      xmlCmp.portalExplanation.documents[0]?.assessment.summary,
+    );
+
+    // Numeric character references (decimal & hex) also decode properly in XML
+    const numericXml = renderSyntheticRpetcPayload(
+      DEBTOR_RUT,
+      makeSegmentFacts({
+        segmentId: 'seg-num-xml',
+        records: [makeRecord({ folio: '2056', cessionaireName: 'Factoring A & B S.A.' })],
+      }),
+      'api_xml',
+    ).payload.replace('Factoring A &amp; B S.A.', 'Factoring A &#38; B &#x26; C S.A.');
+    const parsedNumXml = validateAndNormalizeRpetcDownload(
+      {
+        metadata: {
+          segmentId: 'seg-num-xml',
+          legalEntityId: 'entity-01',
+          expectedDebtorRut: DEBTOR_RUT,
+          channel: 'rpetc_api',
+          declaredFormat: 'api_xml',
+          fileName: 'num.xml',
+          sourceRef: 'api:num.xml',
+          reportCutoffAt: '2026-11-25T15:00:00.000Z',
+          downloadedAt: '2026-11-25T15:01:00.000Z',
+          ingestedAt: '2026-11-25T15:02:00.000Z',
+        },
+        payload: numericXml,
+      },
+      { enforceCorroboratedFormat: false },
+    );
+    expect(parsedNumXml.records[0]?.cessionaireName).toBe('Factoring A & B & C S.A.');
   });
 
   it('disables only divergent candidate formats and moves automatic channel to observation on material divergence', () => {

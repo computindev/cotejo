@@ -1062,10 +1062,45 @@ function parseJsonPayload(
   };
 }
 
-function extractXmlTag(block: string, tag: string): string | null {
+function decodeXmlEntities(raw: string): string {
+  return raw.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);/g, (full, entity: string) => {
+    switch (entity) {
+      case 'amp':
+        return '&';
+      case 'lt':
+        return '<';
+      case 'gt':
+        return '>';
+      case 'quot':
+        return '"';
+      case 'apos':
+        return "'";
+      default: {
+        const isHex = entity.startsWith('#x');
+        const codePoint = Number.parseInt(entity.slice(isHex ? 2 : 1), isHex ? 16 : 10);
+        if (
+          !Number.isInteger(codePoint) ||
+          codePoint < 0x09 ||
+          codePoint > 0x10ffff ||
+          (codePoint >= 0xd800 && codePoint <= 0xdfff)
+        ) {
+          return full;
+        }
+        return String.fromCodePoint(codePoint);
+      }
+    }
+  });
+}
+
+function extractXmlBlock(block: string, tag: string): string | null {
   const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)</${tag}>`, 'i');
   const m = re.exec(block);
   return m?.[1]?.trim() ?? null;
+}
+
+function extractXmlTag(block: string, tag: string): string | null {
+  const raw = extractXmlBlock(block, tag);
+  return raw === null ? null : decodeXmlEntities(raw).trim();
 }
 
 function validateXmlWellFormedness(
@@ -1273,7 +1308,7 @@ function parseXmlPayload(
     };
   }
 
-  const queryBlock = extractXmlTag(text, 'DatosConsulta');
+  const queryBlock = extractXmlBlock(text, 'DatosConsulta');
   let payloadDebtorRut: string | null = null;
   let payloadRole: RpetcQueryRole | null = null;
   let payloadPeriodFrom: string | null = null;
@@ -1300,7 +1335,7 @@ function parseXmlPayload(
 
       for (const match of queryBlock.matchAll(/<([A-Za-z0-9_:-]+)(?:\s[^>]*)?>([\s\S]*?)<\/\1>/g)) {
         const tagName = match[1]!;
-        const tagValue = (match[2] ?? '').trim();
+        const tagValue = decodeXmlEntities(match[2] ?? '').trim();
         if (
           !UNCONDITIONAL_XML_QUERY_TAGS.has(tagName.toLowerCase()) &&
           tagValue.length > 0 &&
@@ -1346,8 +1381,8 @@ function parseXmlPayload(
   for (let i = 0; i < blocks.length; i += 1) {
     const block = blocks[i]!;
     try {
-      const idDte = extractXmlTag(block, 'IdDTE') ?? block;
-      const cesionario = extractXmlTag(block, 'Cesionario') ?? block;
+      const idDte = extractXmlBlock(block, 'IdDTE') ?? block;
+      const cesionario = extractXmlBlock(block, 'Cesionario') ?? block;
 
       const rawIssuer = extractXmlTag(idDte, 'RUTEmisor') ?? '';
       if (!isValidRut(rawIssuer)) throw new Error(`invalid RUTEmisor: ${rawIssuer}`);
@@ -3058,15 +3093,15 @@ function compareScenarioExecutions(
       for (let i = 0; i < pList.length; i += 1) {
         const pc = pList[i]!;
         const ac = aList[i]!;
-        if (pc.cessionaireRut !== ac.cessionaireRut) {
+        if (pc.cessionaireRut !== ac.cessionaireRut || pc.cessionaireName !== ac.cessionaireName) {
           divergences.push({
             scenarioId: scenario.scenarioId,
             format,
             severity: 'material',
             code: 'CESSIONAIRE_MISMATCH',
             targetId: obl.id,
-            portalValue: pc.cessionaireRut,
-            apiValue: ac.cessionaireRut,
+            portalValue: `${pc.cessionaireRut} (${pc.cessionaireName})`,
+            apiValue: `${ac.cessionaireRut} (${ac.cessionaireName})`,
           });
         }
         if (pc.inscribedAt !== ac.inscribedAt || pc.inscribedAtExplicit !== ac.inscribedAtExplicit) {

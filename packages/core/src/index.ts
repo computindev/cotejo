@@ -14,3 +14,4 @@ export * from './copilot-intents.js';
 export * from './scoped-permissions.js';
 export * from './privacy-outputs.js';
 export * from './approval-binding.js';
+export * from './resumable-investigation.js';

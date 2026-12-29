@@ -847,6 +847,50 @@ describe('dual independent ERP conformance, operator portability, destination re
     expect(brokenProdReport.thirdPartyCatalogOpen).toBe(false);
     expect(brokenProdReport.parity.templateCanonicalDigestMatched).toBe(false);
     expect(brokenProdReport.blockingReasons).toContain('TEMPLATE_PORTABILITY_DIVERGENCE');
+
+    // A driver that misreports substantive receipt outcome or marks offline evidence as current
+    // MUST fail receipt parity and keep the third-party catalog closed
+    const misreportingReceiptDriver = {
+      ...erpPacifico,
+      verifyReceipt(params: Parameters<typeof erpPacifico.verifyReceipt>[0]) {
+        const res = erpPacifico.verifyReceipt(params);
+        return {
+          ...res,
+          report: {
+            ...res.report,
+            authorization: {
+              ...res.report.authorization,
+              mayUseAsCurrentEvidence: true,
+            },
+          },
+        };
+      },
+    };
+    const badReceiptReport = runDualIntegratorConformance({
+      sourceIntegrator: erpAndino,
+      destinationIntegrator: misreportingReceiptDriver,
+      sourceAuthorization: sourceAuth,
+      destinationAuthorization: destinationAuth,
+      foreignEntityAuthorization: foreignEntityAuth,
+      controlRequest,
+      cashflowInput: {
+        datasetKind: 'synthetic',
+        asOfDate: '2026-04-10',
+        observedSnapshotId: SYNTHETIC_SNAPSHOT_ID,
+        observedAt: '2026-04-10T14:00:00.000Z',
+        observedBankBalanceClp: 4_000_000,
+        projectedInflowClp: 5_000_000,
+        scheduledOutflowClp: 7_000_000,
+        delayDays: 7,
+      },
+      receiptRequest: buildReceiptFixture(),
+      evaluatedAt: '2026-04-10T15:15:00.000Z',
+      activationSecret: SHARED_ACTIVATION_SECRET,
+    });
+    expect(badReceiptReport.passed).toBe(false);
+    expect(badReceiptReport.thirdPartyCatalogOpen).toBe(false);
+    expect(badReceiptReport.parity.receiptVerificationMatched).toBe(false);
+    expect(badReceiptReport.blockingReasons).toContain('RECEIPT_VERIFICATION_DIVERGENCE');
   });
 
   it('keeps the third-party catalog strictly CLOSED when portability, isolation, or destination reauthorization fails', () => {

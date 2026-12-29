@@ -518,18 +518,23 @@ export function runDualIntegratorConformance(
     evaluatedAt,
   });
 
-  // 5. Receipt verification parity across both ERPs
+  // 5. Substantive receipt verification parity & offline authorization restrictions across BOTH ERPs
   const srcReceipt = sourceIntegrator.verifyReceipt({ request: receiptRequest });
   const dstReceipt = destinationIntegrator.verifyReceipt({ request: receiptRequest });
+  const enforcesOfflineReceiptPolicy = (res: OpenReceiptVerifyResponse): boolean =>
+    res.mayAuthorizePayment === false &&
+    res.grantsSourceFileAccess === false &&
+    res.report.localVerification.integrityValid === true &&
+    res.report.localVerification.provenanceValid === true &&
+    res.report.currencyVerification.mode === 'offline_unconfirmed' &&
+    res.report.currencyVerification.status === 'unknown' &&
+    res.report.authorization.mayUseAsCurrentEvidence === false &&
+    res.report.authorization.mayAuthorizePayment === false &&
+    res.report.authorization.grantsSourceFileAccess === false;
   const receiptVerificationMatched =
-    srcReceipt.report.localVerification.integrityValid ===
-      dstReceipt.report.localVerification.integrityValid &&
-    srcReceipt.report.localVerification.provenanceValid ===
-      dstReceipt.report.localVerification.provenanceValid &&
-    srcReceipt.report.localVerification.reasonCode ===
-      dstReceipt.report.localVerification.reasonCode &&
-    srcReceipt.mayAuthorizePayment === false &&
-    dstReceipt.mayAuthorizePayment === false;
+    enforcesOfflineReceiptPolicy(srcReceipt) &&
+    enforcesOfflineReceiptPolicy(dstReceipt) &&
+    JSON.stringify(srcReceipt.report) === JSON.stringify(dstReceipt.report);
 
   // 6. Safety guards: exercise BOTH integrator drivers directly against an arbitrary-code template
   const arbitraryCodeTemplate: DeclarativeTemplate = {

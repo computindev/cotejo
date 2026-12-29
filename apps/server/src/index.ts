@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { assertRuntimeRole, createPool } from '@cotejo/db';
+import { generateReceiptSigningKeyPair } from '@cotejo/adapters';
 import { createCotejoApp } from './app.js';
 import { createCotejoAuth } from './auth.js';
 import { createPgVaultServicePort } from './pg-vault-port.js';
@@ -37,6 +38,24 @@ const vault = config.vaultPublicKeyPem
     })
   : undefined;
 
+const receiptKeyring =
+  config.receiptKeyring ??
+  (!config.isProduction
+    ? (() => {
+        const ephemeral = generateReceiptSigningKeyPair({
+          kid: 'dev-ephemeral-ed25519-v1',
+          validFrom: '2026-01-01T00:00:00.000Z',
+        });
+        return {
+          activeKey: {
+            kid: ephemeral.kid,
+            privateKeyPem: ephemeral.privateKeyPem,
+            validFrom: ephemeral.validFrom,
+          },
+        };
+      })()
+    : null);
+
 const app = createCotejoApp({
   pool,
   auth,
@@ -52,6 +71,7 @@ const app = createCotejoApp({
     process.stdout.write(`${JSON.stringify(event)}\n`);
   },
   ...(vault ? { vault } : {}),
+  ...(receiptKeyring ? { receiptKeyring } : {}),
 });
 
 // Single-origin SPA serving when apps/web/dist has been built (index.html cached once at startup)

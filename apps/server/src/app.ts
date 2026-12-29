@@ -76,6 +76,10 @@ import {
 import { registerCopilotRoutes, type AssistantLlmConfig } from './copilot-routes.js';
 import { registerApprovalRoutes } from './approval-routes.js';
 import { registerPermissionRoutes } from './permission-routes.js';
+import {
+  registerReviewReceiptRoutes,
+  type ReceiptKeyringResolver,
+} from './review-receipt-routes.js';
 import { registerReviewRoutes } from './review-routes.js';
 import { registerSemaforoRoutes } from './semaforo-routes.js';
 import { httpTelemetryMiddleware, type TelemetrySink } from './telemetry.js';
@@ -141,6 +145,12 @@ export interface CreateServerOptions {
    * `/api/vault/*` routes fail closed with `503 VAULT_NOT_CONFIGURED`.
    */
   vault?: VaultServicePort;
+  /**
+   * Optional Ed25519 signing keyring for portable verifiable review receipts
+   * (`cotejo.review_receipt.v1`). When omitted, `/api/obligations/:id/review-receipt`
+   * and `/api/receipt-keys` fail closed with `503 RECEIPT_SIGNING_NOT_CONFIGURED`.
+   */
+  receiptKeyring?: ReceiptKeyringResolver;
   /**
    * Optional step-up authentication verifier for `POST /api/approvals/step-up`.
    * Defaults to `createBetterAuthStepUpVerifier(authPool)` when Better-auth is configured;
@@ -250,6 +260,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     resolveMcpSession,
     onEvent,
     vault,
+    receiptKeyring,
     verifyStepUpAuth,
   } = options;
 
@@ -327,6 +338,30 @@ export function createCotejoApp(options: CreateServerOptions) {
         reqPath === '/api/session/active-entity' ||
         (reqPath.startsWith('/api/auth/') && !reqPath.startsWith('/api/auth/api-keys')))
     ) {
+      await next();
+      return;
+    }
+
+    // Allow read-only receipt status & public key lookup via scoped `mcp:read` Bearer API key
+    // in addition to normal human sessions (never grants write access or raw file access).
+    const isBearerReadReceiptEndpoint =
+      (reqPath === '/api/review-receipts/status' || reqPath === '/api/receipt-keys') &&
+      Boolean(c.req.header('authorization')?.startsWith('Bearer '));
+    if (isBearerReadReceiptEndpoint && (resolveMcpSession || hasBetterAuth)) {
+      const bearerSession = resolveMcpSession
+        ? await resolveMcpSession(c.req.raw)
+        : await resolveMcpAuth(auth!, authPool!, c.req.raw);
+      if (!bearerSession) {
+        return c.json({ error: 'UNAUTHENTICATED' }, 401);
+      }
+      const scopes = bearerSession.scopes ?? [];
+      if (!scopes.includes('mcp:read')) {
+        return c.json({ error: 'INSUFFICIENT_SCOPE' }, 403);
+      }
+      c.set('session', {
+        ...bearerSession,
+        role: bearerSession.role ?? 'viewer',
+      });
       await next();
       return;
     }
@@ -1134,6 +1169,12 @@ export function createCotejoApp(options: CreateServerOptions) {
   registerSemaforoRoutes(app, { pool });
   registerBatchRoutes(app, { pool });
   registerPermissionRoutes(app, { pool });
+  registerReviewReceiptRoutes(app, {
+    pool,
+    webBaseUrl,
+    draftSigningSecret,
+    ...(receiptKeyring ? { receiptKeyring } : {}),
+  });
   const resolvedStepUpVerifier =
     verifyStepUpAuth ?? (authPool ? createBetterAuthStepUpVerifier(authPool) : undefined);
   registerApprovalRoutes(app, {

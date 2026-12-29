@@ -590,5 +590,82 @@ describe('Issue #25: Portable Ed25519 Review Receipts E2E (PG17 + FORCE RLS)', (
       grantsSourceFileAccess: false,
     });
     expect(bStatus.reasonCode).toMatch(/^BOUND_DECISION_EXPIRED:/);
+
+    // 11. P2 regression: a newer human decision (e.g. hold_payment) recorded on the same
+    // assessment immediately supersedes an earlier approval receipt without mutating prior events.
+    const holdOrg = await seedOrg('Sintetica Newer Decision SpA', '44444444-4');
+    const holdApp = createCotejoApp({
+      pool: runtimePool,
+      allowedOrigins: [ORIGIN],
+      webBaseUrl: ORIGIN,
+      draftSigningSecret: HMAC_SECRET,
+      receiptKeyring: () => activeKeyring,
+      resolveSession: async () => ({
+        actorId: 'cfo@hold.test',
+        userId: 'u-hold',
+        role: 'cfo',
+        scope: holdOrg,
+      }),
+    });
+    const hPost = async (path: string, body: unknown) => {
+      const res = await holdApp.request(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: ORIGIN },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, json: (await res.json()) as Json };
+    };
+    const hRcv = await hPost('/api/ingest/rcv', {
+      csv: [
+        RCV_HEADER,
+        '33;66.666.666-6;Proveedor Hold SpA;4299;01/11/2026;01/11/2026;750000',
+      ].join('\n'),
+    });
+    const hOblId = hRcv.json.results[0].obligationId as string;
+    await hPost('/api/ingest/rpetc', {
+      format: 'csv',
+      content: siiCessionsTxt([], { rut: '44444444-4' }),
+      status: 'complete',
+      downloadedAt: new Date().toISOString(),
+    });
+    const hQueue = (await (await holdApp.request('/api/queue?results=clean')).json()) as Json;
+    const hAssId = hQueue.items.find((i: Json) => i.obligationId === hOblId)
+      ?.latestAssessment?.id as string;
+    const hApprove = await hPost('/api/decisions', {
+      obligationId: hOblId,
+      expectedAssessmentId: hAssId,
+      action: 'approve_for_payment',
+      idempotencyKey: `hold-approve-${crypto.randomUUID()}`,
+      rationale: 'Initial approval before hold',
+    });
+    expect(hApprove.status).toBe(201);
+    const hReceipt = (await (
+      await holdApp.request(`/api/obligations/${hOblId}/review-receipt`)
+    ).json()) as Json;
+    expect(hReceipt.payload.review.decision?.decisionId).toBe(hApprove.json.id);
+
+    // Human appends hold_payment against the EXACT SAME assessment
+    const hHold = await hPost('/api/decisions', {
+      obligationId: hOblId,
+      expectedAssessmentId: hAssId,
+      action: 'hold_payment',
+      idempotencyKey: `hold-later-${crypto.randomUUID()}`,
+      rationale: 'Hold payment pending commercial review',
+    });
+    expect(hHold.status).toBe(201);
+
+    const hStatus = (await (
+      await holdApp.request(
+        `/api/review-receipts/status?obligationId=${hOblId}&assessmentId=${hAssId}&controlKey=cl.sii.rpetc_cession&kid=${hReceipt.proof.kid}&decisionId=${hApprove.json.id}`,
+      )
+    ).json()) as Json;
+    expect(hStatus).toMatchObject({
+      status: 'superseded',
+      reasonCode: 'DECISION_SUPERSEDED_BY_NEWER_DECISION',
+      decisionStatus: 'overridden',
+      mayAuthorizePayment: false,
+      grantsSourceFileAccess: false,
+    });
+    expect(hStatus.supersededAt).toBeTruthy();
   });
 });

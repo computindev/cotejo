@@ -472,6 +472,22 @@ export async function checkReviewReceiptCurrency(
       );
       const latestAss = latestAssRes.rows[0]!;
 
+      // Check the latest human decision recorded for this obligation (append-only `recordDecision`
+      // adds a newer row without mutating the prior decision's `decision_events`).
+      const latestOblDecRes = await client.query<{
+        id: string;
+        action: string;
+        recorded_at: Date;
+      }>(
+        `SELECT id, action, recorded_at
+           FROM decisions
+          WHERE obligation_id = $1
+          ORDER BY recorded_at DESC, id DESC
+          LIMIT 1`,
+        [input.obligationId],
+      );
+      const latestOblDec = latestOblDecRes.rows[0] ?? null;
+
       // Check latest decision status (for explicit decisionId if given, else latest decision on this assessment).
       const decStatusRes = await client.query<{
         decision_id: string;
@@ -581,6 +597,50 @@ export async function checkReviewReceiptCurrency(
           supersededByAssessmentId: null,
           supersededAt: null,
           decisionStatus: null,
+          mayAuthorizePayment: false,
+          grantsSourceFileAccess: false,
+        });
+      }
+
+      if (input.decisionId && latestOblDec && latestOblDec.id !== input.decisionId) {
+        return ReceiptCurrencyResponseSchema.parse({
+          schemaVersion: REVIEW_RECEIPT_STATUS_SCHEMA_VERSION,
+          checkedAt: checkedAt.toISOString(),
+          organizationId,
+          obligationId: input.obligationId,
+          assessmentId: input.assessmentId,
+          controlKey: input.controlKey,
+          status: 'superseded',
+          reasonCode: 'DECISION_SUPERSEDED_BY_NEWER_DECISION',
+          keyStatus: input.keyStatus,
+          currentValidUntil: null,
+          supersededByAssessmentId: null,
+          supersededAt: latestOblDec.recorded_at.toISOString(),
+          decisionStatus: 'overridden',
+          mayAuthorizePayment: false,
+          grantsSourceFileAccess: false,
+        });
+      }
+
+      if (
+        !input.decisionId &&
+        latestOblDec &&
+        latestOblDec.action !== 'approve_for_payment'
+      ) {
+        return ReceiptCurrencyResponseSchema.parse({
+          schemaVersion: REVIEW_RECEIPT_STATUS_SCHEMA_VERSION,
+          checkedAt: checkedAt.toISOString(),
+          organizationId,
+          obligationId: input.obligationId,
+          assessmentId: input.assessmentId,
+          controlKey: input.controlKey,
+          status: 'superseded',
+          reasonCode: `OBLIGATION_DECISION_BLOCKED:${latestOblDec.action}`,
+          keyStatus: input.keyStatus,
+          currentValidUntil: null,
+          supersededByAssessmentId: null,
+          supersededAt: latestOblDec.recorded_at.toISOString(),
+          decisionStatus: 'overridden',
           mayAuthorizePayment: false,
           grantsSourceFileAccess: false,
         });

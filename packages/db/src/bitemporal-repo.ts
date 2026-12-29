@@ -12,6 +12,10 @@ import {
   type SourceSnapshot,
 } from '@cotejo/core';
 import { withTenantTx, type TenantScope } from './client.js';
+import {
+  evaluateBoundDecisionsStatusInTx,
+  invalidateActiveApprovalBindingsInTx,
+} from './approval-binding-repo.js';
 import { loadReadinessFactsInTx } from './readiness-repo.js';
 import { rematchPendingBankOutflowsInTx } from './reconciliation-repo.js';
 
@@ -749,6 +753,20 @@ export async function recordRpetcBatchAtomic(
               ],
             );
           }
+
+          for (const row of assessmentRows) {
+            await invalidateActiveApprovalBindingsInTx(client, scope, {
+              obligationId: row.obligationId,
+              reasonCode: row.assessment.reasonCode,
+              changeCodes:
+                row.assessment.result === 'exception'
+                  ? ['CESSION_CHANGED', 'ASSESSMENT_CHANGED', 'EVIDENCE_CHANGED']
+                  : ['ASSESSMENT_CHANGED', 'EVIDENCE_CHANGED'],
+              actorId: 'system:cession-recheck',
+              now: evalNow,
+              causedByAssessmentId: row.id,
+            });
+          }
         }
       } else {
         for (const obligationId of uniqueMatchedIds) {
@@ -1067,6 +1085,18 @@ async function evaluateAndPersistCessionInTx(
       ],
     );
   }
+
+  await invalidateActiveApprovalBindingsInTx(client, scope, {
+    obligationId,
+    reasonCode: assessment.reasonCode,
+    changeCodes:
+      assessment.result === 'exception'
+        ? ['CESSION_CHANGED', 'ASSESSMENT_CHANGED', 'EVIDENCE_CHANGED']
+        : ['ASSESSMENT_CHANGED', 'EVIDENCE_CHANGED'],
+    actorId: 'system:cession-recheck',
+    now,
+    causedByAssessmentId: assessmentId,
+  });
 
   return {
     id: assessmentId,
@@ -1796,17 +1826,28 @@ export async function loadExportCandidatesAtomic(
         [foundIds],
       );
 
+      const finalNow = reevaluatedIds.size > 0 ? await dbNow(client) : now;
+      const boundStatusByDecId = await evaluateBoundDecisionsStatusInTx(
+        client,
+        scope,
+        decRes.rows.map((r) => r.id),
+        finalNow,
+      );
+
       const decMap = new Map<string, ExportCandidateAtomic['latestDecision']>();
       for (const row of decRes.rows) {
+        const boundStatus = boundStatusByDecId.get(row.id);
+        const effectiveStatus =
+          row.status === 'active' && boundStatus && !boundStatus.valid
+            ? boundStatus.effectiveStatus
+            : row.status;
         decMap.set(row.obligation_id, {
           id: row.id,
           action: row.action,
-          status: row.status,
+          status: effectiveStatus,
           recordedAt: row.recorded_at,
         });
       }
-
-      const finalNow = reevaluatedIds.size > 0 ? await dbNow(client) : now;
 
       const candidates: ExportCandidateAtomic[] = foundIds.map((id) => {
         const obl = oblById.get(id)!;

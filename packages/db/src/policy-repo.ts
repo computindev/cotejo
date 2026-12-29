@@ -8,6 +8,7 @@ import {
   type RuleState,
 } from '@cotejo/core';
 import { withTenantTx, type TenantScope } from './client.js';
+import { invalidateActiveApprovalBindingsInTx } from './approval-binding-repo.js';
 
 type DbRuleMode = 'shadow' | 'propose' | 'enforce';
 export type RuleEventType = 'created' | 'promoted' | 'demoted' | 'archived';
@@ -186,6 +187,14 @@ export async function createRuleVersion(
           now,
         ],
       );
+
+      await invalidateActiveApprovalBindingsInTx(client, scope, {
+        allEntity: true,
+        reasonCode: `POLICY_CREATED:${input.ruleKey}`,
+        changeCodes: ['POLICY_CHANGED'],
+        actorId: input.actorId,
+        now,
+      });
 
       return {
         id,
@@ -368,6 +377,14 @@ export async function transitionRuleMode(
           now,
         ],
       );
+
+      await invalidateActiveApprovalBindingsInTx(client, scope, {
+        allEntity: true,
+        reasonCode: `POLICY_TRANSITIONED:${input.ruleKey}:${check.nextMode}`,
+        changeCodes: ['POLICY_CHANGED'],
+        actorId: input.actorId,
+        now,
+      });
 
       return {
         id,

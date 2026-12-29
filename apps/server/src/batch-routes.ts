@@ -16,6 +16,7 @@ import {
   listPaymentBatches,
   loadReadinessFactsInTx,
   recordPaymentBatch,
+  verifyBoundApprovalsForExportInTx,
   withTenantTx,
   type PaymentBatchDetailRecord,
   type TenantScope,
@@ -93,6 +94,7 @@ async function evaluateBatchInTx(
   scope: TenantScope,
   obligationIds: readonly string[],
   allowReexport: boolean,
+  options: { persistBindingInvalidation?: boolean; actorId?: string } = {},
 ) {
   const loaded = await loadReadinessFactsInTx(client, scope, { obligationIds });
   if (allowReexport) {
@@ -105,6 +107,18 @@ async function evaluateBatchInTx(
 
   // Sorted so the CSV can be rebuilt byte-for-byte from the ledger.
   const sortedIds = [...obligationIds].sort();
+  const bindingViolations = await verifyBoundApprovalsForExportInTx(
+    client,
+    scope,
+    sortedIds,
+    loaded.evaluatedAt,
+    {
+      ...(options.persistBindingInvalidation ? { persistInvalidation: true } : {}),
+      ...(options.actorId ? { actorId: options.actorId } : {}),
+    },
+  );
+  const bindingViolationByObl = new Map(bindingViolations.map((v) => [v.obligationId, v]));
+
   const candidates = sortedIds.map((id): PaymentBatchCandidate => {
     const item = itemById.get(id);
     const facts = factsById.get(id);
@@ -119,6 +133,16 @@ async function evaluateBatchInTx(
         latestDecision: null,
       };
     }
+    const bindingViolation = bindingViolationByObl.get(id);
+    const decisionForGate =
+      facts.latestDecision && bindingViolation
+        ? {
+            ...facts.latestDecision,
+            status: bindingViolation.reasons.includes('PERMISSION_REVOKED')
+              ? ('revoked' as const)
+              : ('superseded_by_recheck' as const),
+          }
+        : facts.latestDecision;
     return {
       obligationId: id,
       issuerRut: item.issuerRut,
@@ -134,7 +158,7 @@ async function evaluateBatchInTx(
             cleanValidUntil: facts.cession.cleanValidUntil,
           }
         : null,
-      latestDecision: facts.latestDecision,
+      latestDecision: decisionForGate,
     };
   });
 
@@ -142,6 +166,16 @@ async function evaluateBatchInTx(
   const blockedItems: BlockedPaymentItem[] = [...csvGate.blockedItems];
   const alreadyExportedIds: string[] = [];
   const reported = new Set(blockedItems.map((b) => b.obligationId));
+
+  for (const violation of bindingViolations) {
+    const item = itemById.get(violation.obligationId);
+    blockedItems.push({
+      obligationId: violation.obligationId,
+      folio: item?.folio ?? 'unknown',
+      reason: `APPROVAL_BINDING_INVALID:${violation.reasons.join(',')}`,
+    });
+    reported.add(violation.obligationId);
+  }
 
   for (const id of sortedIds) {
     const item = itemById.get(id);
@@ -418,7 +452,10 @@ export function registerBatchRoutes(app: CotejoHono, { pool }: { pool: pg.Pool }
           }
         }
 
-        const result = await evaluateBatchInTx(client, scope, obligationIds, allowReexport);
+        const result = await evaluateBatchInTx(client, scope, obligationIds, allowReexport, {
+          persistBindingInvalidation: true,
+          actorId: session.actorId,
+        });
         if (result.blockedItems.length > 0 || !result.csvGate.ok) {
           return { kind: 'blocked' as const, blockedItems: result.blockedItems };
         }

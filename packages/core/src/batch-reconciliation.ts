@@ -512,6 +512,70 @@ export function matchStatementMovementsToBatchesAndObligations(
           ambiguityReason: 'MULTIPLE_OUTFLOWS_MATCH_REFUND',
           causeCode: 'AMBIGUOUS_REFUND_REQUIRES_HUMAN_REVIEW',
         });
+      } else if (!txFolio) {
+        // Grouped batch return / rejection (e.g. "Devolucion nomina" returning the total of a
+        // multi-item exported batch as a single inflow): match uniquely with grouped-batch
+        // evidence or counterparty compatibility and split the reversal across batch items,
+        // or hold all candidate obligations for human review.
+        const batchReturnCandidates = sortedBatches.filter((b) => {
+          if (
+            b.currency !== mov.currency ||
+            b.items.length < 2 ||
+            Math.abs(b.totalAmountClp - mov.amountClp) > toleranceClp ||
+            mov.postedAt.getTime() < b.recordedAt.getTime() - 2 * 24 * 60 * 60 * 1000
+          ) {
+            return false;
+          }
+          if (txRut) {
+            const batchRuts = new Set(
+              b.items
+                .map((i) => oblById.get(i.obligationId)?.rut)
+                .filter((r): r is string => Boolean(r)),
+            );
+            return batchRuts.size === 1 && batchRuts.has(txRut);
+          }
+          return true;
+        });
+
+        const hasGroupedReturnEvidence = GROUPED_BATCH_RE.test(mov.description) || Boolean(txRut);
+        if (batchReturnCandidates.length === 1 && hasGroupedReturnEvidence) {
+          const batch = batchReturnCandidates[0]!;
+          for (const item of batch.items) {
+            proposals.push({
+              movementId: mov.id,
+              obligationId: item.obligationId,
+              batchId: batch.batchId,
+              allocationKind: allocKind,
+              matchRule,
+              allocatedAmountClp: item.netAmountClp,
+              candidateObligationIds: batch.items.map((i) => i.obligationId),
+              ambiguityReason: null,
+              causeCode: isExplicitRejection
+                ? 'GROUPED_BATCH_REJECTION_CONFIRMED'
+                : 'GROUPED_BATCH_REFUND_RETURN_MATCHED',
+            });
+            const target = oblById.get(item.obligationId);
+            if (target) {
+              target.netPaidClp = Math.max(0, target.netPaidClp - item.netAmountClp);
+              target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
+            }
+          }
+        } else if (batchReturnCandidates.length >= 1) {
+          const allBatchOblIds = Array.from(
+            new Set(batchReturnCandidates.flatMap((b) => b.items.map((i) => i.obligationId))),
+          ).sort();
+          proposals.push({
+            movementId: mov.id,
+            obligationId: null,
+            batchId: null,
+            allocationKind: 'ambiguous_hold',
+            matchRule: 'ambiguous_hold',
+            allocatedAmountClp: mov.amountClp,
+            candidateObligationIds: allBatchOblIds,
+            ambiguityReason: 'MULTIPLE_OUTFLOWS_MATCH_REFUND',
+            causeCode: 'AMBIGUOUS_GROUPED_REFUND_REQUIRES_HUMAN_REVIEW',
+          });
+        }
       }
       continue;
     }

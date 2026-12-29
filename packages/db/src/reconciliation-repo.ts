@@ -300,6 +300,197 @@ function mapCreditNoteRow(row: CreditNoteLinkRow): CreditNoteAdjustment {
 }
 
 /**
+ * Loads effective confirmed refund/rejection offsets per obligation inside an active
+ * tenant-scoped transaction, combining `reconciliation_allocations` (ordered by movement
+ * `posted_at` chronology) WITH any legacy-only `evidence` (`kind = 'bank_tx'`) debits that
+ * were imported solely through `/api/ingest/bank-statement` (without a payment allocation row),
+ * so refunds/returns reverse legacy debits cleanly across readiness and Control #2.
+ */
+export async function loadEffectiveRefundOffsetsInTx(
+  client: pg.PoolClient,
+  options: { cutoff?: Date | undefined; obligationIds?: readonly string[] | undefined } = {},
+): Promise<Map<string, number>> {
+  const filterIds =
+    options.obligationIds !== undefined ? Array.from(new Set(options.obligationIds)) : null;
+  if (filterIds !== null && filterIds.length === 0) {
+    return new Map();
+  }
+
+  const allocParams: unknown[] = [];
+  const allocWhere: string[] = ['ra.obligation_id IS NOT NULL'];
+  if (filterIds !== null) {
+    allocParams.push(filterIds);
+    allocWhere.push(`ra.obligation_id = ANY($${allocParams.length}::uuid[])`);
+  }
+  if (options.cutoff) {
+    allocParams.push(options.cutoff);
+    allocWhere.push(`ra.recorded_at <= $${allocParams.length}`);
+  }
+
+  const allocRes = await client.query<{
+    id: string;
+    movement_id: string | null;
+    obligation_id: string;
+    batch_id: string | null;
+    allocation_kind: ReconciliationAllocationKind;
+    resolution_type: ReconciliationResolutionType | null;
+    allocated_amount_clp: string;
+    recorded_at: Date;
+    effective_at: Date;
+    mov_fit_id: string | null;
+    mov_raw_hash: string | null;
+    mov_occurrence_index: number | null;
+  }>(
+    `SELECT ra.id, ra.movement_id, ra.obligation_id, ra.batch_id,
+            ra.allocation_kind, ra.resolution_type, ra.allocated_amount_clp,
+            ra.recorded_at, COALESCE(m.posted_at, ra.recorded_at) AS effective_at,
+            m.fit_id AS mov_fit_id, m.raw_hash AS mov_raw_hash,
+            m.occurrence_index AS mov_occurrence_index
+       FROM reconciliation_allocations ra
+       LEFT JOIN bank_statement_movements m
+         ON m.tenant_id = ra.tenant_id
+        AND m.legal_entity_id = ra.legal_entity_id
+        AND m.id = ra.movement_id
+      WHERE ${allocWhere.join(' AND ')}
+      ORDER BY ra.recorded_at ASC, ra.id ASC`,
+    allocParams,
+  );
+
+  if (allocRes.rows.length === 0) {
+    return new Map();
+  }
+
+  // Only obligations that actually have at least one refund/rejection allocation can produce a refund offset
+  const oblsWithRefunds = new Set<string>();
+  const allocsByObl = new Map<
+    string,
+    Array<{
+      id: string;
+      movementId: string | null;
+      batchId: string | null;
+      allocationKind: ReconciliationAllocationKind;
+      resolutionType: ReconciliationResolutionType | null;
+      allocatedAmountClp: number;
+      recordedAt: Date;
+      effectiveAt: Date;
+    }>
+  >();
+  const allocatedFitIdsByObl = new Map<string, Set<string>>();
+  const allocatedOccKeysByObl = new Map<string, Set<string>>();
+
+  for (const r of allocRes.rows) {
+    const isRef =
+      r.allocation_kind === 'refund_return' ||
+      r.allocation_kind === 'confirmed_rejection' ||
+      (r.allocation_kind === 'human_resolution' &&
+        (r.resolution_type === 'assign_refund' || r.resolution_type === 'confirm_rejection'));
+    if (isRef) oblsWithRefunds.add(r.obligation_id);
+
+    const isPay =
+      r.allocation_kind === 'payment_match' ||
+      r.allocation_kind === 'grouped_payment_split' ||
+      (r.allocation_kind === 'human_resolution' && r.resolution_type === 'assign_obligations');
+    if (isPay) {
+      if (r.mov_fit_id) {
+        const s = allocatedFitIdsByObl.get(r.obligation_id) ?? new Set<string>();
+        s.add(r.mov_fit_id);
+        allocatedFitIdsByObl.set(r.obligation_id, s);
+      }
+      if (r.mov_raw_hash && r.mov_occurrence_index !== null) {
+        const s = allocatedOccKeysByObl.get(r.obligation_id) ?? new Set<string>();
+        s.add(`${r.mov_raw_hash}#${r.mov_occurrence_index}`);
+        allocatedOccKeysByObl.set(r.obligation_id, s);
+      }
+    }
+
+    const list = allocsByObl.get(r.obligation_id) ?? [];
+    list.push({
+      id: r.id,
+      movementId: r.movement_id,
+      batchId: r.batch_id,
+      allocationKind: r.allocation_kind,
+      resolutionType: r.resolution_type,
+      allocatedAmountClp: Number(r.allocated_amount_clp),
+      recordedAt: r.recorded_at,
+      effectiveAt: r.effective_at,
+    });
+    allocsByObl.set(r.obligation_id, list);
+  }
+
+  if (oblsWithRefunds.size === 0) {
+    return new Map();
+  }
+
+  // Include legacy-only `evidence` (`kind = 'bank_tx'`) debits for obligations with refunds
+  // so payments imported solely via `/api/ingest/bank-statement` can be cleanly reversed.
+  const evParams: unknown[] = [[...oblsWithRefunds]];
+  const evWhere = [
+    `kind = 'bank_tx'`,
+    `obligation_id = ANY($1::uuid[])`,
+    `COALESCE(payload->>'direction', 'outflow') = 'outflow'`,
+    `COALESCE(payload->>'reversed', 'false') <> 'true'`,
+    `(payload->>'amountClp') ~ '^[0-9]+$'`,
+  ];
+  if (options.cutoff) {
+    evParams.push(options.cutoff);
+    evWhere.push(`recorded_at <= $${evParams.length}`);
+  }
+  const evRes = await client.query<{
+    id: string;
+    obligation_id: string;
+    payload: BankTxEvidencePayload;
+    effective_at: Date;
+    recorded_at: Date;
+  }>(
+    `SELECT id, obligation_id, payload, effective_at, recorded_at
+       FROM evidence
+      WHERE ${evWhere.join(' AND ')}
+      ORDER BY effective_at ASC, recorded_at ASC, id ASC`,
+    evParams,
+  );
+
+  for (const ev of evRes.rows) {
+    const fitId = (ev.payload.fitId || ev.payload.txId || '').trim();
+    const rawHash = ev.payload.rawHash?.trim() || null;
+    const occIdx = ev.payload.occurrenceIndex ?? null;
+    const alreadyAllocatedByFit =
+      fitId.length > 0 && (allocatedFitIdsByObl.get(ev.obligation_id)?.has(fitId) ?? false);
+    const alreadyAllocatedByOcc =
+      rawHash !== null &&
+      occIdx !== null &&
+      (allocatedOccKeysByObl.get(ev.obligation_id)?.has(`${rawHash}#${occIdx}`) ?? false);
+    if (alreadyAllocatedByFit || alreadyAllocatedByOcc) continue;
+
+    const postedAt =
+      ev.payload.postedAt && !Number.isNaN(Date.parse(ev.payload.postedAt))
+        ? new Date(ev.payload.postedAt)
+        : ev.effective_at;
+    const list = allocsByObl.get(ev.obligation_id) ?? [];
+    list.push({
+      id: `legacy-ev:${ev.id}`,
+      movementId: null,
+      batchId: null,
+      allocationKind: 'payment_match',
+      resolutionType: null,
+      allocatedAmountClp: Number(ev.payload.amountClp),
+      recordedAt: ev.recorded_at,
+      effectiveAt: postedAt,
+    });
+    allocsByObl.set(ev.obligation_id, list);
+  }
+
+  const refunds = new Map<string, number>();
+  for (const oblId of oblsWithRefunds) {
+    const oblAllocs = allocsByObl.get(oblId) ?? [];
+    const eff = computeEffectiveAllocationTotals(oblAllocs);
+    if (eff.refundedClp > 0) {
+      refunds.set(oblId, eff.refundedClp);
+    }
+  }
+  return refunds;
+}
+
+/**
  * Applies effective confirmed refund/rejection offsets (from `reconciliation_allocations`)
  * onto immutable `bank_tx` evidence inputs in-memory without mutating the ledger, so EVERY
  * Control #2 evaluation path (`reconciliation-repo.ts` and `batch-reconciliation-repo.ts`)
@@ -487,62 +678,7 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
       ORDER BY d.id, de.recorded_at DESC`,
     [cutoff],
   );
-  const allocRes = await client.query<{
-    id: string;
-    movement_id: string | null;
-    obligation_id: string;
-    batch_id: string | null;
-    allocation_kind: ReconciliationAllocationKind;
-    resolution_type: ReconciliationResolutionType | null;
-    allocated_amount_clp: string;
-    recorded_at: Date;
-    effective_at: Date;
-  }>(
-    `SELECT ra.id, ra.movement_id, ra.obligation_id, ra.batch_id,
-            ra.allocation_kind, ra.resolution_type, ra.allocated_amount_clp,
-            ra.recorded_at, COALESCE(m.posted_at, ra.recorded_at) AS effective_at
-       FROM reconciliation_allocations ra
-       LEFT JOIN bank_statement_movements m
-         ON m.tenant_id = ra.tenant_id
-        AND m.legal_entity_id = ra.legal_entity_id
-        AND m.id = ra.movement_id
-      WHERE ra.obligation_id IS NOT NULL
-        AND ra.recorded_at <= $1
-      ORDER BY ra.recorded_at ASC, ra.id ASC`,
-    [cutoff],
-  );
-  const allocsByObl = new Map<
-    string,
-    Array<{
-      id: string;
-      movementId: string | null;
-      batchId: string | null;
-      allocationKind: ReconciliationAllocationKind;
-      resolutionType: ReconciliationResolutionType | null;
-      allocatedAmountClp: number;
-      recordedAt: Date;
-      effectiveAt: Date;
-    }>
-  >();
-  for (const r of allocRes.rows) {
-    const list = allocsByObl.get(r.obligation_id) ?? [];
-    list.push({
-      id: r.id,
-      movementId: r.movement_id,
-      batchId: r.batch_id,
-      allocationKind: r.allocation_kind,
-      resolutionType: r.resolution_type,
-      allocatedAmountClp: Number(r.allocated_amount_clp),
-      recordedAt: r.recorded_at,
-      effectiveAt: r.effective_at,
-    });
-    allocsByObl.set(r.obligation_id, list);
-  }
-  const confirmedRefundsByObl = new Map<string, number>();
-  for (const [oblId, oblAllocs] of allocsByObl.entries()) {
-    const eff = computeEffectiveAllocationTotals(oblAllocs);
-    if (eff.refundedClp > 0) confirmedRefundsByObl.set(oblId, eff.refundedClp);
-  }
+  const confirmedRefundsByObl = await loadEffectiveRefundOffsetsInTx(client, { cutoff });
 
   const priorDecisionsByObligation = new Map<string, PriorDecision[]>();
   for (const row of decRes.rows) {

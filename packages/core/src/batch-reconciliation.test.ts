@@ -948,4 +948,63 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(d.remainingBalanceClp).toBe(100_000);
     expect(d.mayRepeatPayment).toBe(true);
   });
+
+  it('reconciles a grouped batch return inflow ("Devolucion nomina") by splitting the reversal across every item of the batch', () => {
+    const oblA = makeObligation({ id: 'obl-gr-a', folio: '9901', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-gr-b', folio: '9902', issuerRut: '77111222-6', amountClp: 60_000 });
+    const batch: ExportedBatchForReconciliation = {
+      batchId: 'batch-gr-ret',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-gr-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-gr-b', netAmountClp: 60_000 },
+      ],
+    };
+
+    const movPay = makeMovement({
+      id: 'mov-gr-pay',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Pago nomina agrupada lote 99',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movRet = makeMovement({
+      id: 'mov-gr-ret',
+      direction: 'inflow',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Devolucion nomina lote 99',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batch],
+      existingAllocations: [],
+      newMovements: [movPay, movRet],
+    });
+    const allocs = toPersisted(props, T2);
+    const res = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batch],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [movPay, movRet],
+      allocations: allocs,
+      evaluatedAt: T2,
+    });
+
+    for (const d of res.dossiers) {
+      expect(d.status).toBe('confirmed_rejected');
+      expect(d.netPaidClp).toBe(0);
+      expect(d.mayRepeatPayment).toBe(true);
+    }
+    expect(res.dossiers.find((d) => d.obligationId === 'obl-gr-a')!.remainingBalanceClp).toBe(40_000);
+    expect(res.dossiers.find((d) => d.obligationId === 'obl-gr-b')!.remainingBalanceClp).toBe(60_000);
+  });
 });

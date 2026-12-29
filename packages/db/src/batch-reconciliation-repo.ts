@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import type pg from 'pg';
 import {
   classifyBankMovementKind,
-  computeEffectiveAllocationTotals,
   evaluateBatchReconciliationDossiers,
   evaluateReconciliationControl,
   matchStatementMovementsToBatchesAndObligations,
@@ -32,6 +31,7 @@ import {
   applyConfirmedRefundOffsetsToBankTxInputs,
   BANK_RECONCILIATION_CONTROL_KEY,
   isSyntheticFitId,
+  loadEffectiveRefundOffsetsInTx,
   type BankTxEvidencePayload,
   type IngestBankTransactionRecord,
 } from './reconciliation-repo.js';
@@ -524,54 +524,9 @@ async function reevaluateAffectedControl2InTx(
       WHERE d.obligation_id = ANY($1::uuid[])`,
     [uniqueIds],
   );
-  const allocRes = await client.query<{
-    id: string;
-    movement_id: string | null;
-    obligation_id: string;
-    batch_id: string | null;
-    allocation_kind: ReconciliationAllocationKind;
-    resolution_type: ReconciliationResolutionType | null;
-    allocated_amount_clp: string;
-    recorded_at: Date;
-    effective_at: Date;
-  }>(
-    `SELECT ra.id, ra.movement_id, ra.obligation_id, ra.batch_id, ra.allocation_kind,
-            ra.resolution_type, ra.allocated_amount_clp, ra.recorded_at,
-            COALESCE(m.posted_at, ra.recorded_at) AS effective_at
-       FROM reconciliation_allocations ra
-       LEFT JOIN bank_statement_movements m
-         ON m.tenant_id = ra.tenant_id
-        AND m.legal_entity_id = ra.legal_entity_id
-        AND m.id = ra.movement_id
-      WHERE ra.obligation_id = ANY($1::uuid[])
-      ORDER BY ra.recorded_at ASC, ra.id ASC`,
-    [uniqueIds],
-  );
-
-  const allocsByObl = new Map<string, Array<{
-    id: string;
-    movementId: string | null;
-    batchId: string | null;
-    allocationKind: ReconciliationAllocationKind;
-    resolutionType: ReconciliationResolutionType | null;
-    allocatedAmountClp: number;
-    recordedAt: Date;
-    effectiveAt: Date;
-  }>>();
-  for (const r of allocRes.rows) {
-    const list = allocsByObl.get(r.obligation_id) ?? [];
-    list.push({
-      id: r.id,
-      movementId: r.movement_id,
-      batchId: r.batch_id,
-      allocationKind: r.allocation_kind,
-      resolutionType: r.resolution_type,
-      allocatedAmountClp: Number(r.allocated_amount_clp),
-      recordedAt: r.recorded_at,
-      effectiveAt: r.effective_at,
-    });
-    allocsByObl.set(r.obligation_id, list);
-  }
+  const confirmedRefundsByObl = await loadEffectiveRefundOffsetsInTx(client, {
+    obligationIds: uniqueIds,
+  });
 
   const snapshots: SourceSnapshot[] = snapRes.rows.map((r) => ({
     id: r.id,
@@ -606,14 +561,6 @@ async function reevaluateAffectedControl2InTx(
     recordedAt: r.recorded_at,
     sourceSnapshotId: r.source_snapshot_id,
   }));
-
-  const confirmedRefundsByObl = new Map<string, number>();
-  for (const [oblId, oblAllocs] of allocsByObl.entries()) {
-    const effective = computeEffectiveAllocationTotals(oblAllocs);
-    if (effective.refundedClp > 0) {
-      confirmedRefundsByObl.set(oblId, effective.refundedClp);
-    }
-  }
 
   // Apply confirmed refunds/rejections via the shared Control #2 projection helper
   const rawBankTxInputs: BankTransactionInput[] = evRes.rows.map((r) => ({
@@ -1513,77 +1460,15 @@ export async function countUnresolvedBatchAmbiguitiesByObligationInTx(
 
 /**
  * Loads effective confirmed refund / bank rejection offsets (CLP) recorded in
- * `reconciliation_allocations` per obligation inside an active transaction, using
- * `computeEffectiveAllocationTotals` so a rejection without a prior debit NEVER
- * consumes a later retry payment in `readiness-repo.ts`.
+ * `reconciliation_allocations` per obligation inside an active transaction, including
+ * legacy-only `bank_tx` debits so refunds reverse payments imported via either path.
  */
 export async function loadConfirmedRefundsByObligationInTx(
   client: pg.PoolClient,
-  scope: TenantScope,
+  _scope: TenantScope,
   obligationIds: readonly string[],
 ): Promise<Map<string, number>> {
-  const refunds = new Map<string, number>();
-  if (obligationIds.length === 0) return refunds;
-
-  const res = await client.query<{
-    id: string;
-    movement_id: string | null;
-    obligation_id: string;
-    batch_id: string | null;
-    allocation_kind: ReconciliationAllocationKind;
-    resolution_type: ReconciliationResolutionType | null;
-    allocated_amount_clp: string;
-    recorded_at: Date;
-    effective_at: Date;
-  }>(
-    `SELECT ra.id, ra.movement_id, ra.obligation_id, ra.batch_id, ra.allocation_kind,
-            ra.resolution_type, ra.allocated_amount_clp, ra.recorded_at,
-            COALESCE(m.posted_at, ra.recorded_at) AS effective_at
-       FROM reconciliation_allocations ra
-       LEFT JOIN bank_statement_movements m
-         ON m.tenant_id = ra.tenant_id
-        AND m.legal_entity_id = ra.legal_entity_id
-        AND m.id = ra.movement_id
-      WHERE ra.tenant_id = $1
-        AND ra.legal_entity_id = $2
-        AND ra.obligation_id = ANY($3::uuid[])
-      ORDER BY ra.recorded_at ASC, ra.id ASC`,
-    [scope.tenantId, scope.legalEntityId, [...obligationIds]],
-  );
-  const byObl = new Map<
-    string,
-    Array<{
-      id: string;
-      movementId: string | null;
-      batchId: string | null;
-      allocationKind: ReconciliationAllocationKind;
-      resolutionType: ReconciliationResolutionType | null;
-      allocatedAmountClp: number;
-      recordedAt: Date;
-      effectiveAt: Date;
-    }>
-  >();
-  for (const row of res.rows) {
-    const list = byObl.get(row.obligation_id) ?? [];
-    list.push({
-      id: row.id,
-      movementId: row.movement_id,
-      batchId: row.batch_id,
-      allocationKind: row.allocation_kind,
-      resolutionType: row.resolution_type,
-      allocatedAmountClp: Number(row.allocated_amount_clp),
-      recordedAt: row.recorded_at,
-      effectiveAt: row.effective_at,
-    });
-    byObl.set(row.obligation_id, list);
-  }
-  for (const [oblId, allocs] of byObl.entries()) {
-    const eff = computeEffectiveAllocationTotals(allocs);
-    if (eff.refundedClp > 0) {
-      refunds.set(oblId, eff.refundedClp);
-    }
-  }
-  return refunds;
+  return loadEffectiveRefundOffsetsInTx(client, { obligationIds });
 }
 
 /**

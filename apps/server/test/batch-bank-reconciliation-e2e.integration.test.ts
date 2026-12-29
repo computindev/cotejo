@@ -924,5 +924,95 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     expect(semObl4.readiness.state).toBe('pagada');
     expect(semObl4.readiness.paidClp).toBe(450_000);
     expect(semObl4.readiness.blockers).not.toContain('DUPLICATE_PAYMENT_DETECTED');
+
+    // Regression (Codex P2 #4): debit imported ONLY through legacy `/api/ingest/bank-statement`,
+    // followed by refund imported through `/api/reconciliation/statements/import` MUST reverse
+    // the legacy debit in BOTH readiness (`paidClp === 0`) and Control #2!
+    const legacyRefundRcv = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_C_RUT};Proveedor Gamma Sintetico S.A.;9101;${issueDateStr};120000`,
+        ].join('\n'),
+      }),
+    });
+    expect(legacyRefundRcv.status).toBe(200);
+    const obl9101 = ((await legacyRefundRcv.json()) as { results: Array<{ obligationId: string }> })
+      .results[0]!.obligationId;
+
+    // 1) Debit arrives ONLY through legacy `/api/ingest/bank-statement`
+    const legacyDebitCsv = [
+      'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+      `${issueDateStr};TEF Factura 9101;120000;0;OP-LEG-9101;${SUPPLIER_C_RUT}`,
+    ].join('\n');
+    const legacyDebitRes = await app.request('/api/ingest/bank-statement', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({ format: 'csv', content: legacyDebitCsv, status: 'complete' }),
+    });
+    expect(legacyDebitRes.status).toBe(200);
+
+    // Confirm readiness sees 120,000 paid via legacy debit
+    const semBeforeLegacyRefund = (await (
+      await app.request('/api/semaforo', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as { items: Array<{ obligationId: string; readiness: { paidClp: number } }> };
+    expect(
+      semBeforeLegacyRefund.items.find((i) => i.obligationId === obl9101)!.readiness.paidClp,
+    ).toBe(120_000);
+
+    // 2) Return arrives via `/api/reconciliation/statements/import` and is assigned via `assign_refund`
+    const legacyReturnCsv = [
+      'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+      `${issueDateStr};Devolucion transferencia Factura 9101;0;120000;OP-RET-9101;${SUPPLIER_C_RUT}`,
+    ].join('\n');
+    const returnImportRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: legacyReturnCsv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(returnImportRes.status).toBe(200);
+
+    const retMovId = await withTenantTx(
+      runtimePool,
+      { tenantId: tenantA, legalEntityId: entityA },
+      async (client) => {
+        const r = await client.query<{ id: string }>(
+          `SELECT id FROM bank_statement_movements WHERE fit_id = 'OP-RET-9101' LIMIT 1`,
+        );
+        return r.rows[0]!.id;
+      },
+      { readOnly: true },
+    );
+    const assignRefRes = await app.request('/api/reconciliation/resolutions', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        movementId: retMovId,
+        resolutionType: 'assign_refund',
+        allocations: [{ obligationId: obl9101, amountClp: 120_000 }],
+        causeCode: 'LEGACY_DEBIT_REFUNDED',
+        rationale: 'Devolucion bancaria sobre pago importado originalmente via cartola legacy',
+      }),
+    });
+    expect(assignRefRes.status).toBe(201);
+
+    // Readiness MUST now show paidClp === 0 (legacy debit cleanly offset by refund!)
+    const semAfterLegacyRefund = (await (
+      await app.request('/api/semaforo', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{ obligationId: string; readiness: { state: string; paidClp: number } }>;
+    };
+    const sem9101After = semAfterLegacyRefund.items.find((i) => i.obligationId === obl9101)!;
+    expect(sem9101After.readiness.paidClp).toBe(0);
+    expect(sem9101After.readiness.state).not.toBe('pagada');
   });
 });

@@ -347,17 +347,57 @@ export function fetchSemaforo(
 
 const SEMAFORO_PAGE = 500;
 
-/** Every open invoice, red to green, and the newest `settled` ones: the server lists those last. */
+function compareSettledNewestFirst(a: SemaforoItem, b: SemaforoItem): number {
+  const ta = Date.parse(a.issuedAt);
+  const tb = Date.parse(b.issuedAt);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && tb !== ta) return tb - ta;
+  if (a.issuedAt !== b.issuedAt) return a.issuedAt < b.issuedAt ? 1 : -1;
+  if (a.folio !== b.folio) return a.folio < b.folio ? -1 : 1;
+  return a.obligationId < b.obligationId ? -1 : a.obligationId > b.obligationId ? 1 : 0;
+}
+
+/**
+ * Preserves open-invoice server order and caps settled (`gris`) items to the newest
+ * `settledLimit` by `issuedAt` descending, independent of `readiness.rule`.
+ */
+export function selectRecentSettled(
+  items: readonly SemaforoItem[],
+  settledLimit: number,
+): SemaforoItem[] {
+  const open: SemaforoItem[] = [];
+  const settled: SemaforoItem[] = [];
+  for (const item of items) {
+    if (item.readiness.light === 'gris') settled.push(item);
+    else open.push(item);
+  }
+  settled.sort(compareSettledNewestFirst);
+  const cap = Math.max(0, Math.trunc(settledLimit));
+  return [...open, ...settled.slice(0, cap)];
+}
+
+/**
+ * Every open invoice (red to green, server order) plus the newest `settled` (`gris`)
+ * invoices by `issuedAt` descending. Fetches all pages before applying the settled cap
+ * because the server orders `gris` rows by readiness rule (`no_aplica`, `pagada`,
+ * `sin_saldo`, `en_nomina`) ahead of `issuedAt`.
+ */
 export async function fetchInvoices(settled: number): Promise<SemaforoResponse> {
   const first = await fetchSemaforo({ limit: SEMAFORO_PAGE });
   const items = [...first.items];
-  const wanted = first.totalFiltered - Math.max(0, first.summary.byLight.gris.count - settled);
-  while (items.length < wanted) {
-    const page = await fetchSemaforo({ limit: SEMAFORO_PAGE, offset: items.length });
+  const seen = new Set(items.map((item) => item.obligationId));
+  let offset = items.length;
+  while (offset < first.totalFiltered) {
+    const page = await fetchSemaforo({ limit: SEMAFORO_PAGE, offset });
     if (page.items.length === 0) break;
-    items.push(...page.items);
+    for (const item of page.items) {
+      if (!seen.has(item.obligationId)) {
+        seen.add(item.obligationId);
+        items.push(item);
+      }
+    }
+    offset += page.items.length;
   }
-  return { ...first, items: items.slice(0, wanted) };
+  return { ...first, items: selectRecentSettled(items, settled) };
 }
 
 /** Every approved, exportable invoice, across all pages. */

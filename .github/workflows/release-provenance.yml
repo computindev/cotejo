@@ -1,0 +1,98 @@
+name: Release Provenance (Isolated)
+
+# Strictly separated from PR validation: runs only on explicit tag push or manual dispatch.
+# External PRs never trigger this workflow and never receive signing/attestation permissions.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_version:
+        description: 'Synthetic or release version label (e.g. 0.1.0-rc.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-attest:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install pinned dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify boundaries, formal models, types and tests
+        run: pnpm verify:boundaries && pnpm test:tla && pnpm typecheck && pnpm test
+
+      - name: Build self-hosted OSS distribution
+        run: pnpm build:web && pnpm build:server
+
+      - name: Run OSS package allowlist, SBOM and provenance verification
+        run: pnpm verify:oss-package
+
+      - name: Generate CycloneDX SBOM, SHA-256 checksums and provenance manifests
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version || github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF: ${{ github.ref }}
+          OSS_PROVENANCE_KEY_ID: ${{ vars.OSS_PROVENANCE_KEY_ID || 'release-key-2026' }}
+          OSS_PROVENANCE_PRIVATE_KEY_PEM: ${{ secrets.OSS_PROVENANCE_PRIVATE_KEY_PEM }}
+        run: |
+          node -e '
+            import path from "node:path";
+            import { createReleaseManifests } from "./scripts/oss-provenance-lib.mjs";
+            const outDir = path.resolve("dist-release");
+            const repo = process.env.GITHUB_REPOSITORY || "computindev/cotejo";
+            const ref = process.env.GITHUB_REF || "refs/heads/main";
+            const builderIdentity = `https://github.com/${repo}/.github/workflows/release-provenance.yml@${ref}`;
+            const privateKeyPem = process.env.OSS_PROVENANCE_PRIVATE_KEY_PEM?.trim() || undefined;
+            const { signed } = createReleaseManifests({
+              distDir: path.resolve("dist-server"),
+              outDir,
+              repoRoot: process.cwd(),
+              version: process.env.RELEASE_VERSION,
+              commitSha: process.env.GITHUB_SHA,
+              repository: repo,
+              builderIdentity,
+              keyId: process.env.OSS_PROVENANCE_KEY_ID || "release-key-2026",
+              privateKeyPem,
+              builtAt: new Date().toISOString(),
+            });
+            console.log(JSON.stringify({ outDir: "dist-release", ed25519Signed: signed }));
+          '
+
+      - name: Generate Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist-release/checksums.sha256
+            dist-release/sbom.cdx.json
+            dist-release/provenance.json
+
+      - name: Preserve verified distribution and attested manifests as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cotejo-oss-release-${{ github.sha }}
+          path: |
+            dist-release/
+            dist-server/
+          retention-days: 30
+          include-hidden-files: false

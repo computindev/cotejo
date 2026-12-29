@@ -1,0 +1,10 @@
+{
+  "vectorId": "open-sync-v1-duplicate-json-key",
+  "description": "Rejects raw wire JSON containing duplicate object keys.",
+  "evaluatedAt": "2026-04-01T12:02:00.000Z",
+  "rawEnvelope": "{\"protocolVersion\":\"cotejo.open_sync.v1\",\"messageId\":\"c0000001-0000-4000-8000-000000000001\",\"tenantId\":\"11111111-1111-4111-8111-111111111111\",\"legalEntityId\":\"22222222-2222-4222-8222-222222222222\",\"deviceId\":\"dev-alpha-01\",\"keyThumbprint\":\"6vA_Yuk53BFqQxkm2P4_jtEdynR-M0Bh9Q18uPGtCLo\",\"sequence\":1,\"sentAt\":\"2026-04-01T12:00:00.000Z\",\"expiresAt\":\"2026-04-01T12:10:00.000Z\",\"payload\":{\"version\":1,\"caseId\":\"99990001-0000-4000-8000-000000000001\",\"state\":\"held\",\"state\":\"ready\",\"revision\":1,\"validUntil\":\"2026-04-01T18:00:00.000Z\"},\"signature\":\"BCp91CokhEvX53QZRXqEcVJ-81jZogw3Zzn0Ix0pTbP7S2PMoT6u19pOFQ5seuZwvRrAvNjwlVI8Ax_vvJWhDg\"}",
+  "expected": {
+    "accepted": false,
+    "code": "DUPLICATE_JSON_KEY"
+  }
+}

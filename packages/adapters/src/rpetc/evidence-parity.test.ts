@@ -515,6 +515,74 @@ describe('Criterion 1: Pre-normalization metadata, limits, format & classificati
     expect(malformedJsonTs.classification).toBe('incomplete');
     expect(malformedJsonTs.coverageStatus).toBe('partial');
     expect(malformedJsonTs.reasons).toContain('PARTIAL_ROW_ERRORS');
+
+    // JSON report with 1 valid debtor cession + 1 malformed row keeps coverage partial while
+    // retaining the valid positive cession so it still blocks payment (even if later empty arrives)
+    const partialJsonPayload = JSON.stringify({
+      contractVersion: RPETC_CONTRACT_VERSION,
+      environment: 'certification',
+      debtorRut: DEBTOR_RUT,
+      taskId: 'task-partial-json',
+      periodFrom: '2026-11-01',
+      periodTo: '2026-11-25',
+      taskCreatedAt: '2026-11-25T15:00:00.000Z',
+      reportCutoffAt: '2026-11-25T15:00:00.000Z',
+      downloadedAt: '2026-11-25T15:01:00.000Z',
+      formatVersion: 'rpetc.debtor_report.v1',
+      payloadSha256: '0'.repeat(64),
+      records: [
+        makeRecord({ folio: '2001' }),
+        { ...makeRecord({ folio: '2098' }), amountClp: -500 },
+      ],
+    });
+    const partialJsonSeg = validateAndNormalizeRpetcDownload(
+      {
+        metadata: {
+          segmentId: 'seg-json-partial-positive',
+          legalEntityId: 'entity-01',
+          expectedDebtorRut: DEBTOR_RUT,
+          channel: 'rpetc_api',
+          declaredFormat: 'api_json',
+          fileName: 'partial-positive.json',
+          sourceRef: 'api:partial-positive.json',
+          reportCutoffAt: facts.reportCutoffAt,
+          downloadedAt: facts.downloadedAt,
+          ingestedAt: facts.ingestedAt,
+        },
+        payload: partialJsonPayload,
+      },
+      { enforceCorroboratedFormat: false },
+    );
+    expect(partialJsonSeg.classification).toBe('incomplete');
+    expect(partialJsonSeg.coverageStatus).toBe('partial');
+    expect(partialJsonSeg.reasons).toContain('PARTIAL_ROW_ERRORS');
+    expect(partialJsonSeg.records).toHaveLength(1);
+    expect(partialJsonSeg.records[0]?.folio).toBe('2001');
+
+    const partialDossier = appendSegmentToDossier(
+      createLocalRpetcDossier({
+        dossierId: 'dos-partial-json',
+        legalEntityId: 'entity-01',
+        debtorRut: DEBTOR_RUT,
+      }),
+      partialJsonSeg,
+    );
+    expect(partialDossier.ok).toBe(true);
+    if (!partialDossier.ok) throw new Error('expected partial JSON segment to append');
+    const partialEval = evaluateDossierWithSingleEngine({
+      dossier: partialDossier.dossier,
+      obligations: [
+        makeObligation({ id: 'obl-2001', folio: '2001' }),
+        makeObligation({ id: 'obl-2099', folio: '2099' }),
+      ],
+      asOfRecordedAt: new Date('2026-11-25T15:30:00.000Z'),
+    });
+    expect(partialEval.documents.find((d) => d.obligationId === 'obl-2001')?.assessment.result).toBe(
+      'exception',
+    );
+    expect(partialEval.documents.find((d) => d.obligationId === 'obl-2099')?.assessment.result).toBe(
+      'missing_evidence',
+    );
   });
 
   it('treats unrecognized query parameters (e.g. ESTADO=VIGENTE) as filters and rejects unconfirmed 6-column TXT layouts for absence proof', () => {
@@ -1423,6 +1491,39 @@ describe('Criterion 4 & Closing Evidence: Portal vs API parity matrix & observat
     );
     expect(parsedBadCdata.classification).toBe('incomplete');
     expect(parsedBadCdata.reasons).toContain('TRUNCATED_XML_PAYLOAD');
+
+    // Commented-out unfiltered <DatosConsulta> preceding a real filtered <DatosConsulta> must be
+    // ignored so the real filter prevents attested_empty / clean!
+    const commentedQueryXml = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<RpetcDeudorReporte>',
+      `<!-- <DatosConsulta><RutDeudor>${DEBTOR_RUT}</RutDeudor><TipoConsulta>DEUDOR</TipoConsulta><Desde>2026-11-01</Desde><Hasta>2026-11-25</Hasta><FechaCorte>2026-11-25T15:00:00.000Z</FechaCorte></DatosConsulta> -->`,
+      `<DatosConsulta><RutDeudor>${DEBTOR_RUT}</RutDeudor><TipoConsulta>DEUDOR</TipoConsulta><Desde>2026-11-01</Desde><Hasta>2026-11-25</Hasta><FechaCorte>2026-11-25T15:00:00.000Z</FechaCorte><Folio>2001</Folio></DatosConsulta>`,
+      '<Cesiones/>',
+      '</RpetcDeudorReporte>',
+    ].join('\n');
+    const parsedCommentedXml = validateAndNormalizeRpetcDownload(
+      {
+        metadata: {
+          segmentId: 'seg-commented-xml',
+          legalEntityId: 'entity-01',
+          expectedDebtorRut: DEBTOR_RUT,
+          channel: 'rpetc_api',
+          declaredFormat: 'api_xml',
+          fileName: 'commented.xml',
+          sourceRef: 'api:commented.xml',
+          reportCutoffAt: '2026-11-25T15:00:00.000Z',
+          downloadedAt: '2026-11-25T15:01:00.000Z',
+          ingestedAt: '2026-11-25T15:02:00.000Z',
+        },
+        payload: commentedQueryXml,
+      },
+      { enforceCorroboratedFormat: false },
+    );
+    expect(parsedCommentedXml.classification).toBe('filtered');
+    expect(parsedCommentedXml.coverageStatus).toBe('partial');
+    expect(parsedCommentedXml.filtersApplied).toContain('Folio=2001');
+    expect(parsedCommentedXml.reasons).toContain('FILTERED_QUERY_NO_ABSENCE_PROOF');
   });
 
   it('disables only divergent candidate formats and moves automatic channel to observation on material divergence', () => {

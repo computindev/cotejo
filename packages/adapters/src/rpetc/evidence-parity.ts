@@ -1005,33 +1005,7 @@ function parseJsonPayload(
   delete candidateBody.filters;
   delete candidateBody.role;
 
-  const parsed = RpetcDownloadReportResponseSchema.safeParse(candidateBody);
-  if (!parsed.success) {
-    return {
-      payloadDebtorRut:
-        typeof obj.debtorRut === 'string' && isValidRut(obj.debtorRut)
-          ? normalizeRut(obj.debtorRut)
-          : null,
-      payloadRole: declaredRole.success ? declaredRole.data : null,
-      payloadPeriodFrom: validPeriodFrom,
-      payloadPeriodTo: validPeriodTo,
-      payloadCutoffAt: validCutoffAt,
-      payloadFilters,
-      attestedEmptyFromPayload: false,
-      records: [],
-      reasons: ['PARTIAL_ROW_ERRORS'],
-      warnings: parsed.error.issues.map((iss) => `${iss.path.join('.') || 'root'}: ${iss.message}`),
-    };
-  }
-
-  const report = parsed.data;
-  const expectedRecordsDigest = computeRecordsSha256(report.records);
-  if (report.payloadSha256 !== expectedRecordsDigest) {
-    reasons.push('SHA256_MISMATCH');
-    warnings.push('JSON report payloadSha256 does not match canonical records digest');
-  }
-
-  const records: UnifiedRpetcCessionRecord[] = report.records.map((rec) => ({
+  const toUnifiedJsonRecord = (rec: RpetcDebtorCessionRecord): UnifiedRpetcCessionRecord => ({
     issuerRut: rec.issuerRut,
     debtorRut: rec.debtorRut,
     documentType: mapContractDocTypeToCore(rec.documentType),
@@ -1046,7 +1020,46 @@ function parseJsonPayload(
     inscribedAtExplicit: true,
     inscriptionStatus: rec.inscriptionStatus,
     rawHash: crypto.createHash('sha256').update(JSON.stringify(rec), 'utf8').digest('hex'),
-  }));
+  });
+
+  const parsed = RpetcDownloadReportResponseSchema.safeParse(candidateBody);
+  if (!parsed.success) {
+    // Retain independently valid positive debtor cessions even when the whole report fails
+    // schema validation (e.g. an unrelated row has an invalid field), keeping coverage partial.
+    const salvagedRecords: UnifiedRpetcCessionRecord[] = [];
+    if (rawRecords && declaredRole.success && declaredRole.data === 'DEUDOR') {
+      for (const rawRow of rawRecords) {
+        const parsedRow = RpetcDebtorCessionRecordSchema.safeParse(rawRow);
+        if (parsedRow.success && parsedRow.data.debtorRut === expectedDebtorRut) {
+          salvagedRecords.push(toUnifiedJsonRecord(parsedRow.data));
+        }
+      }
+    }
+    return {
+      payloadDebtorRut:
+        typeof obj.debtorRut === 'string' && isValidRut(obj.debtorRut)
+          ? normalizeRut(obj.debtorRut)
+          : null,
+      payloadRole: declaredRole.success ? declaredRole.data : null,
+      payloadPeriodFrom: validPeriodFrom,
+      payloadPeriodTo: validPeriodTo,
+      payloadCutoffAt: validCutoffAt,
+      payloadFilters,
+      attestedEmptyFromPayload: false,
+      records: salvagedRecords,
+      reasons: ['PARTIAL_ROW_ERRORS'],
+      warnings: parsed.error.issues.map((iss) => `${iss.path.join('.') || 'root'}: ${iss.message}`),
+    };
+  }
+
+  const report = parsed.data;
+  const expectedRecordsDigest = computeRecordsSha256(report.records);
+  if (report.payloadSha256 !== expectedRecordsDigest) {
+    reasons.push('SHA256_MISMATCH');
+    warnings.push('JSON report payloadSha256 does not match canonical records digest');
+  }
+
+  const records: UnifiedRpetcCessionRecord[] = report.records.map(toUnifiedJsonRecord);
 
   return {
     payloadDebtorRut: report.debtorRut,
@@ -1105,14 +1118,17 @@ function extractXmlTag(block: string, tag: string): string | null {
 
 function validateXmlWellFormedness(
   xml: string,
-): { readonly ok: true; readonly rootTag: string } | { readonly ok: false; readonly error: string } {
+):
+  | { readonly ok: true; readonly rootTag: string; readonly sanitizedXml: string }
+  | { readonly ok: false; readonly error: string } {
   let i = 0;
   const n = xml.length;
   const stack: string[] = [];
+  const sanitizedParts: string[] = [];
   let rootTag: string | null = null;
   let rootClosed = false;
-  let hasDatosConsultaChild = false;
-  let hasCesionesChild = false;
+  let datosConsultaCount = 0;
+  let cesionesCount = 0;
 
   const skipWhitespace = () => {
     while (i < n && /\s/.test(xml[i]!)) i += 1;
@@ -1140,6 +1156,18 @@ function validateXmlWellFormedness(
         if (stack.length === 0) return { ok: false, error: 'CDATA outside root element' };
         const endCdata = xml.indexOf(']]>', i + 9);
         if (endCdata < 0) return { ok: false, error: 'unclosed CDATA section' };
+        const cdataText = xml.slice(i + 9, endCdata);
+        if (
+          (stack[stack.length - 1] === 'RpetcDeudorReporte' ||
+            stack[stack.length - 1] === 'Cesiones') &&
+          cdataText.trim().length > 0
+        ) {
+          return {
+            ok: false,
+            error: `unexpected non-whitespace CDATA inside <${stack[stack.length - 1]}>`,
+          };
+        }
+        sanitizedParts.push(escapeXml(cdataText));
         i = endCdata + 3;
         continue;
       }
@@ -1168,6 +1196,7 @@ function validateXmlWellFormedness(
           };
         }
         if (stack.length === 0) rootClosed = true;
+        sanitizedParts.push(`</${closeName}>`);
         i = closeEnd + 1;
         continue;
       }
@@ -1175,6 +1204,7 @@ function validateXmlWellFormedness(
       if (rootClosed) {
         return { ok: false, error: 'unexpected second root element' };
       }
+      const tagStart = i;
       i += 1;
       const nameStart = i;
       while (i < n && /[A-Za-z0-9_.:-]/.test(xml[i]!)) i += 1;
@@ -1227,8 +1257,8 @@ function validateXmlWellFormedness(
         }
         rootTag = tagName;
       } else if (stack.length === 1 && stack[0] === 'RpetcDeudorReporte') {
-        if (tagName === 'DatosConsulta') hasDatosConsultaChild = true;
-        else if (tagName === 'Cesiones') hasCesionesChild = true;
+        if (tagName === 'DatosConsulta') datosConsultaCount += 1;
+        else if (tagName === 'Cesiones') cesionesCount += 1;
         else {
           return { ok: false, error: `unexpected child <${tagName}> inside <RpetcDeudorReporte>` };
         }
@@ -1236,9 +1266,10 @@ function validateXmlWellFormedness(
         if (tagName !== 'Cesion' && !(rootTag === 'Cesiones' && tagName === 'DatosConsulta')) {
           return { ok: false, error: `unexpected child <${tagName}> inside <Cesiones>` };
         }
-        if (rootTag === 'Cesiones' && tagName === 'DatosConsulta') hasDatosConsultaChild = true;
+        if (rootTag === 'Cesiones' && tagName === 'DatosConsulta') datosConsultaCount += 1;
       }
 
+      sanitizedParts.push(xml.slice(tagStart, i));
       if (!selfClosing) {
         stack.push(tagName);
       } else if (stack.length === 0) {
@@ -1267,6 +1298,7 @@ function validateXmlWellFormedness(
         error: `unexpected non-whitespace text inside <${stack[stack.length - 1]}>`,
       };
     }
+    sanitizedParts.push(textChunk);
   }
 
   if (!rootTag || !rootClosed || stack.length > 0) {
@@ -1275,13 +1307,19 @@ function validateXmlWellFormedness(
       error: `unclosed XML element(s): ${stack.join(', ') || 'missing root'}`,
     };
   }
-  if (rootTag === 'RpetcDeudorReporte' && (!hasDatosConsultaChild || !hasCesionesChild)) {
+  if (rootTag === 'RpetcDeudorReporte' && (datosConsultaCount !== 1 || cesionesCount !== 1)) {
     return {
       ok: false,
-      error: 'RpetcDeudorReporte requires both <DatosConsulta> and <Cesiones> elements',
+      error: 'RpetcDeudorReporte requires exactly one <DatosConsulta> and one <Cesiones> element',
     };
   }
-  return { ok: true, rootTag };
+  if (rootTag === 'Cesiones' && datosConsultaCount > 1) {
+    return {
+      ok: false,
+      error: 'Cesiones cannot contain multiple <DatosConsulta> elements',
+    };
+  }
+  return { ok: true, rootTag, sanitizedXml: sanitizedParts.join('') };
 }
 
 function parseXmlPayload(
@@ -1310,7 +1348,8 @@ function parseXmlPayload(
     };
   }
 
-  const queryBlock = extractXmlBlock(text, 'DatosConsulta');
+  const xmlText = structureCheck.sanitizedXml;
+  const queryBlock = extractXmlBlock(xmlText, 'DatosConsulta');
   let payloadDebtorRut: string | null = null;
   let payloadRole: RpetcQueryRole | null = null;
   let payloadPeriodFrom: string | null = null;
@@ -1355,8 +1394,8 @@ function parseXmlPayload(
     }
   }
 
-  const openCesionCount = (text.match(/<Cesion\b/gi) ?? []).length;
-  const blocks = text.match(/<Cesion\b[\s\S]*?<\/Cesion>/gi) ?? [];
+  const openCesionCount = (xmlText.match(/<Cesion\b/gi) ?? []).length;
+  const blocks = xmlText.match(/<Cesion\b[\s\S]*?<\/Cesion>/gi) ?? [];
   if (openCesionCount !== blocks.length) {
     reasons.push('TRUNCATED_XML_PAYLOAD');
     warnings.push(

@@ -2,9 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import {
+  CessionAssessmentSchema,
+  ClaimWindowAssessmentSchema,
+  DuplicateAssessmentSchema,
+  ReconciliationAssessmentSchema,
+} from '@cotejo/core';
+import { parseBankStatementCsv } from '../bank-statement-parser.js';
 import { BANCO_CHILE_MANIFEST, SII_PULL_MANIFEST } from '../live/index.js';
 import { RPETC_CONTRACT_MANIFEST, RPETC_ENVIRONMENTS, RPETC_OPEN_UNKNOWNS } from '../rpetc/index.js';
 import { isValidRut } from '../rut.js';
+import { parseSiiRcvCsv } from '../sii-rcv-parser.js';
+import { parseSiiRpetcCsv } from '../sii-rpetc-parser.js';
 import {
   activateCapabilityCatalog,
   BUILT_IN_CAPABILITY_CATALOG,
@@ -27,7 +36,7 @@ import {
 const PINNED_GOVERNANCE_DIGEST =
   'dbfa69847f33a0d424e786feb7570e12d5a75cf694e3c3bc255031a37d32a0e0';
 const PINNED_CATALOG_DIGEST =
-  '83f3ac012a2a6b44bf8621d58ed008664193e02ec98c440e6401a24772b98d05';
+  '1f8ed381abed57a84889200a946a92d6adf00191cbc69b2bec227ca43f490f01';
 
 function cloneCatalogWithRecomputedDigests(
   mutator: (catalog: CapabilityCatalog) => void,
@@ -130,6 +139,44 @@ describe('Capability Catalog — Typed Manifests, Honesty & Governance (Issue #2
     for (const unk of RPETC_OPEN_UNKNOWNS) {
       expect(rpetcEval.officialSource.provenanceNote).toContain(unk.id);
     }
+  });
+
+  it('publishes only real @cotejo/core controlKey identifiers and parser-accurate requiredFields', () => {
+    const coreControlKeys = new Set<string>([
+      CessionAssessmentSchema.shape.controlKey.value,
+      ReconciliationAssessmentSchema.shape.controlKey.value,
+      DuplicateAssessmentSchema.shape.controlKey.value,
+      ClaimWindowAssessmentSchema.shape.controlKey.value,
+    ]);
+    for (const op of BUILT_IN_CAPABILITY_CATALOG.operations) {
+      for (const key of op.controlKeys) {
+        expect(coreControlKeys.has(key)).toBe(true);
+      }
+    }
+
+    const byId = new Map(BUILT_IN_CAPABILITY_CATALOG.operations.map((o) => [o.operationId, o]));
+
+    // Minimal CSV with ONLY the advertised requiredFields for RCV parses with zero warnings.
+    const rcvOp = byId.get('sii.rcv.file_import')!;
+    const rcvHeader = rcvOp.inputs.requiredFields.join(';');
+    const rcvParsed = parseSiiRcvCsv(`${rcvHeader}\n33;77.222.333-1;9001;10/11/2026;1.500.000`);
+    expect(rcvParsed.error).toBeUndefined();
+    expect(rcvParsed.warnings).toEqual([]);
+    expect(rcvParsed.rows).toHaveLength(1);
+
+    // Minimal CSV with ONLY the advertised requiredFields for RPETC parses with zero warnings.
+    const rpetcOp = byId.get('sii.rpetc.debtor.file_import')!;
+    const rpetcHeader = rpetcOp.inputs.requiredFields.join(';');
+    const rpetcParsed = parseSiiRpetcCsv(
+      `${rpetcHeader}\n77.222.333-1;33;9001;96.888.777-7;Factoring Sintetico Austral S.A.;12/11/2026`,
+    );
+    expect(rpetcParsed.warnings).toEqual([]);
+    expect(rpetcParsed.cessions).toHaveLength(1);
+
+    // Minimal CSV with ONLY fecha + cargo parses cleanly for bank statements.
+    const bankParsed = parseBankStatementCsv('Fecha;Cargo\n15/11/2026;1.500.000');
+    expect(bankParsed.warnings).toEqual([]);
+    expect(bankParsed.transactions).toHaveLength(1);
   });
 
   it('supports pure offline filtering by domain, accessMode, availabilityStatus, operationId, and includeExamples', () => {

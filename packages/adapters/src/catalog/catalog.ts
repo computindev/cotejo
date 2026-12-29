@@ -47,7 +47,7 @@ const BUILT_IN_OPERATIONS_RAW: readonly CapabilityOperationManifest[] = Object.f
     domain: 'sii_rcv',
     title: 'Importación local de Registro de Compras y Ventas (SII RCV CSV/Excel)',
     version: '1.0.0',
-    controlKeys: ['cl.sii.duplicate_obligation', 'cl.sii.8day_claim_window'],
+    controlKeys: ['cl.duplicate_obligation', 'cl.sii_8day_claim_window'],
     officialSource: {
       authority: 'Servicio de Impuestos Internos (SII)',
       title: 'Registro de Compras y Ventas (RCV) — Exportación de detalle de compras del portal SII',
@@ -143,7 +143,7 @@ const BUILT_IN_OPERATIONS_RAW: readonly CapabilityOperationManifest[] = Object.f
     domain: 'sii_rcv',
     title: 'Adaptador experimental SII RCV Pull (solo simulación / fixture)',
     version: '1.0.0',
-    controlKeys: ['cl.sii.duplicate_obligation', 'cl.sii.8day_claim_window'],
+    controlKeys: ['cl.duplicate_obligation', 'cl.sii_8day_claim_window'],
     officialSource: {
       authority: 'Servicio de Impuestos Internos (SII)',
       title: 'Interfaz experimental SiiPullAdapter (readiness=fixture_only)',
@@ -259,8 +259,15 @@ const BUILT_IN_OPERATIONS_RAW: readonly CapabilityOperationManifest[] = Object.f
     liveConnectionVerified: false,
     inputs: {
       formats: ['text/csv', 'application/xml'],
-      requiredFields: ['RUT Emisor', 'Tipo DTE', 'Folio', 'RUT Cesionario', 'Fecha Cesion'],
-      optionalFields: ['Razon Social Cesionario', 'downloadedAt', 'attestComplete'],
+      requiredFields: [
+        'RUT Emisor',
+        'Tipo DTE',
+        'Folio',
+        'RUT Cesionario',
+        'Razon Social Cesionario',
+        'Fecha Cesion',
+      ],
+      optionalFields: ['downloadedAt', 'attestComplete'],
       constraints: [
         'Validación estricta de RUT emisor/cesionario (Módulo 11) y detección de páginas HTML de error.',
         'En /api/uploads/commit se exige downloadedAt (sin fechas futuras más allá de 5 min de sesgo).',
@@ -548,8 +555,8 @@ const BUILT_IN_OPERATIONS_RAW: readonly CapabilityOperationManifest[] = Object.f
     liveConnectionVerified: false,
     inputs: {
       formats: ['text/csv', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'application/x-ofx'],
-      requiredFields: ['fecha', 'descripcion', 'cargo/abono o monto (CSV)', 'DTPOSTED/TRNAMT/FITID (OFX)'],
-      optionalFields: ['n_operacion', 'saldo', 'folio', 'rut_contraparte'],
+      requiredFields: ['fecha', 'cargo/abono o monto (CSV)', 'DTPOSTED/TRNAMT (OFX)'],
+      optionalFields: ['descripcion', 'FITID (OFX)', 'n_operacion', 'saldo', 'folio', 'rut_contraparte'],
       constraints: [
         'Soporta detección automática de perfiles chilenos y deduplicación determinística de FITID/operación.',
         'Cero conexión bancaria, cero contraseñas y cero cookies.',

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { PriorDecisionSchema } from './types.js';
 import type { ReadinessSummary } from './payment-readiness.js';
+import type { PurchasesCoverage } from './purchases-coverage.js';
 
 /**
  * M10 "Ayuda" co-pilot — Tier 1 deterministic Spanish intent classifier (100% local,
@@ -200,6 +201,7 @@ const RECONCILIATION = [
   /\bpagad[ao]s?\b/,
   /\bya (pague|pagamos|se pago)/,
   /\bpago parcial/,
+  /\bpagos?\b.*\bpor revisar\b/,
   /\babonos?\b/,
 ];
 
@@ -367,12 +369,34 @@ function countLabel(n: number, singular: string, pluralForm: string): string {
   return `${n} ${n === 1 ? singular : pluralForm}`;
 }
 
+export interface PossiblePayments {
+  possiblyPaidCount: number;
+  /** Payments still waiting for an answer in Pagos → Pagos por revisar. */
+  blockingPaymentCount: number;
+}
+
+/** Where a person clears invoices that may already be paid, or null when there are none. */
+export function describePossiblePayments({
+  possiblyPaidCount: held,
+  blockingPaymentCount: pending,
+}: PossiblePayments): string | null {
+  if (held === 0) return null;
+  const waiting = pending > 0 ? ` (${countLabel(pending, 'pago', 'pagos')} por revisar)` : '';
+  return `${countLabel(held, 'factura está retenida porque podría estar pagada', 'facturas están retenidas porque podrían estar pagadas')}${waiting}. Revisa los comprobantes en Pagos → Pagos por revisar o en la factura.`;
+}
+
+export type FormatApprovalDigestInput = ReadinessSummary & {
+  blockingPaymentCount?: number;
+  purchasesHold?: string | null;
+  purchasesCoverage?: PurchasesCoverage;
+};
+
 /**
  * Pure daily digest. Contains ONLY aggregate counts/totals (no supplier names, folios or
  * bank descriptions), so it is safe to paste into WhatsApp/Slack/Email.
  */
 export function formatApprovalDigest(
-  summary: ReadinessSummary,
+  summary: FormatApprovalDigestInput,
   entityInfo: DigestEntityInfo,
   evaluatedAt: Date,
 ): ApprovalDigest {
@@ -405,20 +429,37 @@ export function formatApprovalDigest(
     },
   ];
 
+  const possiblePayments = describePossiblePayments({
+    possiblyPaidCount: summary.possiblyPaidCount ?? 0,
+    blockingPaymentCount: summary.blockingPaymentCount ?? 0,
+  });
+  // The hold itself names suppliers, so only the fact goes in here.
+  const purchases = summary.purchasesHold
+    ? 'Las facturas abiertas están retenidas: puede faltar una nota de crédito en las compras del SII. El motivo está en cada factura, en Pagos.'
+    : null;
+  const missingMonths =
+    summary.purchasesCoverage && !summary.purchasesCoverage.covered && verde.count + amarillo.count > 0
+      ? summary.purchasesCoverage.messageEs
+      : '';
   const validity = summary.earliestGreenValidUntil
-    ? `Verificación de cesiones vigente hasta las ${formatSantiagoDateTime(summary.earliestGreenValidUntil).time} (${formatSantiagoDateTime(summary.earliestGreenValidUntil).date}).`
-    : verde.count > 0
+    ? `Verificación de cesiones, compras y cartola vigente hasta las ${formatSantiagoDateTime(summary.earliestGreenValidUntil).time} (${formatSantiagoDateTime(summary.earliestGreenValidUntil).date}).`
+    : verde.count > 0 || possiblePayments || purchases
       ? ''
-      : 'Hoy no hay facturas en verde: falta verificar cesiones o aprobar.';
+      : 'Hoy no hay facturas en verde: falta verificar cesiones, cargar compras, subir la cartola o aprobar.';
 
   const nextStep =
     summary.approvedReadyCount > 0
       ? `Siguiente paso: preparar la nómina con ${countLabel(summary.approvedReadyCount, 'factura aprobada', 'facturas aprobadas')}.`
       : summary.pendingApprovalCount > 0
         ? `Siguiente paso: revisar y aprobar ${countLabel(summary.pendingApprovalCount, 'factura', 'facturas')}.`
-        : rojo.count > 0
-          ? 'Siguiente paso: revisar las facturas bloqueadas antes de pagar.'
-          : 'Siguiente paso: subir los archivos del día (Compras SII, Cesiones y Cartola).';
+        : possiblePayments
+          ? 'Siguiente paso: revisar en Pagos los pagos que retienen facturas.'
+          : purchases
+            ? 'Siguiente paso: revisar en Pagos qué falta en las compras del SII.'
+            : rojo.count > 0
+              ? 'Siguiente paso: revisar las facturas bloqueadas antes de pagar.'
+              : 'Siguiente paso: subir los archivos del día (Compras SII, Cesiones y Cartola).';
+  const notes = [validity, possiblePayments, purchases, missingMonths].filter((note): note is string => !!note);
 
   const title = `Resumen de pagos · ${entityLabel}`;
   const stamp = `${date} ${time} (hora de Chile)`;
@@ -430,7 +471,7 @@ export function formatApprovalDigest(
     '',
     ...lines.map((l) => `- ${l.text}`),
     '',
-    ...(validity ? [validity] : []),
+    ...notes,
     nextStep,
     ...(link ? [`Ver en Cotejo: ${link}`] : []),
   ].join('\n');
@@ -441,7 +482,7 @@ export function formatApprovalDigest(
     '',
     ...lines.map((l) => `${l.emoji} ${l.text}`),
     '',
-    ...(validity ? [validity] : []),
+    ...notes,
     `👉 ${nextStep}`,
     ...(link ? [link] : []),
   ].join('\n');
@@ -455,7 +496,7 @@ export function formatApprovalDigest(
     '',
     ...lines.map((l) => `• ${l.text}`),
     '',
-    ...(validity ? [validity, ''] : []),
+    ...notes.flatMap((note) => [note, '']),
     nextStep,
     ...(link ? ['', `Ver en Cotejo: ${link}`] : []),
     '',
@@ -474,7 +515,7 @@ export function formatApprovalDigest(
     `| 🔴 Bloqueadas | ${rojo.count} | ${formatClpPlain(rojo.netClp)} |`,
     `| ⚪ Pagadas o sin saldo | ${gris.count} | ${formatClpPlain(gris.netClp)} |`,
     '',
-    ...(validity ? [validity, ''] : []),
+    ...notes.flatMap((note) => [note, '']),
     `**${nextStep}**`,
     ...(link ? ['', `[Ver en Cotejo](${link})`] : []),
   ].join('\n');

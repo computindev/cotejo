@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { chileDayMs, DEFAULT_PREPAYMENT_WINDOW_DAYS } from './rpetc-coverage.js';
 import {
   CessionEvidenceSchema,
   ControlResultSchema,
@@ -15,7 +16,6 @@ import {
 export const DEFAULT_BANK_SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24h
 export const DEFAULT_DUPLICATE_WINDOW_DAYS = 7;
 export const DEFAULT_MATCH_WINDOW_DAYS = 90;
-export const DEFAULT_PREPAYMENT_WINDOW_DAYS = 7;
 export const DEFAULT_RECONCILIATION_TOLERANCE_CLP = 0;
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -34,13 +34,22 @@ export const BankTransactionInputSchema = z.object({
   postedAt: z.date(),
   recordedAt: z.date(),
   counterpartyRut: z.string().min(1).nullable().optional(),
+  /** Every RUT the bank row names, and where. With several, `counterpartyRut` is null: nobody has said whose they are. */
+  ruts: z.array(z.object({ rut: z.string(), source: z.string() })).optional(),
   counterpartyName: z.string().optional(),
   description: z.string().optional(),
   referenceFolio: z.string().min(1).nullable().optional(),
+  folios: z.array(z.string()).optional(),
+  invoiceFolios: z.array(z.string()).optional(),
+  confirmedAllocation: z.boolean().optional(),
   matchedObligationId: z.string().min(1).nullable().optional(),
   reversed: z.boolean().optional(),
 });
 export type BankTransactionInput = z.infer<typeof BankTransactionInputSchema>;
+
+export const BankPaymentSummarySchema = BankTransactionInputSchema.pick({ id: true, postedAt: true, amountClp: true })
+  .extend({ description: z.string() });
+export type BankPaymentSummary = z.infer<typeof BankPaymentSummarySchema>;
 
 export const CreditNoteAdjustmentSchema = z.object({
   id: z.string().min(1),
@@ -73,6 +82,7 @@ export const ReconciliationReasonCodeSchema = z.enum([
 export type ReconciliationReasonCode = z.infer<typeof ReconciliationReasonCodeSchema>;
 
 export const ReconciliationControlInputSchema = z.object({
+  companyRut: z.string().nullable().optional(),
   obligation: ObligationSchema,
   /** Bitemporal cut-off: only facts with recordedAt <= asOfRecordedAt are visible. */
   asOfRecordedAt: z.date(),
@@ -89,6 +99,7 @@ export const ReconciliationControlInputSchema = z.object({
 });
 
 export interface ReconciliationControlInput {
+  companyRut?: string | null;
   obligation: Obligation;
   /** Bitemporal cut-off: only facts with recordedAt <= asOfRecordedAt are visible. */
   asOfRecordedAt: Date;
@@ -165,6 +176,7 @@ export const BatchMatchResultSchema = z.object({
 export type BatchMatchResult = z.infer<typeof BatchMatchResultSchema>;
 
 export interface BatchMatchInput {
+  companyRut?: string | null;
   obligations: readonly Obligation[];
   bankTransactions: readonly BankTransactionInput[];
   creditNotes?: readonly CreditNoteAdjustment[];
@@ -201,29 +213,39 @@ function normalizeRutCore(raw: string | null | undefined): string | null {
 
 function isValidRutCore(normalized: string): boolean {
   const [body, dv] = normalized.split('-');
-  if (!body || !dv || !/^\d{1,9}$/.test(body)) return false;
+  if (!body || body === '0' || !dv || !/^\d{1,9}$/.test(body)) return false;
   return computeRutDv(body) === dv;
 }
 
-function extractRutFromDescription(text: string | undefined): string | null {
-  if (!text) return null;
-  // Prefer hyphenated Chilean RUTs (with or without thousand dots)
-  const hyphenMatches = text.matchAll(/\b(\d{1,2}\.?\d{3}\.?\d{3}-[\dkK])\b/g);
-  for (const m of hyphenMatches) {
-    const normalized = normalizeRutCore(m[1]);
-    if (normalized && isValidRutCore(normalized)) {
-      return normalized;
-    }
-  }
-  // Fallback: explicit "RUT 760864285" (without hyphen)
-  const labeledMatches = text.matchAll(/\bRUT\s*[:#-]?\s*(\d{7,8}[\dkK])\b/gi);
-  for (const m of labeledMatches) {
-    const normalized = normalizeRutCore(m[1]);
-    if (normalized && isValidRutCore(normalized)) {
-      return normalized;
-    }
-  }
-  return null;
+const RUT_IN_TEXT = /\b(?:\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]|RUT\s*[:#-]?\s*\d{7,8}[\dkK](?!-))\b/gi;
+
+/** Include legacy text even when a structured column supplied a different RUT. */
+export function movementRuts(tx: BankTransactionInput, companyRut?: string | null): string[] {
+  const text = `${tx.counterpartyName ?? ''} ${tx.description ?? ''}`;
+  const own = normalizeRutCore(companyRut);
+  return [...new Set([tx.counterpartyRut, ...tx.ruts?.map((r) => r.rut) ?? [], ...text.match(RUT_IN_TEXT) ?? []]
+    .map(normalizeRutCore).filter((r): r is string => !!r && r !== own))];
+}
+
+export function movementRut(tx: BankTransactionInput, companyRut?: string | null): string | null {
+  const ruts = movementRuts(tx, companyRut);
+  if (ruts.length !== 1) return null;
+  const [rut] = ruts;
+  // Sender columns can contradict a payee but never identify one.
+  const sources = tx.ruts?.filter((r) => normalizeRutCore(r.rut) === rut);
+  if (sources?.length && sources.every((r) => /origen|emisor|ordenante|remitente|titular/i.test(r.source))) return null;
+  return rut!;
+}
+
+export function normalizeAdvanceRut(raw: string): string | null {
+  if (!/^(?:\d+|\d{1,3}(?:\.\d{3})+)-?[\dkK]$/.test(raw.trim())) return null;
+  const rut = normalizeRutCore(raw);
+  return rut && isValidRutCore(rut) ? rut : null;
+}
+
+/** Keep even bare numbers: 'Factura 101 y 202' must not become a single certain reference. */
+export function bankFolioTokens(text: string): string[] {
+  return [...new Set((text.replace(RUT_IN_TEXT, ' ').match(/\d+/g) ?? []).map((s) => s.replace(/^0+/, '')).filter(Boolean))];
 }
 
 function normalizeFolio(raw: string | null | undefined): string | null {
@@ -232,10 +254,10 @@ function normalizeFolio(raw: string | null | undefined): string | null {
   return trimmed.length > 0 ? trimmed.toUpperCase() : null;
 }
 
-function extractFolioFromDescription(text: string | undefined): string | null {
+export function extractFolioFromDescription(text: string | undefined): string | null {
   if (!text) return null;
   const patterns = [
-    /\b(?:folio|fact(?:ura)?|doc(?:umento)?)\s*(?:n[°ºo.]?)?\s*[:#-]?\s*0*(\d{1,12})\b/i,
+    /\b(?:folios?|fact(?:uras?)?)\s*(?:n[°ºo.]?)?\s*[:#-]?\s*0*(\d{1,12})\b/i,
     /\bdte\s*(?:33|34|56|61|39)?\s*(?:folio|n[°ºo.]?)?\s*[:#-]?\s*0*(\d{1,12})\b/i,
     /\bF-0*(\d{1,12})\b/i,
   ];
@@ -269,8 +291,7 @@ function compareByTimeThenId<T extends { id: string }>(
  * 1. NoFalseClean: result === 'clean' implies a visible 'complete' bank_feed snapshot
  *    with validUntil >= evaluatedAt, age <= maxSnapshotAgeMs, and cleanValidUntil !== null.
  * 2. NoUnflaggedDuplicatePayment: >= 2 non-reversed outflows settling the obligation OR
- *    two distinct non-reversed outflows with identical (counterpartyRut, amountClp) within
- *    duplicateWindowDays matching the obligation ALWAYS yields 'exception'.
+ *    an allocated payment and a duplicate candidate within duplicateWindowDays yield 'exception'.
  * 3. PartialCreditNoteNetPayable: valid linked credit notes deterministically reduce
  *    netPayable = max(0, grossAmount - creditNotesTotal). Paying gross instead of net
  *    raises 'exception' (OVERPAYMENT_IGNORING_CREDIT_NOTE).
@@ -282,6 +303,7 @@ export function evaluateReconciliationControl(
   input: ReconciliationControlInput,
 ): ReconciliationAssessment {
   const {
+    companyRut,
     obligation,
     asOfRecordedAt,
     evaluatedAt = asOfRecordedAt,
@@ -322,7 +344,6 @@ export function evaluateReconciliationControl(
 
   const asOfMs = asOfRecordedAt.getTime();
   const evalMs = evaluatedAt.getTime();
-  const obligationRut = normalizeRutCore(obligation.issuerRut);
 
   // 2. Bitemporal filtering + deterministic ordering
   const visibleBankSnapshots = snapshots
@@ -463,41 +484,36 @@ export function evaluateReconciliationControl(
   //        within duplicateWindowDays matching this obligation
   const duplicateTxById = new Map<string, BankTransactionInput>();
 
-  if (matchedOutflows.length >= 2) {
+  const instalments = matchedPaidClp <= netPayableClp && matchedOutflows.every((tx) => tx.confirmedAllocation);
+  if (matchedOutflows.length >= 2 && !instalments) {
     for (const tx of matchedOutflows) {
       duplicateTxById.set(tx.id, tx);
     }
   }
 
-  const candidateOutflowsForDup = visibleOutflows.filter(
-    (tx) => tx.matchedObligationId == null || tx.matchedObligationId === obligation.id,
+  // Two unallocated transfers are reviewable holds, not proof of duplicate settlement.
+  const candidateOutflowsForDup = matchedOutflows.length === 0 ? [] : visibleOutflows.filter(
+    (tx) => (tx.matchedObligationId == null || tx.matchedObligationId === obligation.id) &&
+      obligation.issuedAt.getTime() < chileDayMs(tx.postedAt) + (DEFAULT_PREPAYMENT_WINDOW_DAYS + 1) * MS_PER_DAY,
   );
   const windowMs = duplicateWindowDays * MS_PER_DAY;
 
   for (let i = 0; i < candidateOutflowsForDup.length; i += 1) {
     const a = candidateOutflowsForDup[i]!;
     if (a.amountClp <= 0) continue;
-    const rutA = normalizeRutCore(a.counterpartyRut) ?? extractRutFromDescription(a.description);
+    const rutA = movementRut(a, companyRut);
     if (!rutA) continue;
 
     for (let j = i + 1; j < candidateOutflowsForDup.length; j += 1) {
       const b = candidateOutflowsForDup[j]!;
-      if (b.amountClp !== a.amountClp) continue;
-      const rutB = normalizeRutCore(b.counterpartyRut) ?? extractRutFromDescription(b.description);
+      if (b.amountClp !== a.amountClp || (instalments && a.confirmedAllocation && b.confirmedAllocation)) continue;
+      const rutB = movementRut(b, companyRut);
       if (rutB !== rutA) continue;
 
       const timeDiff = Math.abs(b.postedAt.getTime() - a.postedAt.getTime());
       if (timeDiff > windowMs) continue;
 
-      const linkedToThisObligation =
-        a.matchedObligationId === obligation.id || b.matchedObligationId === obligation.id;
-      const matchesObligationProfile =
-        obligationRut !== null &&
-        rutA === obligationRut &&
-        (Math.abs(a.amountClp - netPayableClp) <= toleranceClp ||
-          Math.abs(a.amountClp - grossAmountClp) <= toleranceClp);
-
-      if (linkedToThisObligation || matchesObligationProfile) {
+      if (a.matchedObligationId === obligation.id || b.matchedObligationId === obligation.id) {
         duplicateTxById.set(a.id, a);
         duplicateTxById.set(b.id, b);
       }
@@ -729,6 +745,213 @@ export function evaluateReconciliationControl(
   };
 }
 
+function indexPayables({ obligations, creditNotes = [], asOfRecordedAt }: Pick<BatchMatchInput, 'obligations' | 'creditNotes' | 'asOfRecordedAt'>) {
+  const deductions = new Map<string, number>();
+  for (const cn of creditNotes) {
+    if (cn.recordedAt > asOfRecordedAt) continue;
+    deductions.set(cn.obligationId, (deductions.get(cn.obligationId) ?? 0) + cn.amountClp);
+  }
+  return obligations
+    .filter((o) => !NON_PAYABLE_DOCUMENT_TYPES.has(o.documentType) && o.recordedAt <= asOfRecordedAt)
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((obligation) => ({
+      obligation,
+      normalizedRut: normalizeRutCore(obligation.issuerRut),
+      normalizedFolio: normalizeFolio(obligation.folio),
+      netPayableClp: Math.max(0, obligation.amountClp - (deductions.get(obligation.id) ?? 0)),
+    }));
+}
+
+export const BankAllocationSchema = z.object({
+  obligationId: z.string().min(1),
+  amountClp: z.number().int().nonnegative(),
+});
+export type BankAllocation = z.infer<typeof BankAllocationSchema>;
+
+export const BankPaymentReviewSchema = z.object({
+  supplierRut: z.string().nullable(),
+  recordedAt: z.date(),
+  allocations: z.array(BankAllocationSchema).optional(),
+  previousTargets: z.array(z.string()).optional(),
+  dismissedObligationIds: z.array(z.string()).optional(),
+  remainderReason: z.string().nullable().optional(),
+  advanceRut: z.string().nullable().optional(),
+  unlistedAdvance: z.boolean().optional(),
+});
+export type BankPaymentReview = z.infer<typeof BankPaymentReviewSchema>;
+
+export interface ReviewablePayment extends BankPaymentSummary {
+  bankRuts: string[];
+  allocatedFolio: string | null;
+  allocations: BankAllocation[];
+  proposedObligationId: string | null;
+  review: BankPaymentReview | null;
+  reopened: boolean;
+}
+
+/** A second payable DTE with the same supplier/folio invalidates even a previously unique link. */
+export function ambiguousFolioTargets(obligations: readonly Obligation[], asOf: Date) {
+  const first = new Map<string, string>();
+  const ambiguous = new Set<string>();
+  for (const o of obligations) {
+    if (o.recordedAt > asOf || NON_PAYABLE_DOCUMENT_TYPES.has(o.documentType)) continue;
+    const key = `${normalizeRutCore(o.issuerRut)}:${normalizeFolio(o.folio)}`;
+    const prior = first.get(key);
+    if (prior) { ambiguous.add(prior); ambiguous.add(o.id); }
+    else first.set(key, o.id);
+  }
+  return ambiguous;
+}
+
+/** A human answer replaces the whole provisional allocation, including when it assigns nothing. */
+export function effectiveBankTransactions(
+  movements: readonly BankTransactionInput[], reviews: ReadonlyMap<string, BankPaymentReview>, asOf: Date,
+  ambiguous: ReadonlySet<string>,
+): BankTransactionInput[] {
+  return movements.flatMap((tx) => {
+    const answer = reviews.get(tx.id);
+    if (!answer || answer.recordedAt > asOf) {
+      return tx.matchedObligationId && !tx.confirmedAllocation && ambiguous.has(tx.matchedObligationId)
+        ? [{ ...tx, matchedObligationId: null }]
+        : [tx];
+    }
+    return (answer.allocations ?? []).map(({ obligationId, amountClp }) => ({
+      ...tx, matchedObligationId: obligationId, amountClp, recordedAt: answer.recordedAt, confirmedAllocation: true,
+    }));
+  });
+}
+
+function invoiceReferences(tx: BankTransactionInput) {
+  if (tx.invoiceFolios) return new Set(tx.invoiceFolios);
+  const text = `${tx.counterpartyName ?? ''} ${tx.description ?? ''}`;
+  // Older parser rows kept bank numbers in referenceFolio without their column provenance.
+  const structured = tx.folios ? '' : tx.referenceFolio ?? '';
+  return new Set(bankFolioTokens(`${structured} ${extractFolioFromDescription(text) ? text : ''}`));
+}
+
+/** Compare with the balance before this movement, not the balance its own provisional link left. */
+function supplierExplains(tx: BankTransactionInput, rut: string, cutoff: number, tolerance: number,
+  payables: ReturnType<typeof indexPayables>, paid: ReadonlyMap<string, number>, allocationId: string | undefined) {
+  const named = invoiceReferences(tx);
+  let combined = 0;
+  const found = new Set<string>();
+  for (const { obligation, normalizedRut, normalizedFolio, netPayableClp } of payables) {
+    if (normalizedRut !== rut || obligation.issuedAt.getTime() >= cutoff) continue;
+    const prior = (paid.get(obligation.id) ?? 0) - (allocationId === obligation.id ? tx.amountClp : 0);
+    const balance = Math.max(0, netPayableClp - prior);
+    if (Math.abs(tx.amountClp - netPayableClp) <= tolerance || Math.abs(tx.amountClp - balance) <= tolerance) return true;
+    if (normalizedFolio && named.has(normalizedFolio)) {
+      found.add(normalizedFolio);
+      combined += balance;
+    }
+  }
+  return named.size > 0 && found.size === named.size && tx.amountClp <= combined + tolerance;
+}
+
+/** An unexplained transfer holds every open invoice it could cover, even if provisionally allocated. */
+export function findBankPaymentHolds(input: Omit<BatchMatchInput, 'bankTransactions' | 'matchWindowDays'> & {
+  bankTransactions: readonly (BankTransactionInput & { matchStrategy?: BankTransactionMatchStrategy })[];
+  dismissedMovements?: ReadonlyMap<string, ReadonlySet<string>>;
+  reviews?: ReadonlyMap<string, BankPaymentReview>;
+}) {
+  const { prepaymentWindowDays = DEFAULT_PREPAYMENT_WINDOW_DAYS, toleranceClp = DEFAULT_RECONCILIATION_TOLERANCE_CLP } = input;
+  const payables = indexPayables(input);
+  const byId = new Map(payables.map((item) => [item.obligation.id, item]));
+  const payments = input.bankTransactions.filter((tx) =>
+    tx.direction === 'outflow' && !tx.reversed && tx.recordedAt <= input.asOfRecordedAt && tx.amountClp > 0);
+  const paid = new Map<string, number>();
+  const counts = new Map<string, number>();
+  const ambiguous = ambiguousFolioTargets(input.obligations, input.asOfRecordedAt);
+  const transactions = effectiveBankTransactions(payments, input.reviews ?? new Map(), input.asOfRecordedAt, ambiguous);
+  for (const { matchedObligationId: id, amountClp } of transactions) {
+    if (!id) continue;
+    paid.set(id, (paid.get(id) ?? 0) + amountClp);
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  const open = payables.map((item) => ({
+    ...item, outstanding: item.netPayableClp - (paid.get(item.obligation.id) ?? 0),
+  })).filter((item) => item.outstanding > 0);
+
+  const linkedNotes = new Set(input.creditNotes?.filter((cn) => cn.recordedAt <= input.asOfRecordedAt).map((cn) => cn.id));
+  const unlinkedSuppliers = new Set(input.obligations.filter((o) =>
+    o.documentType === 'dte_61' && o.recordedAt <= input.asOfRecordedAt && !linkedNotes.has(o.id),
+  ).map((o) => normalizeRutCore(o.issuerRut)));
+  const unlinkedCreditNotes = new Set(open.filter((o) => unlinkedSuppliers.has(o.normalizedRut)).map((o) => o.obligation.id));
+  const suppliers = new Set(payables.map((item) => item.normalizedRut));
+  const held = new Map<string, BankPaymentSummary[]>();
+  const paymentReviews: ReviewablePayment[] = [];
+  const automaticPayments: ReviewablePayment[] = [];
+  for (const tx of payments) {
+    const allocation =
+      tx.matchedObligationId && (tx.confirmedAllocation || !ambiguous.has(tx.matchedObligationId))
+        ? byId.get(tx.matchedObligationId)
+        : undefined;
+    const stated = movementRut(tx, input.companyRut);
+    const rut = stated && isValidRutCore(stated) && suppliers.has(stated) ? stated : null;
+    const description = tx.description || tx.counterpartyName || '';
+    const latest = input.reviews?.get(tx.id);
+    const review = latest && latest.recordedAt <= input.asOfRecordedAt ? latest : null;
+    const assigned = review
+      ? (review.allocations?.reduce((sum, line) => sum + line.amountClp, 0) ?? 0)
+      : tx.confirmedAllocation && allocation
+        ? tx.amountClp
+        : 0;
+    const remaining = tx.amountClp - assigned;
+    const movement = { id: tx.id, postedAt: tx.postedAt, amountClp: remaining, description };
+    const text = `${tx.counterpartyName ?? ''} ${description}`;
+    const folios = new Set([...tx.folios ?? [], ...bankFolioTokens(`${tx.referenceFolio ?? ''} ${text}`)]);
+    const cutoff = chileDayMs(tx.postedAt) + (prepaymentWindowDays + 1) * MS_PER_DAY;
+    const exact = !review && allocation && rut && rut === allocation.normalizedRut &&
+      allocation.obligation.issuedAt.getTime() < cutoff && counts.get(allocation.obligation.id) === 1 &&
+      tx.amountClp === allocation.netPayableClp;
+    const allocations = review ? review.allocations ?? [] : allocation ? [{ obligationId: allocation.obligation.id, amountClp: tx.amountClp }] : [];
+    const payment: ReviewablePayment = { ...movement, amountClp: tx.amountClp, bankRuts: movementRuts(tx, input.companyRut).filter(isValidRutCore),
+      allocatedFolio: !review && allocation ? allocation.obligation.folio : null, allocations,
+      proposedObligationId: exact ? allocation.obligation.id : null, review, reopened: false };
+    if (exact && folios.size === 1 && allocation.normalizedFolio && folios.has(allocation.normalizedFolio) &&
+        invoiceReferences(tx).has(allocation.normalizedFolio)) {
+      automaticPayments.push(payment);
+      continue;
+    }
+    paymentReviews.push(payment);
+    if (remaining <= 0) continue;
+    const limited = !review && rut && supplierExplains(tx, rut, cutoff, toleranceClp, payables, paid, allocation?.obligation.id);
+    const unexplainedRemainder = Boolean(
+      review &&
+      assigned > 0 &&
+      remaining > 0 &&
+      !review.remainderReason &&
+      !review.advanceRut &&
+      !review.unlistedAdvance,
+    );
+    const reviewedSupplier = (!assigned || unexplainedRemainder) ? normalizeRutCore(review?.supplierRut) : null;
+    for (const { obligation, normalizedRut, normalizedFolio, outstanding, netPayableClp } of open) {
+      const formerTarget = reviewedSupplier && (obligation.id === tx.matchedObligationId || review?.previousTargets?.includes(obligation.id));
+      if (!review?.advanceRut && !formerTarget && obligation.issuedAt.getTime() >= cutoff) continue;
+      if (review ? review.dismissedObligationIds?.includes(obligation.id) : input.dismissedMovements?.get(obligation.id)?.has(tx.id)) continue;
+      const sameAmount = Math.abs(outstanding - remaining) <= toleranceClp || Math.abs(netPayableClp - remaining) <= toleranceClp;
+      const named = normalizedFolio !== null && folios.has(normalizedFolio);
+      if (review?.advanceRut) {
+        if (normalizedRut !== review.advanceRut) {
+          if (stated === review.advanceRut || !(named || sameAmount)) continue;
+          payment.reopened = true;
+        }
+      } else if (reviewedSupplier) {
+        if (normalizedRut !== reviewedSupplier && !formerTarget) continue;
+      } else if (unexplainedRemainder) {
+        if (limited && normalizedRut !== rut && !named && !sameAmount) continue;
+      } else if (review) {
+        if ((rut && rut !== normalizedRut) || obligation.recordedAt <= review.recordedAt || !(named || sameAmount)) continue;
+        payment.reopened = true;
+      } else if (limited && normalizedRut !== rut && !named && !sameAmount) continue;
+      const causes = held.get(obligation.id) ?? [];
+      causes.push(movement);
+      held.set(obligation.id, causes);
+    }
+  }
+  return { held, unlinkedCreditNotes, paymentReviews, automaticPayments, paid, transactions, companyRut: input.companyRut ?? null };
+}
+
 /**
  * Pure deterministic batch matcher linking bank outflows to payable obligations.
  *
@@ -745,9 +968,7 @@ export function matchBankTransactionsToObligations(
   input: BatchMatchInput,
 ): BatchMatchResult {
   const {
-    obligations,
     bankTransactions,
-    creditNotes = [],
     asOfRecordedAt,
     matchWindowDays = DEFAULT_MATCH_WINDOW_DAYS,
     prepaymentWindowDays = DEFAULT_PREPAYMENT_WINDOW_DAYS,
@@ -758,44 +979,21 @@ export function matchBankTransactionsToObligations(
   const matchWindowMs = matchWindowDays * MS_PER_DAY;
   const prepaymentWindowMs = prepaymentWindowDays * MS_PER_DAY;
 
-  const payableObligations = obligations
-    .filter(
-      (o) =>
-        !NON_PAYABLE_DOCUMENT_TYPES.has(o.documentType) &&
-        o.recordedAt.getTime() <= asOfMs,
-    )
-    .sort((a, b) => a.id.localeCompare(b.id));
-
-  const visibleCreditNotes = creditNotes.filter((cn) => cn.recordedAt.getTime() <= asOfMs);
-
-  const creditNotesByObligation = new Map<string, number>();
-  for (const cn of visibleCreditNotes) {
-    creditNotesByObligation.set(
-      cn.obligationId,
-      (creditNotesByObligation.get(cn.obligationId) ?? 0) + cn.amountClp,
-    );
+  const indexedObligations = indexPayables(input);
+  const collisions = ambiguousFolioTargets(input.obligations, asOfRecordedAt);
+  const obligationById = new Map(indexedObligations.map((item) => [item.obligation.id, item]));
+  const siblingsByCollisionKey = new Map<string, string[]>();
+  for (const item of indexedObligations) {
+    if (!collisions.has(item.obligation.id)) continue;
+    const key = `${item.normalizedRut}:${item.normalizedFolio}`;
+    const list = siblingsByCollisionKey.get(key) ?? [];
+    list.push(item.obligation.id);
+    siblingsByCollisionKey.set(key, list);
   }
-
-  interface IndexedObligation {
-    obligation: Obligation;
-    normalizedRut: string | null;
-    normalizedFolio: string | null;
-    netPayableClp: number;
-  }
-
-  const indexedObligations: IndexedObligation[] = payableObligations.map((obligation) => {
-    const cnTotal = creditNotesByObligation.get(obligation.id) ?? 0;
-    return {
-      obligation,
-      normalizedRut: normalizeRutCore(obligation.issuerRut),
-      normalizedFolio: normalizeFolio(obligation.folio),
-      netPayableClp: Math.max(0, obligation.amountClp - cnTotal),
-    };
-  });
-
-  const obligationById = new Map<string, IndexedObligation>(
-    indexedObligations.map((item) => [item.obligation.id, item]),
-  );
+  const collisionGroupOf = (item: (typeof indexedObligations)[number]): string[] => {
+    const key = `${item.normalizedRut}:${item.normalizedFolio}`;
+    return siblingsByCollisionKey.get(key) ?? [item.obligation.id];
+  };
 
   const sortedTransactions = [...bankTransactions].sort((a, b) =>
     compareByTimeThenId(a, b, (x) => x.postedAt.getTime()),
@@ -816,30 +1014,40 @@ export function matchBankTransactionsToObligations(
     if (tx.matchedObligationId) {
       const explicitTarget = obligationById.get(tx.matchedObligationId);
       if (explicitTarget) {
-        matches.push({
+        if (tx.confirmedAllocation || !collisions.has(explicitTarget.obligation.id)) {
+          matches.push({
+            transactionId: tx.id,
+            obligationId: explicitTarget.obligation.id,
+            matchStrategy: 'explicit_link',
+            matchedAmountClp: tx.amountClp,
+            obligationNetPayableClp: explicitTarget.netPayableClp,
+          });
+          linkedTransactions.push({ ...tx, matchedObligationId: explicitTarget.obligation.id });
+          continue;
+        }
+        ambiguous.push({
           transactionId: tx.id,
-          obligationId: explicitTarget.obligation.id,
-          matchStrategy: 'explicit_link',
-          matchedAmountClp: tx.amountClp,
-          obligationNetPayableClp: explicitTarget.netPayableClp,
+          candidateObligationIds: collisionGroupOf(explicitTarget),
+          reason: 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
         });
-        linkedTransactions.push({ ...tx, matchedObligationId: explicitTarget.obligation.id });
+        linkedTransactions.push({ ...tx, matchedObligationId: null });
         continue;
       }
     }
 
-    const txRut =
-      normalizeRutCore(tx.counterpartyRut) ?? extractRutFromDescription(tx.description);
-    const txFolio =
-      normalizeFolio(tx.referenceFolio) ?? extractFolioFromDescription(tx.description);
+    const txRuts = movementRuts(tx, input.companyRut);
+    const txRut = movementRut(tx, input.companyRut);
+    const reference = normalizeFolio(tx.referenceFolio) ?? extractFolioFromDescription(tx.description);
+    const txFolio = reference && invoiceReferences(tx).has(reference) ? reference : null;
 
     // Pass 1: explicit folio + normalized RUT
     if (txRut && txFolio) {
       const folioCandidates = indexedObligations.filter(
-        (item) => item.normalizedRut === txRut && item.normalizedFolio === txFolio,
+        (item) => item.normalizedRut === txRut && item.normalizedFolio === txFolio &&
+          item.obligation.issuedAt.getTime() < chileDayMs(tx.postedAt) + prepaymentWindowMs + MS_PER_DAY,
       );
 
-      if (folioCandidates.length === 1) {
+      if (folioCandidates.length === 1 && !collisions.has(folioCandidates[0]!.obligation.id)) {
         const target = folioCandidates[0]!;
         matches.push({
           transactionId: tx.id,
@@ -852,10 +1060,17 @@ export function matchBankTransactionsToObligations(
         continue;
       }
 
-      if (folioCandidates.length > 1) {
+      if (
+        folioCandidates.length > 1 ||
+        (folioCandidates.length === 1 && collisions.has(folioCandidates[0]!.obligation.id))
+      ) {
+        const candidateObligationIds =
+          folioCandidates.length > 1
+            ? folioCandidates.map((c) => c.obligation.id)
+            : collisionGroupOf(folioCandidates[0]!);
         ambiguous.push({
           transactionId: tx.id,
-          candidateObligationIds: folioCandidates.map((c) => c.obligation.id),
+          candidateObligationIds,
           reason: 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
         });
         linkedTransactions.push({ ...tx, matchedObligationId: null });
@@ -874,7 +1089,7 @@ export function matchBankTransactionsToObligations(
         return deltaMs >= -prepaymentWindowMs && deltaMs <= matchWindowMs;
       });
 
-      if (amountCandidates.length === 1) {
+      if (amountCandidates.length === 1 && !collisions.has(amountCandidates[0]!.obligation.id)) {
         const target = amountCandidates[0]!;
         matches.push({
           transactionId: tx.id,
@@ -887,11 +1102,68 @@ export function matchBankTransactionsToObligations(
         continue;
       }
 
-      if (amountCandidates.length > 1) {
+      if (
+        amountCandidates.length > 1 ||
+        (amountCandidates.length === 1 && collisions.has(amountCandidates[0]!.obligation.id))
+      ) {
+        const candidateObligationIds =
+          amountCandidates.length > 1
+            ? amountCandidates.map((c) => c.obligation.id)
+            : collisionGroupOf(amountCandidates[0]!);
         ambiguous.push({
           transactionId: tx.id,
-          candidateObligationIds: amountCandidates.map((c) => c.obligation.id),
-          reason: 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
+          candidateObligationIds,
+          reason:
+            amountCandidates.length > 1
+              ? 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT'
+              : 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
+        });
+        linkedTransactions.push({ ...tx, matchedObligationId: null });
+        continue;
+      }
+    }
+
+    // Multi-RUT fail-closed guard: when 2+ non-company RUTs appear on the bank row,
+    // never auto-match, but still surface conservative ambiguity candidates so readiness
+    // holds matching invoices instead of leaving them payable.
+    if (!txRut && txRuts.length >= 2) {
+      const multiRutSet = new Set(txRuts);
+      const refs = invoiceReferences(tx);
+      const folioCutoffMs = chileDayMs(tx.postedAt) + prepaymentWindowMs + MS_PER_DAY;
+      const multiFolioCandidates =
+        refs.size > 0
+          ? indexedObligations.filter(
+              (item) =>
+                item.normalizedRut !== null &&
+                multiRutSet.has(item.normalizedRut) &&
+                item.normalizedFolio !== null &&
+                refs.has(item.normalizedFolio) &&
+                item.obligation.issuedAt.getTime() < folioCutoffMs,
+            )
+          : [];
+      const txPostedMs = tx.postedAt.getTime();
+      const multiAmountCandidates = indexedObligations.filter((item) => {
+        if (item.normalizedRut === null || !multiRutSet.has(item.normalizedRut)) return false;
+        if (Math.abs(tx.amountClp - item.netPayableClp) > toleranceClp) return false;
+        const deltaMs = txPostedMs - item.obligation.issuedAt.getTime();
+        return deltaMs >= -prepaymentWindowMs && deltaMs <= matchWindowMs;
+      });
+      const candidateObligationIds = uniqueSorted([
+        ...multiFolioCandidates.flatMap((c) =>
+          collisions.has(c.obligation.id) ? collisionGroupOf(c) : [c.obligation.id],
+        ),
+        ...multiAmountCandidates.flatMap((c) =>
+          collisions.has(c.obligation.id) ? collisionGroupOf(c) : [c.obligation.id],
+        ),
+      ]);
+      if (candidateObligationIds.length > 0) {
+        ambiguous.push({
+          transactionId: tx.id,
+          candidateObligationIds,
+          reason:
+            multiFolioCandidates.length > 0
+              ? 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT'
+              : 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
         });
         linkedTransactions.push({ ...tx, matchedObligationId: null });
         continue;

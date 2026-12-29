@@ -31,6 +31,8 @@ export const SourceSnapshotSchema = z.object({
   /** Days the file covers, half-open [start, end), as UTC midnights. Null = unknown. */
   windowStart: z.date().nullable().optional(),
   windowEnd: z.date().nullable().optional(),
+  /** `bank_feed` only: hashed account numbers joined by `,`; an empty one is an account the file does not state. */
+  accountKey: z.string().nullable().optional(),
 });
 export type SourceSnapshot = z.infer<typeof SourceSnapshotSchema>;
 

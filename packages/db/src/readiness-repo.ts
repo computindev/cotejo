@@ -578,7 +578,20 @@ export async function loadReadinessFactsInTx(
       matchedObligationId: null,
       reversed: false,
     }));
+    const companyRutRes = await client.query<{ value: string }>(
+      `SELECT value
+         FROM tax_identifiers
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND scheme = 'CL_RUT'
+          AND recorded_at <= $3
+        ORDER BY recorded_at DESC, id DESC
+        LIMIT 1`,
+      [scope.tenantId, scope.legalEntityId, evaluatedAt],
+    );
+    const companyRut = companyRutRes.rows[0]?.value ?? null;
     const matched = matchBankTransactionsToObligations({
+      companyRut,
       obligations: allPayable,
       bankTransactions: pendingInputs,
       creditNotes: allLinkedCns,

@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import { BankPaymentSummarySchema } from './reconcile-payments.js';
+import { PurchasesCoverageSchema, purchasesCoverageGap, type PurchasesCoverage } from './purchases-coverage.js';
+import { BankCoverageSchema, bankCoverageGap, type BankCoverage } from './rpetc-coverage.js';
 import {
   ControlResultSchema,
   DocumentTypeSchema,
@@ -23,17 +26,22 @@ import {
  *      DUPLICATE_PAYMENT_DETECTED / OVERPAYMENT_IGNORING_CREDIT_NOTE -> rojo   / duplicada
  *      (a mere economic candidate paid for its exact net goes on to rule 5)
  *   4. C4 CREDIT_NOTE_INOPONIBLE_LEY_19983                         -> rojo     / nota_credito
- *   5. matched confirmed bank outflows >= netPayable (> 0)         -> gris     / pagada
+ *   5. matched confirmed bank outflows >= netPayable (> 0) or
+ *      confirmed bank settlement                                   -> gris     / pagada
  *      (derived from `bank_tx` evidence, NEVER from the C2 verdict, so a later
  *       `partial` cartola can never resurrect an already-paid invoice)
+ *      Open balance with a possible bank payment, an unlinked credit
+ *      note or an incomplete purchases file                       -> amarillo / retenida
  *   6. 0 < matched outflows < netPayable                           -> amarillo / pago_parcial
  *   7. netPayable <= 0                                             -> gris     / sin_saldo
  *   8. already exported in a payment batch with no newer active
  *      `approve_for_payment` decision after that export            -> gris     / en_nomina
- *   9. active hold / redirect / escalate decision, or another
- *      blocking C4 exception (e.g. CLAIM_WINDOW_EXPIRING_URGENT,
- *      which the export gate also refuses)                         -> amarillo / retenida
- *  10. C1 missing, not clean, no TTL, or TTL <= evaluatedAt        -> amarillo / sin_verificar
+ *   9. active hold / redirect / escalate decision, another
+ *      blocking C4 exception (e.g. CLAIM_WINDOW_EXPIRING_URGENT),
+ *      or post-export reconciliation / legacy partial-evidence hold -> amarillo / retenida
+ *  10. C1 missing, not clean, no TTL, or TTL <= evaluatedAt, or
+ *      (when supplied) bank statements or purchases coverage missing,
+ *      incomplete, expired, or not covering every required day/month -> amarillo / sin_verificar
  *  11. clean & unexpired, < 2h remaining, NO active approval        -> amarillo / vence_pronto
  *  12. clean & unexpired, no active approval                        -> verde    / por_aprobar
  *  13. clean & unexpired, active approval                           -> verde    / lista
@@ -41,7 +49,7 @@ import {
  *
  * INVARIANT (property-tested): `exportable === (light === 'verde' && state === 'lista')`.
  * `rojo`, `amarillo`, `gris` and `por_aprobar` are NEVER exportable, and every `verde`
- * result carries `validUntil > evaluatedAt`.
+ * result carries `validUntil > evaluatedAt`: the earliest deadline of the active evidence.
  */
 
 export const READINESS_EXPIRES_SOON_MS = 2 * 60 * 60 * 1000;
@@ -109,6 +117,9 @@ export const ReadinessRecommendedActionSchema = z.enum([
   'approve_for_payment',
   'approve_or_refresh_rpetc',
   'refresh_rpetc',
+  'approve_or_upload_bank_statement',
+  'upload_bank_statement',
+  'complete_purchases',
   'redirect_to_cessionaire',
   'review_duplicate',
   'review_credit_note',
@@ -135,12 +146,20 @@ export const ReadinessBlockerSchema = z.enum([
   'CLAIM_WINDOW_BLOCKING',
   'UNLINKED_CREDIT_NOTE',
   'AMBIGUOUS_BANK_PAYMENT',
+  'PURCHASES_INCOMPLETE',
   'BANK_STATEMENT_PARTIAL',
   'RCV_SNAPSHOT_PARTIAL',
   'RPETC_MISSING',
   'RPETC_NOT_CLEAN',
   'RPETC_EXPIRED',
   'RPETC_EXPIRES_SOON',
+  'BANK_STATEMENT_MISSING',
+  'BANK_STATEMENT_INCOMPLETE',
+  'BANK_STATEMENT_EXPIRED',
+  'BANK_PERIOD_NOT_COVERED',
+  'BANK_STATEMENT_EXPIRES_SOON',
+  'PURCHASES_MONTH_MISSING',
+  'PURCHASES_EXPIRE_SOON',
   'APPROVAL_MISSING',
   'ALREADY_SETTLED_AT_BANK_CONFIRMED',
   'POST_EXPORT_RECONCILIATION_REQUIRED',
@@ -196,6 +215,16 @@ export const PaymentReadinessFactsSchema = z.object({
   hasUnassessedCessionEvidence: z.boolean(),
   /** Sum of confirmed, non-reversed, matched `bank_tx` OUTFLOW evidence (CLP). */
   matchedBankOutflowClp: z.number().int().nonnegative(),
+  /** Unexplained bank transfers that could cover this invoice (`findBankPaymentHolds`). */
+  ambiguousBankPayments: z.array(BankPaymentSummarySchema).optional(),
+  /** True when the supplier has an unlinked `dte_61` credit note that could reduce this invoice. */
+  hasUnlinkedCreditNote: z.boolean().optional(),
+  /** Why a purchases file of the company may have lost a credit note (`resolvePurchasesHold`), or null. */
+  purchasesHold: z.string().nullable().optional(),
+  /** Do the bank statements cover every day since a week before the issue date, in every account? */
+  bankCoverage: BankCoverageSchema.optional(),
+  /** Were the purchases of every month since the issue date loaded? */
+  purchasesCoverage: PurchasesCoverageSchema.optional(),
   /** Latest decision for the obligation with its latest status. */
   latestDecision: ReadinessDecisionFactSchema.nullable(),
   /** `recorded_at` of the latest `payment_batch_items` row for this obligation. */
@@ -216,6 +245,21 @@ export const PaymentReadinessFactsSchema = z.object({
 });
 export type PaymentReadinessFacts = z.infer<typeof PaymentReadinessFactsSchema>;
 
+/** `ok` = checked and nothing found; `missing` = its evidence is not in place; `review` = a person must look; `conflict` = do not pay. */
+export const ReadinessCheckSchema = z.enum(['ok', 'missing', 'review', 'conflict']);
+export type ReadinessCheck = z.infer<typeof ReadinessCheckSchema>;
+
+/** Every control on its own: `blockers` stops at the first rule that applies, so it cannot say what else is pending. */
+export const ReadinessChecksSchema = z.object({
+  cession: ReadinessCheckSchema,
+  /** Could a credit note reduce it? */
+  creditNotes: ReadinessCheckSchema,
+  bank: ReadinessCheckSchema,
+  duplicate: ReadinessCheckSchema,
+  approval: ReadinessCheckSchema,
+});
+export type ReadinessChecks = z.infer<typeof ReadinessChecksSchema>;
+
 export const PaymentReadinessResultSchema = z.object({
   obligationId: z.string().min(1),
   light: ReadinessLightSchema,
@@ -228,6 +272,11 @@ export const PaymentReadinessResultSchema = z.object({
   paidClp: z.number().int().nonnegative(),
   outstandingClp: z.number().int().nonnegative(),
   blockers: z.array(ReadinessBlockerSchema),
+  checks: ReadinessChecksSchema,
+  ambiguousBankPayments: z.array(BankPaymentSummarySchema),
+  bankCoverage: BankCoverageSchema.optional(),
+  purchasesCoverage: PurchasesCoverageSchema.optional(),
+  purchasesHold: z.string().nullable(),
   caveats: z.array(ReadinessCaveatSchema),
   validUntil: z.date().nullable(),
   hasActiveApproval: z.boolean(),
@@ -270,6 +319,80 @@ function safeClp(value: number): number {
   return Math.trunc(value);
 }
 
+/** Unexpired deadlines of the evidence behind a payment: cessions, bank statements and purchases. */
+function evidenceAt(facts: PaymentReadinessFacts, evaluatedAt: Date) {
+  const { cession, bankCoverage, purchasesCoverage } = facts;
+  const cessionValidUntil =
+    cession?.result === 'clean' && cession.cleanValidUntil && cession.cleanValidUntil > evaluatedAt
+      ? cession.cleanValidUntil
+      : null;
+  const bank: BankCoverage | undefined =
+    bankCoverage === undefined
+      ? undefined
+      : bankCoverage.covered && bankCoverage.validUntil <= evaluatedAt
+        ? bankCoverageGap('BANK_STATEMENT_EXPIRED')
+        : bankCoverage;
+  const purchases: PurchasesCoverage | undefined =
+    purchasesCoverage === undefined
+      ? undefined
+      : purchasesCoverage.covered && purchasesCoverage.validUntil <= evaluatedAt
+        ? purchasesCoverageGap([], [])
+        : purchasesCoverage;
+  const bankOk = bank === undefined || bank.covered;
+  const purchasesOk = purchases === undefined || purchases.covered;
+  const deadlines = [
+    ...(cessionValidUntil ? [cessionValidUntil.getTime()] : []),
+    ...(bank?.covered ? [bank.validUntil.getTime()] : []),
+    ...(purchases?.covered ? [purchases.validUntil.getTime()] : []),
+  ];
+  const validUntil =
+    cessionValidUntil && bankOk && purchasesOk ? new Date(Math.min(...deadlines)) : null;
+  return { cessionValidUntil, bank, purchases, validUntil };
+}
+
+function checksFromEvidence(
+  facts: PaymentReadinessFacts,
+  { cessionValidUntil, bank, purchases }: ReturnType<typeof evidenceAt>,
+): ReadinessChecks {
+  const { cession, reconciliation, duplicate, claimWindow, latestDecision } = facts;
+  const check = (conflict: boolean, review: boolean, proven: boolean): ReadinessCheck =>
+    conflict ? 'conflict' : review ? 'review' : proven ? 'ok' : 'missing';
+  const inoponible = claimWindow?.result === 'exception' && claimWindow.reasonCode === 'CREDIT_NOTE_INOPONIBLE_LEY_19983';
+  const held = latestDecision?.status === 'active' && HOLD_ACTIONS.has(latestDecision.action);
+  const ambiguousBank = (facts.ambiguousBankPayments?.length ?? 0) > 0 || (facts.ambiguousBankPaymentCount ?? 0) > 0;
+  const unlinkedCn = Boolean(facts.hasUnlinkedCreditNote) || (facts.unlinkedCreditNoteCount ?? 0) > 0;
+  const purchasesHold = facts.purchasesHold ?? null;
+  return {
+    cession: check(
+      cession?.result === 'exception' || facts.hasUnassessedCessionEvidence || facts.confirmedCessionEvidenceCount > 0,
+      false,
+      cessionValidUntil !== null,
+    ),
+    creditNotes: check(
+      inoponible,
+      unlinkedCn || purchasesHold !== null,
+      purchases !== undefined ? purchases.covered : !facts.rcvSnapshotPartial,
+    ),
+    bank: check(
+      reconciliation?.result === 'exception' && DUPLICATE_RECONCILIATION_CODES.has(reconciliation.reasonCode),
+      ambiguousBank || safeClp(facts.matchedBankOutflowClp) > 0 || Boolean(facts.settledAtBankConfirmed) || Boolean(facts.postExportReconciliationRequired),
+      bank !== undefined ? bank.covered : !facts.bankSnapshotPartial,
+    ),
+    duplicate: check(duplicate?.result === 'exception' || isActive(latestDecision, 'mark_duplicate'), false, duplicate?.result === 'clean'),
+    approval: check(false, held || (claimWindow?.result === 'exception' && !inoponible), isActive(latestDecision, 'approve_for_payment')),
+  };
+}
+
+/** Independent status of every control at `evaluatedAt`, regardless of which rule decided `state`. */
+export function checksAt(facts: PaymentReadinessFacts, evaluatedAt: Date): ReadinessChecks {
+  return checksFromEvidence(facts, evidenceAt(facts, evaluatedAt));
+}
+
+/** Until when this invoice may be approved or paid, or null when its evidence is not in place. */
+export function paymentEvidenceValidUntil(facts: PaymentReadinessFacts, evaluatedAt: Date): Date | null {
+  return evidenceAt(facts, evaluatedAt).validUntil;
+}
+
 /**
  * Pure, deterministic payment readiness evaluator. See module docs for the 13 rules.
  */
@@ -292,6 +415,8 @@ export function evaluatePaymentReadiness(
   const c4 = facts.claimWindow;
   const decision = facts.latestDecision;
   const { approved: hasActiveApproval, markedDuplicate, held, reapproved } = readinessDecisionFacts(facts);
+  const ambiguousBankPayments = facts.ambiguousBankPayments ?? [];
+  const purchasesHold = facts.purchasesHold ?? null;
 
   const caveats: ReadinessCaveat[] = [];
   if (creditNoteDeductionClp > 0 && netPayableClp > 0) caveats.push('CREDIT_NOTE_APPLIED');
@@ -300,9 +425,8 @@ export function evaluatePaymentReadiness(
     if (decision.status === 'revoked') caveats.push('APPROVAL_REVOKED');
   }
 
-  const c1CleanValidUntil =
-    c1 && c1.result === 'clean' && c1.cleanValidUntil !== null ? c1.cleanValidUntil : null;
-  const c1CleanUnexpired = c1CleanValidUntil !== null && c1CleanValidUntil.getTime() > nowMs;
+  const evidence = evidenceAt(facts, evaluatedAt);
+  const checks = checksFromEvidence(facts, evidence);
 
   const build = (
     state: ReadinessState,
@@ -313,8 +437,8 @@ export function evaluatePaymentReadiness(
     const light = READINESS_STATE_LIGHT[state];
     const exportable = light === 'verde' && state === 'lista';
     const validUntil =
-      (state === 'lista' || state === 'por_aprobar' || state === 'vence_pronto') && c1CleanUnexpired
-        ? c1CleanValidUntil
+      state === 'lista' || state === 'por_aprobar' || state === 'vence_pronto'
+        ? evidence.validUntil
         : null;
     return {
       obligationId: facts.obligationId,
@@ -328,6 +452,11 @@ export function evaluatePaymentReadiness(
       paidClp,
       outstandingClp,
       blockers,
+      checks,
+      ambiguousBankPayments,
+      ...(evidence.bank !== undefined ? { bankCoverage: evidence.bank } : {}),
+      ...(evidence.purchases !== undefined ? { purchasesCoverage: evidence.purchases } : {}),
+      purchasesHold,
       caveats: dedupe([...caveats, ...extraCaveats]),
       validUntil,
       hasActiveApproval,
@@ -396,6 +525,15 @@ export function evaluatePaymentReadiness(
     return build('pagada', blockers, 'none', extra);
   }
 
+  // An unexplained transfer can cover the remaining balance, including after a partial payment.
+  if (outstandingClp > 0 && (ambiguousBankPayments.length > 0 || facts.hasUnlinkedCreditNote || purchasesHold)) {
+    const blockers: ReadinessBlocker[] = [];
+    if (ambiguousBankPayments.length > 0) blockers.push('AMBIGUOUS_BANK_PAYMENT');
+    if (facts.hasUnlinkedCreditNote) blockers.push('UNLINKED_CREDIT_NOTE');
+    if (purchasesHold) blockers.push('PURCHASES_INCOMPLETE');
+    return build('retenida', blockers, blockers[0] === 'PURCHASES_INCOMPLETE' ? 'complete_purchases' : 'review_hold');
+  }
+
   // Rule 6 — partially paid.
   if (paidClp > 0 && paidClp < netPayableClp) {
     return build('pago_parcial', ['PARTIAL_PAYMENT'], 'reconcile_partial_payment');
@@ -414,8 +552,8 @@ export function evaluatePaymentReadiness(
     caveats.push('REAPPROVED_AFTER_BATCH');
   }
 
-  // Rule 9 — held by a human decision, a blocking claim-window exception, an unlinked
-  // supplier credit note, an ambiguous bank payment, or incomplete purchases evidence.
+  // Rule 9 — held by a human decision, a blocking claim-window exception, post-export reconciliation,
+  // or legacy unlinked credit note / ambiguous bank payment / partial snapshot indicators.
   const holdBlockers: ReadinessBlocker[] = [];
   if (held) {
     holdBlockers.push('HELD_BY_DECISION');
@@ -449,24 +587,38 @@ export function evaluatePaymentReadiness(
     return build('retenida', holdBlockers, recommendedAction);
   }
 
-  // Rule 10 — no visible, complete, unexpired RPETC-backed clean (No False Clean).
-  if (!c1CleanUnexpired) {
-    let blocker: ReadinessBlocker = 'RPETC_MISSING';
-    if (c1 && c1.result !== 'clean') blocker = 'RPETC_NOT_CLEAN';
-    else if (c1 && c1.result === 'clean') blocker = 'RPETC_EXPIRED';
-    return build('sin_verificar', [blocker], 'refresh_rpetc');
+  // Rule 10 — no complete, unexpired cessions files (No False Clean), bank statements or purchases of every month.
+  const { cessionValidUntil, bank, purchases, validUntil } = evidence;
+  if (!validUntil) {
+    const blockers: ReadinessBlocker[] = [];
+    if (!cessionValidUntil) {
+      blockers.push(!c1 ? 'RPETC_MISSING' : c1.result === 'clean' ? 'RPETC_EXPIRED' : 'RPETC_NOT_CLEAN');
+    }
+    if (bank && !bank.covered) blockers.push(bank.gap);
+    if (purchases && !purchases.covered) blockers.push('PURCHASES_MONTH_MISSING');
+    const nextFile = !bank || bank.covered ? 'complete_purchases' : 'upload_bank_statement';
+    return build('sin_verificar', blockers, cessionValidUntil ? nextFile : 'refresh_rpetc');
   }
 
-  const remainingMs = c1CleanValidUntil!.getTime() - nowMs;
-  const expiresSoon = remainingMs < READINESS_EXPIRES_SOON_MS;
+  const isSoon = (deadline: Date) => deadline.getTime() - nowMs < READINESS_EXPIRES_SOON_MS;
+  const expiresSoon = isSoon(validUntil);
 
   if (!hasActiveApproval) {
     // Rule 11 — clean but about to expire and not yet approved.
     if (expiresSoon) {
+      const cessionSoon = isSoon(cessionValidUntil!);
+      const bankSoon = Boolean(bank?.covered && isSoon(bank.validUntil));
+      const purchasesSoon = Boolean(purchases?.covered && isSoon(purchases.validUntil));
+      const nextFile = bankSoon ? 'approve_or_upload_bank_statement' : 'complete_purchases';
       return build(
         'vence_pronto',
-        ['RPETC_EXPIRES_SOON', 'APPROVAL_MISSING'],
-        'approve_or_refresh_rpetc',
+        [
+          ...(cessionSoon ? (['RPETC_EXPIRES_SOON'] as const) : []),
+          ...(bankSoon ? (['BANK_STATEMENT_EXPIRES_SOON'] as const) : []),
+          ...(purchasesSoon ? (['PURCHASES_EXPIRE_SOON'] as const) : []),
+          'APPROVAL_MISSING',
+        ],
+        cessionSoon ? 'approve_or_refresh_rpetc' : nextFile,
         ['EXPIRES_SOON'],
       );
     }
@@ -494,6 +646,8 @@ export interface ReadinessSummaryItem {
   netPayableClp: number;
   outstandingClp: number;
   hasActiveApproval: boolean;
+  /** Held because a bank payment may already cover it. */
+  possiblyPaid?: boolean;
   folio?: string | null;
   issuerRut?: string | null;
   issuerName?: string | null;
@@ -519,6 +673,8 @@ export interface ReadinessSummary {
   /** `por_aprobar` items waiting for a human approval. */
   pendingApprovalCount: number;
   pendingApprovalClp: number;
+  /** Invoices held because a bank payment may already cover them. */
+  possiblyPaidCount: number;
   /** Earliest `validUntil` among `verde` items (null when none). */
   earliestGreenValidUntil: Date | null;
 }
@@ -537,6 +693,7 @@ export function emptyReadinessSummary(): ReadinessSummary {
     approvedReadyClp: 0,
     pendingApprovalCount: 0,
     pendingApprovalClp: 0,
+    possiblyPaidCount: 0,
     earliestGreenValidUntil: null,
   };
 }
@@ -562,6 +719,7 @@ export function summarizeReadiness(items: readonly ReadinessSummaryItem[]): Read
       summary.pendingApprovalCount += 1;
       summary.pendingApprovalClp += net;
     }
+    if (item.possiblyPaid) summary.possiblyPaidCount += 1;
     if (item.light === 'verde' && item.validUntil) {
       if (
         !summary.earliestGreenValidUntil ||
@@ -587,6 +745,7 @@ export function toReadinessSummaryItem(
     netPayableClp: result.netPayableClp,
     outstandingClp: result.outstandingClp,
     hasActiveApproval: result.hasActiveApproval,
+    possiblyPaid: result.blockers.includes('AMBIGUOUS_BANK_PAYMENT'),
     validUntil: result.validUntil,
     folio: display.folio ?? null,
     issuerRut: display.issuerRut ?? null,
@@ -618,6 +777,8 @@ export interface ReadinessDelta {
   newlyGreen: ReadinessDeltaEntry[];
   /** Became `pagada`. */
   newlyPaid: ReadinessDeltaEntry[];
+  /** Became `retenida`. */
+  newlyHeld: ReadinessDeltaEntry[];
   /** Had an active approval before and no longer do (superseded/revoked by recheck). */
   supersededApprovals: ReadinessDeltaEntry[];
   /** Calm, plain Chilean Spanish one-liners for the UI ("+12 facturas · ..."). */
@@ -647,6 +808,7 @@ export function diffReadiness(
   const newlyRed: ReadinessDeltaEntry[] = [];
   const newlyGreen: ReadinessDeltaEntry[] = [];
   const newlyPaid: ReadinessDeltaEntry[] = [];
+  const newlyHeld: ReadinessDeltaEntry[] = [];
   const supersededApprovals: ReadinessDeltaEntry[] = [];
 
   for (const item of after) {
@@ -665,6 +827,7 @@ export function diffReadiness(
     if (item.light === 'rojo' && prev?.light !== 'rojo') newlyRed.push(entry);
     if (item.light === 'verde' && prev?.light !== 'verde') newlyGreen.push(entry);
     if (item.state === 'pagada' && prev?.state !== 'pagada') newlyPaid.push(entry);
+    if (item.state === 'retenida' && prev?.state !== 'retenida') newlyHeld.push(entry);
     if (prev && prev.hasActiveApproval && !item.hasActiveApproval) {
       supersededApprovals.push(entry);
     }
@@ -684,6 +847,11 @@ export function diffReadiness(
     const detail = cedidas === newlyRed.length ? ' por cesión a factoring' : '';
     summaryLinesEs.push(
       `${plural(newlyRed.length, 'pasó', 'pasaron')} a rojo${detail} (no pagar sin revisar)`,
+    );
+  }
+  if (newlyHeld.length > 0) {
+    summaryLinesEs.push(
+      `${plural(newlyHeld.length, 'factura quedó retenida', 'facturas quedaron retenidas')} para revisión`,
     );
   }
   if (newlyPaid.length > 0) {
@@ -712,6 +880,7 @@ export function diffReadiness(
     newlyRed: sortEntries(newlyRed),
     newlyGreen: sortEntries(newlyGreen),
     newlyPaid: sortEntries(newlyPaid),
+    newlyHeld: sortEntries(newlyHeld),
     supersededApprovals: sortEntries(supersededApprovals),
     summaryLinesEs,
   };

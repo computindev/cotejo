@@ -298,6 +298,17 @@ export function computeAuditBundleKeyFingerprint(signingSecret: string): string 
   ).slice(0, 16);
 }
 
+/**
+ * Reproducible SHA-256 of the bitemporal audit bundle content excluding export-envelope
+ * metadata (`exportedAt`, `issuerLabel`). Allows a portable review receipt
+ * (`cotejo.review_receipt.v1`) to cross-link an independently downloaded
+ * `cotejo.audit_bundle.v1` for the same `asOfRecordedAt` cut.
+ */
+export function computeAuditBundleContentSha256(payload: SignedAuditBundlePayload): string {
+  const { exportedAt: _exportedAt, issuerLabel: _issuerLabel, ...reproducibleContent } = payload;
+  return sha256Hex(canonicalizeJson(reproducibleContent));
+}
+
 function timingSafeEqualHex(a: string, b: string): boolean {
   if (a.length !== b.length || a.length % 2 !== 0) {
     return false;

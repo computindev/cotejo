@@ -968,6 +968,93 @@ describe('Resumable Investigations — Direct Deterministic Runner vs Optional P
       expect(expiredPermStart.blocker).toBe('PERMISSION_EXPIRED');
       expect(expiredPermStart.stepExecuted).toBe(false);
       expect(hStartPermExpiry.getExecuteCalls()).toBe(0);
+
+      // 9. Checkpoint expiring during startInvestigation readLiveFacts (while grant & facts remain valid)
+      let cpClock = T_0900;
+      const hCpExpiry = createHarness(mode, {
+        clock: () => cpClock,
+        readLiveFacts: async () => {
+          // Advance past the 1-hour checkpoint validForMs while grant (9h) & facts remain valid
+          cpClock = new Date(T_0900.getTime() + 2 * 60 * 60 * 1000);
+          return makeFacts0900();
+        },
+      });
+      const expiredCpStart = await hCpExpiry.coordinator.startInvestigation({
+        intentId: `start-cp-exp-${mode}`,
+        dedupKey: `dedup:start-cp-exp:${mode}`,
+        caseRef: {
+          caseRefId: 'batch-viernes-2026-12-28',
+          caseRefHash: '0123456789abcdef0123456789abcdef',
+          dossierRevision: 3,
+        },
+        scopeRef: {
+          tenantId: TENANT_A,
+          legalEntityId: ENTITY_A,
+          subjectPersonId: 'person-owner-01',
+          applicationId: 'cotejo-agent',
+          deviceId: 'device-desktop-01',
+          environment: 'local',
+          purpose: 'review_obligations',
+          permissionId: PERM_DESKTOP,
+        },
+        actor: makeActor(),
+        mcpTool: 'propose_decision_draft',
+        validForMs: 60 * 60 * 1000, // 1 hour
+      });
+      expect(expiredCpStart.started).toBe(false);
+      expect(expiredCpStart.blocker).toBe('MEMORY_EXPIRED');
+      expect(expiredCpStart.checkpoint?.status).toBe('blocked_expired');
+      expect(expiredCpStart.stepExecuted).toBe(false);
+      expect(hCpExpiry.getExecuteCalls()).toBe(0);
+
+      // 10. Concurrent runScheduledCheck during active executeReadOrDraftStep MUST NOT break completion receipt
+      let concurrentSchedResult: Awaited<
+        ReturnType<InvestigationCoordinator['runScheduledCheck']>
+      > | null = null;
+      let coordinatorRef!: InvestigationCoordinator;
+      const hConcurrent = createHarness(mode, {
+        executeReadOrDraftStep: async () => {
+          concurrentSchedResult = await coordinatorRef.runScheduledCheck({
+            intentId: `concurrent-sched-${mode}`,
+            actor: makeActor(),
+          });
+          return {
+            ok: true as const,
+            draftReviewUrl: 'https://cotejo.local/review/draft-preserved-01',
+          };
+        },
+      });
+      coordinatorRef = hConcurrent.coordinator;
+      const concurrentStart = await hConcurrent.coordinator.startInvestigation({
+        intentId: `concurrent-sched-${mode}`,
+        dedupKey: `dedup:concurrent-sched:${mode}`,
+        caseRef: {
+          caseRefId: 'batch-viernes-2026-12-28',
+          caseRefHash: '0123456789abcdef0123456789abcdef',
+          dossierRevision: 3,
+        },
+        scopeRef: {
+          tenantId: TENANT_A,
+          legalEntityId: ENTITY_A,
+          subjectPersonId: 'person-owner-01',
+          applicationId: 'cotejo-agent',
+          deviceId: 'device-desktop-01',
+          environment: 'local',
+          purpose: 'review_obligations',
+          permissionId: PERM_DESKTOP,
+        },
+        actor: makeActor(),
+        mcpTool: 'propose_decision_draft',
+        validForMs: 9 * 60 * 60 * 1000,
+      });
+      expect(concurrentSchedResult).not.toBeNull();
+      expect(concurrentSchedResult!.ok).toBe(false);
+      expect(concurrentSchedResult!.status).toBe('awaiting_reconciliation');
+      expect(concurrentStart.started).toBe(true);
+      expect(concurrentStart.stepExecuted).toBe(true);
+      expect(concurrentStart.draftReviewUrl).toBe('https://cotejo.local/review/draft-preserved-01');
+      expect(concurrentStart.checkpoint?.inFlightStep).toBeNull();
+      expect(concurrentStart.checkpoint?.stepHistory.at(-1)?.outcome).toBe('completed');
     }
   });
 

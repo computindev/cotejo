@@ -364,6 +364,35 @@ export function createFileInvestigationMemoryStore(
   };
 }
 
+function safeRecordedAt(cp: InvestigationMemoryCheckpoint, now: Date): string {
+  return now.getTime() < Date.parse(cp.validUntil) ? now.toISOString() : cp.recordedAt;
+}
+
+function saveStepCompletionWithCas(
+  store: InvestigationMemoryStore,
+  cp: InvestigationMemoryCheckpoint,
+  stepId: string,
+  idempotencyKey: string,
+  buildNext: (base: InvestigationMemoryCheckpoint) => InvestigationMemoryCheckpoint,
+): InvestigationMemoryCheckpoint {
+  try {
+    return store.saveWithCas(buildNext(cp), cp.revision);
+  } catch (err) {
+    if (!(err instanceof InvestigationCasConflictError)) {
+      throw err;
+    }
+    const latest = store.load(cp.intentId);
+    if (
+      latest &&
+      latest.inFlightStep?.stepId === stepId &&
+      latest.inFlightStep?.idempotencyKey === idempotencyKey
+    ) {
+      return store.saveWithCas(buildNext(latest), latest.revision);
+    }
+    throw err;
+  }
+}
+
 function resolveStepIdentity(
   dedupKey: string,
   mcpTool: string,
@@ -718,10 +747,7 @@ export function createDirectDeterministicRunner(options: {
             blocker: permBlocker,
             nextStep: 'none',
             inFlightStep: null,
-            recordedAt:
-              afterFactsNow.getTime() < Date.parse(cp.validUntil)
-                ? afterFactsNow.toISOString()
-                : cp.recordedAt,
+            recordedAt: safeRecordedAt(cp, afterFactsNow),
           },
           cp.revision,
         );
@@ -730,6 +756,30 @@ export function createDirectDeterministicRunner(options: {
           started: false,
           deduplicated: false,
           blocker: permBlocker,
+          checkpoint: cp,
+          stepExecuted: false,
+        };
+      }
+
+      // Recheck checkpoint expiry before executing any step so completion never violates validUntil.
+      if (afterFactsNow.getTime() >= Date.parse(cp.validUntil)) {
+        cp = store.saveWithCas(
+          {
+            ...cp,
+            revision: cp.revision + 1,
+            status: 'blocked_expired',
+            blocker: 'MEMORY_EXPIRED',
+            nextStep: 'none',
+            inFlightStep: null,
+            recordedAt: safeRecordedAt(cp, afterFactsNow),
+          },
+          cp.revision,
+        );
+        return {
+          mode: 'direct_deterministic',
+          started: false,
+          deduplicated: false,
+          blocker: 'MEMORY_EXPIRED',
           checkpoint: cp,
           stepExecuted: false,
         };
@@ -755,7 +805,7 @@ export function createDirectDeterministicRunner(options: {
             blocker: scopeMismatch ? 'LIVE_FACTS_SCOPE_MISMATCH' : 'LIVE_FACTS_UNAVAILABLE',
             nextStep: scopeMismatch ? 'none' : 'fetch_live_facts',
             inFlightStep: null,
-            recordedAt: ports.clock().toISOString(),
+            recordedAt: safeRecordedAt(cp, ports.clock()),
           },
           cp.revision,
         );
@@ -784,33 +834,31 @@ export function createDirectDeterministicRunner(options: {
         if (!execRes.ok) {
           const nonRetryable = !execRes.retryable;
           const exhausted = !nonRetryable && cp.retryBudget.attemptsUsed >= cp.retryBudget.maxAttempts;
-          cp = store.saveWithCas(
-            {
-              ...cp,
-              revision: cp.revision + 1,
-              status: exhausted ? 'halted_retry_budget' : 'paused_for_review',
-              blocker: exhausted ? 'RETRY_BUDGET_EXHAUSTED' : 'LIVE_FACTS_UNAVAILABLE',
-              nextStep: nonRetryable
-                ? 'await_human_confirmation'
-                : exhausted
-                  ? 'none'
-                  : 'fetch_live_facts',
-              inFlightStep: null,
-              stepHistory: [
-                ...cp.stepHistory,
-                {
-                  stepId,
-                  stepKind,
-                  attempt: 1,
-                  idempotencyKey,
-                  outcome: nonRetryable ? 'blocked' : 'failed_retryable',
-                  recordedAt: ports.clock().toISOString(),
-                },
-              ],
-              recordedAt: ports.clock().toISOString(),
-            },
-            cp.revision,
-          );
+          const failNow = ports.clock();
+          cp = saveStepCompletionWithCas(store, cp, stepId, idempotencyKey, (base) => ({
+            ...base,
+            revision: base.revision + 1,
+            status: exhausted ? 'halted_retry_budget' : 'paused_for_review',
+            blocker: exhausted ? 'RETRY_BUDGET_EXHAUSTED' : 'LIVE_FACTS_UNAVAILABLE',
+            nextStep: nonRetryable
+              ? 'await_human_confirmation'
+              : exhausted
+                ? 'none'
+                : 'fetch_live_facts',
+            inFlightStep: null,
+            stepHistory: [
+              ...base.stepHistory,
+              {
+                stepId,
+                stepKind,
+                attempt: 1,
+                idempotencyKey,
+                outcome: nonRetryable ? 'blocked' : 'failed_retryable',
+                recordedAt: failNow.toISOString(),
+              },
+            ],
+            recordedAt: safeRecordedAt(base, failNow),
+          }));
           return {
             mode: 'direct_deterministic',
             started: true,
@@ -823,33 +871,31 @@ export function createDirectDeterministicRunner(options: {
         draftReviewUrl = execRes.draftReviewUrl;
       }
 
-      cp = store.saveWithCas(
-        {
-          ...cp,
-          revision: cp.revision + 1,
-          caseRef: {
-            ...cp.caseRef,
-            dossierRevision: liveFacts.dossierRevision,
-          },
-          status: liveFacts.heldCount > 0 ? 'paused_for_review' : 'completed',
-          blocker: 'NONE',
-          nextStep: liveFacts.heldCount > 0 ? 'await_human_confirmation' : 'none',
-          inFlightStep: null,
-          stepHistory: [
-            ...cp.stepHistory,
-            {
-              stepId,
-              stepKind,
-              attempt: 1,
-              idempotencyKey,
-              outcome: 'completed',
-              recordedAt: ports.clock().toISOString(),
-            },
-          ],
-          recordedAt: ports.clock().toISOString(),
+      const completeNow = ports.clock();
+      cp = saveStepCompletionWithCas(store, cp, stepId, idempotencyKey, (base) => ({
+        ...base,
+        revision: base.revision + 1,
+        caseRef: {
+          ...base.caseRef,
+          dossierRevision: liveFacts.dossierRevision,
         },
-        cp.revision,
-      );
+        status: liveFacts.heldCount > 0 ? 'paused_for_review' : 'completed',
+        blocker: 'NONE',
+        nextStep: liveFacts.heldCount > 0 ? 'await_human_confirmation' : 'none',
+        inFlightStep: null,
+        stepHistory: [
+          ...base.stepHistory,
+          {
+            stepId,
+            stepKind,
+            attempt: 1,
+            idempotencyKey,
+            outcome: 'completed',
+            recordedAt: completeNow.toISOString(),
+          },
+        ],
+        recordedAt: safeRecordedAt(base, completeNow),
+      }));
 
       // Crash AFTER step: step receipt is already persisted; next resume deduplicates cleanly.
       if (req.crashPhase === 'after_step') {
@@ -1090,33 +1136,31 @@ export function createDirectDeterministicRunner(options: {
             const nonRetryable = !execRes.retryable;
             const exhausted =
               !nonRetryable && cp.retryBudget.attemptsUsed >= cp.retryBudget.maxAttempts;
-            cp = store.saveWithCas(
-              {
-                ...cp,
-                revision: cp.revision + 1,
-                status: exhausted ? 'halted_retry_budget' : 'paused_for_review',
-                blocker: exhausted ? 'RETRY_BUDGET_EXHAUSTED' : 'LIVE_FACTS_UNAVAILABLE',
-                nextStep: nonRetryable
-                  ? 'await_human_confirmation'
-                  : exhausted
-                    ? 'none'
-                    : 'fetch_live_facts',
-                inFlightStep: null,
-                stepHistory: [
-                  ...cp.stepHistory,
-                  {
-                    stepId,
-                    stepKind,
-                    attempt: nextAttempt,
-                    idempotencyKey,
-                    outcome: nonRetryable ? 'blocked' : 'failed_retryable',
-                    recordedAt: ports.clock().toISOString(),
-                  },
-                ],
-                recordedAt: ports.clock().toISOString(),
-              },
-              cp.revision,
-            );
+            const failNow = ports.clock();
+            cp = saveStepCompletionWithCas(store, cp, stepId, idempotencyKey, (base) => ({
+              ...base,
+              revision: base.revision + 1,
+              status: exhausted ? 'halted_retry_budget' : 'paused_for_review',
+              blocker: exhausted ? 'RETRY_BUDGET_EXHAUSTED' : 'LIVE_FACTS_UNAVAILABLE',
+              nextStep: nonRetryable
+                ? 'await_human_confirmation'
+                : exhausted
+                  ? 'none'
+                  : 'fetch_live_facts',
+              inFlightStep: null,
+              stepHistory: [
+                ...base.stepHistory,
+                {
+                  stepId,
+                  stepKind,
+                  attempt: nextAttempt,
+                  idempotencyKey,
+                  outcome: nonRetryable ? 'blocked' : 'failed_retryable',
+                  recordedAt: failNow.toISOString(),
+                },
+              ],
+              recordedAt: safeRecordedAt(base, failNow),
+            }));
             resumed = {
               ...resumed,
               allowed: false,
@@ -1127,29 +1171,27 @@ export function createDirectDeterministicRunner(options: {
             };
           } else {
             draftReviewUrl = execRes.draftReviewUrl;
-            cp = store.saveWithCas(
-              {
-                ...cp,
-                revision: cp.revision + 1,
-                status: resumed.status,
-                blocker: 'NONE',
-                nextStep: resumed.nextStep,
-                inFlightStep: null,
-                stepHistory: [
-                  ...cp.stepHistory,
-                  {
-                    stepId,
-                    stepKind,
-                    attempt: nextAttempt,
-                    idempotencyKey,
-                    outcome: 'completed',
-                    recordedAt: ports.clock().toISOString(),
-                  },
-                ],
-                recordedAt: ports.clock().toISOString(),
-              },
-              cp.revision,
-            );
+            const completeNow = ports.clock();
+            cp = saveStepCompletionWithCas(store, cp, stepId, idempotencyKey, (base) => ({
+              ...base,
+              revision: base.revision + 1,
+              status: resumed.status,
+              blocker: 'NONE',
+              nextStep: resumed.nextStep,
+              inFlightStep: null,
+              stepHistory: [
+                ...base.stepHistory,
+                {
+                  stepId,
+                  stepKind,
+                  attempt: nextAttempt,
+                  idempotencyKey,
+                  outcome: 'completed',
+                  recordedAt: completeNow.toISOString(),
+                },
+              ],
+              recordedAt: safeRecordedAt(base, completeNow),
+            }));
             resumed = { ...resumed, nextCheckpoint: cp };
           }
         }
@@ -1217,7 +1259,10 @@ export function createDirectDeterministicRunner(options: {
         liveFacts,
         evaluatedAt: ports.clock(),
       });
-      if (res.nextCheckpoint) {
+      // Do NOT overwrite an actively executing step_in_flight checkpoint so the running worker's
+      // completion receipt and draftReviewUrl are never displaced by a concurrent scheduled check.
+      const isStepActivelyInFlight = cp.status === 'step_in_flight' || cp.inFlightStep !== null;
+      if (res.nextCheckpoint && !isStepActivelyInFlight) {
         store.saveWithCas(res.nextCheckpoint, cp.revision);
       }
       return {

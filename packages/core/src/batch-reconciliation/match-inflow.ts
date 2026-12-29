@@ -121,7 +121,7 @@ export function matchInflowMovement(
               g.alreadyReturned ||
               batchReturnSignatures.has(g.signature) ||
               Math.abs(g.totalAmountClp - mov.amountClp) > toleranceClp ||
-              mov.postedAt.getTime() < g.postedAtMs - 2 * 24 * 60 * 60 * 1000
+              mov.postedAt.getTime() < g.postedAtMs
             ) {
               return false;
             }
@@ -245,9 +245,11 @@ export function matchInflowMovement(
             const unreversed = a.allocatedAmountClp - (reversedByAllocId.get(a.id) ?? 0);
             if (unreversed < mov.amountClp - toleranceClp) return false;
             const effAt = (
-              (a.movementId ? postedAtById.get(a.movementId) : undefined) ?? a.recordedAt
+              a.effectiveAt ??
+              (a.movementId ? postedAtById.get(a.movementId) : undefined) ??
+              a.recordedAt
             ).getTime();
-            return mov.postedAt.getTime() >= effAt - 2 * 24 * 60 * 60 * 1000;
+            return mov.postedAt.getTime() >= effAt;
           });
           if (hasMatchingUnreversedInstallment) {
             competingInstallmentIds.add(o.obligation.id);
@@ -258,7 +260,7 @@ export function matchInflowMovement(
           if (
             !g.alreadyReturned &&
             g.totalAmountClp > mov.amountClp + toleranceClp &&
-            mov.postedAt.getTime() >= g.postedAtMs - 2 * 24 * 60 * 60 * 1000 &&
+            mov.postedAt.getTime() >= g.postedAtMs &&
             (txRut ? g.supplierRuts.has(txRut) : GROUPED_BATCH_RE.test(mov.description))
           ) {
             for (const item of g.items) competingPartialRefundIds.add(item.obligationId);
@@ -324,17 +326,31 @@ export function matchInflowMovement(
       // auto-resolve it; monotonically refresh its candidate scope if newly eligible invoices
       // arrived since the hold was originally recorded.
       if (priorHold) {
-        const supplierReturnableIds =
-          !txFolio && txRut
-            ? oblIndex
-                .filter(
-                  (o) =>
-                    o.rut === txRut &&
-                    isChronologicallyEligibleForReturn(o, mov.postedAt) &&
-                    (o.netPaidClp > 0 || batchesByObl.has(o.obligation.id)),
-                )
-                .map((o) => o.obligation.id)
-            : [];
+        let supplierReturnableIds: string[] = [];
+        if (
+          !txFolio &&
+          txRut &&
+          totalReturnInterpretations === 0 &&
+          allConsolidatedReturnOblIds.length === 0
+        ) {
+          const supplierReturnable = oblIndex.filter(
+            (o) =>
+              o.rut === txRut &&
+              isChronologicallyEligibleForReturn(o, mov.postedAt) &&
+              (o.netPaidClp > 0 || batchesByObl.has(o.obligation.id)),
+          );
+          const combinedReturnableClp = supplierReturnable.reduce(
+            (sum, o) =>
+              sum + Math.max(o.netPaidClp, batchesByObl.has(o.obligation.id) ? o.netPayableClp : 0),
+            0,
+          );
+          if (
+            supplierReturnable.length > 0 &&
+            combinedReturnableClp >= mov.amountClp - toleranceClp
+          ) {
+            supplierReturnableIds = supplierReturnable.map((o) => o.obligation.id);
+          }
+        }
         const freshReturnCands = [
           ...candidates.map((c) => c.obligation.id),
           ...batchReturnCandidates.flatMap((b) => b.items.map((i) => i.obligationId)),
@@ -560,7 +576,7 @@ export function matchInflowMovement(
             (g) =>
               !g.alreadyReturned &&
               g.totalAmountClp > mov.amountClp + toleranceClp &&
-              mov.postedAt.getTime() >= g.postedAtMs - 2 * 24 * 60 * 60 * 1000 &&
+              mov.postedAt.getTime() >= g.postedAtMs &&
               (txRut ? g.supplierRuts.has(txRut) : GROUPED_BATCH_RE.test(mov.description)),
           )
           .flatMap((g) => g.items.map((i) => i.obligationId));

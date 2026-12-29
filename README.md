@@ -65,6 +65,7 @@ pnpm cli verify-bundle audit-4002.json   # 100% offline SHA-256 + optional HMAC-
 pnpm cli policies
 pnpm cli mcp-tools --api-key ctk_dev_andino_logistica_mcp_readonly_01
 pnpm cli check-file <file> --kind auto   # 100% offline RCV / RPETC / Bank CSV & OFX check
+pnpm cli catalog --pretty                # 100% offline versioned capability catalog (see docs/CAPABILITY-CATALOG.md)
 ```
 
 ## Production Deployment (Docker Compose)

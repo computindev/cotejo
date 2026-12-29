@@ -23,6 +23,7 @@
     "build:limited-sync": "node scripts/build-limited-sync.mjs",
     "verify:profiles": "node scripts/verify-profiles.mjs",
     "verify:oss-package": "node scripts/verify-oss-package.mjs",
+    "verify:catalog": "node scripts/verify-capability-catalog.mjs",
     "db:migrate": "node scripts/migrate-db.mjs",
     "db:up": "docker compose up -d postgres",
     "db:down": "docker compose down -v"

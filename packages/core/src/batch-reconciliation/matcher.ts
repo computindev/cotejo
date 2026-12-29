@@ -29,6 +29,8 @@ export function matchStatementMovementsToBatchesAndObligations(
       continue;
     }
 
+    ctx.advanceExistingAllocationsUpTo(mov);
+
     const priorHold = ctx.activeHoldByMovementId.get(mov.id) ?? null;
     const txRut = normalizeRutPure(mov.counterpartyRut) ?? extractRutFromMemo(mov.description);
     const txFolio = normalizeFolioPure(mov.referenceFolio) ?? extractFolioFromMemo(mov.description);

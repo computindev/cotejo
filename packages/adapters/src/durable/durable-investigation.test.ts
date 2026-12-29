@@ -134,6 +134,7 @@ function createHarness(
     readLivePermission?: InvestigationRuntimePorts['readLivePermission'];
     readLiveFacts?: InvestigationRuntimePorts['readLiveFacts'];
     executeReadOrDraftStep?: InvestigationRuntimePorts['executeReadOrDraftStep'];
+    lookupCompletedStepResult?: InvestigationRuntimePorts['lookupCompletedStepResult'];
     reconcileUncertainStep?: InvestigationRuntimePorts['reconcileUncertainStep'];
     filePath?: string;
   } = {},
@@ -143,6 +144,7 @@ function createHarness(
   let currentFacts: LiveInvestigationFacts | null = makeFacts0900();
   let readFactsCalls = 0;
   let executeCalls = 0;
+  const completedDraftByKey = new Map<string, { draftReviewUrl?: string | undefined }>();
 
   const ports: InvestigationRuntimePorts = {
     clock: overrides.clock ?? (() => currentTime),
@@ -156,13 +158,23 @@ function createHarness(
       }),
     executeReadOrDraftStep:
       overrides.executeReadOrDraftStep ??
-      (async () => {
+      (async (req) => {
         executeCalls += 1;
+        const draftReviewUrl =
+          req.mcpTool === 'propose_decision_draft'
+            ? 'https://cotejo.local/review/draft-opaque-01'
+            : undefined;
+        if (draftReviewUrl) {
+          completedDraftByKey.set(req.idempotencyKey, { draftReviewUrl });
+        }
         return {
           ok: true as const,
-          draftReviewUrl: 'https://cotejo.local/review/draft-opaque-01',
+          draftReviewUrl,
         };
       }),
+    lookupCompletedStepResult:
+      overrides.lookupCompletedStepResult ??
+      (async (req) => completedDraftByKey.get(req.idempotencyKey) ?? null),
     reconcileUncertainStep: overrides.reconcileUncertainStep,
   };
 
@@ -1055,6 +1067,250 @@ describe('Resumable Investigations — Direct Deterministic Runner vs Optional P
       expect(concurrentStart.draftReviewUrl).toBe('https://cotejo.local/review/draft-preserved-01');
       expect(concurrentStart.checkpoint?.inFlightStep).toBeNull();
       expect(concurrentStart.checkpoint?.stepHistory.at(-1)?.outcome).toBe('completed');
+
+      // 11. Permission expiring during async readLivePermission MUST reject before reconcileUncertainStep & readLiveFacts
+      // 11a. resumeInvestigation path (with an uncertain step_in_flight)
+      let permDriftClock = T_0900;
+      let driftPhase: 'start' | 'resume' = 'start';
+      let reconcileCalls = 0;
+      const hPermDriftResume = createHarness(mode, {
+        clock: () => permDriftClock,
+        readLivePermission: async () => {
+          if (driftPhase === 'resume') {
+            // Advance clock past grant validUntil while readLivePermission is pending,
+            // while checkpoint validUntil (12h) is still in the future.
+            permDriftClock = new Date(T_VALID_UNTIL.getTime() + 1000);
+          }
+          return makeGrant();
+        },
+        reconcileUncertainStep: async () => {
+          reconcileCalls += 1;
+          return 'confirmed_not_applied';
+        },
+      });
+      await expect(
+        hPermDriftResume.coordinator.startInvestigation({
+          intentId: `perm-drift-resume-${mode}`,
+          dedupKey: `dedup:perm-drift-resume:${mode}`,
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_A,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor(),
+          mcpTool: 'get_semaforo',
+          validForMs: 12 * 60 * 60 * 1000,
+          crashPhase: 'during_step',
+        }),
+      ).rejects.toThrow(InvestigationCrashSimulatedError);
+
+      const factsBeforeResumeDrift = hPermDriftResume.getReadFactsCalls();
+      permDriftClock = T_1107;
+      driftPhase = 'resume';
+      const resumePermDrifted = await hPermDriftResume.coordinator.resumeInvestigation({
+        intentId: `perm-drift-resume-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'get_semaforo',
+      });
+      expect(resumePermDrifted.resume.allowed).toBe(false);
+      expect(resumePermDrifted.resume.status).toBe('blocked_permission');
+      expect(resumePermDrifted.resume.blocker).toBe('PERMISSION_EXPIRED');
+      expect(resumePermDrifted.resume.details).toBeNull();
+      expect(reconcileCalls).toBe(0);
+      expect(hPermDriftResume.getReadFactsCalls()).toBe(factsBeforeResumeDrift);
+
+      // 11b. runScheduledCheck path
+      let schedPermClock = T_0900;
+      let schedPhase: 'start' | 'check' = 'start';
+      const hPermDriftSched = createHarness(mode, {
+        clock: () => schedPermClock,
+        readLivePermission: async () => {
+          if (schedPhase === 'check') {
+            schedPermClock = new Date(T_VALID_UNTIL.getTime() + 1000);
+          }
+          return makeGrant();
+        },
+      });
+      await expect(
+        hPermDriftSched.coordinator.startInvestigation({
+          intentId: `perm-drift-sched-${mode}`,
+          dedupKey: `dedup:perm-drift-sched:${mode}`,
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_A,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor(),
+          mcpTool: 'get_semaforo',
+          validForMs: 12 * 60 * 60 * 1000,
+          crashPhase: 'before_step',
+        }),
+      ).rejects.toThrow(InvestigationCrashSimulatedError);
+
+      const factsBeforeSchedDrift = hPermDriftSched.getReadFactsCalls();
+      schedPermClock = T_1107;
+      schedPhase = 'check';
+      const schedPermDrifted = await hPermDriftSched.coordinator.runScheduledCheck({
+        intentId: `perm-drift-sched-${mode}`,
+        actor: makeActor(),
+      });
+      expect(schedPermDrifted.ok).toBe(false);
+      expect(schedPermDrifted.status).toBe('blocked_permission');
+      expect(schedPermDrifted.blocker).toBe('PERMISSION_EXPIRED');
+      expect(schedPermDrifted.details).toBeNull();
+      expect(hPermDriftSched.getReadFactsCalls()).toBe(factsBeforeSchedDrift);
+
+      // 12. Deduplicating a completed propose_decision_draft recovers draftReviewUrl by idempotencyKey
+      //     WITHOUT ever storing the signed URL in minimal memory (both after_step & during_step/already_applied)
+      const hDraftCrash = createHarness(mode);
+      await expect(
+        hDraftCrash.coordinator.startInvestigation({
+          intentId: `draft-after-crash-${mode}`,
+          dedupKey: `dedup:draft-after-crash:${mode}`,
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_A,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor(),
+          mcpTool: 'propose_decision_draft',
+          validForMs: 9 * 60 * 60 * 1000,
+          crashPhase: 'after_step',
+        }),
+      ).rejects.toThrow(InvestigationCrashSimulatedError);
+      expect(hDraftCrash.getExecuteCalls()).toBe(1);
+
+      // Minimal memory MUST NOT contain the signed draft review URL
+      const persistedAfterCrash =
+        mode === 'pi_durable'
+          ? hDraftCrash.piRuntime!.loadState(`draft-after-crash-${mode}`)
+          : hDraftCrash.store!.load(`draft-after-crash-${mode}`);
+      expect(JSON.stringify(persistedAfterCrash)).not.toContain('draft-opaque-01');
+      expect(JSON.stringify(persistedAfterCrash)).not.toContain('https://cotejo.local/review');
+
+      // Resuming after_step crash deduplicates AND recovers draftReviewUrl
+      hDraftCrash.setTime(T_1107);
+      hDraftCrash.setFacts(makeFacts1107());
+      const draftRecoveredResume = await hDraftCrash.coordinator.resumeInvestigation({
+        intentId: `draft-after-crash-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'propose_decision_draft',
+      });
+      expect(draftRecoveredResume.resume.allowed).toBe(true);
+      expect(draftRecoveredResume.deduplicatedStep).toBe(true);
+      expect(draftRecoveredResume.stepExecuted).toBe(false);
+      expect(draftRecoveredResume.draftReviewUrl).toBe(
+        'https://cotejo.local/review/draft-opaque-01',
+      );
+      expect(hDraftCrash.getExecuteCalls()).toBe(1);
+
+      // Retrying startInvestigation with the same dedupKey ALSO recovers draftReviewUrl without re-executing
+      const draftRecoveredStart = await hDraftCrash.coordinator.startInvestigation({
+        intentId: `draft-after-crash-retry-${mode}`,
+        dedupKey: `dedup:draft-after-crash:${mode}`,
+        caseRef: {
+          caseRefId: 'batch-viernes-2026-12-28',
+          caseRefHash: '0123456789abcdef0123456789abcdef',
+          dossierRevision: 3,
+        },
+        scopeRef: {
+          tenantId: TENANT_A,
+          legalEntityId: ENTITY_A,
+          subjectPersonId: 'person-owner-01',
+          applicationId: 'cotejo-agent',
+          deviceId: 'device-desktop-01',
+          environment: 'local',
+          purpose: 'review_obligations',
+          permissionId: PERM_DESKTOP,
+        },
+        actor: makeActor(),
+        mcpTool: 'propose_decision_draft',
+        validForMs: 9 * 60 * 60 * 1000,
+      });
+      expect(draftRecoveredStart.deduplicated).toBe(true);
+      expect(draftRecoveredStart.stepExecuted).toBe(false);
+      expect(draftRecoveredStart.draftReviewUrl).toBe(
+        'https://cotejo.local/review/draft-opaque-01',
+      );
+      expect(hDraftCrash.getExecuteCalls()).toBe(1);
+
+      // Crash during_step + reconcile 'already_applied' ALSO recovers draftReviewUrl by idempotencyKey
+      const hDraftReconciled = createHarness(mode, {
+        reconcileUncertainStep: async () => 'already_applied',
+        lookupCompletedStepResult: async () => ({
+          draftReviewUrl: 'https://cotejo.local/review/draft-reconciled-01',
+        }),
+      });
+      await expect(
+        hDraftReconciled.coordinator.startInvestigation({
+          intentId: `draft-during-crash-${mode}`,
+          dedupKey: `dedup:draft-during-crash:${mode}`,
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_A,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor(),
+          mcpTool: 'propose_decision_draft',
+          validForMs: 9 * 60 * 60 * 1000,
+          crashPhase: 'during_step',
+        }),
+      ).rejects.toThrow(InvestigationCrashSimulatedError);
+
+      hDraftReconciled.setTime(T_1107);
+      hDraftReconciled.setFacts(makeFacts1107());
+      const draftReconciledResume = await hDraftReconciled.coordinator.resumeInvestigation({
+        intentId: `draft-during-crash-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'propose_decision_draft',
+      });
+      expect(draftReconciledResume.reconciledOutcome).toBe('already_applied');
+      expect(draftReconciledResume.deduplicatedStep).toBe(true);
+      expect(draftReconciledResume.stepExecuted).toBe(false);
+      expect(draftReconciledResume.draftReviewUrl).toBe(
+        'https://cotejo.local/review/draft-reconciled-01',
+      );
+      expect(hDraftReconciled.getExecuteCalls()).toBe(0);
     }
   });
 

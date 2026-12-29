@@ -200,12 +200,32 @@ function containsArbitraryCode(value: unknown, depth = 0): boolean {
   return false;
 }
 
+export const CANONICAL_CASHFLOW_INPUT_SPECS = Object.freeze({
+  observedBankBalanceClp: Object.freeze({
+    kind: 'observed_balance_clp' as const,
+    provenance: 'observed' as const,
+  }),
+  projectedInflowClp: Object.freeze({
+    kind: 'projected_inflow_clp' as const,
+    provenance: 'projected' as const,
+  }),
+  scheduledOutflowClp: Object.freeze({
+    kind: 'scheduled_outflow_clp' as const,
+    provenance: 'committed' as const,
+  }),
+  delayDays: Object.freeze({
+    kind: 'delay_days' as const,
+    provenance: 'parameter' as const,
+  }),
+});
+
 export type TemplateValidationCode =
   | 'VALID_TEMPLATE'
   | 'ARBITRARY_CODE_FORBIDDEN'
   | 'FORBIDDEN_TEMPLATE_PERMISSION'
   | 'INVALID_TEMPLATE_SCHEMA'
   | 'DUPLICATE_TEMPLATE_INPUT'
+  | 'INPUT_PROVENANCE_MISMATCH'
   | 'UNDECLARED_FORMULA_INPUT'
   | 'PROJECTED_INPUT_FORBIDDEN_IN_OBSERVED_FORMULA';
 
@@ -292,6 +312,17 @@ export function validateDeclarativeTemplate(rawTemplate: unknown):
         message: `Duplicate required input name "${inp.name}"`,
       };
     }
+    if (Object.prototype.hasOwnProperty.call(CANONICAL_CASHFLOW_INPUT_SPECS, inp.name)) {
+      const canonical =
+        CANONICAL_CASHFLOW_INPUT_SPECS[inp.name as keyof typeof CANONICAL_CASHFLOW_INPUT_SPECS];
+      if (inp.kind !== canonical.kind || inp.provenance !== canonical.provenance) {
+        return {
+          ok: false,
+          code: 'INPUT_PROVENANCE_MISMATCH',
+          message: `Input "${inp.name}" must declare kind="${canonical.kind}" and provenance="${canonical.provenance}"`,
+        };
+      }
+    }
     declaredInputsByName.set(inp.name, inp);
   }
   const observedRefs = new Set<string>();
@@ -319,7 +350,10 @@ export function validateDeclarativeTemplate(rawTemplate: unknown):
   }
   for (const obsRef of observedRefs) {
     const spec = declaredInputsByName.get(obsRef);
-    if (spec?.provenance === 'projected') {
+    const canonical = Object.prototype.hasOwnProperty.call(CANONICAL_CASHFLOW_INPUT_SPECS, obsRef)
+      ? CANONICAL_CASHFLOW_INPUT_SPECS[obsRef as keyof typeof CANONICAL_CASHFLOW_INPUT_SPECS]
+      : null;
+    if (spec?.provenance === 'projected' || canonical?.provenance === 'projected') {
       return {
         ok: false,
         code: 'PROJECTED_INPUT_FORBIDDEN_IN_OBSERVED_FORMULA',
@@ -585,12 +619,33 @@ export function evaluateDeclarativeCashflowTemplate(
     }
   }
 
-  const numericEnv: Record<string, number> = {
+  // Construct evaluation environment strictly from verified, provenance-bound requiredInputs
+  const runtimeValuesByName: Readonly<Record<keyof typeof CANONICAL_CASHFLOW_INPUT_SPECS, number>> = {
     observedBankBalanceClp: input.observedBankBalanceClp,
     projectedInflowClp: input.projectedInflowClp,
     scheduledOutflowClp: input.scheduledOutflowClp,
     delayDays: input.delayDays,
   };
+  const numericEnv: Record<string, number> = {};
+  for (const reqInp of tpl.requiredInputs) {
+    if (!Object.prototype.hasOwnProperty.call(CANONICAL_CASHFLOW_INPUT_SPECS, reqInp.name)) {
+      return {
+        ok: false,
+        code: 'UNSUPPORTED_RUNTIME_INPUT',
+        message: `Runtime evaluator does not support unmapped input "${reqInp.name}"`,
+      };
+    }
+    const key = reqInp.name as keyof typeof CANONICAL_CASHFLOW_INPUT_SPECS;
+    const canonical = CANONICAL_CASHFLOW_INPUT_SPECS[key];
+    if (reqInp.kind !== canonical.kind || reqInp.provenance !== canonical.provenance) {
+      return {
+        ok: false,
+        code: 'INPUT_PROVENANCE_MISMATCH',
+        message: `Input "${reqInp.name}" kind/provenance does not match runtime binding`,
+      };
+    }
+    numericEnv[key] = runtimeValuesByName[key];
+  }
 
   let observedAfterOutflowsClp: number;
   let onTimeNetClp: number;

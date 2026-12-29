@@ -71,25 +71,32 @@ export function runReadControlExample(): OpenReadControlResponse {
   });
 }
 
+export const SYNTHETIC_DRAFT_SIGNING_SECRET = 'synthetic-local-draft-signing-secret-only';
+
 /**
- * Published Example 2: Non-binding decision draft proposal for authenticated human sign-off.
+ * Published Example 2: Non-binding decision draft proposal producing a signed
+ * `/review#draft=<token>` URL compatible with Cotejo's authenticated human sign-off flow.
  * Never approves payment, never executes transfers, never modifies bank accounts.
  */
-export function runDraftProposalExample(): OpenDraftProposalResponse {
-  return buildOpenDraftProposal({
-    schemaVersion: OPEN_DRAFT_PROPOSAL_VERSION,
-    draftId: '66666666-6666-4666-8666-666666666666',
-    tenantId: SYNTHETIC_TENANT_ID,
-    legalEntityId: SYNTHETIC_ENTITY_ID,
-    obligationId: SYNTHETIC_OBLIGATION_ID,
-    expectedAssessmentId: SYNTHETIC_ASSESSMENT_ID,
-    proposedAction: 'approve_for_payment',
-    rationale: 'Synthetic invoice 5010 verified clean on RPETC snapshot; proposing human review.',
-    agentLabel: 'erp-example-agent',
-    reviewBaseUrl: 'http://127.0.0.1:4100',
-    issuedAt: '2026-04-10T15:05:00.000Z',
-    ttlSeconds: 900,
-  });
+export function runDraftProposalExample(
+  draftSigningSecret: string = SYNTHETIC_DRAFT_SIGNING_SECRET,
+): OpenDraftProposalResponse {
+  return buildOpenDraftProposal(
+    {
+      schemaVersion: OPEN_DRAFT_PROPOSAL_VERSION,
+      tenantId: SYNTHETIC_TENANT_ID,
+      legalEntityId: SYNTHETIC_ENTITY_ID,
+      obligationId: SYNTHETIC_OBLIGATION_ID,
+      expectedAssessmentId: SYNTHETIC_ASSESSMENT_ID,
+      proposedAction: 'approve_for_payment',
+      rationale: 'Synthetic invoice 5010 verified clean on RPETC snapshot; proposing human review.',
+      agentLabel: 'erp-example-agent',
+      reviewBaseUrl: 'http://127.0.0.1:4100',
+      issuedAt: '2026-04-10T15:05:00.000Z',
+      ttlSeconds: 900,
+    },
+    { draftSigningSecret },
+  );
 }
 
 /**

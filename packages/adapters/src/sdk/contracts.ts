@@ -2,10 +2,12 @@ import crypto from 'node:crypto';
 import {
   ControlResultSchema,
   DocumentTypeSchema,
+  Ed25519PublicJwkSchema,
   SignedReviewReceiptSchema,
   TrustedIssuerRegistrySchema,
   evaluateCessionControl,
   type CessionEvidence,
+  type Ed25519PublicJwk,
   type Obligation,
   type PriorDecision,
   type ReceiptVerificationReport,
@@ -14,7 +16,7 @@ import {
   type TrustedIssuerRegistry,
 } from '@cotejo/core';
 import { z } from 'zod';
-import { verifyReviewReceiptOffline } from '../review-receipt-crypto.js';
+import { computeEd25519JwkThumbprint, verifyReviewReceiptOffline } from '../review-receipt-crypto.js';
 
 export const OPEN_SDK_SCHEMA_VERSION = 'cotejo.open_erp_sdk.v1' as const;
 export const OPEN_DRAFT_PROPOSAL_VERSION = 'cotejo.open_draft_proposal.v1' as const;
@@ -63,6 +65,8 @@ const OpaqueIdSchema = z
   .string()
   .regex(/^[a-z0-9][a-z0-9._:@-]{2,95}$/, 'Expected lowercase opaque identifier');
 const Sha256HexSchema = z.string().regex(/^[0-9a-f]{64}$/, 'Expected 64-char lowercase SHA-256 hex');
+const Base64Url43Schema = z.string().regex(/^[A-Za-z0-9_-]{43}$/, 'Expected 43-char base64url thumbprint');
+const Ed25519SigSchema = z.string().regex(/^[A-Za-z0-9_-]{86}$/, 'Expected 86-char base64url Ed25519 signature');
 const ChileanRutSchema = z.string().regex(/^[0-9]{1,9}-[0-9K]$/, 'Expected normalized Chilean RUT');
 
 export const SdkOperationGuardResultSchema = z
@@ -110,7 +114,7 @@ export function assertSdkOperationAllowed(operation: string): SdkOperationGuardR
 }
 
 // ---------------------------------------------------------------------------
-// 1. Operator Authorization Contract (Destination Reauthorization & Isolation)
+// 1. Operator Authorization Contract (Ed25519 Authority-Signed & Trusted Registry)
 // ---------------------------------------------------------------------------
 
 export const OperatorAuthorizationScopeSchema = z.enum([
@@ -121,10 +125,58 @@ export const OperatorAuthorizationScopeSchema = z.enum([
 ]);
 export type OperatorAuthorizationScope = z.infer<typeof OperatorAuthorizationScopeSchema>;
 
+export const TrustedOperatorAuthoritySchema = z
+  .object({
+    authorityId: OpaqueIdSchema,
+    tenantId: UuidSchema,
+    legalEntityId: UuidSchema,
+    publicKeyJwk: Ed25519PublicJwkSchema,
+    keyThumbprint: Base64Url43Schema,
+    status: z.enum(['active', 'revoked']),
+  })
+  .strict();
+export type TrustedOperatorAuthority = z.infer<typeof TrustedOperatorAuthoritySchema>;
+
+export const OperatorAuthorityRegistrySchema = z
+  .object({
+    schemaVersion: z.literal('cotejo.operator_authority_registry.v1'),
+    authorities: z.array(TrustedOperatorAuthoritySchema).min(1),
+    revokedAuthorizationIds: z.array(UuidSchema).optional(),
+  })
+  .strict()
+  .refine(
+    (r) => new Set(r.authorities.map((a) => a.authorityId)).size === r.authorities.length,
+    { message: 'Trusted operator authority IDs must be unique', path: ['authorities'] },
+  );
+export type OperatorAuthorityRegistry = z.infer<typeof OperatorAuthorityRegistrySchema>;
+
+export interface GeneratedOperatorAuthorityKeyPair {
+  readonly authorityId: string;
+  readonly publicKeyJwk: Ed25519PublicJwk;
+  readonly keyThumbprint: string;
+  readonly privateKeyPem: string;
+}
+
+export function generateOperatorAuthorityKeyPair(authorityId: string): GeneratedOperatorAuthorityKeyPair {
+  const parsedId = OpaqueIdSchema.parse(authorityId);
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  const rawJwk = publicKey.export({ format: 'jwk' }) as Record<string, unknown>;
+  const publicKeyJwk = Ed25519PublicJwkSchema.parse({
+    kty: rawJwk['kty'],
+    crv: rawJwk['crv'],
+    x: rawJwk['x'],
+  });
+  const keyThumbprint = computeEd25519JwkThumbprint(publicKeyJwk);
+  const privateKeyPem = privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+  return { authorityId: parsedId, publicKeyJwk, keyThumbprint, privateKeyPem };
+}
+
 export const OperatorAuthorizationTokenSchema = z
   .object({
     schemaVersion: z.literal(OPEN_OPERATOR_AUTH_VERSION),
     authorizationId: UuidSchema,
+    authorityId: OpaqueIdSchema,
+    keyThumbprint: Base64Url43Schema,
     operatorId: OpaqueIdSchema,
     integratorId: OpaqueIdSchema,
     tenantId: UuidSchema,
@@ -133,7 +185,7 @@ export const OperatorAuthorizationTokenSchema = z
     scopes: z.array(OperatorAuthorizationScopeSchema).min(1),
     issuedAt: IsoUtcSchema,
     expiresAt: IsoUtcSchema,
-    bindingDigestSha256: Sha256HexSchema,
+    signature: Ed25519SigSchema,
   })
   .strict()
   .refine(
@@ -142,8 +194,10 @@ export const OperatorAuthorizationTokenSchema = z
   );
 export type OperatorAuthorizationToken = z.infer<typeof OperatorAuthorizationTokenSchema>;
 
-export function computeOperatorAuthorizationDigest(input: {
+export function serializeCanonicalOperatorAuthorizationInput(input: {
   readonly authorizationId: string;
+  readonly authorityId: string;
+  readonly keyThumbprint: string;
   readonly operatorId: string;
   readonly integratorId: string;
   readonly tenantId: string;
@@ -153,9 +207,11 @@ export function computeOperatorAuthorizationDigest(input: {
   readonly issuedAt: string;
   readonly expiresAt: string;
 }): string {
-  const canonical = [
+  return [
     OPEN_OPERATOR_AUTH_VERSION,
     input.authorizationId,
+    input.authorityId,
+    input.keyThumbprint,
     input.operatorId,
     input.integratorId,
     input.tenantId,
@@ -165,11 +221,12 @@ export function computeOperatorAuthorizationDigest(input: {
     input.issuedAt,
     input.expiresAt,
   ].join('|');
-  return crypto.createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
 export function createOperatorAuthorizationToken(input: {
   readonly authorizationId: string;
+  readonly authorityId: string;
+  readonly authorityPrivateKeyPem: string;
   readonly operatorId: string;
   readonly integratorId: string;
   readonly tenantId: string;
@@ -179,14 +236,24 @@ export function createOperatorAuthorizationToken(input: {
   readonly issuedAt: string;
   readonly expiresAt: string;
 }): OperatorAuthorizationToken {
+  const privKey = crypto.createPrivateKey(input.authorityPrivateKeyPem);
+  if (privKey.asymmetricKeyType !== 'ed25519') {
+    throw new Error('INVALID_AUTHORITY_KEY_TYPE: expected ed25519 private key');
+  }
+  const pubKey = crypto.createPublicKey(privKey);
+  const rawJwk = pubKey.export({ format: 'jwk' }) as Record<string, unknown>;
+  const keyThumbprint = computeEd25519JwkThumbprint(
+    Ed25519PublicJwkSchema.parse({
+      kty: rawJwk['kty'],
+      crv: rawJwk['crv'],
+      x: rawJwk['x'],
+    }),
+  );
   const uniqueSortedScopes = [...new Set(input.scopes)].sort() as OperatorAuthorizationScope[];
-  const bindingDigestSha256 = computeOperatorAuthorizationDigest({
-    ...input,
-    scopes: uniqueSortedScopes,
-  });
-  return OperatorAuthorizationTokenSchema.parse({
-    schemaVersion: OPEN_OPERATOR_AUTH_VERSION,
+  const signingInput = serializeCanonicalOperatorAuthorizationInput({
     authorizationId: input.authorizationId,
+    authorityId: input.authorityId,
+    keyThumbprint,
     operatorId: input.operatorId,
     integratorId: input.integratorId,
     tenantId: input.tenantId,
@@ -195,14 +262,36 @@ export function createOperatorAuthorizationToken(input: {
     scopes: uniqueSortedScopes,
     issuedAt: input.issuedAt,
     expiresAt: input.expiresAt,
-    bindingDigestSha256,
+  });
+  const signature = crypto
+    .sign(null, Buffer.from(signingInput, 'utf8'), privKey)
+    .toString('base64url');
+
+  return OperatorAuthorizationTokenSchema.parse({
+    schemaVersion: OPEN_OPERATOR_AUTH_VERSION,
+    authorizationId: input.authorizationId,
+    authorityId: input.authorityId,
+    keyThumbprint,
+    operatorId: input.operatorId,
+    integratorId: input.integratorId,
+    tenantId: input.tenantId,
+    legalEntityId: input.legalEntityId,
+    grantedByActorId: input.grantedByActorId,
+    scopes: uniqueSortedScopes,
+    issuedAt: input.issuedAt,
+    expiresAt: input.expiresAt,
+    signature,
   });
 }
 
 export type OperatorAuthorizationCheckCode =
   | 'AUTHORIZED'
   | 'INVALID_AUTHORIZATION'
-  | 'AUTHORIZATION_DIGEST_MISMATCH'
+  | 'UNTRUSTED_AUTHORITY'
+  | 'AUTHORITY_REVOKED'
+  | 'AUTHORITY_KEY_MISMATCH'
+  | 'INVALID_AUTHORIZATION_SIGNATURE'
+  | 'AUTHORIZATION_REVOKED'
   | 'DESTINATION_REAUTHORIZATION_REQUIRED'
   | 'INTEGRATOR_MISMATCH'
   | 'CROSS_ENTITY_ISOLATION_VIOLATION'
@@ -212,13 +301,24 @@ export type OperatorAuthorizationCheckCode =
 
 export function verifyOperatorAuthorization(input: {
   readonly token: unknown;
+  readonly trustedAuthorities: OperatorAuthorityRegistry;
   readonly expectedOperatorId: string;
   readonly expectedIntegratorId: string;
   readonly expectedTenantId: string;
   readonly expectedLegalEntityId: string;
   readonly requiredScope: OperatorAuthorizationScope;
   readonly evaluatedAt: string;
-}): { readonly ok: true; readonly token: OperatorAuthorizationToken } | { readonly ok: false; readonly code: OperatorAuthorizationCheckCode; readonly message: string } {
+}):
+  | { readonly ok: true; readonly token: OperatorAuthorizationToken }
+  | { readonly ok: false; readonly code: OperatorAuthorizationCheckCode; readonly message: string } {
+  const parsedRegistry = OperatorAuthorityRegistrySchema.safeParse(input.trustedAuthorities);
+  if (!parsedRegistry.success) {
+    return {
+      ok: false,
+      code: 'UNTRUSTED_AUTHORITY',
+      message: 'Trusted operator authority registry failed strict schema validation',
+    };
+  }
   const parsed = OperatorAuthorizationTokenSchema.safeParse(input.token);
   if (!parsed.success) {
     return {
@@ -228,16 +328,84 @@ export function verifyOperatorAuthorization(input: {
     };
   }
   const tok = parsed.data;
-  const expectedDigest = computeOperatorAuthorizationDigest(tok);
-  const a = Buffer.from(expectedDigest, 'utf8');
-  const b = Buffer.from(tok.bindingDigestSha256, 'utf8');
-  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+  const registry = parsedRegistry.data;
+
+  // 1. Look up trusted authority in the verifier's own registry (never trust self-issued keys)
+  const authority = registry.authorities.find((a) => a.authorityId === tok.authorityId);
+  if (!authority) {
     return {
       ok: false,
-      code: 'AUTHORIZATION_DIGEST_MISMATCH',
-      message: 'Operator authorization binding digest mismatch',
+      code: 'UNTRUSTED_AUTHORITY',
+      message: 'Authorization issuer is not registered in the trusted authority store',
     };
   }
+  if (authority.status !== 'active') {
+    return {
+      ok: false,
+      code: 'AUTHORITY_REVOKED',
+      message: 'Authorization issuer key has been revoked',
+    };
+  }
+  const expectedThumb = computeEd25519JwkThumbprint(authority.publicKeyJwk);
+  if (expectedThumb !== authority.keyThumbprint || expectedThumb !== tok.keyThumbprint) {
+    return {
+      ok: false,
+      code: 'AUTHORITY_KEY_MISMATCH',
+      message: 'Authorization key thumbprint does not match the trusted authority key',
+    };
+  }
+
+  // 2. Verify Ed25519 cryptographic signature against the trusted authority's public key
+  let sigValid = false;
+  try {
+    const pubKey = crypto.createPublicKey({
+      key: {
+        kty: authority.publicKeyJwk.kty,
+        crv: authority.publicKeyJwk.crv,
+        x: authority.publicKeyJwk.x,
+      },
+      format: 'jwk',
+    });
+    const signingInput = serializeCanonicalOperatorAuthorizationInput(tok);
+    const sigBuf = Buffer.from(tok.signature, 'base64url');
+    sigValid =
+      sigBuf.length === 64 &&
+      crypto.verify(null, Buffer.from(signingInput, 'utf8'), pubKey, sigBuf);
+  } catch {
+    sigValid = false;
+  }
+  if (!sigValid) {
+    return {
+      ok: false,
+      code: 'INVALID_AUTHORIZATION_SIGNATURE',
+      message: 'Ed25519 signature verification against trusted authority failed',
+    };
+  }
+
+  // 3. Enforce authority-to-entity binding (Authority B can NEVER issue grants for Entity A)
+  if (
+    authority.tenantId !== tok.tenantId ||
+    authority.legalEntityId !== tok.legalEntityId ||
+    tok.tenantId !== input.expectedTenantId ||
+    tok.legalEntityId !== input.expectedLegalEntityId
+  ) {
+    return {
+      ok: false,
+      code: 'CROSS_ENTITY_ISOLATION_VIOLATION',
+      message: 'Authorization token or issuing authority does not match the target tenant or legal entity',
+    };
+  }
+
+  // 4. Reject revoked authorization IDs
+  if (registry.revokedAuthorizationIds?.includes(tok.authorizationId)) {
+    return {
+      ok: false,
+      code: 'AUTHORIZATION_REVOKED',
+      message: 'Operator authorization has been revoked',
+    };
+  }
+
+  // 5. Enforce destination operator and integrator reauthorization
   if (tok.operatorId !== input.expectedOperatorId) {
     return {
       ok: false,
@@ -250,16 +418,6 @@ export function verifyOperatorAuthorization(input: {
       ok: false,
       code: 'INTEGRATOR_MISMATCH',
       message: 'Authorization token is bound to a different ERP integrator',
-    };
-  }
-  if (
-    tok.tenantId !== input.expectedTenantId ||
-    tok.legalEntityId !== input.expectedLegalEntityId
-  ) {
-    return {
-      ok: false,
-      code: 'CROSS_ENTITY_ISOLATION_VIOLATION',
-      message: 'Authorization token does not match the target tenant or legal entity',
     };
   }
   if (!tok.scopes.includes(input.requiredScope)) {
@@ -470,7 +628,7 @@ export function evaluateOpenReadControl(rawRequest: unknown): OpenReadControlRes
 }
 
 // ---------------------------------------------------------------------------
-// 3. Open Draft Proposal Contract (Non-Binding, Human Sign-Off Only)
+// 3. Open Draft Proposal Contract (Compatible with Cotejo /review#draft=<token>)
 // ---------------------------------------------------------------------------
 
 export const OpenDraftActionSchema = z.enum([
@@ -482,10 +640,83 @@ export const OpenDraftActionSchema = z.enum([
 ]);
 export type OpenDraftAction = z.infer<typeof OpenDraftActionSchema>;
 
+/**
+ * Exact wire payload expected by `packages/mcp/src/draft-token.ts` and
+ * `apps/server/src/review-routes.ts` (`/review#draft=<token>`).
+ */
+export const OpenDecisionDraftTokenPayloadSchema = z
+  .object({
+    tenantId: UuidSchema,
+    legalEntityId: UuidSchema,
+    obligationId: UuidSchema,
+    expectedAssessmentId: UuidSchema,
+    proposedAction: OpenDraftActionSchema,
+    rationale: z.string().min(3).max(1000),
+    agentLabel: z.string().min(1).max(120),
+    requestedByUser: z.string().min(1).max(320).optional(),
+    issuedAtEpochMs: z.number().int().positive(),
+    expiresAtEpochMs: z.number().int().positive(),
+  })
+  .strict()
+  .refine((p) => p.expiresAtEpochMs > p.issuedAtEpochMs, {
+    message: 'expiresAtEpochMs must be strictly after issuedAtEpochMs',
+  });
+export type OpenDecisionDraftTokenPayload = z.infer<typeof OpenDecisionDraftTokenPayloadSchema>;
+
+function toBase64UrlUtf8(input: Buffer | string): string {
+  return Buffer.from(input).toString('base64url');
+}
+
+function fromBase64UrlUtf8(str: string): string {
+  return Buffer.from(str, 'base64url').toString('utf8');
+}
+
+/** Domain-separated HMAC matching `packages/mcp/src/draft-token.ts` (`cotejo:decision-draft:v1`). */
+function computeDecisionDraftHmac(encoded: string, secret: string): string {
+  const key = Buffer.from(crypto.hkdfSync('sha256', secret, '', 'cotejo:decision-draft:v1', 32));
+  return toBase64UrlUtf8(crypto.createHmac('sha256', key).update(encoded).digest());
+}
+
+export function signOpenDecisionDraftToken(
+  payload: OpenDecisionDraftTokenPayload,
+  draftSigningSecret: string,
+): string {
+  if (!draftSigningSecret || draftSigningSecret.length < 16) {
+    throw new Error('INVALID_DRAFT_SIGNING_SECRET: expected secret of at least 16 characters');
+  }
+  const validated = OpenDecisionDraftTokenPayloadSchema.parse(payload);
+  const encoded = toBase64UrlUtf8(JSON.stringify(validated));
+  return `${encoded}.${computeDecisionDraftHmac(encoded, draftSigningSecret)}`;
+}
+
+export function verifyOpenDecisionDraftToken(
+  token: string,
+  draftSigningSecret: string,
+  nowMs: number,
+): OpenDecisionDraftTokenPayload {
+  const parts = token.split('.');
+  if (parts.length !== 2) {
+    throw new Error('INVALID_DRAFT_TOKEN_FORMAT');
+  }
+  const [encoded, sigPart] = parts as [string, string];
+  const expectedSig = computeDecisionDraftHmac(encoded, draftSigningSecret);
+  const a = Buffer.from(sigPart, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    throw new Error('INVALID_DRAFT_TOKEN_SIGNATURE');
+  }
+  const parsed = OpenDecisionDraftTokenPayloadSchema.parse(
+    JSON.parse(fromBase64UrlUtf8(encoded)),
+  );
+  if (parsed.expiresAtEpochMs < nowMs) {
+    throw new Error('DRAFT_TOKEN_EXPIRED');
+  }
+  return parsed;
+}
+
 export const OpenDraftProposalRequestSchema = z
   .object({
     schemaVersion: z.literal(OPEN_DRAFT_PROPOSAL_VERSION),
-    draftId: UuidSchema,
     tenantId: UuidSchema,
     legalEntityId: UuidSchema,
     obligationId: UuidSchema,
@@ -500,7 +731,7 @@ export const OpenDraftProposalRequestSchema = z
         message: 'reviewBaseUrl must use https:// or http://127.0.0.1',
       }),
     issuedAt: IsoUtcSchema,
-    ttlSeconds: z.number().int().min(60).max(1800),
+    ttlSeconds: z.number().int().min(60).max(86_400),
   })
   .strict();
 export type OpenDraftProposalRequest = z.infer<typeof OpenDraftProposalRequestSchema>;
@@ -508,14 +739,21 @@ export type OpenDraftProposalRequest = z.infer<typeof OpenDraftProposalRequestSc
 export const OpenDraftProposalResponseSchema = z
   .object({
     schemaVersion: z.literal(OPEN_DRAFT_PROPOSAL_VERSION),
-    draftId: UuidSchema,
     obligationId: UuidSchema,
     expectedAssessmentId: UuidSchema,
     proposedAction: OpenDraftActionSchema,
     issuedAt: IsoUtcSchema,
     expiresAt: IsoUtcSchema,
-    reviewUrl: z.string().url(),
-    proposalDigestSha256: Sha256HexSchema,
+    /** Real Cotejo review URL (`/review#draft=<signed-token>`) consumable by ReviewPage & /api/drafts/verify. */
+    reviewUrl: z
+      .string()
+      .url()
+      .refine((u) => {
+        const parsed = new URL(u);
+        const token = new URLSearchParams(parsed.hash.replace(/^#/, '')).get('draft');
+        return parsed.pathname.endsWith('/review') && Boolean(token && token.includes('.'));
+      }, 'reviewUrl must target /review#draft=<signed-token>'),
+    draftToken: z.string().min(10),
     /** Hard invariants: draft proposals NEVER bind decisions or execute transfers. */
     binding: z.literal(false),
     requiresHumanSignOff: z.literal(true),
@@ -525,13 +763,30 @@ export const OpenDraftProposalResponseSchema = z
   .strict();
 export type OpenDraftProposalResponse = z.infer<typeof OpenDraftProposalResponseSchema>;
 
-export function buildOpenDraftProposal(rawRequest: unknown): OpenDraftProposalResponse {
+export type OpenDraftTokenIssuer = (
+  payload: OpenDecisionDraftTokenPayload,
+  reviewBaseUrl: string,
+) => { readonly reviewUrl: string; readonly draftToken: string };
+
+/**
+ * Builds a short-lived, signed non-binding review URL compatible with Cotejo's
+ * `/review#draft=<token>` human sign-off flow (`ReviewPage.tsx` + `review-routes.ts`).
+ * External ERPs pass a server-backed `issuer` delegate (e.g. calling MCP
+ * `propose_decision_draft` or `POST /api/drafts`); local/synthetic tests may supply
+ * `draftSigningSecret` for deterministic offline signing.
+ */
+export function buildOpenDraftProposal(
+  rawRequest: unknown,
+  signer:
+    | { readonly draftSigningSecret: string }
+    | { readonly issuer: OpenDraftTokenIssuer },
+): OpenDraftProposalResponse {
   const req = OpenDraftProposalRequestSchema.parse(rawRequest);
-  const issuedMs = Date.parse(req.issuedAt);
-  const expiresAt = new Date(issuedMs + req.ttlSeconds * 1000).toISOString();
-  const canonicalPayload = JSON.stringify({
-    schemaVersion: req.schemaVersion,
-    draftId: req.draftId,
+  const issuedAtEpochMs = Date.parse(req.issuedAt);
+  const expiresAtEpochMs = issuedAtEpochMs + req.ttlSeconds * 1000;
+  const expiresAt = new Date(expiresAtEpochMs).toISOString();
+
+  const tokenPayload: OpenDecisionDraftTokenPayload = {
     tenantId: req.tenantId,
     legalEntityId: req.legalEntityId,
     obligationId: req.obligationId,
@@ -539,27 +794,37 @@ export function buildOpenDraftProposal(rawRequest: unknown): OpenDraftProposalRe
     proposedAction: req.proposedAction,
     rationale: req.rationale,
     agentLabel: req.agentLabel,
-    issuedAt: req.issuedAt,
-    expiresAt,
-  });
-  const proposalDigestSha256 = crypto
-    .createHash('sha256')
-    .update(`cotejo:open-draft:v1|${canonicalPayload}`, 'utf8')
-    .digest('hex');
+    issuedAtEpochMs,
+    expiresAtEpochMs,
+  };
 
-  const baseClean = req.reviewBaseUrl.replace(/\/+$/, '');
-  const reviewUrl = `${baseClean}/drafts/review#draftId=${encodeURIComponent(req.draftId)}&digest=${proposalDigestSha256}`;
+  let reviewUrl: string;
+  let draftToken: string;
+  if ('issuer' in signer) {
+    const issued = signer.issuer(structuredClone(tokenPayload), req.reviewBaseUrl);
+    reviewUrl = issued.reviewUrl;
+    draftToken = issued.draftToken;
+    const parsedUrl = new URL(reviewUrl);
+    const expectedBase = new URL(req.reviewBaseUrl);
+    const fragmentDraft = new URLSearchParams(parsedUrl.hash.replace(/^#/, '')).get('draft');
+    if (parsedUrl.origin !== expectedBase.origin || fragmentDraft !== draftToken) {
+      throw new Error('INVALID_ISSUED_DRAFT_URL');
+    }
+  } else {
+    draftToken = signOpenDecisionDraftToken(tokenPayload, signer.draftSigningSecret);
+    const baseClean = req.reviewBaseUrl.replace(/\/+$/, '');
+    reviewUrl = `${baseClean}/review#draft=${draftToken}`;
+  }
 
   return OpenDraftProposalResponseSchema.parse({
     schemaVersion: OPEN_DRAFT_PROPOSAL_VERSION,
-    draftId: req.draftId,
     obligationId: req.obligationId,
     expectedAssessmentId: req.expectedAssessmentId,
     proposedAction: req.proposedAction,
     issuedAt: req.issuedAt,
     expiresAt,
     reviewUrl,
-    proposalDigestSha256,
+    draftToken,
     binding: false,
     requiresHumanSignOff: true,
     executesTransfer: false,

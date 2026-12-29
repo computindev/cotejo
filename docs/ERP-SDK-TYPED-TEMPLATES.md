@@ -33,7 +33,7 @@ El SDK expuesto en `@cotejo/adapters/sdk` valida todas las entradas en ejecució
 Evalúa `cl.sii.rpetc_cession` en un corte exacto `asOfRecordedAt` usando `evaluateOpenReadControl(request)` y devuelve un veredicto canónico con `canonicalOutputSha256`, `cleanValidUntil`, `bindingDecisionCreated: false` y `authorizesPayment: false`.
 
 ### 2.2 Ejemplo 2: Propuesta de borrador no vinculante (`runDraftProposalExample`)
-Construye una propuesta efímera (`ttlSeconds` acotado a `60..1800`, `reviewBaseUrl` restringido a `https://` o `http://127.0.0.1`) mediante `buildOpenDraftProposal(request)` con `binding: false`, `requiresHumanSignOff: true`, `executesTransfer: false` y `changesBankAccount: false`.
+Construye una propuesta efímera (`reviewBaseUrl` restringido a `https://` o `http://127.0.0.1`) mediante `buildOpenDraftProposal(request, signer)` que emite un enlace `/review#draft=<token-firmado>` compatible bit-a-bit con `packages/mcp/src/draft-token.ts` (`cotejo:decision-draft:v1`), `ReviewPage.tsx` y `apps/server/src/review-routes.ts` (o delega a un `issuer` conectado a `propose_decision_draft` / `POST /api/drafts`), garantizando `binding: false`, `requiresHumanSignOff: true`, `executesTransfer: false` y `changesBankAccount: false`.
 
 ### 2.3 Ejemplo 3: Verificación offline de comprobante portable (`runVerifyReceiptExample`)
 Verifica un comprobante firmado Ed25519 (`cotejo.review_receipt.v1`) contra un trust store de claves públicas mediante `verifyOpenReceipt(request)`, sin cuenta, sin red y sin cartolas ni archivos fuente.
@@ -87,8 +87,8 @@ Plantillas publicadas: `CASHFLOW_DELAY_7D_TEMPLATE_V1` (`1.0.0`) y `CASHFLOW_DEL
 El catálogo de terceros permanece **CERRADO (`thirdPartyCatalogOpen: false`, `THIRD_PARTY_CATALOG_CLOSED`)** si falla cualquiera de estas condiciones:
 - Al menos 2 implementaciones independientes (`distinctIntegratorCount >= 2`).
 - Digest canónico idéntico al cambiar de operador/ERP en control (`controlCanonicalDigestMatched`), plantilla (`templateCanonicalDigestMatched`) y verificación de comprobante (`receiptVerificationMatched`).
-- **Nueva autorización obligatoria en destino:** presentar la autorización del operador origen en el operador destino falla cerrado (`DESTINATION_REAUTHORIZATION_REQUIRED`), y solo procede tras emitir una autorización vinculada al operador/integrador destino.
-- **Aislamiento por entidad:** una autorización de otra empresa falla cerrado (`CROSS_ENTITY_ISOLATION_VIOLATION`).
+- **Nueva autorización obligatoria en destino verificada contra autoridad confiable (Ed25519):** cada integrador verifica la firma Ed25519 del token de operador contra su registro confiable `OperatorAuthorityRegistry` (rechazando tokens auto-emitidos con `UNTRUSTED_AUTHORITY` y firmas inválidas con `INVALID_AUTHORIZATION_SIGNATURE`). Presentar la autorización del operador origen en el operador destino falla cerrado (`DESTINATION_REAUTHORIZATION_REQUIRED`), y solo procede tras emitir una autorización nueva firmada por la autoridad de la entidad para el operador destino.
+- **Aislamiento por entidad:** una autoridad o autorización de otra empresa falla cerrado (`CROSS_ENTITY_ISOLATION_VIOLATION`).
 - Guardas activos contra código arbitrario (`ARBITRARY_CODE_FORBIDDEN`), acciones vinculantes en SDK (`SDK_BINDING_ACTION_FORBIDDEN`) y activación previa en datos ficticios (`SYNTHETIC_ACTIVATION_REQUIRED`).
 
 ---

@@ -9,10 +9,12 @@ import {
   verifyOperatorAuthorization,
   type OpenDraftProposalRequest,
   type OpenDraftProposalResponse,
+  type OpenDraftTokenIssuer,
   type OpenReadControlRequest,
   type OpenReadControlResponse,
   type OpenReceiptVerifyRequest,
   type OpenReceiptVerifyResponse,
+  type OperatorAuthorityRegistry,
   type OperatorAuthorizationCheckCode,
   type OperatorAuthorizationToken,
 } from './contracts.js';
@@ -41,6 +43,9 @@ export interface ErpIntegratorDriver {
   proposeDraft(input: {
     readonly authorization: OperatorAuthorizationToken;
     readonly request: OpenDraftProposalRequest;
+    readonly signer:
+      | { readonly draftSigningSecret: string }
+      | { readonly issuer: OpenDraftTokenIssuer };
     readonly evaluatedAt: string;
   }):
     | { readonly ok: true; readonly response: OpenDraftProposalResponse }
@@ -68,8 +73,10 @@ export interface ErpIntegratorDriver {
  */
 export function createErpAndinoIntegrator(config: {
   readonly operatorId: string;
+  readonly trustedAuthorities: OperatorAuthorityRegistry;
 }): ErpIntegratorDriver {
   const integratorId = 'erp-andino-tabular-v1';
+  const pinnedAuthorities = structuredClone(config.trustedAuthorities);
 
   return {
     integratorId,
@@ -88,6 +95,7 @@ export function createErpAndinoIntegrator(config: {
       const req = parsedReq.data;
       const auth = verifyOperatorAuthorization({
         token: authorization,
+        trustedAuthorities: pinnedAuthorities,
         expectedOperatorId: config.operatorId,
         expectedIntegratorId: integratorId,
         expectedTenantId: req.obligation.tenantId,
@@ -114,7 +122,7 @@ export function createErpAndinoIntegrator(config: {
       return { ok: true, response: evaluateOpenReadControl(tabularProjection) };
     },
 
-    proposeDraft({ authorization, request, evaluatedAt }) {
+    proposeDraft({ authorization, request, signer, evaluatedAt }) {
       const parsedReq = OpenDraftProposalRequestSchema.safeParse(request);
       if (!parsedReq.success) {
         return {
@@ -126,6 +134,7 @@ export function createErpAndinoIntegrator(config: {
       const req = parsedReq.data;
       const auth = verifyOperatorAuthorization({
         token: authorization,
+        trustedAuthorities: pinnedAuthorities,
         expectedOperatorId: config.operatorId,
         expectedIntegratorId: integratorId,
         expectedTenantId: req.tenantId,
@@ -135,7 +144,7 @@ export function createErpAndinoIntegrator(config: {
       });
       if (!auth.ok) return auth;
 
-      return { ok: true, response: buildOpenDraftProposal(structuredClone(req)) };
+      return { ok: true, response: buildOpenDraftProposal(structuredClone(req), signer) };
     },
 
     verifyReceipt({ request }) {
@@ -153,6 +162,7 @@ export function createErpAndinoIntegrator(config: {
     }) {
       const auth = verifyOperatorAuthorization({
         token: authorization,
+        trustedAuthorities: pinnedAuthorities,
         expectedOperatorId: config.operatorId,
         expectedIntegratorId: integratorId,
         expectedTenantId: tenantId,
@@ -179,8 +189,10 @@ export function createErpAndinoIntegrator(config: {
  */
 export function createErpPacificoIntegrator(config: {
   readonly operatorId: string;
+  readonly trustedAuthorities: OperatorAuthorityRegistry;
 }): ErpIntegratorDriver {
   const integratorId = 'erp-pacifico-voucher-v1';
+  const pinnedAuthorities = structuredClone(config.trustedAuthorities);
 
   return {
     integratorId,
@@ -199,6 +211,7 @@ export function createErpPacificoIntegrator(config: {
       const req = parsedReq.data;
       const auth = verifyOperatorAuthorization({
         token: authorization,
+        trustedAuthorities: pinnedAuthorities,
         expectedOperatorId: config.operatorId,
         expectedIntegratorId: integratorId,
         expectedTenantId: req.obligation.tenantId,
@@ -225,7 +238,7 @@ export function createErpPacificoIntegrator(config: {
       return { ok: true, response: evaluateOpenReadControl(voucherNormalized) };
     },
 
-    proposeDraft({ authorization, request, evaluatedAt }) {
+    proposeDraft({ authorization, request, signer, evaluatedAt }) {
       const parsedReq = OpenDraftProposalRequestSchema.safeParse(request);
       if (!parsedReq.success) {
         return {
@@ -237,6 +250,7 @@ export function createErpPacificoIntegrator(config: {
       const req = parsedReq.data;
       const auth = verifyOperatorAuthorization({
         token: authorization,
+        trustedAuthorities: pinnedAuthorities,
         expectedOperatorId: config.operatorId,
         expectedIntegratorId: integratorId,
         expectedTenantId: req.tenantId,
@@ -246,7 +260,7 @@ export function createErpPacificoIntegrator(config: {
       });
       if (!auth.ok) return auth;
 
-      return { ok: true, response: buildOpenDraftProposal(structuredClone(req)) };
+      return { ok: true, response: buildOpenDraftProposal(structuredClone(req), signer) };
     },
 
     verifyReceipt({ request }) {
@@ -264,6 +278,7 @@ export function createErpPacificoIntegrator(config: {
     }) {
       const auth = verifyOperatorAuthorization({
         token: authorization,
+        trustedAuthorities: pinnedAuthorities,
         expectedOperatorId: config.operatorId,
         expectedIntegratorId: integratorId,
         expectedTenantId: tenantId,

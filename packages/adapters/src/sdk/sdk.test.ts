@@ -22,6 +22,7 @@ import {
   OPEN_SDK_CAPABILITY_BOUNDARIES,
   OPEN_SDK_SCHEMA_VERSION,
   SDK_FORBIDDEN_AGENT_OPERATIONS,
+  SYNTHETIC_DRAFT_SIGNING_SECRET,
   SYNTHETIC_ENTITY_ID,
   SYNTHETIC_OBLIGATION_ID,
   SYNTHETIC_SNAPSHOT_ID,
@@ -36,15 +37,18 @@ import {
   evaluateDeclarativeCashflowTemplate,
   evaluateOpenReadControl,
   evaluateThirdPartyCatalogGate,
+  generateOperatorAuthorityKeyPair,
   runCashflowDelay7dExample,
   runDraftProposalExample,
   runDualIntegratorConformance,
   runReadControlExample,
   runVerifyReceiptExample,
   validateDeclarativeTemplate,
+  verifyOpenDecisionDraftToken,
   verifyOperatorAuthorization,
   type OpenReadControlRequest,
   type OpenReceiptVerifyRequest,
+  type OperatorAuthorityRegistry,
 } from './index.js';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -100,7 +104,38 @@ describe('open ERP SDK hygiene, strict contracts, and agent boundary exclusions'
     expect(draftRes.requiresHumanSignOff).toBe(true);
     expect(draftRes.executesTransfer).toBe(false);
     expect(draftRes.changesBankAccount).toBe(false);
-    expect(draftRes.reviewUrl).toContain('#draftId=');
+
+    // Review link MUST follow Cotejo's supported `/review#draft=<signed-token>` flow
+    const parsedReviewUrl = new URL(draftRes.reviewUrl);
+    expect(parsedReviewUrl.pathname).toBe('/review');
+    const fragmentToken = new URLSearchParams(parsedReviewUrl.hash.replace(/^#/, '')).get('draft');
+    expect(fragmentToken).toBe(draftRes.draftToken);
+    const verifiedDraftPayload = verifyOpenDecisionDraftToken(
+      fragmentToken!,
+      SYNTHETIC_DRAFT_SIGNING_SECRET,
+      Date.parse('2026-04-10T15:06:00.000Z'),
+    );
+    expect(verifiedDraftPayload).toMatchObject({
+      tenantId: SYNTHETIC_TENANT_ID,
+      legalEntityId: SYNTHETIC_ENTITY_ID,
+      obligationId: SYNTHETIC_OBLIGATION_ID,
+      proposedAction: 'approve_for_payment',
+    });
+    // Tampered token signature or expired token fails closed
+    expect(() =>
+      verifyOpenDecisionDraftToken(
+        `${fragmentToken!}x`,
+        SYNTHETIC_DRAFT_SIGNING_SECRET,
+        Date.parse('2026-04-10T15:06:00.000Z'),
+      ),
+    ).toThrow('INVALID_DRAFT_TOKEN_SIGNATURE');
+    expect(() =>
+      verifyOpenDecisionDraftToken(
+        fragmentToken!,
+        SYNTHETIC_DRAFT_SIGNING_SECRET,
+        Date.parse('2026-04-10T16:00:00.000Z'),
+      ),
+    ).toThrow('DRAFT_TOKEN_EXPIRED');
 
     const receiptRes = runVerifyReceiptExample();
     expect(receiptRes.report.localVerification.integrityValid).toBe(true);
@@ -132,20 +167,22 @@ describe('open ERP SDK hygiene, strict contracts, and agent boundary exclusions'
     ).toThrow();
 
     expect(() =>
-      buildOpenDraftProposal({
-        schemaVersion: OPEN_DRAFT_PROPOSAL_VERSION,
-        draftId: '66666666-6666-4666-8666-666666666666',
-        tenantId: SYNTHETIC_TENANT_ID,
-        legalEntityId: SYNTHETIC_ENTITY_ID,
-        obligationId: SYNTHETIC_OBLIGATION_ID,
-        expectedAssessmentId: '55555555-5555-4555-8555-555555555555',
-        proposedAction: 'approve_for_payment',
-        rationale: 'Attempt insecure HTTP redirect',
-        agentLabel: 'erp-example-agent',
-        reviewBaseUrl: 'http://untrusted.example.com',
-        issuedAt: '2026-04-10T15:05:00.000Z',
-        ttlSeconds: 900,
-      }),
+      buildOpenDraftProposal(
+        {
+          schemaVersion: OPEN_DRAFT_PROPOSAL_VERSION,
+          tenantId: SYNTHETIC_TENANT_ID,
+          legalEntityId: SYNTHETIC_ENTITY_ID,
+          obligationId: SYNTHETIC_OBLIGATION_ID,
+          expectedAssessmentId: '55555555-5555-4555-8555-555555555555',
+          proposedAction: 'approve_for_payment',
+          rationale: 'Attempt insecure HTTP redirect',
+          agentLabel: 'erp-example-agent',
+          reviewBaseUrl: 'http://untrusted.example.com',
+          issuedAt: '2026-04-10T15:05:00.000Z',
+          ttlSeconds: 900,
+        },
+        { draftSigningSecret: SYNTHETIC_DRAFT_SIGNING_SECRET },
+      ),
     ).toThrow();
   });
 });
@@ -239,6 +276,47 @@ describe('versioned declarative templates, 7-day cashflow delay example, permiss
         },
       }),
     ).toMatchObject({ ok: false, code: 'PROJECTED_INPUT_FORBIDDEN_IN_OBSERVED_FORMULA' });
+
+    // Attempting to relabel projectedInflowClp as kind='observed_balance_clp', provenance='observed'
+    // to smuggle projected receivables into observed cash MUST fail closed
+    const spoofedProjectedInputTemplate = {
+      ...CASHFLOW_DELAY_7D_TEMPLATE_V1,
+      requiredInputs: CASHFLOW_DELAY_7D_TEMPLATE_V1.requiredInputs.map((inp) =>
+        inp.name === 'projectedInflowClp'
+          ? {
+              ...inp,
+              kind: 'observed_balance_clp' as const,
+              provenance: 'observed' as const,
+            }
+          : inp,
+      ),
+      formulas: {
+        ...CASHFLOW_DELAY_7D_TEMPLATE_V1.formulas,
+        observedAfterOutflowsClp: {
+          op: 'add' as const,
+          operands: [
+            { op: 'input_ref' as const, name: 'observedBankBalanceClp' },
+            { op: 'input_ref' as const, name: 'projectedInflowClp' },
+          ],
+        },
+      },
+    };
+    expect(validateDeclarativeTemplate(spoofedProjectedInputTemplate)).toMatchObject({
+      ok: false,
+      code: 'INPUT_PROVENANCE_MISMATCH',
+    });
+    expect(
+      evaluateDeclarativeCashflowTemplate(spoofedProjectedInputTemplate, {
+        datasetKind: 'synthetic',
+        asOfDate: '2026-04-10',
+        observedSnapshotId: SYNTHETIC_SNAPSHOT_ID,
+        observedAt: '2026-04-10T14:00:00.000Z',
+        observedBankBalanceClp: 4_000_000,
+        projectedInflowClp: 5_000_000,
+        scheduledOutflowClp: 7_000_000,
+        delayDays: 7,
+      }),
+    ).toMatchObject({ ok: false, code: 'INPUT_PROVENANCE_MISMATCH' });
   });
 
   it('requires synthetic-data activation before running a template on production data', () => {
@@ -375,14 +453,46 @@ describe('dual independent ERP conformance, operator portability, destination re
     };
   }
 
-  it('produces identical results across two independent ERP integrators when switching operator and requires new authorization at destination', () => {
-    const erpAndino = createErpAndinoIntegrator({ operatorId: 'operator-andino@synthetic.example' });
+  it('produces identical results across two independent ERP integrators when switching operator and requires trusted authority grants', () => {
+    const entityAuthority = generateOperatorAuthorityKeyPair('auth-entity-alpha-2026');
+    const foreignAuthority = generateOperatorAuthorityKeyPair('auth-entity-foreign-2026');
+    const attackerAuthority = generateOperatorAuthorityKeyPair('auth-untrusted-attacker');
+
+    const trustedAuthorities: OperatorAuthorityRegistry = {
+      schemaVersion: 'cotejo.operator_authority_registry.v1',
+      authorities: [
+        {
+          authorityId: entityAuthority.authorityId,
+          tenantId: SYNTHETIC_TENANT_ID,
+          legalEntityId: SYNTHETIC_ENTITY_ID,
+          publicKeyJwk: entityAuthority.publicKeyJwk,
+          keyThumbprint: entityAuthority.keyThumbprint,
+          status: 'active',
+        },
+        {
+          authorityId: foreignAuthority.authorityId,
+          tenantId: TENANT_FOREIGN,
+          legalEntityId: ENTITY_FOREIGN,
+          publicKeyJwk: foreignAuthority.publicKeyJwk,
+          keyThumbprint: foreignAuthority.keyThumbprint,
+          status: 'active',
+        },
+      ],
+    };
+
+    const erpAndino = createErpAndinoIntegrator({
+      operatorId: 'operator-andino@synthetic.example',
+      trustedAuthorities,
+    });
     const erpPacifico = createErpPacificoIntegrator({
       operatorId: 'operator-pacifico@synthetic.example',
+      trustedAuthorities,
     });
 
     const sourceAuth = createOperatorAuthorizationToken({
       authorizationId: '10000001-0000-4000-8000-000000000001',
+      authorityId: entityAuthority.authorityId,
+      authorityPrivateKeyPem: entityAuthority.privateKeyPem,
       operatorId: erpAndino.operatorId,
       integratorId: erpAndino.integratorId,
       tenantId: SYNTHETIC_TENANT_ID,
@@ -395,6 +505,8 @@ describe('dual independent ERP conformance, operator portability, destination re
 
     const destinationAuth = createOperatorAuthorizationToken({
       authorizationId: '10000002-0000-4000-8000-000000000002',
+      authorityId: entityAuthority.authorityId,
+      authorityPrivateKeyPem: entityAuthority.privateKeyPem,
       operatorId: erpPacifico.operatorId,
       integratorId: erpPacifico.integratorId,
       tenantId: SYNTHETIC_TENANT_ID,
@@ -407,6 +519,8 @@ describe('dual independent ERP conformance, operator portability, destination re
 
     const foreignEntityAuth = createOperatorAuthorizationToken({
       authorizationId: '10000003-0000-4000-8000-000000000003',
+      authorityId: foreignAuthority.authorityId,
+      authorityPrivateKeyPem: foreignAuthority.privateKeyPem,
       operatorId: erpAndino.operatorId,
       integratorId: erpAndino.integratorId,
       tenantId: TENANT_FOREIGN,
@@ -518,10 +632,55 @@ describe('dual independent ERP conformance, operator portability, destination re
       syntheticFirstActivationEnforced: true,
     });
 
-    // Tampering with operator authorization digest fails closed
+    // Self-issued / untrusted authority token MUST fail closed (cannot self-mint operator grants)
+    const selfIssuedAttackerAuth = createOperatorAuthorizationToken({
+      authorizationId: '10000004-0000-4000-8000-000000000004',
+      authorityId: attackerAuthority.authorityId,
+      authorityPrivateKeyPem: attackerAuthority.privateKeyPem,
+      operatorId: erpPacifico.operatorId,
+      integratorId: erpPacifico.integratorId,
+      tenantId: SYNTHETIC_TENANT_ID,
+      legalEntityId: SYNTHETIC_ENTITY_ID,
+      grantedByActorId: 'owner@synthetic.example',
+      scopes: ['sdk:read_control'],
+      issuedAt: '2026-04-10T12:00:00.000Z',
+      expiresAt: '2026-04-10T20:00:00.000Z',
+    });
+    expect(
+      erpPacifico.evaluateControl({
+        authorization: selfIssuedAttackerAuth,
+        request: controlRequest,
+        evaluatedAt: '2026-04-10T15:15:00.000Z',
+      }),
+    ).toMatchObject({ ok: false, code: 'UNTRUSTED_AUTHORITY' });
+
+    // Foreign trusted authority attempting to sign a grant for SYNTHETIC_ENTITY_ID MUST fail closed
+    const crossEntitySpoofedAuthorityAuth = createOperatorAuthorizationToken({
+      authorizationId: '10000005-0000-4000-8000-000000000005',
+      authorityId: foreignAuthority.authorityId,
+      authorityPrivateKeyPem: foreignAuthority.privateKeyPem,
+      operatorId: erpPacifico.operatorId,
+      integratorId: erpPacifico.integratorId,
+      tenantId: SYNTHETIC_TENANT_ID,
+      legalEntityId: SYNTHETIC_ENTITY_ID,
+      grantedByActorId: 'owner@synthetic.example',
+      scopes: ['sdk:read_control'],
+      issuedAt: '2026-04-10T12:00:00.000Z',
+      expiresAt: '2026-04-10T20:00:00.000Z',
+    });
+    expect(
+      erpPacifico.evaluateControl({
+        authorization: crossEntitySpoofedAuthorityAuth,
+        request: controlRequest,
+        evaluatedAt: '2026-04-10T15:15:00.000Z',
+      }),
+    ).toMatchObject({ ok: false, code: 'CROSS_ENTITY_ISOLATION_VIOLATION' });
+
+    // Tampering with operator authorization signature fails closed
     expect(
       verifyOperatorAuthorization({
-        token: { ...destinationAuth, bindingDigestSha256: '0'.repeat(64) },
+        token: { ...destinationAuth, signature: 'A'.repeat(86) },
+        trustedAuthorities,
         expectedOperatorId: erpPacifico.operatorId,
         expectedIntegratorId: erpPacifico.integratorId,
         expectedTenantId: SYNTHETIC_TENANT_ID,
@@ -529,7 +688,7 @@ describe('dual independent ERP conformance, operator portability, destination re
         requiredScope: 'sdk:read_control',
         evaluatedAt: '2026-04-10T15:15:00.000Z',
       }),
-    ).toMatchObject({ ok: false, code: 'AUTHORIZATION_DIGEST_MISMATCH' });
+    ).toMatchObject({ ok: false, code: 'INVALID_AUTHORIZATION_SIGNATURE' });
   });
 
   it('keeps the third-party catalog strictly CLOSED when portability, isolation, or destination reauthorization fails', () => {

@@ -492,14 +492,14 @@ export function matchStatementMovementsToBatchesAndObligations(
       }
     }
     for (const [bId, allocs] of splitAllocsByBatch.entries()) {
-      if (
-        !returnedBatchIds.has(bId) &&
-        allocs.length > 0 &&
-        allocs.every(
-          (a) => (reversedByAllocId.get(a.id) ?? 0) >= a.allocatedAmountClp - toleranceClp,
-        )
-      ) {
+      if (allocs.length === 0) continue;
+      const allReversed = allocs.every(
+        (a) => (reversedByAllocId.get(a.id) ?? 0) >= a.allocatedAmountClp - toleranceClp,
+      );
+      if (allReversed) {
         returnedBatchIds.add(bId);
+      } else {
+        returnedBatchIds.delete(bId);
       }
     }
   };
@@ -1257,7 +1257,25 @@ export function matchStatementMovementsToBatchesAndObligations(
       }
       return true;
     });
-    const batchCandidates = matchingBatches.filter((b) => !allocatedBatchIds.has(b.batchId));
+    const freshBatchCandidates = matchingBatches.filter((b) => !allocatedBatchIds.has(b.batchId));
+    const freshBatchSignatures = new Set(
+      freshBatchCandidates.map((b) =>
+        makeGroupSignature(
+          b.items.map((i) => ({ obligationId: i.obligationId, amountClp: i.netAmountClp })),
+        ),
+      ),
+    );
+    const returnedRetryBatchCandidates = matchingBatches.filter((b) => {
+      if (!allocatedBatchIds.has(b.batchId) || !returnedBatchIds.has(b.batchId)) return false;
+      const sig = makeGroupSignature(
+        b.items.map((i) => ({ obligationId: i.obligationId, amountClp: i.netAmountClp })),
+      );
+      if (freshBatchSignatures.has(sig)) return false;
+      return b.items.every(
+        (i) => (oblById.get(i.obligationId)?.remainingClp ?? 0) >= i.netAmountClp - toleranceClp,
+      );
+    });
+    const batchCandidates = [...freshBatchCandidates, ...returnedRetryBatchCandidates];
     const alreadyAllocatedBatches = matchingBatches.filter((b) => allocatedBatchIds.has(b.batchId));
     const nonReturnedPaidBatches = alreadyAllocatedBatches.filter(
       (b) => !returnedBatchIds.has(b.batchId),
@@ -1504,6 +1522,7 @@ export function matchStatementMovementsToBatchesAndObligations(
           }
         }
         registerGroupedPaymentMovement(mov.id, mov.postedAt.getTime(), batchGroupItems);
+        refreshGroupedReturnStates();
         continue;
       }
 

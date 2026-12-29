@@ -3073,4 +3073,170 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
       'obl-dupbo-c',
     ]);
   });
+
+  it('re-allocates a fully returned 40+60 batch on a RUT-less/folio-less Pago nomina retry and holds any subsequent duplicate', () => {
+    const oblA = makeObligation({ id: 'obl-rbr-a', folio: '9918', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-rbr-b', folio: '9919', issuerRut: '77111222-6', amountClp: 60_000 });
+    const batchAB: ExportedBatchForReconciliation = {
+      batchId: 'batch-rbr-ab',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-rbr-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-rbr-b', netAmountClp: 60_000 },
+      ],
+    };
+
+    const movPay1 = makeMovement({
+      id: 'mov-rbr-pay1',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Pago nomina lote uno',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movRet1 = makeMovement({
+      id: 'mov-rbr-ret1',
+      direction: 'inflow',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Devolucion nomina lote uno',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+    const movRetry = makeMovement({
+      id: 'mov-rbr-retry',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Pago nomina reintento sin rut',
+      postedAt: T3,
+      recordedAt: T3,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      existingAllocations: [],
+      newMovements: [movPay1, movRet1, movRetry],
+    });
+
+    const retryProps = props.filter((p) => p.movementId === 'mov-rbr-retry');
+    expect(retryProps).toHaveLength(2);
+    expect(retryProps.every((p) => p.allocationKind === 'grouped_payment_split')).toBe(true);
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T3, recordedAt: T3 })],
+      movements: [movPay1, movRet1, movRetry],
+      allocations: toPersisted(props, T3),
+      evaluatedAt: T3,
+    });
+    for (const d of evaluated.dossiers) {
+      expect(d.status).toBe('paid');
+      expect(d.mayRepeatPayment).toBe(false);
+    }
+
+    // A subsequent 3rd 100-CLP outflow after the retry MUST be held as a duplicate grouped payment
+    const movDupAfterRetry = makeMovement({
+      id: 'mov-rbr-dup3',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Pago nomina duplicado posterior',
+      postedAt: T3,
+      recordedAt: T3,
+    });
+    const propsWithDup = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      existingAllocations: toPersisted(props, T3),
+      newMovements: [movDupAfterRetry],
+      movementPostedAtById: new Map([
+        ['mov-rbr-pay1', T1],
+        ['mov-rbr-ret1', T2],
+        ['mov-rbr-retry', T3],
+      ]),
+    });
+    expect(propsWithDup).toHaveLength(1);
+    expect(propsWithDup[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(propsWithDup[0]!.causeCode).toBe(
+      'POSSIBLE_DUPLICATE_GROUPED_BATCH_PAYMENT_REQUIRES_HUMAN_REVIEW',
+    );
+    expect(propsWithDup[0]!.candidateObligationIds).toEqual(['obl-rbr-a', 'obl-rbr-b']);
+  });
+
+  it('holds ambiguous_hold when a returned 40+60 batch competes with a fresh 30+70 batch on a RUT-less 100-CLP Pago nomina', () => {
+    const oblA = makeObligation({ id: 'obl-rbc-a', folio: '9920', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-rbc-b', folio: '9921', issuerRut: '77111222-6', amountClp: 60_000 });
+    const oblC = makeObligation({ id: 'obl-rbc-c', folio: '9922', issuerRut: '76111222-8', amountClp: 30_000 });
+    const oblD = makeObligation({ id: 'obl-rbc-d', folio: '9923', issuerRut: '77111222-6', amountClp: 70_000 });
+    const batch1: ExportedBatchForReconciliation = {
+      batchId: 'batch-rbc-1',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-rbc-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-rbc-b', netAmountClp: 60_000 },
+      ],
+    };
+    const batch2: ExportedBatchForReconciliation = {
+      batchId: 'batch-rbc-2',
+      totalAmountClp: 100_000,
+      recordedAt: T2,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-rbc-c', netAmountClp: 30_000 },
+        { obligationId: 'obl-rbc-d', netAmountClp: 70_000 },
+      ],
+    };
+
+    const movPay1 = makeMovement({
+      id: 'mov-rbc-pay1',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Pago nomina lote uno',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movRet1 = makeMovement({
+      id: 'mov-rbc-ret1',
+      direction: 'inflow',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Devolucion nomina lote uno',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+    const movAmb = makeMovement({
+      id: 'mov-rbc-amb',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Pago nomina ambiguo',
+      postedAt: T3,
+      recordedAt: T3,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC, oblD],
+      creditNotes: [],
+      exportedBatches: [batch1, batch2],
+      existingAllocations: [],
+      newMovements: [movPay1, movRet1, movAmb],
+    });
+
+    const ambProps = props.filter((p) => p.movementId === 'mov-rbc-amb');
+    expect(ambProps).toHaveLength(1);
+    expect(ambProps[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(ambProps[0]!.candidateObligationIds).toEqual([
+      'obl-rbc-a',
+      'obl-rbc-b',
+      'obl-rbc-c',
+      'obl-rbc-d',
+    ]);
+  });
 });

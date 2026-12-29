@@ -1881,5 +1881,131 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     };
     expect(semAfterBothClpComplete.coverage.bank_feed?.status).toBe('complete');
     expect(semAfterBothClpComplete.coverage.bank_feed?.fresh).toBe(true);
+
+    // Regression (Codex P1): When a 100k supplier outflow is held against [A, B], and a new
+    // same-supplier 100k invoice C (issued before the outflow) is ingested via RCV afterward:
+    //  1. Even BEFORE reimporting the statement, `/api/semaforo` and `/api/reconciliation/dossiers`
+    //     MUST immediately block C (AMBIGUOUS_BANK_PAYMENT / unknown, mayRepeatPayment = false).
+    //  2. Reimporting the statement persists a superseding `ambiguous_hold` covering [A, B, C].
+    //  3. Resolving the movement via `/api/reconciliation/resolutions` supersedes the active hold
+    //     cleanly and leaves ZERO dangling holds on C.
+    const SUPPLIER_G_RUT = '76999111-5';
+    const etaDateA = fmtClDate(new Date(now.getTime() - 25 * 24 * 60 * 60 * 1000));
+    const etaDateB = fmtClDate(new Date(now.getTime() - 15 * 24 * 60 * 60 * 1000));
+    const etaDateC = fmtClDate(new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000));
+    const rcvHoldInit = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_G_RUT};Proveedor Eta Sintetico S.A.;9201;${etaDateA};100000`,
+          `33;${SUPPLIER_G_RUT};Proveedor Eta Sintetico S.A.;9202;${etaDateB};100000`,
+        ].join('\n'),
+      }),
+    });
+    expect(rcvHoldInit.status).toBe(200);
+    const etaByFolio = new Map(
+      ((await rcvHoldInit.json()) as { results: Array<{ obligationId: string; folio: string }> })
+        .results.map((r) => [r.folio, r.obligationId]),
+    );
+    const obl9201 = etaByFolio.get('9201')!;
+    const obl9202 = etaByFolio.get('9202')!;
+
+    const holdStmtCsv = [
+      'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+      `${todayDateStr};Transferencia proveedor sin folio;100000;0;OP-ETA-HOLD-100;${SUPPLIER_G_RUT}`,
+    ].join('\n');
+    const holdImp1 = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: holdStmtCsv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(holdImp1.status).toBe(200);
+    const holdImp1Json = (await holdImp1.json()) as {
+      unresolvedAmbiguities: Array<{ movementId: string; candidateObligationIds: string[] }>;
+    };
+    const etaHold1 = holdImp1Json.unresolvedAmbiguities.find(
+      (a) =>
+        a.candidateObligationIds.includes(obl9201) &&
+        a.candidateObligationIds.includes(obl9202),
+    )!;
+    expect(etaHold1).toBeDefined();
+
+    // Ingest new eligible invoice C (9203) WITHOUT re-importing statement yet
+    const rcvHoldNewC = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_G_RUT};Proveedor Eta Sintetico S.A.;9203;${etaDateC};100000`,
+        ].join('\n'),
+      }),
+    });
+    expect(rcvHoldNewC.status).toBe(200);
+    const obl9203 = (
+      (await rcvHoldNewC.json()) as { results: Array<{ obligationId: string; folio: string }> }
+    ).results.find((r) => r.folio === '9203')!.obligationId;
+
+    // 1. Live readiness (`/api/semaforo`) & dossiers immediately block C even before reimport!
+    const semBeforeReimport = (await (
+      await app.request('/api/semaforo?limit=200', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{ obligationId: string; readiness: { blockers: string[]; exportable: boolean } }>;
+    };
+    const semC = semBeforeReimport.items.find((i) => i.obligationId === obl9203)!;
+    expect(semC.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
+    expect(semC.readiness.exportable).toBe(false);
+
+    // 2. Reimporting statement persists the superseding hold covering [A, B, C]
+    const holdImp2 = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: holdStmtCsv,
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(holdImp2.status).toBe(200);
+    const holdImp2Json = (await holdImp2.json()) as {
+      unresolvedAmbiguities: Array<{ movementId: string; candidateObligationIds: string[] }>;
+    };
+    const etaHold2 = holdImp2Json.unresolvedAmbiguities.find(
+      (a) => a.movementId === etaHold1.movementId,
+    )!;
+    expect(etaHold2.candidateObligationIds).toEqual([obl9201, obl9202, obl9203].sort());
+
+    // 3. Human resolution supersedes the active hold cleanly and unblocks C
+    const resolveEta = await app.request('/api/reconciliation/resolutions', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        movementId: etaHold1.movementId,
+        resolutionType: 'assign_obligations',
+        allocations: [{ obligationId: obl9201, amountClp: 100_000 }],
+        causeCode: 'HUMAN_ASSIGNED_REFRESHED_HOLD',
+        rationale: 'Corresponde a Factura 9201 tras revision humana',
+      }),
+    });
+    expect(resolveEta.status).toBe(201);
+    const semAfterResolve = (await (
+      await app.request('/api/semaforo?limit=200', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{ obligationId: string; readiness: { blockers: string[] } }>;
+    };
+    const semCAfter = semAfterResolve.items.find((i) => i.obligationId === obl9203)!;
+    expect(semCAfter.readiness.blockers).not.toContain('AMBIGUOUS_BANK_PAYMENT');
   });
 });

@@ -534,22 +534,92 @@ async function loadLedgerStateInTx(
 }
 
 /**
+ * Computes any in-memory candidate-scope expansions for unresolved `ambiguous_hold` rows
+ * when newly eligible invoices have arrived after the hold was persisted (even before a
+ * subsequent bank statement re-import persists the superseding hold row).
+ */
+function computeRefreshedUnresolvedHoldProposals(
+  ledger: Awaited<ReturnType<typeof loadLedgerStateInTx>>,
+): {
+  activeHoldById: Map<string, PersistedAllocationRecord>;
+  refreshedProposals: ReturnType<typeof matchStatementMovementsToBatchesAndObligations>;
+} {
+  const supersededIds = new Set<string>();
+  for (const a of ledger.allocations) {
+    if (a.supersedesAllocationId) supersededIds.add(a.supersedesAllocationId);
+  }
+  const activeHoldById = new Map<string, PersistedAllocationRecord>();
+  const heldMovementIds = new Set<string>();
+  for (const a of ledger.allocations) {
+    if (a.allocationKind === 'ambiguous_hold' && !supersededIds.has(a.id)) {
+      activeHoldById.set(a.id, a);
+      if (a.movementId) heldMovementIds.add(a.movementId);
+    }
+  }
+  if (heldMovementIds.size === 0) {
+    return { activeHoldById, refreshedProposals: [] };
+  }
+  const heldMovements = ledger.movements.filter((m) => heldMovementIds.has(m.id));
+  if (heldMovements.length === 0) {
+    return { activeHoldById, refreshedProposals: [] };
+  }
+  const refreshedProposals = matchStatementMovementsToBatchesAndObligations({
+    obligations: ledger.obligations,
+    creditNotes: ledger.creditNotes,
+    exportedBatches: ledger.exportedBatches,
+    existingAllocations: [...ledger.allocations, ...ledger.legacyOpeningAllocations],
+    newMovements: heldMovements,
+    movementPostedAtById: new Map([
+      ...ledger.movements.map((m) => [m.id, m.postedAt] as const),
+      ...ledger.legacyPostedAtById.entries(),
+    ]),
+  }).filter((p) => p.allocationKind === 'ambiguous_hold' && Boolean(p.supersedesAllocationId));
+
+  return { activeHoldById, refreshedProposals };
+}
+
+/**
  * Evaluates batch reconciliation dossiers and control totals including deduplicated legacy
- * `bank_tx` payments and their movement chronology so dossier status & repeat-payment gating
- * match readiness and Control #2 consistently across both statement importers.
+ * `bank_tx` payments, their movement chronology, and live candidate-scope refreshes for
+ * unresolved `ambiguous_hold` rows when new invoices arrive.
  */
 function evaluateLedgerDossiers(
   ledger: Awaited<ReturnType<typeof loadLedgerStateInTx>>,
   evaluatedAt: Date,
   defaults: { defaultAccountKey?: string; defaultCurrency?: string } = {},
 ) {
+  const { activeHoldById, refreshedProposals } = computeRefreshedUnresolvedHoldProposals(ledger);
+  const projectedRefreshedHolds: PersistedAllocationRecord[] = refreshedProposals.map((p) => {
+    const prior = p.supersedesAllocationId ? activeHoldById.get(p.supersedesAllocationId) : null;
+    return {
+      id: prior ? `${prior.id}:refreshed` : `refreshed:${p.movementId}`,
+      movementId: p.movementId,
+      obligationId: null,
+      batchId: null,
+      allocationKind: 'ambiguous_hold',
+      matchRule: 'ambiguous_hold',
+      allocatedAmountClp: p.allocatedAmountClp,
+      candidateObligationIds: p.candidateObligationIds,
+      ambiguityReason: p.ambiguityReason,
+      resolutionType: null,
+      causeCode: p.causeCode,
+      rationale: null,
+      actorId: prior?.actorId ?? 'system',
+      supersedesAllocationId: p.supersedesAllocationId ?? null,
+      recordedAt: prior?.recordedAt ?? evaluatedAt,
+    };
+  });
   return evaluateBatchReconciliationDossiers({
     obligations: ledger.obligations,
     creditNotes: ledger.creditNotes,
     exportedBatches: ledger.exportedBatches,
     snapshots: ledger.snapshots,
     movements: ledger.movements,
-    allocations: [...ledger.allocations, ...ledger.legacyOpeningAllocations],
+    allocations: [
+      ...ledger.allocations,
+      ...projectedRefreshedHolds,
+      ...ledger.legacyOpeningAllocations,
+    ],
     movementPostedAtById: ledger.legacyPostedAtById,
     evaluatedAt,
     ...defaults,
@@ -1203,7 +1273,7 @@ export async function importStatementForBatchReconciliation(
             (tenant_id, legal_entity_id, id, movement_id, obligation_id, batch_id,
              allocation_kind, match_rule, allocated_amount_clp, candidate_obligation_ids,
              ambiguity_reason, resolution_type, cause_code, rationale, actor_id, supersedes_allocation_id, recorded_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::uuid[], $11, NULL, $12, NULL, $13, NULL, $14)`,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::uuid[], $11, NULL, $12, NULL, $13, $14, $15)`,
           [
             scope.tenantId,
             scope.legalEntityId,
@@ -1218,6 +1288,7 @@ export async function importStatementForBatchReconciliation(
             prop.ambiguityReason,
             prop.causeCode,
             actorId,
+            prop.supersedesAllocationId ?? null,
             now,
           ],
         );
@@ -1389,8 +1460,9 @@ export async function resolveAmbiguousReconciliationMovement(
         id: string;
         allocation_kind: ReconciliationAllocationKind;
         candidate_obligation_ids: string[];
+        supersedes_allocation_id: string | null;
       }>(
-        `SELECT id, allocation_kind, candidate_obligation_ids
+        `SELECT id, allocation_kind, candidate_obligation_ids, supersedes_allocation_id
            FROM reconciliation_allocations
           WHERE movement_id = $1
           ORDER BY recorded_at ASC, id ASC`,
@@ -1416,7 +1488,15 @@ export async function resolveAmbiguousReconciliationMovement(
         );
       }
 
-      const priorHold = priorRes.rows.find((r) => r.allocation_kind === 'ambiguous_hold') ?? null;
+      const priorSupersededIds = new Set(
+        priorRes.rows
+          .map((r) => r.supersedes_allocation_id)
+          .filter((id): id is string => Boolean(id)),
+      );
+      const priorHold =
+        priorRes.rows.find(
+          (r) => r.allocation_kind === 'ambiguous_hold' && !priorSupersededIds.has(r.id),
+        ) ?? null;
 
       // Reject duplicate obligationId entries in a single resolution payload
       const uniqueAllocOblIds = new Set(input.allocations.map((a) => a.obligationId));
@@ -1737,6 +1817,47 @@ export async function countUnresolvedBatchAmbiguitiesByObligationInTx(
   for (const row of res.rows) {
     counts.set(row.obligation_id, Number(row.n));
   }
+
+  // Also check whether any unresolved `ambiguous_hold` in this entity scope now expands onto
+  // newly ingested obligations (e.g. invoice C ingested via RCV after hold [A, B] was recorded,
+  // even before a subsequent statement re-import persists the superseding hold row).
+  const hasAnyHoldRes = await client.query<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1
+         FROM reconciliation_allocations hold
+        WHERE hold.tenant_id = $1
+          AND hold.legal_entity_id = $2
+          AND hold.allocation_kind = 'ambiguous_hold'
+          AND NOT EXISTS (
+            SELECT 1
+              FROM reconciliation_allocations res
+             WHERE res.tenant_id = hold.tenant_id
+               AND res.legal_entity_id = hold.legal_entity_id
+               AND res.supersedes_allocation_id = hold.id
+          )
+     ) AS exists`,
+    [scope.tenantId, scope.legalEntityId],
+  );
+  if (hasAnyHoldRes.rows[0]?.exists) {
+    const tsRes = await client.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
+    const ledger = await loadLedgerStateInTx(client, tsRes.rows[0]!.ts);
+    const { activeHoldById, refreshedProposals } = computeRefreshedUnresolvedHoldProposals(ledger);
+    if (refreshedProposals.length > 0) {
+      const targetSet = new Set(obligationIds);
+      for (const prop of refreshedProposals) {
+        const prior = prop.supersedesAllocationId
+          ? activeHoldById.get(prop.supersedesAllocationId)
+          : null;
+        const priorCands = new Set(prior?.candidateObligationIds ?? []);
+        for (const candId of prop.candidateObligationIds) {
+          if (targetSet.has(candId) && !priorCands.has(candId)) {
+            counts.set(candId, (counts.get(candId) ?? 0) + 1);
+          }
+        }
+      }
+    }
+  }
+
   return counts;
 }
 

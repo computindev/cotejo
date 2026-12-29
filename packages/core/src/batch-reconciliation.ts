@@ -134,6 +134,8 @@ export interface ProposedStatementAllocation {
   candidateObligationIds: string[];
   ambiguityReason: ReconciliationAmbiguityReason | null;
   causeCode: string;
+  /** When refreshing an existing unresolved `ambiguous_hold` with newly arrived eligible invoices. */
+  supersedesAllocationId?: string | null;
 }
 
 export interface ObligationReconciliationDossier {
@@ -409,12 +411,30 @@ export function matchStatementMovementsToBatchesAndObligations(
 
   // Track attempt- and chronology-aware running allocations per obligation,
   // plus already-allocated movement & grouped-batch IDs.
+  // Unresolved `ambiguous_hold` movements are NOT excluded from reconsideration so that when
+  // new eligible invoices arrive later, their candidate scope expands monotonically via a new
+  // superseding `ambiguous_hold` (preserving immutable history and never auto-resolving a hold).
   const runningAllocsByObl = new Map<string, RunningAlloc[]>();
   const allocatedMovementIds = new Set<string>();
   const allocatedBatchIds = new Set<string>();
+  const supersededAllocationIds = new Set<string>();
+  for (const alloc of input.existingAllocations) {
+    if (alloc.supersedesAllocationId) {
+      supersededAllocationIds.add(alloc.supersedesAllocationId);
+    }
+  }
+  const activeHoldByMovementId = new Map<string, PersistedAllocationRecord>();
 
   for (const alloc of input.existingAllocations) {
-    if (alloc.movementId) allocatedMovementIds.add(alloc.movementId);
+    if (alloc.movementId) {
+      if (alloc.allocationKind === 'ambiguous_hold') {
+        if (!supersededAllocationIds.has(alloc.id)) {
+          activeHoldByMovementId.set(alloc.movementId, alloc);
+        }
+      } else {
+        allocatedMovementIds.add(alloc.movementId);
+      }
+    }
     if (alloc.batchId && alloc.allocationKind === 'grouped_payment_split') {
       allocatedBatchIds.add(alloc.batchId);
     }
@@ -657,6 +677,7 @@ export function matchStatementMovementsToBatchesAndObligations(
   //   3 = inflows (returns/rejections always after same-day outflows)
   const movementPriority = (m: StatementMovementRecord): number => {
     if (m.direction !== 'outflow') return 3;
+    if (activeHoldByMovementId.has(m.id)) return 2;
     const hasFolio = Boolean(
       normalizeFolioPure(m.referenceFolio) ?? extractFolioFromMemo(m.description),
     );
@@ -706,6 +727,35 @@ export function matchStatementMovementsToBatchesAndObligations(
     return returnMs >= o.obligation.issuedAt.getTime() - prepaymentWindowMs;
   };
 
+  const maybeEmitExpandedHold = (
+    mov: StatementMovementRecord,
+    priorHold: PersistedAllocationRecord,
+    freshCandidateIds: readonly string[],
+    fallbackReason: ReconciliationAmbiguityReason,
+  ): void => {
+    const priorSet = new Set(priorHold.candidateObligationIds);
+    const merged = Array.from(
+      new Set([...priorHold.candidateObligationIds, ...freshCandidateIds]),
+    ).sort();
+    if (merged.length > priorSet.size) {
+      const parsedPriorReason = ReconciliationAmbiguityReasonSchema.safeParse(
+        priorHold.ambiguityReason,
+      );
+      proposals.push({
+        movementId: mov.id,
+        obligationId: null,
+        batchId: null,
+        allocationKind: 'ambiguous_hold',
+        matchRule: 'ambiguous_hold',
+        allocatedAmountClp: mov.amountClp,
+        candidateObligationIds: merged,
+        ambiguityReason: parsedPriorReason.success ? parsedPriorReason.data : fallbackReason,
+        causeCode: priorHold.causeCode,
+        supersedesAllocationId: priorHold.id,
+      });
+    }
+  };
+
   for (const mov of sortedMovements) {
     const movCurrency = (mov.currency || 'CLP').toUpperCase();
     // SII RCV obligations in Cotejo are denominated in CLP; never auto-match foreign-currency movements to CLP invoices.
@@ -713,6 +763,7 @@ export function matchStatementMovementsToBatchesAndObligations(
       continue;
     }
 
+    const priorHold = activeHoldByMovementId.get(mov.id) ?? null;
     const txRut = normalizeRutPure(mov.counterpartyRut) ?? extractRutFromMemo(mov.description);
     const txFolio = normalizeFolioPure(mov.referenceFolio) ?? extractFolioFromMemo(mov.description);
 
@@ -952,6 +1003,32 @@ export function matchStatementMovementsToBatchesAndObligations(
         ]),
       );
 
+      // If this return/rejection movement already has an unresolved `ambiguous_hold`, NEVER
+      // auto-resolve it; monotonically refresh its candidate scope if newly eligible invoices
+      // arrived since the hold was originally recorded.
+      if (priorHold) {
+        const supplierReturnableIds =
+          !txFolio && txRut
+            ? oblIndex
+                .filter(
+                  (o) =>
+                    o.rut === txRut &&
+                    isChronologicallyEligibleForReturn(o, mov.postedAt) &&
+                    (o.netPaidClp > 0 || batchesByObl.has(o.obligation.id)),
+                )
+                .map((o) => o.obligation.id)
+            : [];
+        const freshReturnCands = [
+          ...candidates.map((c) => c.obligation.id),
+          ...batchReturnCandidates.flatMap((b) => b.items.map((i) => i.obligationId)),
+          ...supplierGroupedReturnCandidates.flatMap((g) => g.items.map((i) => i.obligationId)),
+          ...allConsolidatedReturnOblIds,
+          ...supplierReturnableIds,
+        ];
+        maybeEmitExpandedHold(mov, priorHold, freshReturnCands, 'MULTIPLE_OUTFLOWS_MATCH_REFUND');
+        continue;
+      }
+
       if (
         candidates.length === 1 &&
         totalGroupedReturnCandidates === 0 &&
@@ -1177,6 +1254,18 @@ export function matchStatementMovementsToBatchesAndObligations(
     // Rule 1: Explicit folio + normalized RUT (handles exact payments AND partial installments / varios abonos!)
     if (txRut && txFolio) {
       const folioCandidates = oblIndex.filter((o) => o.rut === txRut && o.folio === txFolio);
+      if (priorHold) {
+        const supplierOpenIds = oblIndex
+          .filter((o) => o.rut === txRut && o.remainingClp > 0)
+          .map((o) => o.obligation.id);
+        maybeEmitExpandedHold(
+          mov,
+          priorHold,
+          [...folioCandidates.map((c) => c.obligation.id), ...supplierOpenIds],
+          'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
+        );
+        continue;
+      }
       if (folioCandidates.length === 1) {
         const target = folioCandidates[0]!;
         const prop: ProposedStatementAllocation = {
@@ -1232,6 +1321,15 @@ export function matchStatementMovementsToBatchesAndObligations(
       // Explicit folio without RUT: include settled obligations too so a possible duplicate
       // debit referencing an already-paid invoice's folio is held for review instead of dropped.
       const folioOnlyCandidates = oblIndex.filter((o) => o.folio === txFolio);
+      if (priorHold) {
+        maybeEmitExpandedHold(
+          mov,
+          priorHold,
+          folioOnlyCandidates.map((c) => c.obligation.id),
+          'EXPLICIT_FOLIO_NOT_FOUND',
+        );
+        continue;
+      }
       if (folioOnlyCandidates.length > 0) {
         proposals.push({
           movementId: mov.id,
@@ -1394,6 +1492,19 @@ export function matchStatementMovementsToBatchesAndObligations(
           ...openSupplierIdsForTxRut,
         ]),
       ).sort();
+
+    // If this folio-less outflow ALREADY has an unresolved `ambiguous_hold`, NEVER auto-resolve
+    // it; monotonically expand its candidate scope if newly eligible invoices arrived since the
+    // hold was recorded (preserving immutable history via `supersedesAllocationId`).
+    if (priorHold) {
+      maybeEmitExpandedHold(
+        mov,
+        priorHold,
+        collectCompetingOutflowCandidates(),
+        'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
+      );
+      continue;
+    }
 
     // If a distinct outflow matches an already-allocated (non-returned) grouped batch total with
     // no open batch candidate, NEVER drop it — hold every competing candidate across all sources!

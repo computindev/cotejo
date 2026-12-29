@@ -3406,4 +3406,139 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(props[0]!.allocationKind).toBe('ambiguous_hold');
     expect(props[0]!.candidateObligationIds).toEqual(['obl-r2c-a', 'obl-r2c-b', 'obl-r2c-c']);
   });
+
+  it('refreshes an unresolved ambiguous_hold monotonically via supersedesAllocationId when a new eligible invoice C arrives (and stays idempotent otherwise)', () => {
+    const oblA = makeObligation({ id: 'obl-rh-a', folio: '9933', issuerRut: '76111222-8', amountClp: 100_000, issuedAt: T0 });
+    const oblB = makeObligation({ id: 'obl-rh-b', folio: '9934', issuerRut: '76111222-8', amountClp: 100_000, issuedAt: T0 });
+    const oblC = makeObligation({ id: 'obl-rh-c', folio: '9935', issuerRut: '76111222-8', amountClp: 100_000, issuedAt: T0 });
+
+    const mov100 = makeMovement({
+      id: 'mov-rh-100',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin folio',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+
+    // 1. Initial run with A and B -> ambiguous_hold [A, B]
+    const props1 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [mov100],
+    });
+    expect(props1).toHaveLength(1);
+    expect(props1[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props1[0]!.candidateObligationIds).toEqual(['obl-rh-a', 'obl-rh-b']);
+
+    const persisted1 = toPersisted(props1, T1);
+
+    // 2. Idempotent re-run with no new invoices -> ZERO new proposals
+    const propsIdem = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: persisted1,
+      newMovements: [mov100],
+    });
+    expect(propsIdem).toHaveLength(0);
+
+    // 3. New eligible invoice C=100 (issued before mov100) arrives -> emits superseding hold [A, B, C]
+    const props2 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: persisted1,
+      newMovements: [mov100],
+    });
+    expect(props2).toHaveLength(1);
+    expect(props2[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props2[0]!.candidateObligationIds).toEqual(['obl-rh-a', 'obl-rh-b', 'obl-rh-c']);
+    expect(props2[0]!.supersedesAllocationId).toBe(persisted1[0]!.id);
+
+    const persistedAll: PersistedAllocationRecord[] = [
+      ...persisted1,
+      {
+        ...toPersisted(props2, T2)[0]!,
+        id: 'alloc-hold-2',
+        supersedesAllocationId: props2[0]!.supersedesAllocationId ?? null,
+      },
+    ];
+
+    // 4. Subsequent re-run after hold-2 supersedes hold-1 -> ZERO new proposals
+    const propsIdem2 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: persistedAll,
+      newMovements: [mov100],
+    });
+    expect(propsIdem2).toHaveLength(0);
+
+    // 5. Dossiers show A, B, and C all blocked (`unknown`, `mayRepeatPayment: false`) with 1 active hold
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [mov100],
+      allocations: persistedAll,
+      evaluatedAt: T2,
+    });
+    expect(evaluated.unresolvedAmbiguities).toHaveLength(1);
+    expect(evaluated.unresolvedAmbiguities[0]!.id).toBe('alloc-hold-2');
+    for (const d of evaluated.dossiers) {
+      expect(d.status).toBe('unknown');
+      expect(d.mayRepeatPayment).toBe(false);
+    }
+  });
+
+  it('never silently auto-resolves an already-held movement even if one competing invoice gets paid separately', () => {
+    const oblA = makeObligation({ id: 'obl-nra-a', folio: '9936', issuerRut: '76111222-8', amountClp: 100_000, issuedAt: T0 });
+    const oblB = makeObligation({ id: 'obl-nra-b', folio: '9937', issuerRut: '76111222-8', amountClp: 100_000, issuedAt: T0 });
+
+    const movHeld = makeMovement({
+      id: 'mov-nra-held',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin folio',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movPayA = makeMovement({
+      id: 'mov-nra-paya',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9936',
+      description: 'TEF Factura 9936',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const initialHold = toPersisted(
+      matchStatementMovementsToBatchesAndObligations({
+        obligations: [oblA, oblB],
+        creditNotes: [],
+        exportedBatches: [],
+        existingAllocations: [],
+        newMovements: [movHeld],
+      }),
+      T1,
+    );
+
+    const nextProps = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: initialHold,
+      newMovements: [movHeld, movPayA],
+    });
+
+    // Only movPayA matches A; movHeld MUST NOT silently turn into payment_match for B!
+    expect(nextProps).toHaveLength(1);
+    expect(nextProps[0]!.movementId).toBe('mov-nra-paya');
+    expect(nextProps[0]!.obligationId).toBe('obl-nra-a');
+  });
 });

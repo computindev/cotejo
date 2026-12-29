@@ -52,6 +52,12 @@ const RpetcPeriodSchema = z.object({
   invoiceCount: z.number(),
   covered: z.boolean(),
   validUntil: z.string().nullable(),
+  gap: z.string().nullable().optional(),
+  missingFrom: z.string().nullable().optional(),
+  missingRanges: z
+    .array(z.object({ from: z.string(), to: z.string(), gap: z.string() }))
+    .optional(),
+  snapshotIds: z.array(z.string()).optional(),
 });
 export type RpetcPeriod = z.infer<typeof RpetcPeriodSchema>;
 

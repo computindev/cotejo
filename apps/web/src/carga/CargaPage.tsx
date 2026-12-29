@@ -81,17 +81,36 @@ function PeriodList({ periods }: { periods: readonly RpetcPeriod[] }) {
       </p>
     );
   }
-  const rows = periods.map((p) => (
-    <li key={p.from}>
-      <span>
-        Del <strong>{formatDay(p.from)}</strong> al <strong>{formatDay(p.to)}</strong>
-        {p.invoiceCount > 0 ? ` · ${invoiceCount(p.invoiceCount)}` : ''}
-      </span>
-      <span>
-        <span aria-hidden="true">{p.covered ? '✓' : '○'}</span> {p.covered ? 'Listo' : 'Falta'}
-      </span>
-    </li>
-  ));
+  const rows = periods.map((p) => {
+    const partialSubranges =
+      !p.covered &&
+      p.missingRanges &&
+      p.missingRanges.length > 0 &&
+      !(p.missingRanges.length === 1 && p.missingRanges[0]!.from === p.from && p.missingRanges[0]!.to === p.to)
+        ? p.missingRanges
+        : null;
+    return (
+      <li key={p.from}>
+        <span>
+          Del <strong>{formatDay(p.from)}</strong> al <strong>{formatDay(p.to)}</strong>
+          {p.invoiceCount > 0 ? ` · ${invoiceCount(p.invoiceCount)}` : ''}
+          {partialSubranges && (
+            <span className="muted-text">
+              {' '}
+              (falta{' '}
+              {partialSubranges
+                .map((r) => `${formatDay(r.from)} al ${formatDay(r.to)}`)
+                .join(', ')}
+              )
+            </span>
+          )}
+        </span>
+        <span>
+          <span aria-hidden="true">{p.covered ? '✓' : '○'}</span> {p.covered ? 'Listo' : 'Falta'}
+        </span>
+      </li>
+    );
+  });
   const older = periods.slice(VISIBLE_PERIODS);
   const olderMissing = older.filter((p) => !p.covered).length;
   return (

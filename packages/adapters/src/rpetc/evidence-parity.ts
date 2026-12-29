@@ -923,6 +923,13 @@ function parseJsonPayload(
   }
 
   const obj = rawObj as Record<string, unknown>;
+  const safePeriodFrom = IsoCalendarDateSchema.safeParse(obj.periodFrom);
+  const safePeriodTo = IsoCalendarDateSchema.safeParse(obj.periodTo);
+  const safeCutoffAt = IsoUtcTimestampSchema.safeParse(obj.reportCutoffAt);
+  const validPeriodFrom = safePeriodFrom.success ? safePeriodFrom.data : null;
+  const validPeriodTo = safePeriodTo.success ? safePeriodTo.data : null;
+  const validCutoffAt = safeCutoffAt.success ? safeCutoffAt.data : null;
+
   const payloadFilters: string[] = [];
   if (obj.filters && typeof obj.filters === 'object' && !Array.isArray(obj.filters)) {
     for (const [k, v] of Object.entries(obj.filters as Record<string, unknown>)) {
@@ -937,9 +944,9 @@ function parseJsonPayload(
     return {
       payloadDebtorRut: typeof obj.debtorRut === 'string' && isValidRut(obj.debtorRut) ? normalizeRut(obj.debtorRut) : null,
       payloadRole: 'DEUDOR',
-      payloadPeriodFrom: typeof obj.periodFrom === 'string' ? obj.periodFrom : null,
-      payloadPeriodTo: typeof obj.periodTo === 'string' ? obj.periodTo : null,
-      payloadCutoffAt: typeof obj.reportCutoffAt === 'string' ? obj.reportCutoffAt : null,
+      payloadPeriodFrom: validPeriodFrom,
+      payloadPeriodTo: validPeriodTo,
+      payloadCutoffAt: validCutoffAt,
       payloadFilters,
       attestedEmptyFromPayload: false,
       records: [],
@@ -955,9 +962,9 @@ function parseJsonPayload(
       return {
         payloadDebtorRut: normDebtor,
         payloadRole: 'DEUDOR',
-        payloadPeriodFrom: typeof obj.periodFrom === 'string' ? obj.periodFrom : null,
-        payloadPeriodTo: typeof obj.periodTo === 'string' ? obj.periodTo : null,
-        payloadCutoffAt: typeof obj.reportCutoffAt === 'string' ? obj.reportCutoffAt : null,
+        payloadPeriodFrom: validPeriodFrom,
+        payloadPeriodTo: validPeriodTo,
+        payloadCutoffAt: validCutoffAt,
         payloadFilters,
         attestedEmptyFromPayload: false,
         records: [],
@@ -975,9 +982,9 @@ function parseJsonPayload(
           return {
             payloadDebtorRut: expectedDebtorRut,
             payloadRole: 'DEUDOR',
-            payloadPeriodFrom: typeof obj.periodFrom === 'string' ? obj.periodFrom : null,
-            payloadPeriodTo: typeof obj.periodTo === 'string' ? obj.periodTo : null,
-            payloadCutoffAt: typeof obj.reportCutoffAt === 'string' ? obj.reportCutoffAt : null,
+            payloadPeriodFrom: validPeriodFrom,
+            payloadPeriodTo: validPeriodTo,
+            payloadCutoffAt: validCutoffAt,
             payloadFilters,
             attestedEmptyFromPayload: false,
             records: [],
@@ -1006,9 +1013,9 @@ function parseJsonPayload(
           ? normalizeRut(obj.debtorRut)
           : null,
       payloadRole: declaredRole.success ? declaredRole.data : null,
-      payloadPeriodFrom: typeof obj.periodFrom === 'string' ? obj.periodFrom : null,
-      payloadPeriodTo: typeof obj.periodTo === 'string' ? obj.periodTo : null,
-      payloadCutoffAt: typeof obj.reportCutoffAt === 'string' ? obj.reportCutoffAt : null,
+      payloadPeriodFrom: validPeriodFrom,
+      payloadPeriodTo: validPeriodTo,
+      payloadCutoffAt: validCutoffAt,
       payloadFilters,
       attestedEmptyFromPayload: false,
       records: [],
@@ -1756,6 +1763,11 @@ function finalizeValidatedSegment(
   }
   if (!effectivePeriodFrom || !effectivePeriodTo) {
     reasons.push('MISSING_QUERY_METADATA', 'INFERRED_COVERAGE_FORBIDDEN');
+  } else if (
+    !IsoCalendarDateSchema.safeParse(effectivePeriodFrom).success ||
+    !IsoCalendarDateSchema.safeParse(effectivePeriodTo).success
+  ) {
+    reasons.push('INVALID_WINDOW_RANGE');
   } else {
     const span = calendarDaysInclusive(effectivePeriodFrom, effectivePeriodTo);
     if (span < 1) {
@@ -1792,36 +1804,42 @@ function finalizeValidatedSegment(
   } else {
     const cutoffMs = Date.parse(effectiveCutoffAt);
     const downloadedMs = Date.parse(downloadedAt);
-    if (downloadedMs < cutoffMs) {
-      reasons.push('TEMPORAL_ORDER_VIOLATION');
-      warnings.push('downloadedAt precedes reportCutoffAt');
-    }
-    if (ingestedMs < downloadedMs) {
-      reasons.push('TEMPORAL_ORDER_VIOLATION');
-      warnings.push('ingestedAt precedes downloadedAt');
-    }
-    if (cutoffMs > ingestedMs) {
+    if (!Number.isFinite(cutoffMs) || !Number.isFinite(downloadedMs) || !Number.isFinite(ingestedMs)) {
       reasons.push('INVALID_OR_FUTURE_CUTOFF');
-      warnings.push('reportCutoffAt is in the future relative to ingestedAt');
-    }
-
-    for (const rec of parsed.records) {
-      const legalTs = rec.inscribedAt ?? rec.cessionExecutedAt;
-      if (Date.parse(legalTs) > cutoffMs) {
+      warnings.push('Non-finite cutoff, download, or ingestion timestamp');
+    } else {
+      if (downloadedMs < cutoffMs) {
         reasons.push('TEMPORAL_ORDER_VIOLATION');
-        warnings.push(`Record folio ${rec.folio} timestamp ${legalTs} exceeds reportCutoffAt ${effectiveCutoffAt}`);
+        warnings.push('downloadedAt precedes reportCutoffAt');
       }
-    }
+      if (ingestedMs < downloadedMs) {
+        reasons.push('TEMPORAL_ORDER_VIOLATION');
+        warnings.push('ingestedAt precedes downloadedAt');
+      }
+      if (cutoffMs > ingestedMs) {
+        reasons.push('INVALID_OR_FUTURE_CUTOFF');
+        warnings.push('reportCutoffAt is in the future relative to ingestedAt');
+      }
 
-    // Re-importing old bytes later NEVER renews validity: anchored on original cutoff & download!
-    const candidates = [
-      cutoffMs + limits.maxSnapshotAgeMs,
-      downloadedMs + limits.maxSnapshotAgeMs,
-    ];
-    if (meta.declaredValidUntil) {
-      candidates.push(Date.parse(meta.declaredValidUntil));
+      for (const rec of parsed.records) {
+        const legalTs = rec.inscribedAt ?? rec.cessionExecutedAt;
+        if (Date.parse(legalTs) > cutoffMs) {
+          reasons.push('TEMPORAL_ORDER_VIOLATION');
+          warnings.push(`Record folio ${rec.folio} timestamp ${legalTs} exceeds reportCutoffAt ${effectiveCutoffAt}`);
+        }
+      }
+
+      // Re-importing old bytes later NEVER renews validity: anchored on original cutoff & download!
+      const candidates = [
+        cutoffMs + limits.maxSnapshotAgeMs,
+        downloadedMs + limits.maxSnapshotAgeMs,
+      ];
+      if (meta.declaredValidUntil) {
+        const declaredMs = Date.parse(meta.declaredValidUntil);
+        if (Number.isFinite(declaredMs)) candidates.push(declaredMs);
+      }
+      validUntil = new Date(Math.min(...candidates)).toISOString();
     }
-    validUntil = new Date(Math.min(...candidates)).toISOString();
   }
 
   // Determine final classification & coverageStatus (strict fail-closed priority)

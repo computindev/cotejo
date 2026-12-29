@@ -478,6 +478,43 @@ describe('Criterion 1: Pre-normalization metadata, limits, format & classificati
     expect(malformedEmptyXml.classification).toBe('incomplete');
     expect(malformedEmptyXml.coverageStatus).toBe('partial');
     expect(malformedEmptyXml.reasons).toContain('TRUNCATED_XML_PAYLOAD');
+
+    // Malformed API JSON with invalid reportCutoffAt / periodFrom returns incomplete without throwing RangeError
+    const badJsonPayload = JSON.stringify({
+      contractVersion: RPETC_CONTRACT_VERSION,
+      environment: 'certification',
+      debtorRut: DEBTOR_RUT,
+      taskId: 'task-bad-ts',
+      periodFrom: 'not-a-date',
+      periodTo: '2026-11-25',
+      taskCreatedAt: '2026-11-25T15:00:00.000Z',
+      reportCutoffAt: 'not-a-date',
+      downloadedAt: '2026-11-25T15:01:00.000Z',
+      formatVersion: 'rpetc.debtor_report.v1',
+      payloadSha256: '0'.repeat(64),
+      records: [],
+    });
+    const malformedJsonTs = validateAndNormalizeRpetcDownload(
+      {
+        metadata: {
+          segmentId: 'seg-json-bad-ts',
+          legalEntityId: 'entity-01',
+          expectedDebtorRut: DEBTOR_RUT,
+          channel: 'rpetc_api',
+          declaredFormat: 'api_json',
+          fileName: 'bad-ts.json',
+          sourceRef: 'api:bad-ts.json',
+          reportCutoffAt: facts.reportCutoffAt,
+          downloadedAt: facts.downloadedAt,
+          ingestedAt: facts.ingestedAt,
+        },
+        payload: badJsonPayload,
+      },
+      { enforceCorroboratedFormat: false },
+    );
+    expect(malformedJsonTs.classification).toBe('incomplete');
+    expect(malformedJsonTs.coverageStatus).toBe('partial');
+    expect(malformedJsonTs.reasons).toContain('PARTIAL_ROW_ERRORS');
   });
 
   it('treats unrecognized query parameters (e.g. ESTADO=VIGENTE) as filters and rejects unconfirmed 6-column TXT layouts for absence proof', () => {

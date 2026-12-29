@@ -26,9 +26,9 @@ pnpm verify:autonomous-exit
    - Control negativo: obligación sin cobertura RPETC obligatoria falla cerrada (`409 PAYMENT_BATCH_BLOCKED`, **0 bytes CSV**, **0 lotes habilitados**).
 4. **Caída durante una revisión (`SIGKILL`):** detiene abruptamente el proceso tras emitir borradores, reinicia contra la misma base y verifica historial intacto, rechazo de reenvío del borrador consumido (`409`) y validez del borrador pendiente (`200`).
 
-## 2. Suite integral del repositorio
+## 2. Suite integral del repositorio (verificación reproducible por candidata)
 
-Ejecutar antes de emitir o actualizar el acta:
+Ejecutar sobre el SHA candidato integrado antes de emitir o actualizar el acta ([PILOT-READINESS-ACT.md](PILOT-READINESS-ACT.md)):
 
 ```sh
 pnpm verify:boundaries
@@ -36,22 +36,24 @@ pnpm test:tla
 pnpm typecheck
 pnpm test
 pnpm build:self-hosted
-pnpm verify:oss-package
-pnpm verify:catalog
+pnpm verify:drills --offline   # incluye verify-oss-package, verify-docs-truth, verify-open-sync-contract, verify-pilot-readiness-act y demás verificadores offline
 pnpm build:limited-sync && pnpm verify:profiles
-pnpm db:migrate
+pnpm db:migrate && pnpm db:migrate
 pnpm test:db
 pnpm test:e2e
 pnpm test:browser
 pnpm verify:autonomous-exit
+pnpm verify:portability
 ```
 
 Cobertura obligatoria incluida:
 - **Modelos formales:** 7 modelos `tla-ts` (`pnpm test:tla`).
-- **Propiedades y unidades:** `fast-check` + pruebas unitarias incluyendo `pilot-readiness-gate.test.ts` (`pnpm test`).
+- **Propiedades y unidades:** `fast-check` + pruebas unitarias incluyendo `pilot-readiness-gate.test.ts` (que prueba que revisiones ausentes, caducadas, de otra versión/SHA/artefacto o firmadas por agente/CI jamás abren el piloto).
 - **RLS como `app_runtime` no superusuario:** `pnpm test:db` (`rolsuper = false`, `rolbypassrls = false`, `FORCE RLS`).
-- **CSRF, API, MCP, caducidad, revocación y caída durante revisión:** `pnpm test:e2e` (incluyendo `autonomous-exit-and-incident-drill.integration.test.ts`).
+- **CSRF, API, MCP, caducidad, revocación y caída durante revisión:** `pnpm test:e2e` (incluyendo `autonomous-exit-and-incident-drill.integration.test.ts` y `portable-restore-and-exit-e2e.integration.test.ts`).
 - **Navegador real:** Playwright Chromium single-origin (`pnpm test:browser`).
+- **Ciclo autónomo desconectado y portabilidad:** `pnpm verify:autonomous-exit` y `pnpm verify:portability` (restauración entre instalaciones, aislamiento por RUT y corte con 0 bytes CSV ante evidencia insuficiente).
+- **Correspondencia del acta pública:** `scripts/verify-pilot-readiness-act.mjs` (descubierto automáticamente por `pnpm verify:drills --offline`) valida la huella `actSha256`, los metadatos de la candidata (`commitSha`, `bundleSha256`) y ejecuta pruebas negativas fail-closed de la compuerta.
 
 ## 3. Ensayo reproducible de incidentes y recuperación
 
@@ -113,9 +115,9 @@ Prioridad operativa absoluta: **interrupción segura antes que continuidad riesg
 | Revocación de claves MCP, sesiones y permisos | `finanzas-owner` | < 5 min | Automatizado (~0.02 s) | `0` |
 | Pausa segura y vuelta al proceso manual | `tesoreria-finanzas` | < 10 min | Automatizado (~0.02 s) | `0` |
 
-## 4. Revisión independiente de fronteras y canal privado
+## 4. Revisión independiente de fronteras, invalidación del acta y canal privado
 
-La compuerta pura `evaluatePilotReadinessGate` en [pilot-readiness-gate.ts](../packages/core/src/pilot-readiness-gate.ts) mantiene la salida **cerrada (`HOLD_CLOSED`)** salvo que **todas** las fronteras cuenten con revisión independiente aprobada (`independentOfAuthor === true`, `openCriticalFindings === 0`) y toda observación crítica se registre y resuelva exclusivamente por el canal privado definido en [SECURITY.md](../SECURITY.md) (`criticalFindingsChannel === 'private_security_channel'`):
+La compuerta pura `evaluatePilotReadinessGate` en [pilot-readiness-gate.ts](../packages/core/src/pilot-readiness-gate.ts) mantiene la salida **cerrada (`HOLD_CLOSED`)** salvo que **todas** las fronteras cuenten con revisión humana independiente aprobada (`reviewerKind === 'independent_human'`, `independentOfAuthor === true`, `openCriticalFindings === 0`), **vigente** (`validUntil > evaluatedAt`) y **vinculada exactamente** a la versión (`reviewedReleaseVersion`), commit (`reviewedCommitSha`) y huella del artefacto (`reviewedBundleSha256`) evaluados. Toda observación crítica se registra y resuelve exclusivamente por el canal privado definido en [SECURITY.md](../SECURITY.md) (`criticalFindingsChannel === 'private_security_channel'`). **Los agentes y la automatización jamás firman, inventan validaciones ni sustituyen la decisión humana.**
 
 1. `autonomous_offline_distribution` — empaquetado verificado, entorno limpio, cero cuenta/llave/modelo, salida externa bloqueada.
 2. `bitemporal_rls_and_immutability` — `app_runtime` sin superusuario, `FORCE RLS`, inmutabilidad append-only.
@@ -124,4 +126,13 @@ La compuerta pura `evaluatePilotReadinessGate` en [pilot-readiness-gate.ts](../p
 5. `fail_closed_export_and_revalidation` — revalidación post-bloqueo, 0 bytes ante falta de evidencia, comprobante distinto de confirmación bancaria.
 6. `incident_recovery_and_manual_fallback` — pérdida de equipo, restauración, retiro de versión, revocación y vuelta manual sin revivir autorizaciones obsoletas.
 
-El acta pública ([PILOT-READINESS-ACT.md](PILOT-READINESS-ACT.md)) publica **exclusivamente** versión, alcance, resultado agregado y decisión de habilitación. Nunca incluye hallazgos privados, datos de clientes, identificadores tributarios ni credenciales.
+### Qué invalida un acta y obliga a repetir la evaluación
+
+Cualquiera de las siguientes condiciones invalida de inmediato el acta vigente y obliga a volver a ejecutar la suite integral y las revisiones humanas independientes afectadas antes de emitir una nueva versión:
+- Cambio de **commit SHA** (`commitSha`) o de **versión candidata** (`releaseVersion`).
+- Cambio de la **huella del artefacto (`bundleSha256`)** compilado en `dist-server/`.
+- **Caducidad** de cualquiera de las 6 revisiones independientes (`validUntil <= evaluatedAt`).
+- Aparición de un **hallazgo crítico** en canal privado ([SECURITY.md](../SECURITY.md)) o falla de cualquier suite / ensayo de recuperación.
+- **Retiro o revocación** de la versión en `revocations.json` o ampliación de alcance (por ejemplo, conexión automática al SII o sincronización alojada, que requieren habilitación separada).
+
+El acta pública ([PILOT-READINESS-ACT.md](PILOT-READINESS-ACT.md)) publica **exclusivamente** versión, SHA/huella de la candidata, alcance, resultado agregado y decisión de habilitación (`HOLD_CLOSED` mientras persista cualquier condición pendiente). Nunca incluye hallazgos privados, datos de clientes, identificadores tributarios ni credenciales.

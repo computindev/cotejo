@@ -1,6 +1,6 @@
 # Cómo trabajar en paralelo
 
-[Plan y dependencias](https://github.com/computindev/cotejo/issues/2) · [Visión](./README.md) · [Invariantes](../../AGENTS.md) · [Proceso de contribución](../../CONTRIBUTING.md) · [Seguridad](../../SECURITY.md)
+[Plan y dependencias](https://github.com/computindev/cotejo/issues/2) · [Visión](./README.md) · [Acta de habilitación (`HOLD_CLOSED`)](../PILOT-READINESS-ACT.md) · [Invariantes](../../AGENTS.md) · [Proceso de contribución](../../CONTRIBUTING.md) · [Seguridad](../../SECURITY.md)
 
 ## Primeras contribuciones
 
@@ -14,7 +14,7 @@ Elige un issue, comprueba si tiene responsable o PR y registra el alcance de tu 
 | [#6](https://github.com/computindev/cotejo/issues/6) | CI y distribución | Inventario de paquetes, procedencia y validación independiente. Coordina los cambios en workflows. |
 | [#7](https://github.com/computindev/cotejo/issues/7) | Contrato RPETC | Operaciones por rol, tipos validados y simulador sin red. |
 | [#8](https://github.com/computindev/cotejo/issues/8) | Motor y modelos | Tabla de decisión única en TypeScript y Zod con tiempo inyectado. |
-| [#9](https://github.com/computindev/cotejo/issues/9) | Importación | Casos de cobertura y contrato de evidencia. Coordinar con el [PR #1](https://github.com/computindev/cotejo/pull/1) antes de modificar los parsers. |
+| [#9](https://github.com/computindev/cotejo/issues/9) | Importación | Casos de cobertura mensual y contrato de evidencia ([FILE-COVERAGE-COMPATIBILITY.md](../FILE-COVERAGE-COMPATIBILITY.md), integrado sobre el [PR #1](https://github.com/computindev/cotejo/pull/1) ya fusionado). Todos los formatos siguen en `uncorroborated_disabled` para piloto real. |
 
 ## Contrato de entrega
 
@@ -26,4 +26,4 @@ Elige un issue, comprueba si tiene responsable o PR y registra el alcance de tu 
 
 ## Distintos puntos de salida
 
-El flujo por archivos requiere reproducir el ciclo local y el rechazo de una revisión vencida. La automatización RPETC y la sincronización opcional se habilitan por separado. Ninguna contribución necesita usar credenciales de clientes. No publiques información sensible en issues, PR ni comentarios. Consulta [SECURITY.md](../../SECURITY.md) y, si el canal privado no está disponible, espera a que se habilite antes de enviar detalles.
+El flujo por archivos requiere reproducir el ciclo local sintético ([FOUR-SYNTHETIC-FILE-CYCLES.md](../FOUR-SYNTHETIC-FILE-CYCLES.md)) y el rechazo de una revisión vencida; la habilitación de piloto real permanece cerrada en **`HOLD_CLOSED`** ([PILOT-READINESS-ACT.md](../PILOT-READINESS-ACT.md)). La automatización RPETC (`pendiente`, [RPETC-HOMOLOGATION-GATE.md](../RPETC-HOMOLOGATION-GATE.md)) y la sincronización opcional (`limited-sync` solo estado local, [DISTRIBUTION-PROFILES.md](../DISTRIBUTION-PROFILES.md)) se habilitan por separado, y la firma bancaria permanece siempre fuera de Cotejo. Ninguna contribución necesita usar credenciales de clientes. No publiques información sensible en issues, PR ni comentarios. Consulta [SECURITY.md](../../SECURITY.md) y, si el canal privado no está disponible, espera a que se habilite antes de enviar detalles.

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
+import { assertRuntimeRole, withTenantTx } from '../../packages/db/src/client.js';
 
 /**
  * Issue #22 — Evidencia de cierre:
@@ -513,6 +514,583 @@ test.describe('Issue #22: Autonomous browser demonstration (2 firms, 3 entities,
       await rev1Context.close();
       await viewer2Context.close();
       await owner1Context.close();
+    } finally {
+      await runtimePool.end();
+      await authPool.end();
+      await adminPool.end();
+    }
+  });
+});
+
+test.describe('Issue #76: Multicompany reauthentication vs explicit final revision approval', () => {
+  test('separates preview/reauth/confirm/receipt across two companies and roles, enforces 0 decisions on reauth/cancel/RUT-switch/account-change/expiry, guards double-click, and shows local-only guidance without remote approval', async ({
+    browser,
+    baseURL,
+  }) => {
+    const serverOrigin = (baseURL ?? 'http://127.0.0.1:4100').replace(/\/$/, '');
+    const pg = loadPg();
+    const adminPool = new pg.Pool({ connectionString: ADMIN_URL });
+    const runtimePool = new pg.Pool({ connectionString: RUNTIME_URL });
+    const authPool = new pg.Pool({ connectionString: AUTH_URL });
+
+    const salt = Number.parseInt(crypto.randomBytes(3).toString('hex'), 16);
+    const suffix = crypto.randomBytes(4).toString('hex');
+    const password = 'CotejoReauth2026!';
+    const rawAccountNumber = '00998877665566';
+
+    const tenantId = crypto.randomUUID();
+    const entityLogistica = crypto.randomUUID();
+    const entityInmobiliaria = crypto.randomUUID();
+    const rutLogistica = makeUniqueRut(salt + 611);
+    const rutInmobiliaria = makeUniqueRut(salt + 722);
+    const supplierRut = makeUniqueRut(salt + 833);
+
+    const approverEmail = `pw-cfo-${suffix}@andino.test`;
+    const analystEmail = `pw-analyst-${suffix}@andino.test`;
+
+    async function signUpViaApi(email: string, name: string): Promise<string> {
+      const res = await fetch(`${serverOrigin}/api/auth/sign-up/email`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: serverOrigin },
+        body: JSON.stringify({ email, password, name }),
+      });
+      expect(res.status).toBe(200);
+      const data = (await res.json()) as { user: { id: string } };
+      return data.user.id;
+    }
+
+    async function assertPg17ForceRlsRuntime() {
+      // Hard Invariant #3: PG17 + non-superuser/non-bypassrls app_runtime + effective FORCE RLS
+      const verRes = await runtimePool.query<{ server_version_num: string }>(
+        `SHOW server_version_num`,
+      );
+      const versionNum = Number(verRes.rows[0]?.server_version_num ?? '0');
+      expect(versionNum, 'Expected PostgreSQL 17+').toBeGreaterThanOrEqual(170000);
+
+      const verifiedRole = await assertRuntimeRole(runtimePool, 'app_runtime');
+      expect(verifiedRole.currentUser).toBe('app_runtime');
+      expect(verifiedRole.sessionUser).toBe('app_runtime');
+
+      const requiredRlsTables = [
+        'obligations',
+        'obligation_ingestions',
+        'source_snapshots',
+        'assessments',
+        'assessment_evidence',
+        'decisions',
+        'payees',
+        'payee_accounts',
+        'payee_account_events',
+        'approval_step_up_challenges',
+        'approval_bindings',
+        'approval_binding_events',
+        'entity_sync_heartbeats',
+      ];
+      const rlsRes = await runtimePool.query<{
+        relname: string;
+        relrowsecurity: boolean;
+        relforcerowsecurity: boolean;
+      }>(
+        `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public'
+            AND c.relname = ANY($1::text[])`,
+        [requiredRlsTables],
+      );
+      expect(rlsRes.rows.map((r) => r.relname).sort()).toEqual([...requiredRlsTables].sort());
+      for (const row of rlsRes.rows) {
+        expect(row.relrowsecurity, `RLS disabled on ${row.relname}`).toBe(true);
+        expect(row.relforcerowsecurity, `FORCE RLS disabled on ${row.relname}`).toBe(true);
+      }
+    }
+
+    async function countDecisionsAndBindings(
+      legalEntityId: string,
+      obligationId: string,
+    ): Promise<{ decisions: number; bindings: number }> {
+      return withTenantTx(
+        runtimePool,
+        { tenantId, legalEntityId },
+        async (client) => {
+          const gucRes = await client.query<{ tid: string; eid: string }>(
+            `SELECT current_setting('app.tenant_id', true) AS tid,
+                    current_setting('app.legal_entity_id', true) AS eid`,
+          );
+          expect(gucRes.rows[0]).toEqual({ tid: tenantId, eid: legalEntityId });
+          const dRes = await client.query<{ c: string }>(
+            `SELECT count(*)::text AS c FROM decisions
+              WHERE tenant_id = $1 AND legal_entity_id = $2 AND obligation_id = $3`,
+            [tenantId, legalEntityId, obligationId],
+          );
+          const bRes = await client.query<{ c: string }>(
+            `SELECT count(*)::text AS c FROM approval_bindings
+              WHERE tenant_id = $1 AND legal_entity_id = $2 AND obligation_id = $3`,
+            [tenantId, legalEntityId, obligationId],
+          );
+          return {
+            decisions: Number(dRes.rows[0]?.c ?? '0'),
+            bindings: Number(bRes.rows[0]?.c ?? '0'),
+          };
+        },
+        { readOnly: true },
+      );
+    }
+
+    try {
+      await assertPg17ForceRlsRuntime();
+
+      // 1. Seed 2 synthetic companies under Grupo Andino
+      await adminPool.query(
+        `INSERT INTO tenants (id, name) VALUES ($1, 'Grupo Andino Sintetico')`,
+        [tenantId],
+      );
+      await adminPool.query(
+        `INSERT INTO legal_entities (tenant_id, id, legal_name, country_code)
+         VALUES
+           ($1, $2, 'Andino Logistica SpA', 'CL'),
+           ($1, $3, 'Andino Inmobiliaria Ltda', 'CL')`,
+        [tenantId, entityLogistica, entityInmobiliaria],
+      );
+      await adminPool.query(
+        `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+         VALUES
+           ($1, $2, $3, 'CL_RUT', $4),
+           ($1, $5, $6, 'CL_RUT', $7)`,
+        [
+          tenantId,
+          entityLogistica,
+          crypto.randomUUID(),
+          rutLogistica,
+          entityInmobiliaria,
+          crypto.randomUUID(),
+          rutInmobiliaria,
+        ],
+      );
+
+      const now = new Date();
+      const validUntil = new Date(now.getTime() + 18 * 60 * 60 * 1000);
+      const issuedAt = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
+      const windowStart = new Date(now.getTime() - 45 * 24 * 60 * 60 * 1000);
+
+      const obl4101 = crypto.randomUUID();
+      const obl4102 = crypto.randomUUID();
+      const obl4103 = crypto.randomUUID();
+      const obl5201 = crypto.randomUUID();
+      const payeeLogId = crypto.randomUUID();
+      const accountLogId = crypto.randomUUID();
+
+      // Seed Andino Logistica SpA via withTenantTx (app_runtime + FORCE RLS)
+      await withTenantTx(
+        runtimePool,
+        { tenantId, legalEntityId: entityLogistica },
+        async (client) => {
+          const snapRpetcLogId = crypto.randomUUID();
+          await client.query(
+            `INSERT INTO source_snapshots
+               (tenant_id, legal_entity_id, id, source, status, effective_at, valid_until, payload_sha256, window_start, window_end)
+             VALUES
+               ($1, $2, $3, 'sii_rcv', 'complete', $4, $5, $6, $11, $5),
+               ($1, $2, $7, 'sii_rpetc', 'complete', $4, $5, $8, $11, $5),
+               ($1, $2, $9, 'bank_feed', 'complete', $4, $5, $10, $11, $5)`,
+            [
+              tenantId,
+              entityLogistica,
+              crypto.randomUUID(),
+              now,
+              validUntil,
+              `pw76-rcv-log-${suffix}`,
+              snapRpetcLogId,
+              `pw76-rpetc-log-${suffix}`,
+              crypto.randomUUID(),
+              `pw76-bank-log-${suffix}`,
+              windowStart,
+            ],
+          );
+
+          await client.query(
+            `INSERT INTO payees
+               (id, tenant_id, legal_entity_id, issuer_rut, legal_name, provenance_source, provenance_ref, created_by_actor_id)
+             VALUES ($1, $2, $3, $4, 'Transportes Australes SpA', 'supplier_onboarding', 'onb-andino-01', 'analyst@andino.test')`,
+            [payeeLogId, tenantId, entityLogistica, supplierRut],
+          );
+          const accountFingerprint = crypto
+            .createHash('sha256')
+            .update(`001:checking:${rawAccountNumber}`)
+            .digest('hex');
+          await client.query(
+            `INSERT INTO payee_accounts
+               (id, tenant_id, legal_entity_id, payee_id, bank_code, account_type,
+                account_last4, account_fingerprint_sha256, currency, provenance_source, provenance_ref, proposed_by_actor_id)
+             VALUES ($1, $2, $3, $4, '001', 'checking', '5566', $5, 'CLP', 'bank_confirmation', 'cert-andino-01', 'analyst@andino.test')`,
+            [accountLogId, tenantId, entityLogistica, payeeLogId, accountFingerprint],
+          );
+          await client.query(
+            `INSERT INTO payee_account_events
+               (id, tenant_id, legal_entity_id, payee_id, account_id, event_type,
+                verification_channel, verification_ref, valid_until, actor_id, actor_is_human, reason_code)
+             VALUES
+               ($1, $2, $3, $4, $5, 'proposed', NULL, NULL, NULL, 'analyst@andino.test', true, 'PROPOSED'),
+               ($6, $2, $3, $4, $5, 'verified', 'known_callback', 'cb-andino-01', $7, 'controller@andino.test', true, 'VERIFIED')`,
+            [
+              crypto.randomUUID(),
+              tenantId,
+              entityLogistica,
+              payeeLogId,
+              accountLogId,
+              crypto.randomUUID(),
+              new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000),
+            ],
+          );
+
+          for (const inv of [
+            { id: obl4101, folio: '4101', amount: 1_250_000 },
+            { id: obl4102, folio: '4102', amount: 980_000 },
+            { id: obl4103, folio: '4103', amount: 740_000 },
+          ]) {
+            await client.query(
+              `INSERT INTO obligations
+                 (tenant_id, legal_entity_id, id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at)
+               VALUES ($1, $2, $3, $4, $5, 'dte_33', $6, $7, $7)`,
+              [tenantId, entityLogistica, inv.id, supplierRut, inv.folio, inv.amount, issuedAt],
+            );
+            await client.query(
+              `INSERT INTO obligation_ingestions
+                 (tenant_id, legal_entity_id, id, obligation_id, source, raw_hash, is_duplicate, issuer_name)
+               VALUES ($1, $2, $3, $4, 'sii_rcv_csv', $5, false, 'Transportes Australes SpA')`,
+              [
+                tenantId,
+                entityLogistica,
+                crypto.randomUUID(),
+                inv.id,
+                `pw76-hash-${inv.folio}-${suffix}`,
+              ],
+            );
+            const assId = crypto.randomUUID();
+            await client.query(
+              `INSERT INTO assessments
+                 (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at)
+               VALUES ($1, $2, $3, $4, 'cl.sii.rpetc_cession', 'clean', 'NO_CESSION_FOUND', 'Sin cesiones vigentes', $5, $6)`,
+              [tenantId, entityLogistica, assId, inv.id, validUntil, now],
+            );
+            await client.query(
+              `INSERT INTO assessment_evidence
+                 (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
+               VALUES ($1, $2, $3, $4, NULL)`,
+              [tenantId, entityLogistica, assId, snapRpetcLogId],
+            );
+          }
+        },
+        { serializeEntityWrites: true },
+      );
+
+      // Seed Andino Inmobiliaria Ltda via withTenantTx & verify effective cross-entity FORCE RLS isolation
+      await withTenantTx(
+        runtimePool,
+        { tenantId, legalEntityId: entityInmobiliaria },
+        async (client) => {
+          // Verify FORCE RLS blocks reading entityLogistica's obligation from entityInmobiliaria scope
+          const leakedRes = await client.query<{ id: string }>(
+            `SELECT id FROM obligations WHERE id = $1`,
+            [obl4101],
+          );
+          expect(leakedRes.rows).toHaveLength(0);
+
+          await client.query(
+            `INSERT INTO source_snapshots
+               (tenant_id, legal_entity_id, id, source, status, effective_at, valid_until, payload_sha256, window_start, window_end)
+             VALUES
+               ($1, $2, $3, 'sii_rcv', 'complete', $4, $5, $6, $11, $5),
+               ($1, $2, $7, 'sii_rpetc', 'complete', $4, $5, $8, $11, $5),
+               ($1, $2, $9, 'bank_feed', 'complete', $4, $5, $10, $11, $5)`,
+            [
+              tenantId,
+              entityInmobiliaria,
+              crypto.randomUUID(),
+              now,
+              validUntil,
+              `pw76-rcv-inm-${suffix}`,
+              crypto.randomUUID(),
+              `pw76-rpetc-inm-${suffix}`,
+              crypto.randomUUID(),
+              `pw76-bank-inm-${suffix}`,
+              windowStart,
+            ],
+          );
+          await client.query(
+            `INSERT INTO obligations
+               (tenant_id, legal_entity_id, id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at)
+             VALUES ($1, $2, $3, $4, '5201', 'dte_33', 2400000, $5, $5)`,
+            [tenantId, entityInmobiliaria, obl5201, supplierRut, issuedAt],
+          );
+          await client.query(
+            `INSERT INTO obligation_ingestions
+               (tenant_id, legal_entity_id, id, obligation_id, source, raw_hash, is_duplicate, issuer_name)
+             VALUES ($1, $2, $3, $4, 'sii_rcv_csv', $5, false, 'Constructora Austral SpA')`,
+            [tenantId, entityInmobiliaria, crypto.randomUUID(), obl5201, `pw76-hash-5201-${suffix}`],
+          );
+          await client.query(
+            `INSERT INTO assessments
+               (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at)
+             VALUES ($1, $2, $3, $4, 'cl.sii.rpetc_cession', 'clean', 'NO_CESSION_FOUND', 'Sin cesiones vigentes', $5, $6)`,
+            [tenantId, entityInmobiliaria, crypto.randomUUID(), obl5201, validUntil, now],
+          );
+          await client.query(
+            `INSERT INTO entity_sync_heartbeats
+               (id, tenant_id, legal_entity_id, device_id, device_state, last_sync_at, reported_by_actor_id)
+             VALUES ($1, $2, $3, 'pc-inmobiliaria-01', 'device_offline', $4, 'pw-seed')`,
+            [crypto.randomUUID(), tenantId, entityInmobiliaria, new Date(now.getTime() - 1_800_000)],
+          );
+        },
+        { serializeEntityWrites: true },
+      );
+
+      // 2. Register 2 distinct roles: CFO approver (both entities) & Analyst reviewer (Logistica only, no approve)
+      const approverId = await signUpViaApi(approverEmail, 'CFO Andino');
+      const analystId = await signUpViaApi(analystEmail, 'Analista Andino');
+      await authPool.query(
+        `INSERT INTO tenant_memberships (id, user_id, tenant_id, legal_entity_id, role)
+         VALUES
+           ($1, $2, $3, $4, 'cfo'),
+           ($5, $2, $3, $6, 'cfo'),
+           ($7, $8, $3, $4, 'analyst')`,
+        [
+          crypto.randomUUID(),
+          approverId,
+          tenantId,
+          entityLogistica,
+          crypto.randomUUID(),
+          entityInmobiliaria,
+          crypto.randomUUID(),
+          analystId,
+        ],
+      );
+
+      // 3. Role boundary check: Analyst sees Factura 4101 but CANNOT approve
+      const analystCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const analystPage = await analystCtx.newPage();
+      await signInInBrowser(analystPage, analystEmail, password);
+      await expect(analystPage.getByTestId('mc-active-entity')).toContainText('Andino Logistica SpA');
+      await expect(analystPage.getByTestId('mc-item-4101')).toContainText(
+        'Confirmación bloqueada: ROLE_CANNOT_APPROVE',
+      );
+      await expect(analystPage.getByTestId('mc-open-approval-preview-4101')).toHaveCount(0);
+      await analystCtx.close();
+
+      // 4. Approver flow across Andino Logistica SpA & Andino Inmobiliaria Ltda
+      const approverCtx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+      const page = await approverCtx.newPage();
+      const pageErrors: string[] = [];
+      page.on('pageerror', (err) => pageErrors.push(err.message));
+
+      await signInInBrowser(page, approverEmail, password);
+
+      // Ensure we start on Andino Logistica SpA
+      const activeText = await page.getByTestId('mc-active-entity').textContent();
+      if (!activeText?.includes('Andino Logistica SpA')) {
+        await page
+          .getByTestId(`portfolio-rut-${rutLogistica}`)
+          .getByRole('button', { name: 'Cambiar a este RUT' })
+          .click();
+        await expect(page.getByTestId('mc-active-entity')).toContainText('Andino Logistica SpA');
+      }
+
+      // --- Scenario A: Preview -> Reauth alone leaves 0 decisions -> Cancel leaves 0 decisions ---
+      await page.getByTestId('mc-open-approval-preview-4101').click();
+      await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'preview');
+      await expect(page.getByTestId('mc-approval-company')).toContainText('Andino Logistica SpA');
+      await expect(page.getByTestId('mc-approval-company')).toContainText(rutLogistica);
+      await expect(page.getByTestId('mc-approval-document')).toContainText('Folio 4101');
+      await expect(page.getByTestId('mc-approval-amount')).toContainText('$1.250.000');
+      await expect(page.getByTestId('mc-approval-beneficiary')).toContainText(
+        'Transportes Australes SpA',
+      );
+      await expect(page.getByTestId('mc-approval-account')).toContainText('Banco 001');
+      await expect(page.getByTestId('mc-approval-account')).toContainText('••••5566');
+      await expect(page.getByTestId('mc-approval-account')).toContainText('Verificada');
+      await expect(page.getByTestId('mc-approval-validity')).not.toBeEmpty();
+      const previewRevisionId = (
+        await page.getByTestId('mc-approval-revision').textContent()
+      )?.trim();
+      expect(previewRevisionId).toMatch(/^rev_[0-9a-f]{64}$/);
+      // Raw account number MUST NEVER appear anywhere in DOM
+      await expect(page.locator('body')).not.toContainText(rawAccountNumber);
+
+      // Step 2: Reauthentication (identity check ONLY)
+      await page.getByTestId('mc-approval-start-reauth').click();
+      await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'reauth');
+      await expect(page.getByTestId('mc-approval-reauth-notice')).toContainText('0 decisiones');
+      await page.getByTestId('mc-approval-reauth-password').fill(password);
+      await page.getByTestId('mc-approval-submit-reauth').click();
+
+      // Reaches explicit confirmation stage — STILL 0 decisions recorded!
+      await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'confirm');
+      await expect(page.getByTestId('mc-approval-confirm-notice')).toContainText(
+        'Aún 0 decisiones registradas',
+      );
+      expect(await countDecisionsAndBindings(entityLogistica, obl4101)).toEqual({
+        decisions: 0,
+        bindings: 0,
+      });
+
+      // Zero auth proofs / passwords in browser storage
+      const storageDump = await page.evaluate(() => ({
+        local: JSON.stringify(window.localStorage),
+        session: JSON.stringify(window.sessionStorage),
+      }));
+      expect(storageDump.local).not.toContain(password);
+      expect(storageDump.session).not.toContain(password);
+      expect(storageDump.local).not.toContain('reauthProof');
+      expect(storageDump.session).not.toContain('reauthProof');
+
+      // Cancel mid-flow -> clears transient state and keeps 0 decisions
+      await page.getByTestId('mc-approval-cancel').click();
+      await expect(page.getByTestId('mc-approval-flow')).toHaveCount(0);
+      await expect(page.getByTestId('mc-approval-invalidated')).toHaveAttribute(
+        'data-reason',
+        'CANCELLED',
+      );
+      expect(await countDecisionsAndBindings(entityLogistica, obl4101)).toEqual({
+        decisions: 0,
+        bindings: 0,
+      });
+
+      // --- Scenario B: RUT switch mid-flow clears transient state + Local-only policy guidance on Company 2 ---
+      await page.getByTestId('mc-open-approval-preview-4101').click();
+      await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'preview');
+      await page.getByTestId('mc-approval-start-reauth').click();
+      await page.getByTestId('mc-approval-reauth-password').fill(password);
+      await page.getByTestId('mc-approval-submit-reauth').click();
+      await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'confirm');
+
+      // Switch RUT to Andino Inmobiliaria Ltda mid-flow
+      await page
+        .getByTestId(`portfolio-rut-${rutInmobiliaria}`)
+        .getByRole('button', { name: 'Cambiar a este RUT' })
+        .click();
+      await expect(page.getByTestId('mc-active-entity')).toContainText('Andino Inmobiliaria Ltda');
+      await expect(page.getByTestId('mc-approval-flow')).toHaveCount(0);
+      await expect(page.getByTestId('mc-approval-invalidated')).toHaveAttribute(
+        'data-reason',
+        'ENTITY_SWITCHED',
+      );
+      expect(await countDecisionsAndBindings(entityLogistica, obl4101)).toEqual({
+        decisions: 0,
+        bindings: 0,
+      });
+
+      // On Andino Inmobiliaria Ltda (device_offline), local confirmation guidance is shown WITHOUT any remote approval button
+      await expect(page.getByTestId('mc-device-state')).toContainText('Equipo local apagado');
+      await expect(page.getByTestId('mc-local-confirmation-guidance')).toContainText(
+        'Confirmación local requerida',
+      );
+      await expect(page.getByTestId('mc-local-confirmation-guidance')).toContainText(
+        'Andino Inmobiliaria Ltda',
+      );
+      await expect(page.getByTestId('mc-open-approval-preview-5201')).toHaveCount(0);
+      await expect(page.getByTestId('mc-approval-confirm-btn')).toHaveCount(0);
+
+      // --- Scenario C: Explicit confirmation with double-click guard records EXACTLY 1 decision ---
+      await page
+        .getByTestId(`portfolio-rut-${rutLogistica}`)
+        .getByRole('button', { name: 'Cambiar a este RUT' })
+        .click();
+      await expect(page.getByTestId('mc-active-entity')).toContainText('Andino Logistica SpA');
+
+      let confirmPostCount = 0;
+      await page.route('**/api/approvals/confirm', async (route) => {
+        confirmPostCount += 1;
+        await route.continue();
+      });
+
+      await page.getByTestId('mc-open-approval-preview-4101').click();
+      await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'preview');
+      await page.getByTestId('mc-approval-start-reauth').click();
+      await page.getByTestId('mc-approval-reauth-password').fill(password);
+      await page.getByTestId('mc-approval-submit-reauth').click();
+      await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'confirm');
+
+      // Double-click confirmation button rapidly
+      const confirmBtn = page.getByTestId('mc-approval-confirm-btn');
+      await confirmBtn.dblclick();
+
+      await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'receipt');
+      await expect(page.getByTestId('mc-approval-receipt')).toContainText(
+        'Aprobación confirmada por el servidor',
+      );
+      await expect(page.getByTestId('mc-receipt-revision-id')).toHaveText(previewRevisionId!);
+      expect(confirmPostCount).toBe(1);
+      expect(await countDecisionsAndBindings(entityLogistica, obl4101)).toEqual({
+        decisions: 1,
+        bindings: 1,
+      });
+      await page.unroute('**/api/approvals/confirm');
+      await page.getByTestId('mc-approval-close').click();
+
+      // --- Scenario D: Challenge expiration clears transient state & requires fresh review ---
+      await page.route('**/api/approvals/step-up', async (route) => {
+        const res = await route.fetch();
+        const json = (await res.json()) as Record<string, unknown>;
+        json.expiresAt = new Date(Date.now() + 1500).toISOString();
+        await route.fulfill({ response: res, json });
+      });
+
+      await page.getByTestId('mc-open-approval-preview-4102').click();
+      await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'preview');
+      await page.getByTestId('mc-approval-start-reauth').click();
+      await page.getByTestId('mc-approval-reauth-password').fill(password);
+      await page.getByTestId('mc-approval-submit-reauth').click();
+      await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'confirm');
+
+      // Wait for challenge TTL to expire -> transient state clears automatically
+      await expect(page.getByTestId('mc-approval-invalidated')).toHaveAttribute(
+        'data-reason',
+        'CHALLENGE_EXPIRED',
+      );
+      await expect(page.getByTestId('mc-approval-flow')).toHaveCount(0);
+      expect(await countDecisionsAndBindings(entityLogistica, obl4102)).toEqual({
+        decisions: 0,
+        bindings: 0,
+      });
+      await page.unroute('**/api/approvals/step-up');
+
+      // --- Scenario E: Account revocation mid-flow rejects stale confirm & clears transient state ---
+      await page.getByTestId('mc-open-approval-preview-4103').click();
+      await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'preview');
+      await page.getByTestId('mc-approval-start-reauth').click();
+      await page.getByTestId('mc-approval-reauth-password').fill(password);
+      await page.getByTestId('mc-approval-submit-reauth').click();
+      await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'confirm');
+
+      // Mutate destination account in PG17 via withTenantTx (revoke verified account) while user sits on Confirm step
+      await withTenantTx(
+        runtimePool,
+        { tenantId, legalEntityId: entityLogistica },
+        async (client) => {
+          await client.query(
+            `INSERT INTO payee_account_events
+               (id, tenant_id, legal_entity_id, payee_id, account_id, event_type,
+                actor_id, actor_is_human, reason_code)
+             VALUES ($1, $2, $3, $4, $5, 'revoked', 'controller@andino.test', true, 'ACCOUNT_REVOKED_MID_REVIEW')`,
+            [crypto.randomUUID(), tenantId, entityLogistica, payeeLogId, accountLogId],
+          );
+        },
+        { serializeEntityWrites: true },
+      );
+
+      await page.getByTestId('mc-approval-confirm-btn').click();
+      await expect(page.getByTestId('mc-approval-flow')).toHaveCount(0);
+      await expect(page.getByTestId('mc-approval-invalidated')).toHaveAttribute(
+        'data-reason',
+        'ACCOUNT_OR_EVIDENCE_CHANGED',
+      );
+      expect(await countDecisionsAndBindings(entityLogistica, obl4103)).toEqual({
+        decisions: 0,
+        bindings: 0,
+      });
+
+      expect(pageErrors).toEqual([]);
+      await approverCtx.close();
     } finally {
       await runtimePool.end();
       await authPool.end();

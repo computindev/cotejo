@@ -22,6 +22,7 @@ import {
   findPaymentBatchByIdempotencyKey,
   findPendingUnapprovedProposalInTx,
   findUncertainExportedObligationsInTx,
+  getBatchProposal,
   getBatchProposalInTx,
   getExportedBatchReceiptAndLifecycleInTx,
   getPaymentBatchInTx,
@@ -530,6 +531,14 @@ export function registerBatchRoutes(app: CotejoHono, { pool }: { pool: pg.Pool }
       Number.isFinite(parsed) ? parsed : 50,
     );
     return c.json({ count: proposals.length, proposals });
+  });
+
+  app.get('/api/payment-batches/proposals/:id', async (c) => {
+    const proposalId = UuidParamSchema.safeParse(c.req.param('id'));
+    if (!proposalId.success) return c.json({ error: 'INVALID_PROPOSAL_ID' }, 400);
+    const { scope } = c.get('session');
+    const proposal = await getBatchProposal(pool, scope, proposalId.data);
+    return proposal ? c.json(proposal) : c.json({ error: 'BATCH_PROPOSAL_NOT_FOUND' }, 404);
   });
 
   app.post(

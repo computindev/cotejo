@@ -1,10 +1,18 @@
 # Cotejo 2027–2029
 
-**Chile · 28 de diciembre de 2026 · Propuesta abierta**
+**Chile · Visión 2027–2029 · Propuesta abierta trazada al estado vigente**
 
-[Plan de trabajo](https://github.com/computindev/cotejo/issues/2) · [Contribuir en paralelo](./trabajo-en-paralelo.md) · [Arquitectura de seguridad](./seguridad.md) · [Contrato del SII](./sii-rpetc.md)
+[Índice de documentación](../INDEX.md) · [Acta de habilitación (`HOLD_CLOSED`)](../PILOT-READINESS-ACT.md) · [Perfiles de distribución](../DISTRIBUTION-PROFILES.md) · [Matriz de archivos](../FILE-COVERAGE-COMPATIBILITY.md) · [Arquitectura de seguridad](./seguridad.md) · [Contrato del SII](./sii-rpetc.md) · [Contribuir en paralelo](./trabajo-en-paralelo.md) · [Plan de trabajo](https://github.com/computindev/cotejo/issues/2)
 
-Este documento describe el producto que queremos construir. Los plazos son orientativos. Los ejemplos son ficticios. Las garantías de seguridad requieren pruebas de la versión distribuida y de su operación.
+Este documento describe el producto que queremos construir a mediano y largo plazo. Los plazos son orientativos y los ejemplos son ficticios. **Estado real vigente en el repositorio:** demo local autónoma con datos sintéticos (`self-hosted`), piloto cerrado en **`HOLD_CLOSED`** (`MISSING_INDEPENDENT_BOUNDARY_REVIEW`, `0/6` revisiones humanas independientes; [PILOT-READINESS-ACT.md](../PILOT-READINESS-ACT.md)), formatos de archivo en **`uncorroborated_disabled`** para piloto real ([FILE-COVERAGE-COMPATIBILITY.md](../FILE-COVERAGE-COMPATIBILITY.md)), `limited-sync` solo estado local sin transporte ([DISTRIBUTION-PROFILES.md](../DISTRIBUTION-PROFILES.md)), consulta RPETC automática **`pendiente` / `fixture_only`** ([RPETC-HOMOLOGATION-GATE.md](../RPETC-HOMOLOGATION-GATE.md)) y **firma bancaria siempre fuera de Cotejo**.
+
+| Superficie | Estado real hoy | Verificador | Límite / decisión vigente | Enlace |
+| --- | --- | --- | --- | --- |
+| Flujo autónomo por archivos (`self-hosted`) + bóveda local opcional | Demo local sintética | `pnpm --filter @cotejo/adapters test src/cycles/four-file-cycles.test.ts` | Formatos reales `uncorroborated_disabled`; `sii_rpetc` exige `downloadedAt`, RCV/cartola usan fecha de carga | [FILE-COVERAGE-COMPATIBILITY.md](../FILE-COVERAGE-COMPATIBILITY.md) |
+| Habilitación de piloto (`0.1.0-pilot-rc1`) | **Cerrada (`HOLD_CLOSED`)** | `pnpm verify:autonomous-exit` | `0/6` revisiones humanas independientes firmadas | [PILOT-READINESS-ACT.md](../PILOT-READINESS-ACT.md) |
+| Artefacto aislado (`limited-sync`) | Solo estado local | `pnpm build:limited-sync && pnpm verify:profiles` | Solo `GET /`, `GET /api/health`, `preflight.cjs`; sin bóveda ni envío | [DISTRIBUTION-PROFILES.md](../DISTRIBUTION-PROFILES.md) |
+| Consulta RPETC automática y pull adapters | **Cerrada / `pendiente`** (`fixture_only`) | `pnpm verify:rpetc-homologation` · `pnpm verify:catalog` | `automaticChannelEnabled: false`, `UNK-RPETC-01..05` abiertas | [RPETC-HOMOLOGATION-GATE.md](../RPETC-HOMOLOGATION-GATE.md) |
+| Guía móvil (`/guia`) y protocolo `cotejo.open_sync.v1` | Demo local sintética / simulado sin red | `pnpm test:browser -- tests/e2e/mobile-guided-review.spec.ts` | `0/5` sesiones humanas en `/guia`; sin nube en vivo; firma bancaria fuera de Cotejo | [MOBILE-GUIDED-REVIEW-USABILITY.md](../MOBILE-GUIDED-REVIEW-USABILITY.md) · [OPEN-SYNC-PROTOCOL.md](../OPEN-SYNC-PROTOCOL.md) |
 
 ## ¿Todavía corresponde pagar esta factura?
 
@@ -64,8 +72,8 @@ Un operador puede ofrecer alojamiento y asistencia. La verificación local, el a
 
 El objetivo es que el servicio gestionado nunca pida ni reciba claves bancarias o tributarias, certificados de cliente, claves privadas, cookies de sesión ni tokens de acceso o renovación de los proveedores del cliente.
 
-> **Cambio necesario antes de ofrecer esta garantía**
-> El servidor actual admite material secreto cuando se configura la bóveda. Cifrarlo después de recibirlo sigue siendo custodia. En la edición gestionada hay que excluir las rutas, las pantallas de alta y los permisos de bóveda desde la compilación y el despliegue.
+> **Estado actual de separación por perfil ([DISTRIBUTION-PROFILES.md](../DISTRIBUTION-PROFILES.md))**
+> El perfil autónomo `self-hosted` conserva el flujo local por archivos y la bóveda local opcional. El artefacto separado `limited-sync` (`pnpm build:limited-sync`, verificado por `pnpm verify:profiles`) ya excluye desde la compilación las rutas, formularios, adaptadores y permisos de bóveda, así como archivos, sesiones y transporte remoto: solo expone estado local (`GET /`, `GET /api/health` y `preflight.cjs`). No existe un servicio gestionado en vivo habilitado (`HOLD_CLOSED` en [PILOT-READINESS-ACT.md](../PILOT-READINESS-ACT.md)).
 
 **1   Archivo autorizado**
 
@@ -121,8 +129,8 @@ Cotejo es la fuente de hechos financieros, reglas y decisiones. El agente se lim
 
 - **Permisos**. Un intermediario local comprueba la operación y el destino. El agente recibe un resultado limitado y jamás un secreto ni una herramienta genérica de firma.
 - **Memoria**. Guardar referencias autorizadas, revisión, motivos y la próxima tarea. Al retomar, consultar el estado actual. Si falta una restricción indispensable, suspender la acción. Una conversación pasada no autoriza un cambio de beneficiario.
-- **Continuidad**. Evaluar Pi Durable como coordinador opcional. Persistir intención, estado y resultado de cada operación fuera del contexto del modelo. Conciliar lo incierto antes de repetir.
-- **Movilidad**. Evaluar Pi Roam en un entorno desechable, con ejemplos ficticios, aislado del conector, de certificados y de bases reales. La revisión móvil del producto no debe depender de instalarlo.
+- **Continuidad**. El ejecutor determinístico local y el adaptador opcional de Pi Durable ya están especificados con memoria mínima y revalidación en vivo ([RESUMABLE-INVESTIGATIONS.md](../RESUMABLE-INVESTIGATIONS.md)). Persistir intención, estado y resultado de cada operación fuera del contexto del modelo. Conciliar lo incierto antes de repetir.
+- **Movilidad**. La evaluación aislada de Pi Roam quedó en decisión **`postpone`** (`PI_ROAM_INTEGRATION_ENABLED = false`, [PI-ROAM-EVALUATION.md](../PI-ROAM-EVALUATION.md)). La demostración móvil local `/guia` funciona de forma autocontenida con datos sintéticos y sin instalar Pi Roam (`0/5` sesiones humanas ejecutadas; [MOBILE-GUIDED-REVIEW-USABILITY.md](../MOBILE-GUIDED-REVIEW-USABILITY.md)).
 
 > **Ejemplo de recuperación**
 > Si el agente se interrumpe a las 09:00 y vuelve al mediodía, muestra el lote corregido de $17.150.000. Si perdió permiso, ya no recibe los detalles. Si se desconoce el resultado de una operación anterior, queda pendiente de conciliación.
@@ -182,16 +190,18 @@ La primera meta es poder repetir una revisión completa por archivos con datos f
 
 ### Definir qué significa «lista»
 
-La [base revisada](https://github.com/computindev/cotejo/tree/53bf57d6a0d726920c790e51e0d1235287ee0b73) ya tiene controles financieros, semáforo, aprobación y exportación. El [PR de archivos](https://github.com/computindev/cotejo/pull/1) propone ampliar la cobertura mensual. Los adaptadores automáticos registrados para RCV y Banco de Chile usan datos de prueba. La consulta oficial de cesiones requiere su propio adaptador.
+El repositorio ya integra controles financieros, semáforo, aprobación vinculada, exportación fail-closed y la cobertura mensual por archivos incorporada a partir del [PR #1](https://github.com/computindev/cotejo/pull/1) (ya fusionado) y formalizada en la [matriz de compatibilidad y cobertura](../FILE-COVERAGE-COMPATIBILITY.md), donde todos los formatos reales siguen en `uncorroborated_disabled` hasta corroboración privada autorizada. Los adaptadores pull registrados para RCV y Banco de Chile (`SiiPullAdapter`, `BancoChileProvider`) permanecen en `fixture_only`, y la consulta automática de cesiones RPETC continúa deshabilitada (`automaticChannelEnabled: false`, estado `pendiente` en [RPETC-HOMOLOGATION-GATE.md](../RPETC-HOMOLOGATION-GATE.md)).
 
 > **Separar tres preguntas en el producto**
-> ¿El control de cesiones está vigente? ¿Se pudo comprobar si ya se pagó? ¿Quién aprobó esta versión exacta? Para una nómina verificada exigiría evidencia completa y vigente en todos los controles obligatorios. Ante un vacío, indicar el documento preciso que falta.
+> ¿El control de cesiones está vigente? ¿Se pudo comprobar si ya se pagó? ¿Quién aprobó esta versión exacta? Para una nómina verificada se exige evidencia completa y vigente en todos los controles obligatorios. Ante un vacío, se indica el documento preciso que falta.
 
 ### Ensayar cuatro ciclos por archivos
 
-En el primer ciclo se importa el registro de compras, la evidencia de cesiones y las cartolas. En el segundo falta un periodo. En el tercero llega una cesión después de aprobar y, en el cuarto, se corrige el expediente. Cada ciclo debe mostrar la fuente, el corte y el siguiente paso. Un archivo antiguo no debe recuperar vigencia al volver a cargarlo. Es un requisito pendiente: `POST /api/ingest/rpetc` todavía calcula el vencimiento desde la solicitud, no desde la descarga acreditada.
+En el primer ciclo se importa el registro de compras, la evidencia de cesiones y las cartolas. En el segundo falta un periodo. En el tercero llega una cesión después de aprobar y, en el cuarto, se corrige el expediente. Cada ciclo muestra la fuente, el corte y el siguiente paso; el ensayo sintético reproducible ya está implementado offline y E2E en [FOUR-SYNTHETIC-FILE-CYCLES.md](../FOUR-SYNTHETIC-FILE-CYCLES.md).
 
-Vincular cada factura al beneficiario y al maestro de cuentas verificado. Comprobar un cambio de destinatario por un canal independiente. Detener toda la nómina si falta evidencia obligatoria o si cambia una condición material de la revisión.
+Un archivo antiguo de cesiones no recupera vigencia al volver a cargarlo: tanto `POST /api/ingest/rpetc` como `POST /api/uploads/commit` (para `sii_rpetc`) ya exigen la fecha de descarga atestiguada (`downloadedAt`, máx. 24h) y degradan reimportaciones de bytes previos (`RPETC_REIMPORTED_PAYLOAD`). En cambio, las cargas manuales de las demás fuentes (`sii_rcv` y `bank_feed`) registran actualmente la fecha de carga/ingesta del servidor (`effective_at = now`), distinción que se mantiene explícita mientras la habilitación de piloto siga en `HOLD_CLOSED` ([PILOT-READINESS-ACT.md](../PILOT-READINESS-ACT.md)).
+
+Vincular cada factura al beneficiario y al maestro de cuentas verificado. Comprobar un cambio de destinatario por un canal independiente. Detener toda la nómina si falta evidencia obligatoria o si cambia una condición material de la revisión. La firma bancaria permanece fuera de Cotejo.
 
 > **Prueba de aceptación**  
 > Un tercero puede reproducir los cuatro ciclos sin cuenta alojada ni conexión a un proveedor. Ningún lote con evidencia obligatoria ausente se exporta. La prueba no instruye pagos.
@@ -230,7 +240,9 @@ Replicar una plantilla de revisión entre empresas con autorización independien
 
 ### Un comprobante que viaja entre sistemas
 
-El ERP recibe una revisión con su evidencia mínima. Un estudio puede revisarla sin recibir toda la cartola. Antes de usarla, consulta estado y vigencia con permiso actual. Para terceros, diseñar una verificación independiente. El HMAC del paquete de auditoría actual requiere un secreto compartido y por sí solo no ofrece esa verificación pública.
+El ERP recibe una revisión con su evidencia mínima y un estudio puede verificarla sin recibir la cartola completa. Cotejo separa explícitamente dos artefactos distintos:
+- **Comprobante portable y verificable de revisión (`cotejo.review_receipt.v1`, [VERIFIABLE-REVIEW-RECEIPT.md](../VERIFIABLE-REVIEW-RECEIPT.md)):** firma asimétrica Ed25519 verificable 100% offline contra un registro de claves públicas del emisor, sin entregar archivos fuente ni secretos HMAC; separa integridad/procedencia local de la consulta autenticada de vigencia (`GET /api/review-receipts/status`) y fija siempre `mayAuthorizePayment: false`.
+- **Paquete histórico interno de auditoría (`cotejo.audit_bundle.v1`):** exportación bitemporal interna firmada con secreto compartido `HMAC-SHA256` (`packages/db/src/audit-bundle.ts`) para respaldo interno, correlacionable desde un comprobante portable mediante `auditBundleRef` sin revelar el secreto HMAC.
 
 ### Revisar ingresos omitidos
 

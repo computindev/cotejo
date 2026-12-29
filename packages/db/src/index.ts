@@ -3,6 +3,7 @@ export * from './provenance.js';
 export * from './bitemporal-repo.js';
 export * from './policy-repo.js';
 export * from './auth-repo.js';
+export * from './bank-evidence-projection.js';
 export * from './reconciliation-repo.js';
 export * from './bank-payment-review-repo.js';
 export * from './batch-reconciliation-repo.js';

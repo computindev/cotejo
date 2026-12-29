@@ -8,6 +8,7 @@ import {
   LIGHT_COPY,
   STATE_COPY,
   describeError,
+  explainReadiness,
   formatClp,
   formatWhen,
 } from '../copy-es';
@@ -81,7 +82,7 @@ function ReviewCard({ token, review }: { token: string; review: DraftReview }) {
         <span aria-hidden="true">{LIGHT_COPY[readiness.light].icon}</span>{' '}
         {STATE_COPY[readiness.state].label}
       </h1>
-      <p>{STATE_COPY[readiness.state].explain}</p>
+      <p>{explainReadiness(readiness)}</p>
 
       <dl className="fact-list">
         <dt>Proveedor</dt>

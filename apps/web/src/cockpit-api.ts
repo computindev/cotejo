@@ -29,6 +29,46 @@ export const ReadinessStateSchema = z.enum([
 ]);
 export type ReadinessState = z.infer<typeof ReadinessStateSchema>;
 
+export const ReadinessCheckSchema = z.enum(['ok', 'missing', 'review', 'conflict']);
+export type ReadinessCheck = z.infer<typeof ReadinessCheckSchema>;
+
+export const ReadinessChecksSchema = z.object({
+  cession: ReadinessCheckSchema,
+  creditNotes: ReadinessCheckSchema,
+  bank: ReadinessCheckSchema,
+  duplicate: ReadinessCheckSchema,
+  approval: ReadinessCheckSchema,
+});
+export type ReadinessChecks = z.infer<typeof ReadinessChecksSchema>;
+export type ReadinessControl = keyof ReadinessChecks;
+
+const BankPaymentSummarySchema = z.object({
+  id: z.string(),
+  postedAt: z.string(),
+  amountClp: z.number(),
+  description: z.string(),
+});
+export type BankPaymentSummary = z.infer<typeof BankPaymentSummarySchema>;
+
+/** Were the purchases of every month since the issue date loaded? */
+const PurchasesCoverageSchema = z.discriminatedUnion('covered', [
+  z.object({ covered: z.literal(true), validUntil: z.string() }),
+  z.object({
+    covered: z.literal(false),
+    months: z.array(z.string()),
+    monthsEs: z.string(),
+    messageEs: z.string(),
+  }),
+]);
+export type PurchasesCoverage = z.infer<typeof PurchasesCoverageSchema>;
+
+/** Do the bank statements cover every day needed, in every account? Days are `YYYY-MM-DD`. */
+const BankCoverageSchema = z.discriminatedUnion('covered', [
+  z.object({ covered: z.literal(true), validUntil: z.string(), through: z.string() }),
+  z.object({ covered: z.literal(false), gap: z.string(), messageEs: z.string() }),
+]);
+export type BankCoverage = z.infer<typeof BankCoverageSchema>;
+
 const CoverageSnapshotSchema = z
   .object({
     status: z.enum(['complete', 'partial', 'failed']),
@@ -43,6 +83,7 @@ const CoverageSchema = z.object({
   sii_rcv: CoverageSnapshotSchema,
   sii_rpetc: CoverageSnapshotSchema,
   bank_feed: CoverageSnapshotSchema,
+  purchases: PurchasesCoverageSchema.optional(),
 });
 export type Coverage = z.infer<typeof CoverageSchema>;
 
@@ -89,6 +130,11 @@ export const SemaforoItemSchema = z.object({
     netPayableClp: z.number(),
     outstandingClp: z.number(),
     blockers: z.array(z.string()),
+    checks: ReadinessChecksSchema,
+    ambiguousBankPayments: z.array(BankPaymentSummarySchema).optional(),
+    bankCoverage: BankCoverageSchema.optional(),
+    purchasesCoverage: PurchasesCoverageSchema.optional(),
+    purchasesHold: z.string().nullable().optional(),
     validUntil: z.string().nullable(),
   }),
 });
@@ -104,6 +150,9 @@ export const SemaforoResponseSchema = z.object({
   evaluatedAt: z.string(),
   coverage: CoverageSchema,
   rpetcPeriods: z.array(RpetcPeriodSchema),
+  bankCoverage: BankCoverageSchema.optional(),
+  purchasesHold: z.string().nullable().optional(),
+  blockingPaymentCount: z.number().int().nonnegative().optional(),
   summary: z.object({
     totalCount: z.number(),
     byLight: z.object({
@@ -119,7 +168,7 @@ export const SemaforoResponseSchema = z.object({
   }),
   totalFiltered: z.number(),
   items: z.array(SemaforoItemSchema),
-  suppliers: z.array(z.object({ rut: z.string(), name: z.string() })).optional(),
+  suppliers: z.array(z.object({ rut: z.string(), name: z.string().nullable() })).optional(),
 });
 export type SemaforoResponse = z.infer<typeof SemaforoResponseSchema>;
 
@@ -156,6 +205,8 @@ export type UploadCommit = z.infer<typeof UploadCommitSchema>;
 export const ConnectionsSchema = z.object({
   coverage: CoverageSchema,
   rpetcPeriods: z.array(RpetcPeriodSchema),
+  bankCoverage: BankCoverageSchema.optional(),
+  purchasesHold: z.string().nullable().optional(),
   connectors: z.array(
     z.object({ id: z.string(), availability: z.enum(['available', 'coming_soon']) }),
   ),
@@ -295,6 +346,19 @@ export function fetchSemaforo(
 }
 
 const SEMAFORO_PAGE = 500;
+
+/** Every open invoice, red to green, and the newest `settled` ones: the server lists those last. */
+export async function fetchInvoices(settled: number): Promise<SemaforoResponse> {
+  const first = await fetchSemaforo({ limit: SEMAFORO_PAGE });
+  const items = [...first.items];
+  const wanted = first.totalFiltered - Math.max(0, first.summary.byLight.gris.count - settled);
+  while (items.length < wanted) {
+    const page = await fetchSemaforo({ limit: SEMAFORO_PAGE, offset: items.length });
+    if (page.items.length === 0) break;
+    items.push(...page.items);
+  }
+  return { ...first, items: items.slice(0, wanted) };
+}
 
 /** Every approved, exportable invoice, across all pages. */
 export async function fetchApprovedIds(): Promise<string[]> {

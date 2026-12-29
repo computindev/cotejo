@@ -4,6 +4,7 @@ import { exportPaymentBatch } from '../api';
 import { downloadText } from '../browser';
 import { fetchApprovedIds, previewBatch } from '../cockpit-api';
 import { describeBlockReason, describeError, formatClp, invoiceCount } from '../copy-es';
+import { Loading } from '../Loading';
 
 /** The server accepts at most this many invoices per batch. */
 const MAX_BATCH_ITEMS = 500;
@@ -53,7 +54,7 @@ export function BatchReview({ onClose, onHistory }: { onClose: () => void; onHis
         </button>
       </div>
 
-      {reviewQuery.isLoading && <p className="muted-text">Verificando cada factura…</p>}
+      {reviewQuery.isLoading && <Loading label="Verificando cada factura…" />}
       {reviewQuery.isError && (
         <p className="error-text" role="alert">
           {describeError(reviewQuery.error)}

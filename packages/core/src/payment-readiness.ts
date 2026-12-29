@@ -496,7 +496,8 @@ export function evaluatePaymentReadiness(
         : 'OVERPAYMENT_IGNORING_CREDIT_NOTE',
     );
   }
-  // Looking like another invoice says nothing about one already paid exactly: the unpaid one keeps the alert.
+  // Looking like another invoice says nothing about one already paid exactly:
+  // the unpaid twin keeps the duplicate alert while the exact-net paid invoice reads `pagada`.
   const isPaidCandidate =
     dupBlockers.length === 1 &&
     c3?.result === 'exception' &&

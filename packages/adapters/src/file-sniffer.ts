@@ -224,8 +224,9 @@ function extractBankHeadingHolderRuts(
 }
 
 /**
- * Why a purchases file must not be loaded at all, or null. A lost type 61 row needs the month of its
- * file: without it, nobody could tell which later file replaces it.
+ * Why a purchases file must not be loaded at all, or null. Any unread credit note (types 60, 61,
+ * 106, 112) in an unscoped file must fail closed: without the SII month scope, nobody can track
+ * which file supersedes or resolves the missing deduction.
  */
 export function describeUnloadablePurchases({
   creditNotes,
@@ -235,9 +236,9 @@ export function describeUnloadablePurchases({
     return `Este archivo trae más de ${MAX_STORED_CREDIT_NOTES} notas de crédito que Cotejo no puede leer. No se cargó nada. No pagues completas las facturas de esos proveedores.`;
   }
   if (scope) return null;
-  const note = creditNotes.find(({ type }) => type === '61');
+  const [note] = creditNotes;
   return note
-    ? `La fila ${note.row} es una nota de crédito (tipo 61${note.folio ? `, folio ${note.folio}` : ''}) y no la pudimos leer. No se cargó nada. No pagues completas las facturas de ese proveedor hasta cargarla. Descarga de nuevo las compras de ese mes desde el SII y súbelas en Cargar archivos sin cambiarles el nombre.`
+    ? `La fila ${note.row} es una nota de crédito (tipo ${note.type}${note.folio ? `, folio ${note.folio}` : ''}) y no la pudimos leer. No se cargó nada. No pagues completas las facturas de ese proveedor hasta cargarla. Descarga de nuevo las compras de ese mes desde el SII y súbelas en Cargar archivos sin cambiarles el nombre.`
     : null;
 }
 

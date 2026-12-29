@@ -1173,6 +1173,20 @@ describe('sniffFinancialFile — precedence, fail-closed rejections and cross-RU
       willDowngradeToPartial: true,
     });
 
+    // All unread credit note types (60, 106, 112) also fail closed when the file has no SII scope.
+    for (const type of ['60', '106', '112'] as const) {
+      const unsupportedCn = [
+        'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+        `${type};${OTHER_COMPANY_RUT};Proveedor SpA;705;01/11/2026;500.000`,
+      ].join('\n');
+      expect(sniffFinancialFile({ filename: 'compras.csv', contentText: unsupportedCn })).toMatchObject({
+        kind: 'sii_rcv_csv',
+        reasonCode: 'RCV_CREDIT_NOTE_UNREADABLE',
+        guidance: expect.stringContaining(`tipo ${type}`),
+        willDowngradeToPartial: true,
+      });
+    }
+
     // With original SII filename scope, it loads as partial (tracking the unread credit note).
     const scopedName = `RCV_COMPRA_REGISTRO_${EXPECTED_ENTITY_RUT}_202611.csv`;
     const scoped = sniffFinancialFile({ filename: scopedName, contentText: unreadCn, expectedEntityRut: EXPECTED_ENTITY_RUT });

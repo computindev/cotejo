@@ -8,6 +8,12 @@
  * - Acquires a PostgreSQL session advisory lock to serialize concurrent runners.
  * - Ensures `schema_migrations(filename, sha256, applied_at)` exists.
  * - Scans `packages/db/sql/*.sql` in deterministic lexicographical order.
+ * - Accepts BOTH legacy numbered migrations (`^\d{3}_[a-z0-9][a-z0-9_]*\.sql$`, e.g.
+ *   `001_`–`020_`) AND collision-free UTC timestamped migrations
+ *   (`^\d{14}_[a-z0-9][a-z0-9_]*\.sql$`, e.g. `20261229100000_feature_name.sql`).
+ *   Note: `YYYYMMDDHHMMSS_<slug>.sql` sorts lexicographically after `001_`–`099_` in
+ *   ASCII order, eliminating parallel PR migration number collisions.
+ * - Fails closed on any malformed `.sql` filename in `packages/db/sql/`.
  * - Skips migrations already recorded with a matching SHA-256 checksum.
  * - Fails closed if a recorded migration's SHA-256 checksum has drifted.
  * - Cleanly baselines migrations already applied by Docker `/docker-entrypoint-initdb.d`
@@ -30,6 +36,7 @@ const SQL_DIR = path.join(REPO_ROOT, 'packages/db/sql');
 
 const DEFAULT_ADMIN_URL = 'postgres://postgres:postgres_dev_only@127.0.0.1:5439/cotejo_dev';
 const MIGRATION_LOCK_KEY = 'cotejo:schema_migrations:v1';
+const MIGRATION_FILENAME_RE = /^(?:\d{3}|\d{14})_[a-z0-9][a-z0-9_]*\.sql$/;
 
 /**
  * Resolve `pg` directly from `@cotejo/db` (or `@cotejo/server` fallback) without
@@ -62,11 +69,41 @@ function listSqlMigrations() {
   if (!fs.existsSync(SQL_DIR)) {
     throw new Error(`[db:migrate] SQL directory not found: ${SQL_DIR}`);
   }
-  return fs
+  const files = fs
     .readdirSync(SQL_DIR, { withFileTypes: true })
     .filter((entry) => entry.isFile() && entry.name.endsWith('.sql'))
     .map((entry) => entry.name)
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const invalid = files.filter((name) => !MIGRATION_FILENAME_RE.test(name));
+  if (invalid.length > 0) {
+    throw new Error(
+      `[db:migrate] INVALID MIGRATION FILENAME(S) in ${SQL_DIR}: ${invalid.join(', ')}.\n` +
+        '  Expected either legacy 3-digit (NNN_slug.sql) or UTC timestamped (YYYYMMDDHHMMSS_slug.sql) format:\n' +
+        `  ${MIGRATION_FILENAME_RE}`,
+    );
+  }
+
+  // Fail closed on duplicate numeric prefixes (e.g. two `021_*` or two identical 14-digit timestamps).
+  const seenPrefixes = new Map();
+  const collisions = [];
+  for (const name of files) {
+    const prefix = name.split('_')[0];
+    const prior = seenPrefixes.get(prefix);
+    if (prior !== undefined) {
+      collisions.push(`${prior} vs ${name}`);
+    } else {
+      seenPrefixes.set(prefix, name);
+    }
+  }
+  if (collisions.length > 0) {
+    throw new Error(
+      `[db:migrate] MIGRATION PREFIX COLLISION(S) in ${SQL_DIR}: ${collisions.join('; ')}.\n` +
+        '  Every SQL migration must have a unique numeric/timestamp prefix.',
+    );
+  }
+
+  return files;
 }
 
 /**
@@ -333,7 +370,7 @@ async function main() {
             `[db:migrate] CHECKSUM DRIFT DETECTED for "${filename}"!\n` +
               `  recorded sha256: ${prior.sha256}\n` +
               `  current  sha256: ${digest}\n` +
-              '  Refusing to continue (fail-closed). Never edit an already-applied migration; create a new numbered SQL file instead.',
+              '  Refusing to continue (fail-closed). Never edit an already-applied migration; create a new migration SQL file (e.g. YYYYMMDDHHMMSS_slug.sql) instead.',
           );
         }
         skippedCount += 1;

@@ -1,0 +1,78 @@
+{
+  "schemaVersion": "cotejo.merge_policy.v1",
+  "mode": "shadow",
+  "autoMergeEnabled": false,
+  "defaultTier": "high",
+  "publicRepoGuards": {
+    "requireSameRepositoryBranch": true,
+    "requireTrustedContributor": true,
+    "treatPrBodyAsUntrustedData": true,
+    "forbidPrivilegedCredentialsInUntrustedCi": true
+  },
+  "codexReviewBudget": {
+    "maxRoundsPerPr": 3,
+    "resetBudgetOnNewCommit": false,
+    "blockingSeverities": ["P0", "P1"],
+    "requireCompletedReviewOnHeadSha": true,
+    "silenceOrTimeoutCountsAsApproval": false
+  },
+  "failClosedConditions": {
+    "emptyOrIncompleteDiffTier": "high",
+    "unknownPathTier": "high",
+    "symlinkTier": "high",
+    "fileModeChangeTier": "high",
+    "deletionTier": "high",
+    "renameEvaluatesBothOldAndNewPaths": true
+  },
+  "tiers": {
+    "low": {
+      "description": "Explicitly allowlisted, non-executable, non-normative documentation only.",
+      "authority": "shadow_only_until_github_ruleset_and_app_enforced",
+      "allowlist": [
+        "docs/OMITTED-REVENUE-13W-CASHFLOW.md",
+        "docs/PORTABLE-RESTORE-AND-EXIT.md",
+        "docs/MULTICOMPANY-RUT-ISOLATION.md",
+        "docs/BATCH-BANK-RECONCILIATION.md"
+      ]
+    },
+    "medium": {
+      "description": "Explicitly allowlisted non-sensitive application and test surfaces outside Hard Invariants.",
+      "authority": "owner_approval_and_human_merge",
+      "allowlist": [
+        "apps/web/src/copy-es.ts",
+        "apps/web/src/styles.css",
+        "packages/adapters/src/revenue-cashflow/scenarios.ts",
+        "packages/adapters/src/sdk/examples.ts"
+      ]
+    },
+    "high": {
+      "description": "All Hard Invariants, security, governance, CI, verifiers, shared primitives, manifests, DB/RLS, MCP, live/broker adapters, and any path not explicitly allowlisted above.",
+      "authority": "owner_inspection_approval_and_manual_merge",
+      "explicitlyProtectedPrefixes": [
+        "AGENTS.md",
+        "SECURITY.md",
+        "LICENSE",
+        "CODEOWNERS",
+        ".github/",
+        "package.json",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        "tsconfig",
+        "scripts/",
+        "packages/db/",
+        "packages/mcp/",
+        "packages/core/",
+        "packages/adapters/src/shared/",
+        "packages/adapters/src/live/",
+        "packages/adapters/src/broker/",
+        "apps/server/",
+        "docs/AX-FIRST-PRINCIPLES.md",
+        "docs/BDD-SPEC.md",
+        "docs/DISTRIBUTION-PROFILES.md",
+        "docs/OSS-PROVENANCE.md",
+        "docs/PRIVACY-OUTPUT-CONTRACTS.md",
+        "docs/SCOPED-PERMISSIONS.md"
+      ]
+    }
+  }
+}

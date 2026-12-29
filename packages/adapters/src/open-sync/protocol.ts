@@ -1555,7 +1555,8 @@ export function createOpenSyncSimulatedReceiver(
         };
       }
 
-      bindingsByKey.set(dk, binding);
+      const storedBinding = structuredClone(binding);
+      bindingsByKey.set(dk, storedBinding);
       ownerByDeviceId.set(binding.deviceId, {
         tenantId: binding.tenantId,
         legalEntityId: binding.legalEntityId,
@@ -1570,7 +1571,7 @@ export function createOpenSyncSimulatedReceiver(
         legalEntityId: binding.legalEntityId,
         deviceId: binding.deviceId,
       });
-      return { ok: true, binding };
+      return { ok: true, binding: structuredClone(storedBinding) };
     },
 
     ingestRawEnvelope(rawPayload: string | Uint8Array) {
@@ -1884,12 +1885,13 @@ export function createOpenSyncSimulatedReceiver(
         };
       }
 
-      supportGrantsById.set(grant.grantId, grant);
+      const storedGrant = structuredClone(grant);
+      supportGrantsById.set(grant.grantId, storedGrant);
       recordAudit('support_granted', 'SUPPORT_GRANTED', {
         tenantId: grant.tenantId,
         legalEntityId: grant.legalEntityId,
       });
-      return { ok: true, grant };
+      return { ok: true, grant: structuredClone(storedGrant) };
     },
 
     evaluateSupportAccess(input) {
@@ -1957,9 +1959,9 @@ export function createOpenSyncSimulatedReceiver(
       return {
         snapshotAt: nowIso(),
         localDossierIds: [...localDossierIds],
-        bindings: [...bindingsByKey.values()].map((b) => ({ ...b })),
-        supportGrants: [...supportGrantsById.values()].map((g) => ({ ...g })),
-        tombstones: [...tombstonesByDeviceKey.values()].map((t) => ({ ...t })),
+        bindings: [...bindingsByKey.values()].map((b) => structuredClone(b)),
+        supportGrants: [...supportGrantsById.values()].map((g) => structuredClone(g)),
+        tombstones: [...tombstonesByDeviceKey.values()].map((t) => structuredClone(t)),
         revokedSupportGrantIds: [...revokedSupportGrantIds],
         replayWatermarks: {
           seenMessageIdsByDevice: seenMessageIds,
@@ -2140,7 +2142,7 @@ export function createOpenSyncSimulatedReceiver(
           blockedRevivalDeviceIds.push(b.deviceId);
           continue;
         }
-        bindingsByKey.set(dk, b);
+        bindingsByKey.set(dk, structuredClone(b));
         ownerByDeviceId.set(b.deviceId, { tenantId: b.tenantId, legalEntityId: b.legalEntityId });
         ownerByThumbprint.set(b.keyThumbprint, {
           tenantId: b.tenantId,
@@ -2205,7 +2207,7 @@ export function createOpenSyncSimulatedReceiver(
           blockedRevivalSupportGrantIds.push(g.grantId);
           continue;
         }
-        supportGrantsById.set(g.grantId, g);
+        supportGrantsById.set(g.grantId, structuredClone(g));
       }
 
       recordAudit('recovery_completed', 'RECOVERY_WITHOUT_PERMISSION_REVIVAL');
@@ -2231,11 +2233,12 @@ export function createOpenSyncSimulatedReceiver(
     },
 
     getDeviceBinding(tenantId: string, legalEntityId: string, deviceId: string) {
-      return bindingsByKey.get(deviceKey(tenantId, legalEntityId, deviceId)) ?? null;
+      const binding = bindingsByKey.get(deviceKey(tenantId, legalEntityId, deviceId));
+      return binding ? structuredClone(binding) : null;
     },
 
     getTombstones() {
-      return [...tombstonesByDeviceKey.values()];
+      return [...tombstonesByDeviceKey.values()].map((t) => structuredClone(t));
     },
 
     getAuditEvents() {
@@ -2306,7 +2309,7 @@ export function createDeviceSyncOutbox(deviceId: string): DeviceSyncOutbox {
       revoked = true;
       let cancelled = 0;
       for (const item of items) {
-        if (item.status === 'queued') {
+        if (item.status === 'queued' || item.status === 'rejected') {
           item.status = 'cancelled_on_revocation';
           item.rejectCode = 'DEVICE_REVOKED';
           cancelled += 1;
@@ -2316,6 +2319,7 @@ export function createDeviceSyncOutbox(deviceId: string): DeviceSyncOutbox {
     },
 
     deliverNext(receiver: OpenSyncSimulatedReceiver, index?: number): QueuedSyncItem | null {
+      if (revoked) return null;
       const target =
         index !== undefined
           ? items[index]
@@ -2325,13 +2329,14 @@ export function createDeviceSyncOutbox(deviceId: string): DeviceSyncOutbox {
     },
 
     retryItem(receiver: OpenSyncSimulatedReceiver, index: number): QueuedSyncItem | null {
+      if (revoked) return null;
       const target = items[index];
       if (!target || target.status === 'cancelled_on_revocation') return null;
       return attemptDelivery(target, receiver);
     },
 
     getItems() {
-      return items.map((it) => ({ ...it }));
+      return items.map((it) => structuredClone(it));
     },
   };
 }

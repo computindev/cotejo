@@ -1050,6 +1050,142 @@ describe('device lifecycle, queued revocation, disconnect, retire, wipe, deletio
       freshReceiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(rolledBackAttempt)),
     ).toMatchObject({ ok: false, code: 'STALE_REVISION_REJECTED' });
   });
+
+  it('deep-clones exported backup snapshots so mutating nested fields never alters live permissions', () => {
+    let now = new Date('2026-04-01T12:00:00.000Z');
+    const receiver = createOpenSyncSimulatedReceiver({ clock: () => now });
+
+    const devA1 = makeDeviceFixture({
+      bindingId: 'aaaa0001-0000-4000-8000-000000000001',
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      deviceId: 'dev-alpha-01',
+      deviceLabel: 'Alpha Phone',
+      actorId: 'owner-alpha@synthetic.example',
+      validUntil: '2026-04-01T13:00:00.000Z',
+    });
+    expect(receiver.bindDevice(devA1.binding).ok).toBe(true);
+
+    const grantId = 'f8000001-0000-4000-8000-000000000001';
+    const supportGrant: SupportAccessGrant = {
+      grantId,
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      supportActorId: 'support-clone@synthetic.example',
+      grantedByActorId: 'owner-alpha@synthetic.example',
+      ticketRef: 'INC-CLONE-01',
+      scopes: ['read_sync_audit_metadata'],
+      validFrom: '2026-04-01T12:00:00.000Z',
+      validUntil: '2026-04-01T14:00:00.000Z',
+      strongConfirmation: createStrongConfirmationProof({
+        action: 'grant_support',
+        tenantId: TENANT_ALPHA,
+        legalEntityId: ENTITY_ALPHA,
+        targetId: 'support-clone@synthetic.example',
+        keyOrScopeRef: `${grantId}:read_sync_audit_metadata`,
+        method: 'passkey_webauthn',
+        challengeHash: sha256('clone-test'),
+        confirmedByActorId: 'owner-alpha@synthetic.example',
+        confirmedAt: '2026-04-01T11:59:00.000Z',
+      }),
+      status: 'active',
+      revokedAt: null,
+    };
+    expect(receiver.grantSupportAccess(supportGrant).ok).toBe(true);
+
+    // Mutate nested fields on the exported backup snapshot
+    const snapshot = receiver.exportBackupSnapshot(['dossier-01']);
+    (snapshot.bindings[0]!.visibleScope as { validUntil: string }).validUntil =
+      '2029-04-01T13:00:00.000Z';
+    (snapshot.supportGrants[0]!.scopes as string[]).push('read_device_health');
+
+    // Live support grant must NOT gain the mutated scope
+    expect(
+      receiver.evaluateSupportAccess({
+        grantId,
+        tenantId: TENANT_ALPHA,
+        legalEntityId: ENTITY_ALPHA,
+        supportActorId: 'support-clone@synthetic.example',
+        requestedScope: 'read_device_health',
+      }),
+    ).toEqual({ allowed: false, code: 'FORBIDDEN_SUPPORT_SCOPE' });
+
+    // Live device binding must STILL expire at its original 13:00:00.000Z deadline
+    now = new Date('2026-04-01T13:05:00.000Z');
+    const envAfterOriginalExpiry = makeSignedEnvelope(devA1, {
+      messageId: 'a3000001-0000-4000-8000-000000000001',
+      sequence: 1,
+      caseId: '99990001-0000-4000-8000-000000000001',
+      state: 'held',
+      revision: 1,
+      sentAt: '2026-04-01T13:04:00.000Z',
+      expiresAt: '2026-04-01T13:14:00.000Z',
+      validUntil: '2026-04-01T18:00:00.000Z',
+    });
+    expect(
+      receiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(envAfterOriginalExpiry)),
+    ).toMatchObject({ ok: false, code: 'BINDING_EXPIRED' });
+  });
+
+  it('blocks all outbox retries after local revocation even for items previously rejected while paused', () => {
+    const now = new Date('2026-04-01T12:00:00.000Z');
+    const receiver = createOpenSyncSimulatedReceiver({ clock: () => now });
+
+    const devA1 = makeDeviceFixture({
+      bindingId: 'aaaa0001-0000-4000-8000-000000000001',
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      deviceId: 'dev-alpha-01',
+      deviceLabel: 'Alpha Phone',
+      actorId: 'owner-alpha@synthetic.example',
+    });
+    expect(receiver.bindDevice(devA1.binding).ok).toBe(true);
+
+    // Pause protocol so initial outbox delivery gets transiently rejected with PROTOCOL_PAUSED
+    const pause = receiver.pauseProtocol({
+      scope: 'global',
+      actorId: 'owner-alpha@synthetic.example',
+      reason: 'transient_pause_outbox_test',
+    });
+    const outbox = createDeviceSyncOutbox('dev-alpha-01');
+    const env = makeSignedEnvelope(devA1, {
+      messageId: 'a4000001-0000-4000-8000-000000000001',
+      sequence: 1,
+      caseId: '99990001-0000-4000-8000-000000000001',
+      state: 'held',
+      revision: 1,
+    });
+    outbox.enqueue(env);
+
+    const firstAttempt = outbox.deliverNext(receiver, 0);
+    expect(firstAttempt?.status).toBe('rejected');
+    expect(firstAttempt?.rejectCode).toBe('PROTOCOL_PAUSED');
+
+    // Resume receiver (receiver has NOT yet received device revocation!), then locally revoke outbox
+    expect(
+      receiver.resumeProtocol({
+        scope: 'global',
+        actorId: 'owner-alpha@synthetic.example',
+        strongConfirmation: createStrongConfirmationProof({
+          action: 'resume_protocol',
+          tenantId: '00000000-0000-4000-8000-000000000000',
+          legalEntityId: '00000000-0000-4000-8000-000000000000',
+          targetId: pause.pauseId!,
+          keyOrScopeRef: 'global',
+          method: 'local_step_up_challenge',
+          challengeHash: sha256('resume-outbox-test'),
+          confirmedByActorId: 'owner-alpha@synthetic.example',
+          confirmedAt: '2026-04-01T11:59:30.000Z',
+        }),
+      }).ok,
+    ).toBe(true);
+
+    expect(outbox.cancelAllOnRevocation()).toBe(1);
+    expect(outbox.getItems()[0]?.status).toBe('cancelled_on_revocation');
+    expect(outbox.retryItem(receiver, 0)).toBeNull();
+    expect(outbox.deliverNext(receiver, 0)).toBeNull();
+    expect(receiver.listProjections(TENANT_ALPHA, ENTITY_ALPHA)).toHaveLength(0);
+  });
 });
 
 describe('temporary authorized support access & emergency pause mechanism', () => {

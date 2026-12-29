@@ -72,7 +72,7 @@ function hashPackageTree(rootDir, memo) {
   return result;
 }
 
-function inspectNodeModulesDir(nmDir, distDir, allowedRoot, violations, files, depHashMemo) {
+function inspectNodeModulesDir(nmDir, distDir, allowedRoot, violations, runtimeDeps, depHashMemo) {
   const topEntries = fs.readdirSync(nmDir, { withFileTypes: true });
   topEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
@@ -108,8 +108,8 @@ function inspectNodeModulesDir(nmDir, distDir, allowedRoot, violations, files, d
       return;
     }
     const hashed = hashPackageTree(realTarget, depHashMemo);
-    files.push({
-      path: `runtime-dep:${relLink}`,
+    runtimeDeps.push({
+      path: relLink,
       sha256: hashed.sha256,
       bytes: hashed.bytes,
     });
@@ -137,6 +137,7 @@ function inspectNodeModulesDir(nmDir, distDir, allowedRoot, violations, files, d
 export function inspectDistributionDir(distDir, options = {}) {
   const violations = [];
   const files = [];
+  const runtimeDeps = [];
   const depHashMemo = new Map();
   const allowedRoot = fs.existsSync(options.allowedRoot ?? path.resolve(distDir, '..'))
     ? fs.realpathSync(options.allowedRoot ?? path.resolve(distDir, '..'))
@@ -147,6 +148,9 @@ export function inspectDistributionDir(distDir, options = {}) {
       ok: false,
       violations: [{ code: 'MISSING_DIST_DIR', path: distDir, detail: 'Distribution directory does not exist' }],
       files: [],
+      runtimeDeps: [],
+      checksumsText: '',
+      runtimeDepsText: '',
       bundleSha256: null,
     };
   }
@@ -161,7 +165,7 @@ export function inspectDistributionDir(distDir, options = {}) {
 
       // Inspect production dependency links & hashed payloads under `(packages|apps)/<pkg>/node_modules`.
       if (entry.isDirectory() && /^(?:packages|apps)\/[a-z0-9-]+\/node_modules$/.test(relPath)) {
-        inspectNodeModulesDir(fullPath, distDir, allowedRoot, violations, files, depHashMemo);
+        inspectNodeModulesDir(fullPath, distDir, allowedRoot, violations, runtimeDeps, depHashMemo);
         continue;
       }
       if (entry.isSymbolicLink()) {
@@ -225,15 +229,22 @@ export function inspectDistributionDir(distDir, options = {}) {
 
   walk(distDir);
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  runtimeDeps.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
+  // `checksums.sha256` contains ONLY real disk files under `distDir` so standard
+  // `(cd dist-server && sha256sum -c ../dist-release/checksums.sha256)` succeeds cleanly.
+  // Runtime dependency tree digests travel in `runtime-deps.sha256` and are bound into `bundleSha256`.
   const checksumsText = files.map((f) => `${f.sha256}  ${f.path}\n`).join('');
-  const bundleSha256 = sha256Text(checksumsText);
+  const runtimeDepsText = runtimeDeps.map((d) => `${d.sha256}  ${d.path}\n`).join('');
+  const bundleSha256 = sha256Text(`${checksumsText}${runtimeDepsText}`);
 
   return {
     ok: violations.length === 0 && files.length > 0,
     violations,
     files,
+    runtimeDeps,
     checksumsText,
+    runtimeDepsText,
     bundleSha256,
   };
 }
@@ -387,8 +398,10 @@ export function createReleaseManifests({
     commitSha,
     builtAt,
     fileCount: inspection.files.length,
+    runtimeDepCount: inspection.runtimeDeps.length,
     bundleSha256: inspection.bundleSha256,
     checksumsSha256: sha256Text(inspection.checksumsText),
+    runtimeDepsSha256: sha256Text(inspection.runtimeDepsText),
     sbomSha256: sha256Text(sbomJson),
     lockfileSha256,
     sbomComponentCount: sbom.components.length,
@@ -397,6 +410,7 @@ export function createReleaseManifests({
 
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(path.join(outDir, 'checksums.sha256'), inspection.checksumsText, 'utf8');
+  fs.writeFileSync(path.join(outDir, 'runtime-deps.sha256'), inspection.runtimeDepsText, 'utf8');
   fs.writeFileSync(path.join(outDir, 'sbom.cdx.json'), sbomJson, 'utf8');
   fs.writeFileSync(path.join(outDir, 'provenance.json'), provenanceJson, 'utf8');
 
@@ -441,7 +455,13 @@ export function verifyReleaseBundle({
   }
 
   // 2. Verify required manifest files exist.
-  const requiredFiles = ['checksums.sha256', 'sbom.cdx.json', 'provenance.json', 'provenance.sig'];
+  const requiredFiles = [
+    'checksums.sha256',
+    'runtime-deps.sha256',
+    'sbom.cdx.json',
+    'provenance.json',
+    'provenance.sig',
+  ];
   for (const name of requiredFiles) {
     if (!fs.existsSync(path.join(manifestDir, name))) {
       failures.push({
@@ -455,6 +475,7 @@ export function verifyReleaseBundle({
   }
 
   const checksumsText = fs.readFileSync(path.join(manifestDir, 'checksums.sha256'), 'utf8');
+  const runtimeDepsText = fs.readFileSync(path.join(manifestDir, 'runtime-deps.sha256'), 'utf8');
   const sbomJson = fs.readFileSync(path.join(manifestDir, 'sbom.cdx.json'), 'utf8');
   const provenanceJson = fs.readFileSync(path.join(manifestDir, 'provenance.json'), 'utf8');
   const provenanceSig = fs.readFileSync(path.join(manifestDir, 'provenance.sig'), 'utf8');
@@ -485,9 +506,12 @@ export function verifyReleaseBundle({
     failures.push({ code: 'INVALID_SIGNATURE', detail: 'Ed25519 signature verification failed for provenance.json' });
   }
 
-  // 4. Verify checksums, SBOM digest, and file-by-file disk integrity.
+  // 4. Verify checksums, runtime dependency tree digests, SBOM digest, and file-by-file disk integrity.
   if (sha256Text(checksumsText) !== provenance.checksumsSha256) {
     failures.push({ code: 'CHECKSUM_MISMATCH', detail: 'checksums.sha256 digest does not match provenance' });
+  }
+  if (sha256Text(runtimeDepsText) !== provenance.runtimeDepsSha256) {
+    failures.push({ code: 'CHECKSUM_MISMATCH', detail: 'runtime-deps.sha256 digest does not match provenance' });
   }
   if (sha256Text(sbomJson) !== provenance.sbomSha256) {
     failures.push({ code: 'SBOM_DIGEST_MISMATCH', detail: 'sbom.cdx.json digest does not match provenance' });
@@ -496,28 +520,33 @@ export function verifyReleaseBundle({
     failures.push({ code: 'BUNDLE_DIGEST_MISMATCH', detail: 'Distribution files do not match signed bundleSha256' });
   }
 
-  const expectedChecksums = new Map();
-  for (const line of checksumsText.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const match = /^([0-9a-f]{64})  (.+)$/.exec(line);
-    if (!match) {
-      failures.push({ code: 'CHECKSUM_MISMATCH', detail: `Malformed checksum line: ${line}` });
-      continue;
+  const verifyChecksumTable = (text, actualEntries, label) => {
+    const expected = new Map();
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const match = /^([0-9a-f]{64})  (.+)$/.exec(line);
+      if (!match) {
+        failures.push({ code: 'CHECKSUM_MISMATCH', detail: `Malformed ${label} line: ${line}` });
+        continue;
+      }
+      expected.set(match[2], match[1]);
     }
-    expectedChecksums.set(match[2], match[1]);
-  }
-  const actualMap = new Map(inspection.files.map((f) => [f.path, f.sha256]));
-  for (const [relPath, expectedHash] of expectedChecksums) {
-    const actualHash = actualMap.get(relPath);
-    if (!actualHash || actualHash !== expectedHash) {
-      failures.push({ code: 'CHECKSUM_MISMATCH', detail: `File modified or missing: ${relPath}` });
+    const actualMap = new Map(actualEntries.map((f) => [f.path, f.sha256]));
+    for (const [relPath, expectedHash] of expected) {
+      const actualHash = actualMap.get(relPath);
+      if (!actualHash || actualHash !== expectedHash) {
+        failures.push({ code: 'CHECKSUM_MISMATCH', detail: `${label} modified or missing: ${relPath}` });
+      }
     }
-  }
-  for (const relPath of actualMap.keys()) {
-    if (!expectedChecksums.has(relPath)) {
-      failures.push({ code: 'CHECKSUM_MISMATCH', detail: `Unlisted extra file on disk: ${relPath}` });
+    for (const relPath of actualMap.keys()) {
+      if (!expected.has(relPath)) {
+        failures.push({ code: 'CHECKSUM_MISMATCH', detail: `Unlisted extra ${label} on disk: ${relPath}` });
+      }
     }
-  }
+  };
+
+  verifyChecksumTable(checksumsText, inspection.files, 'File');
+  verifyChecksumTable(runtimeDepsText, inspection.runtimeDeps, 'Runtime dependency');
 
   // 5. Verify signed revocation list (if provided).
   if (revocationsDir) {

@@ -9,3 +9,5 @@
 /packages/adapters/src/catalog/ @antonioc-cl
 /scripts/verify-capability-catalog.mjs @antonioc-cl
 /docs/CAPABILITY-CATALOG.md @antonioc-cl
+/packages/adapters/src/rpetc/ @antonioc-cl
+/docs/RPETC-CONTRACT.md @antonioc-cl

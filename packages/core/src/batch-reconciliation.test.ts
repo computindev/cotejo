@@ -1959,4 +1959,98 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(mov2Props[0]!.causeCode).toBe('POSSIBLE_DUPLICATE_SUPPLIER_GROUPED_PAYMENT_REQUIRES_HUMAN_REVIEW');
     expect(mov2Props[0]!.candidateObligationIds).toEqual(['obl-dup-sg-a', 'obl-dup-sg-b']);
   });
+
+  it('retains already-paid invoices when a second debit cites the same folio without counterparty RUT', () => {
+    const obl = makeObligation({ id: 'obl-folio-dup', folio: '9997', issuerRut: '76111222-8', amountClp: 100_000 });
+    const mov1 = makeMovement({
+      id: 'mov-folio-dup-1',
+      fitId: 'OP-FD-1',
+      dedupKey: 'fitId:OP-FD-1',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9997',
+      description: 'TEF Factura 9997',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const mov2NoRut = makeMovement({
+      id: 'mov-folio-dup-2',
+      fitId: 'OP-FD-2',
+      dedupKey: 'fitId:OP-FD-2',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      referenceFolio: '9997',
+      description: 'Cargo Factura 9997 sin RUT',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [mov1, mov2NoRut],
+    });
+    expect(props).toHaveLength(2);
+    expect(props[0]!.allocationKind).toBe('payment_match');
+    expect(props[1]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[1]!.candidateObligationIds).toEqual(['obl-folio-dup']);
+  });
+
+  it('restores alreadyReturned on persisted supplier-grouped payments so a subsequent retry in a separate import allocates cleanly', () => {
+    const oblA = makeObligation({ id: 'obl-sg-retry-a', folio: '9998', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-sg-retry-b', folio: '9999', issuerRut: '76111222-8', amountClp: 60_000 });
+    const movPay1 = makeMovement({
+      id: 'mov-sg-r-pay1',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia consolidada intento uno',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movRet1 = makeMovement({
+      id: 'mov-sg-r-ret1',
+      direction: 'inflow',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Devolucion transferencia proveedor',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+    const movRetry = makeMovement({
+      id: 'mov-sg-r-retry',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia consolidada reintento',
+      postedAt: T3,
+      recordedAt: T3,
+    });
+
+    // Import 1: payment + full return reconciled together
+    const import1Props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movPay1, movRet1],
+    });
+    const persistedAllocs = toPersisted(import1Props, T2);
+
+    // Import 2 (separate run!): retry 100k MUST allocate 40k to A + 60k to B (NOT ambiguous_hold!)
+    const retryProps = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: persistedAllocs,
+      newMovements: [movRetry],
+      movementPostedAtById: new Map([
+        ['mov-sg-r-pay1', T1],
+        ['mov-sg-r-ret1', T2],
+      ]),
+    });
+    expect(retryProps).toHaveLength(2);
+    expect(retryProps.every((p) => p.allocationKind === 'grouped_payment_split')).toBe(true);
+    expect(retryProps.every((p) => p.matchRule === 'unique_supplier_grouped_payment')).toBe(true);
+  });
 });

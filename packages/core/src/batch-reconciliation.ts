@@ -417,6 +417,7 @@ export function matchStatementMovementsToBatchesAndObligations(
     runningAllocsByObl.set(alloc.obligationId, list);
   }
 
+  const initialReversedByAllocId = new Map<string, number>();
   const oblIndex = payableObligations.map((obl) => {
     const cn = cnByObl.get(obl.id) ?? 0;
     const netPayableClp = Math.max(0, obl.amountClp - cn);
@@ -424,6 +425,12 @@ export function matchStatementMovementsToBatchesAndObligations(
       runningAllocsByObl.get(obl.id) ?? [],
       postedAtById,
     );
+    for (const [allocId, revAmt] of Object.entries(eff.reversedAmountByAllocationId)) {
+      initialReversedByAllocId.set(
+        allocId,
+        (initialReversedByAllocId.get(allocId) ?? 0) + revAmt,
+      );
+    }
     return {
       obligation: obl,
       rut: normalizeRutPure(obl.issuerRut),
@@ -529,6 +536,7 @@ export function matchStatementMovementsToBatchesAndObligations(
     movementId: string,
     postedAtMs: number,
     items: Array<{ obligationId: string; allocatedAmountClp: number; batchId: string | null }>,
+    alreadyReturned = false,
   ): void => {
     if (items.length < 2) return;
     const totalAmountClp = items.reduce((s, i) => s + i.allocatedAmountClp, 0);
@@ -547,7 +555,7 @@ export function matchStatementMovementsToBatchesAndObligations(
       items,
       supplierRuts,
       signature,
-      alreadyReturned: false,
+      alreadyReturned,
     });
   };
 
@@ -556,7 +564,12 @@ export function matchStatementMovementsToBatchesAndObligations(
       string,
       {
         postedAtMs: number;
-        items: Array<{ obligationId: string; allocatedAmountClp: number; batchId: string | null }>;
+        items: Array<{
+          allocId: string;
+          obligationId: string;
+          allocatedAmountClp: number;
+          batchId: string | null;
+        }>;
       }
     >();
     for (const alloc of input.existingAllocations) {
@@ -570,6 +583,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         items: [],
       };
       existing.items.push({
+        allocId: alloc.id,
         obligationId: alloc.obligationId,
         allocatedAmountClp: alloc.allocatedAmountClp,
         batchId: alloc.batchId,
@@ -577,7 +591,21 @@ export function matchStatementMovementsToBatchesAndObligations(
       existingGroupedByMov.set(alloc.movementId, existing);
     }
     for (const [movId, g] of existingGroupedByMov.entries()) {
-      registerGroupedPaymentMovement(movId, g.postedAtMs, g.items);
+      const wasFullyReversed =
+        g.items.length >= 2 &&
+        g.items.every(
+          (i) => (initialReversedByAllocId.get(i.allocId) ?? 0) >= i.allocatedAmountClp - toleranceClp,
+        );
+      registerGroupedPaymentMovement(
+        movId,
+        g.postedAtMs,
+        g.items.map(({ obligationId, allocatedAmountClp, batchId }) => ({
+          obligationId,
+          allocatedAmountClp,
+          batchId,
+        })),
+        wasFullyReversed,
+      );
     }
   }
 
@@ -957,8 +985,9 @@ export function matchStatementMovementsToBatchesAndObligations(
       continue;
     }
     if (txFolio && !txRut) {
-      // Explicit folio without RUT: only match if uniquely present; never fall back to amount-only rules
-      const folioOnlyCandidates = oblIndex.filter((o) => o.folio === txFolio && o.remainingClp > 0);
+      // Explicit folio without RUT: include settled obligations too so a possible duplicate
+      // debit referencing an already-paid invoice's folio is held for review instead of dropped.
+      const folioOnlyCandidates = oblIndex.filter((o) => o.folio === txFolio);
       if (folioOnlyCandidates.length > 0) {
         proposals.push({
           movementId: mov.id,

@@ -1076,11 +1076,61 @@ export function matchStatementMovementsToBatchesAndObligations(
       (b) => !returnedBatchIds.has(b.batchId),
     );
 
-    // If a distinct outflow matches ONLY an already-allocated grouped batch total, do NOT drop it:
-    // hold all obligations of the batch(es) for human duplicate-payment review!
-    if (batchCandidates.length === 0 && alreadyAllocatedBatches.length >= 1 && !txFolio) {
+    const collectCompetingSingleAndSubsetIds = (): string[] => {
+      if (txRut) {
+        const singleIds = oblIndex
+          .filter(
+            (o) =>
+              o.rut === txRut &&
+              isWithinDateWindow(mov.postedAt, o.obligation.issuedAt) &&
+              (Math.abs(o.netPayableClp - mov.amountClp) <= toleranceClp ||
+                (o.remainingClp > 0 && Math.abs(o.remainingClp - mov.amountClp) <= toleranceClp)),
+          )
+          .map((o) => o.obligation.id);
+        const openSupplier = oblIndex
+          .filter(
+            (o) =>
+              o.rut === txRut &&
+              o.remainingClp > 0 &&
+              isWithinDateWindow(mov.postedAt, o.obligation.issuedAt),
+          )
+          .map((o) => ({ obligationId: o.obligation.id, remainingClp: o.remainingClp }));
+        let subsetIds: string[] = [];
+        if (openSupplier.length >= 2) {
+          const check = findMatchingSubsets(openSupplier, mov.amountClp, toleranceClp);
+          const openSum = openSupplier.reduce((s, o) => s + o.remainingClp, 0);
+          if (
+            check.subsets.length > 0 ||
+            (check.searchTruncated && openSum >= mov.amountClp - toleranceClp)
+          ) {
+            subsetIds = check.searchTruncated
+              ? openSupplier.map((o) => o.obligationId)
+              : check.subsets.flatMap((s) => s.map((i) => i.obligationId));
+          }
+        }
+        return Array.from(new Set([...singleIds, ...subsetIds]));
+      }
+      return oblIndex
+        .filter(
+          (o) =>
+            batchesByObl.has(o.obligation.id) &&
+            o.remainingClp > 0 &&
+            isWithinDateWindow(mov.postedAt, o.obligation.issuedAt) &&
+            Math.abs(o.remainingClp - mov.amountClp) <= toleranceClp,
+        )
+        .map((o) => o.obligation.id);
+    };
+
+    // If a distinct outflow matches an already-allocated (non-returned) grouped batch total with
+    // no open batch candidate, NEVER drop it — and ALSO collect every competing open single invoice
+    // or supplier subset (e.g. unexported C=100) so every potentially paid obligation is blocked
+    // pending human review!
+    if (batchCandidates.length === 0 && nonReturnedPaidBatches.length >= 1 && !txFolio) {
       const dupBatchOblIds = Array.from(
-        new Set(alreadyAllocatedBatches.flatMap((b) => b.items.map((i) => i.obligationId))),
+        new Set([
+          ...nonReturnedPaidBatches.flatMap((b) => b.items.map((i) => i.obligationId)),
+          ...collectCompetingSingleAndSubsetIds(),
+        ]),
       ).sort();
       proposals.push({
         movementId: mov.id,
@@ -1211,6 +1261,7 @@ export function matchStatementMovementsToBatchesAndObligations(
           ...nonReturnedPaidBatches.flatMap((b) => b.items.map((i) => i.obligationId)),
           ...sameRutSingleMatches.map((o) => o.obligation.id),
           ...competingSupplierSubsetIds,
+          ...collectCompetingSingleAndSubsetIds(),
         ]),
       ).sort();
       proposals.push({

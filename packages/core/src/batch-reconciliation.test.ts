@@ -2268,4 +2268,61 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(evaluated.dossiers[0]!.status).toBe('unknown');
     expect(evaluated.dossiers[0]!.mayRepeatPayment).toBe(false);
   });
+
+  it('includes unexported open invoice C=100 in the ambiguity hold when a paid A=40/B=60 batch competes with C for a 100-CLP outflow', () => {
+    const oblA = makeObligation({ id: 'obl-dupc-a', folio: '9831', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-dupc-b', folio: '9832', issuerRut: '76111222-8', amountClp: 60_000 });
+    const oblC = makeObligation({ id: 'obl-dupc-c', folio: '9833', issuerRut: '76111222-8', amountClp: 100_000 });
+    const batchAB: ExportedBatchForReconciliation = {
+      batchId: 'batch-dupc-ab',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-dupc-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-dupc-b', netAmountClp: 60_000 },
+      ],
+    };
+
+    const movPayAB = makeMovement({
+      id: 'mov-dupc-1',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Pago nomina proveedor',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movSecond100 = makeMovement({
+      id: 'mov-dupc-2',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin referencia',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    // Step 1: batchAB paid
+    const props1 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      existingAllocations: [],
+      newMovements: [movPayAB],
+    });
+    expect(props1).toHaveLength(2);
+    const allocs1 = toPersisted(props1, T1);
+
+    // Step 2: unexported C=100 exists -> 2nd 100-CLP outflow MUST hold [A, B, C] (NOT just [A, B])!
+    const props2 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      existingAllocations: allocs1,
+      newMovements: [movSecond100],
+      movementPostedAtById: new Map([['mov-dupc-1', T1]]),
+    });
+    expect(props2).toHaveLength(1);
+    expect(props2[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props2[0]!.candidateObligationIds).toEqual(['obl-dupc-a', 'obl-dupc-b', 'obl-dupc-c']);
+  });
 });

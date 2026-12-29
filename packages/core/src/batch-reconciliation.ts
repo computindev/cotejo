@@ -591,6 +591,36 @@ export function matchStatementMovementsToBatchesAndObligations(
         a.id.localeCompare(b.id),
     );
 
+  const isChronologicallyEligibleForReturn = (
+    o: (typeof oblIndex)[number],
+    returnPostedAt: Date,
+  ): boolean => {
+    const returnMs = returnPostedAt.getTime();
+    const allocs = runningAllocsByObl.get(o.obligation.id) ?? [];
+    let earliestPaymentMs: number | null = null;
+    for (const a of allocs) {
+      const isPay =
+        a.allocationKind === 'payment_match' ||
+        a.allocationKind === 'grouped_payment_split' ||
+        (a.allocationKind === 'human_resolution' && a.resolutionType === 'assign_obligations');
+      if (!isPay) continue;
+      const t =
+        a.effectiveAt?.getTime() ??
+        (a.movementId ? postedAtById.get(a.movementId)?.getTime() : undefined) ??
+        a.recordedAt.getTime();
+      if (earliestPaymentMs === null || t < earliestPaymentMs) earliestPaymentMs = t;
+    }
+    if (o.netPaidClp > 0 && earliestPaymentMs !== null) {
+      return returnMs >= earliestPaymentMs - 2 * MS_PER_DAY;
+    }
+    const batches = batchesByObl.get(o.obligation.id);
+    if (batches && batches.length > 0) {
+      const earliestBatchMs = batches[batches.length - 1]!.recordedAt.getTime();
+      return returnMs >= earliestBatchMs - 2 * MS_PER_DAY;
+    }
+    return returnMs >= o.obligation.issuedAt.getTime() - prepaymentWindowMs;
+  };
+
   for (const mov of sortedMovements) {
     const movCurrency = (mov.currency || 'CLP').toUpperCase();
     // SII RCV obligations in Cotejo are denominated in CLP; never auto-match foreign-currency movements to CLP invoices.
@@ -624,9 +654,10 @@ export function matchStatementMovementsToBatchesAndObligations(
         if (!wasPaidOrExported) return false;
         if (txRut && o.rut !== txRut) return false;
         if (txFolio) return o.folio === txFolio;
-        // Without folio: require compatible date window (never let an old historical return
-        // predating the invoice match a future obligation by amount alone!)
-        if (!isWithinDateWindow(mov.postedAt, o.obligation.issuedAt)) return false;
+        // Without folio: anchor return eligibility to payment/batch chronology rather than
+        // invoice age so late returns (>90d after issuance) still reconcile cleanly while
+        // historical returns predating the payment/batch are excluded.
+        if (!isChronologicallyEligibleForReturn(o, mov.postedAt)) return false;
         // Without folio: match exact netPaid or exported netPayable amount
         const matchesPaid = o.netPaidClp > 0 && Math.abs(o.netPaidClp - mov.amountClp) <= toleranceClp;
         const matchesExported =
@@ -832,7 +863,7 @@ export function matchStatementMovementsToBatchesAndObligations(
                   .filter(
                     (o) =>
                       o.rut === txRut &&
-                      isWithinDateWindow(mov.postedAt, o.obligation.issuedAt) &&
+                      isChronologicallyEligibleForReturn(o, mov.postedAt) &&
                       (o.netPaidClp > mov.amountClp + toleranceClp ||
                         (batchesByObl.has(o.obligation.id) &&
                           o.netPayableClp > mov.amountClp + toleranceClp)),

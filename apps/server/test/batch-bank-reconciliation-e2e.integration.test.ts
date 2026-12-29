@@ -966,7 +966,8 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
       semBeforeLegacyRefund.items.find((i) => i.obligationId === obl9101)!.readiness.paidClp,
     ).toBe(120_000);
 
-    // 2) Return arrives via `/api/reconciliation/statements/import` and is assigned via `assign_refund`
+    // 2) Return arrives via `/api/reconciliation/statements/import` -> because legacy debits are
+    // included in the matcher's opening balances, it auto-reconciles cleanly against `obl9101`!
     const legacyReturnCsv = [
       'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
       `${issueDateStr};Devolucion transferencia Factura 9101;0;120000;OP-RET-9101;${SUPPLIER_C_RUT}`,
@@ -984,30 +985,8 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
       }),
     });
     expect(returnImportRes.status).toBe(200);
-
-    const retMovId = await withTenantTx(
-      runtimePool,
-      { tenantId: tenantA, legalEntityId: entityA },
-      async (client) => {
-        const r = await client.query<{ id: string }>(
-          `SELECT id FROM bank_statement_movements WHERE fit_id = 'OP-RET-9101' LIMIT 1`,
-        );
-        return r.rows[0]!.id;
-      },
-      { readOnly: true },
-    );
-    const assignRefRes = await app.request('/api/reconciliation/resolutions', {
-      method: 'POST',
-      headers: authA,
-      body: JSON.stringify({
-        movementId: retMovId,
-        resolutionType: 'assign_refund',
-        allocations: [{ obligationId: obl9101, amountClp: 120_000 }],
-        causeCode: 'LEGACY_DEBIT_REFUNDED',
-        rationale: 'Devolucion bancaria sobre pago importado originalmente via cartola legacy',
-      }),
-    });
-    expect(assignRefRes.status).toBe(201);
+    const returnImportJson = (await returnImportRes.json()) as { autoAllocationsCount: number };
+    expect(returnImportJson.autoAllocationsCount).toBeGreaterThanOrEqual(1);
 
     // Readiness MUST now show paidClp === 0 (legacy debit cleanly offset by refund!)
     const semAfterLegacyRefund = (await (
@@ -1404,5 +1383,72 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
       latestBankSnapshot: { status: string } | null;
     };
     expect(reconAfterCompleteUsd.latestBankSnapshot?.status).toBe('partial');
+
+    // Regression (Codex P1): legacy-only `bank_tx` evidence (from `/api/ingest/bank-statement`)
+    // MUST be included in the matcher's opening effective balances!
+    // Supplier Gamma has Invoice A = 100k (with legacy 60k payment -> 40k remaining) and Invoice B = 60k.
+    // A new 100k outflow without folio MUST be held as `ambiguous_hold` (`[A, B]`), NOT auto-assigned to A!
+    const SUPPLIER_D_RUT = '79444555-9';
+    const rcvLegacyOpen = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_D_RUT};Proveedor Delta Sintetico S.A.;9105;${issueDateStr};100000`,
+          `33;${SUPPLIER_D_RUT};Proveedor Delta Sintetico S.A.;9106;${issueDateStr};60000`,
+        ].join('\n'),
+      }),
+    });
+    expect(rcvLegacyOpen.status).toBe(200);
+    const deltaByFolio = new Map(
+      ((await rcvLegacyOpen.json()) as { results: Array<{ obligationId: string; folio: string }> })
+        .results.map((r) => [r.folio, r.obligationId]),
+    );
+    const obl9105 = deltaByFolio.get('9105')!;
+    const obl9106 = deltaByFolio.get('9106')!;
+
+    // Legacy 60k partial payment on 9105 via `/api/ingest/bank-statement`
+    const leg60Res = await app.request('/api/ingest/bank-statement', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        format: 'csv',
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${issueDateStr};TEF Factura 9105 abono legacy;60000;0;OP-LEG-9105-60;${SUPPLIER_D_RUT}`,
+        ].join('\n'),
+        status: 'complete',
+      }),
+    });
+    expect(leg60Res.status).toBe(200);
+
+    // New 100k outflow without folio via `/api/reconciliation/statements/import` -> MUST hold as `ambiguous_hold`!
+    const impCompeting100 = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${issueDateStr};Transferencia proveedor sin folio;100000;0;OP-DELTA-100;${SUPPLIER_D_RUT}`,
+        ].join('\n'),
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(impCompeting100.status).toBe(200);
+    const impCompetingJson = (await impCompeting100.json()) as {
+      unresolvedAmbiguities: Array<{ candidateObligationIds: string[]; ambiguityReason: string | null }>;
+    };
+    const deltaHold = impCompetingJson.unresolvedAmbiguities.find(
+      (a) =>
+        a.candidateObligationIds.includes(obl9105) &&
+        a.candidateObligationIds.includes(obl9106),
+    );
+    expect(deltaHold).toBeDefined();
+    expect(deltaHold!.ambiguityReason).toBe('MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT');
   });
 });

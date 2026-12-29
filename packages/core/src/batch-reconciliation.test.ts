@@ -1848,4 +1848,72 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     });
     expect(subsetProps).toHaveLength(0);
   });
+
+  it('anchors folio-less refund eligibility to payment chronology rather than 90-day invoice age', () => {
+    // Regression for Codex P2: invoice issued Jan 1, paid Mar 20, returned Apr 10 (>90d after issuance)
+    // MUST still reconcile the full return AND hold a partial return for review!
+    const tIssuedJan1 = new Date('2026-01-01T10:00:00Z');
+    const tPaidMar20 = new Date('2026-03-20T10:00:00Z');
+    const tReturnedApr10 = new Date('2026-04-10T10:00:00Z'); // 99 days after Jan 1, 21 days after payment
+
+    const obl = makeObligation({
+      id: 'obl-late-ret',
+      folio: '9991',
+      issuerRut: '76111222-8',
+      amountClp: 100_000,
+      issuedAt: tIssuedJan1,
+      effectiveAt: tIssuedJan1,
+      recordedAt: tIssuedJan1,
+    });
+    const movPay = makeMovement({
+      id: 'mov-late-pay',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9991',
+      description: 'TEF Factura 9991',
+      postedAt: tPaidMar20,
+      recordedAt: tPaidMar20,
+    });
+    const movFullRet = makeMovement({
+      id: 'mov-late-ret-full',
+      direction: 'inflow',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Devolucion transferencia proveedor sin folio',
+      postedAt: tReturnedApr10,
+      recordedAt: tReturnedApr10,
+    });
+
+    const fullProps = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movPay, movFullRet],
+    });
+    expect(fullProps).toHaveLength(2);
+    expect(fullProps[1]!.allocationKind).toBe('refund_return');
+    expect(fullProps[1]!.obligationId).toBe('obl-late-ret');
+
+    // Partial late return (40k on 100k paid invoice, 99d after issuance) MUST be held as `ambiguous_hold`!
+    const movPartialRet = makeMovement({
+      id: 'mov-late-ret-part',
+      direction: 'inflow',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      description: 'Devolucion parcial proveedor sin folio',
+      postedAt: tReturnedApr10,
+      recordedAt: tReturnedApr10,
+    });
+    const partProps = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movPay, movPartialRet],
+    });
+    expect(partProps).toHaveLength(2);
+    expect(partProps[1]!.allocationKind).toBe('ambiguous_hold');
+    expect(partProps[1]!.candidateObligationIds).toEqual(['obl-late-ret']);
+  });
 });

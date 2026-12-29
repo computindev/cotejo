@@ -391,6 +391,112 @@ async function loadLedgerStateInTx(
     recordedAt: a.recorded_at,
   }));
 
+  // Load legacy-only `evidence` (`kind = 'bank_tx'`) outflows (imported via `/api/ingest/bank-statement`
+  // without a corresponding payment row in `reconciliation_allocations`) so the matcher starts with
+  // accurate opening balances and never masks competing subsets or causes overpayments.
+  const legacyEvRes = await client.query<{
+    id: string;
+    obligation_id: string;
+    payload: BankTxEvidencePayload;
+    effective_at: Date;
+    recorded_at: Date;
+  }>(
+    `SELECT id, obligation_id, payload, effective_at, recorded_at
+       FROM evidence
+      WHERE kind = 'bank_tx'
+        AND obligation_id IS NOT NULL
+        AND COALESCE(payload->>'direction', 'outflow') = 'outflow'
+        AND COALESCE(payload->>'reversed', 'false') <> 'true'
+        AND (payload->>'amountClp') ~ '^[0-9]+$'
+        AND recorded_at <= $1
+      ORDER BY effective_at ASC, recorded_at ASC, id ASC`,
+    [cutoff],
+  );
+
+  const movByIdForDedup = new Map(movements.map((m) => [m.id, m]));
+  const legacyEvByObl = new Map<string, typeof legacyEvRes.rows>();
+  for (const ev of legacyEvRes.rows) {
+    const list = legacyEvByObl.get(ev.obligation_id) ?? [];
+    list.push(ev);
+    legacyEvByObl.set(ev.obligation_id, list);
+  }
+  const representedEvidenceIds = new Set<string>();
+  for (const a of allocations) {
+    if (!a.obligationId || !a.movementId) continue;
+    const isPay =
+      a.allocationKind === 'payment_match' ||
+      a.allocationKind === 'grouped_payment_split' ||
+      (a.allocationKind === 'human_resolution' && a.resolutionType === 'assign_obligations');
+    if (!isPay) continue;
+    const mov = movByIdForDedup.get(a.movementId);
+    if (!mov) continue;
+    const oblEvs = legacyEvByObl.get(a.obligationId);
+    if (!oblEvs || oblEvs.length === 0) continue;
+
+    const meta = movementMetaById.get(mov.id);
+    const movFit = mov.fitId.trim();
+    const movAcct = mov.accountKey.trim() || null;
+    const movHash = meta?.rawHash?.trim() || null;
+    const movOcc = meta?.occurrenceIndex ?? null;
+    const synthetic = isSyntheticFitId(movFit);
+
+    const matchesIdentity = (ev: (typeof oblEvs)[number]): boolean => {
+      if (representedEvidenceIds.has(ev.id)) return false;
+      const evAcct = ev.payload.accountKey?.trim() || null;
+      if (evAcct && movAcct && evAcct !== movAcct) return false;
+      if (synthetic && movHash && movOcc !== null) {
+        return (
+          (ev.payload.rawHash?.trim() || null) === movHash &&
+          (ev.payload.occurrenceIndex ?? 0) === movOcc
+        );
+      }
+      if (movFit.length > 0) {
+        return (ev.payload.fitId || ev.payload.txId || '').trim() === movFit;
+      }
+      return false;
+    };
+
+    const matchedEv =
+      oblEvs.find(
+        (ev) =>
+          matchesIdentity(ev) &&
+          movAcct !== null &&
+          (ev.payload.accountKey?.trim() || null) === movAcct,
+      ) ?? oblEvs.find(matchesIdentity);
+    if (matchedEv) {
+      representedEvidenceIds.add(matchedEv.id);
+    }
+  }
+
+  const legacyOpeningAllocations: PersistedAllocationRecord[] = [];
+  const legacyPostedAtById = new Map<string, Date>();
+  for (const ev of legacyEvRes.rows) {
+    if (representedEvidenceIds.has(ev.id)) continue;
+    const postedAt =
+      ev.payload.postedAt && !Number.isNaN(Date.parse(ev.payload.postedAt))
+        ? new Date(ev.payload.postedAt)
+        : ev.effective_at;
+    const syntheticMovId = `legacy-ev:${ev.id}`;
+    legacyPostedAtById.set(syntheticMovId, postedAt);
+    legacyOpeningAllocations.push({
+      id: syntheticMovId,
+      movementId: syntheticMovId,
+      obligationId: ev.obligation_id,
+      batchId: null,
+      allocationKind: 'payment_match',
+      matchRule: 'unique_exact_net_amount_and_rut',
+      allocatedAmountClp: Number(ev.payload.amountClp),
+      candidateObligationIds: [ev.obligation_id],
+      ambiguityReason: null,
+      resolutionType: null,
+      causeCode: 'LEGACY_BANK_TX_OPENING_BALANCE',
+      rationale: null,
+      actorId: 'system',
+      supersedesAllocationId: null,
+      recordedAt: ev.recorded_at,
+    });
+  }
+
   return {
     obligations,
     creditNotes,
@@ -399,6 +505,8 @@ async function loadLedgerStateInTx(
     movements,
     movementMetaById,
     allocations,
+    legacyOpeningAllocations,
+    legacyPostedAtById,
   };
 }
 
@@ -936,9 +1044,15 @@ export async function importStatementForBatchReconciliation(
         obligations: ledgerBefore.obligations,
         creditNotes: ledgerBefore.creditNotes,
         exportedBatches: ledgerBefore.exportedBatches,
-        existingAllocations: ledgerBefore.allocations,
+        existingAllocations: [
+          ...ledgerBefore.allocations,
+          ...ledgerBefore.legacyOpeningAllocations,
+        ],
         newMovements: ledgerBefore.movements,
-        movementPostedAtById: new Map(ledgerBefore.movements.map((m) => [m.id, m.postedAt])),
+        movementPostedAtById: new Map([
+          ...ledgerBefore.movements.map((m) => [m.id, m.postedAt] as const),
+          ...ledgerBefore.legacyPostedAtById.entries(),
+        ]),
       });
 
       const movById = new Map(ledgerBefore.movements.map((m) => [m.id, m]));

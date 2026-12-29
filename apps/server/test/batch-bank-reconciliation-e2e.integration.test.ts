@@ -200,16 +200,18 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
   });
 
   it('proves the complete Issue #21 lifecycle: partial statement -> missing_evidence, complete missing -> unknown, grouped payments, multiple installments + credit notes, re-import idempotency (identical pending balance & 0 payment instructions), confirmed rejection, ambiguity hold -> human resolution, and multi-account/multi-currency control totals', async () => {
+    const MS_PER_DAY = 24 * 60 * 60 * 1000;
     const now = new Date();
-    const issuedDate = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
-    const earlierIssuedDate = new Date(now.getTime() - 18 * 24 * 60 * 60 * 1000);
+    const isoDayUtc = (d: Date) => d.toISOString().slice(0, 10);
+    const issuedDate = new Date(now.getTime() - 2 * MS_PER_DAY);
+    const earlierIssuedDate = new Date(now.getTime() - 18 * MS_PER_DAY);
     const fmtClDate = (d: Date) =>
       `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${d.getUTCFullYear()}`;
     const issueDateStr = fmtClDate(issuedDate);
     const todayDateStr = fmtClDate(now);
     const earlierIssueDateStr = fmtClDate(earlierIssuedDate);
-    const windowStart = new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000).toISOString();
-    const windowEnd = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString();
+    const windowStart = new Date(now.getTime() - 20 * MS_PER_DAY).toISOString();
+    const windowEnd = new Date(now.getTime() + MS_PER_DAY).toISOString();
 
     // 1. Ingest synthetic RCV (6 payable DTE 33 + 1 DTE 61 credit note)
     //    obl5 & obl6 are 16 days apart (outside 7-day duplicate window) from same supplier with same amount (250k)
@@ -253,8 +255,8 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     // Ingest fresh complete RPETC covering earlierIssuedDate through today so all 6 payables are clean
     const rpetcCsv = siiCessionsTxt([], {
       rut: ENTITY_RUT,
-      from: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-      to: new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+      from: isoDayUtc(new Date(now.getTime() - 20 * MS_PER_DAY)),
+      to: isoDayUtc(new Date(now.getTime() + MS_PER_DAY)),
     });
     const rpetcRes = await app.request('/api/ingest/rpetc', {
       method: 'POST',
@@ -264,7 +266,7 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
         content: rpetcCsv,
         status: 'complete',
         validForHours: 24,
-        downloadedAt: new Date().toISOString(),
+        downloadedAt: now.toISOString(),
         attestFreshDownload: true,
       }),
     });
@@ -1034,8 +1036,8 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     // Regression (Codex P1): `reevaluateAffectedControl2InTx` MUST load `sii_rpetc_cession`
     // evidence so a post-cession `dte_61` credit note raises `CREDIT_NOTE_INOPONIBLE_POST_CESSION`
     // rather than silently deducting the credit note!
-    const cessionDay = new Date(now.getTime() - 4 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
-    const postCessionCnDateStr = fmtClDate(new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000));
+    const cessionDay = isoDayUtc(new Date(now.getTime() - 4 * MS_PER_DAY));
+    const postCessionCnDateStr = fmtClDate(new Date(now.getTime() - 1 * MS_PER_DAY));
     const cededRcv = await app.request('/api/ingest/rcv', {
       method: 'POST',
       headers: authA,
@@ -1060,8 +1062,8 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
       [{ issuerRut: SUPPLIER_C_RUT, folio: '9102', cededOn: cessionDay }],
       {
         rut: ENTITY_RUT,
-        from: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
-        to: new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+        from: isoDayUtc(new Date(now.getTime() - 20 * MS_PER_DAY)),
+        to: isoDayUtc(new Date(now.getTime() + MS_PER_DAY)),
       },
     );
     expect(
@@ -1074,7 +1076,7 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
             content: cededRpetc,
             status: 'complete',
             validForHours: 24,
-            downloadedAt: new Date().toISOString(),
+            downloadedAt: now.toISOString(),
             attestFreshDownload: true,
           }),
         })

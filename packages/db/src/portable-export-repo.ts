@@ -5,6 +5,7 @@ import {
   PORTABLE_EXPORT_FORMAT_MINOR,
   PORTABLE_EXPORT_SCHEMA_ID,
   RuleDefinitionSchema,
+  TemplateRuleSpecSchema,
   anonymizeHistoricalActorRef,
   canonicalizePortableJson,
   computeExportReceiptDigest,
@@ -15,6 +16,10 @@ import {
   type InstallationBatchSummary,
   type InstallationDomainSnapshot,
   type InstallationObligationSummary,
+  type InstallationReconciliationAllocationSummary,
+  type InstallationReconciliationMovementSummary,
+  type InstallationReconciliationRunSummary,
+  type InstallationRoutineTemplateSummary,
   type InstallationRuleSummary,
   type InstallationSourceCutSummary,
   type PortableEntityExportBundle,
@@ -147,6 +152,7 @@ export async function exportPortableEntityBundle(
       id: string;
       source: 'sii_rpetc' | 'sii_rcv' | 'bank_feed' | 'erp_po';
       status: 'complete' | 'partial' | 'failed';
+      currency: string;
       effective_at: Date;
       recorded_at: Date;
       valid_until: Date;
@@ -156,7 +162,7 @@ export async function exportPortableEntityBundle(
       account_key: string | null;
       recorded_by: string | null;
     }>(
-      `SELECT id, source, status, effective_at, recorded_at, valid_until, payload_sha256,
+      `SELECT id, source, status, currency, effective_at, recorded_at, valid_until, payload_sha256,
               window_start, window_end, account_key, recorded_by
        FROM source_snapshots
        ORDER BY recorded_at ASC, id ASC`,
@@ -471,6 +477,115 @@ export async function exportPortableEntityBundle(
        ORDER BY event_seq ASC, id ASC`,
     );
 
+    const bankMovRes = await client.query<{
+      id: string;
+      source_snapshot_id: string;
+      account_key: string;
+      currency: string;
+      fit_id: string;
+      dedup_key: string;
+      raw_hash: string | null;
+      occurrence_index: number | null;
+      direction: 'outflow' | 'inflow';
+      movement_kind:
+        | 'payment_outflow'
+        | 'grouped_payment_outflow'
+        | 'refund_or_return_inflow'
+        | 'credit_inflow'
+        | 'bank_rejection_notice';
+      amount_clp: string;
+      posted_at: Date;
+      counterparty_rut: string | null;
+      counterparty_name: string;
+      description: string;
+      reference_folio: string | null;
+      recorded_at: Date;
+    }>(
+      `SELECT id, source_snapshot_id, account_key, currency, fit_id, dedup_key, raw_hash,
+              occurrence_index, direction, movement_kind, amount_clp, posted_at,
+              counterparty_rut, counterparty_name, description, reference_folio, recorded_at
+       FROM bank_statement_movements
+       ORDER BY recorded_at ASC, id ASC`,
+    );
+
+    const recAllocRes = await client.query<{
+      id: string;
+      movement_id: string | null;
+      obligation_id: string | null;
+      batch_id: string | null;
+      allocation_kind:
+        | 'payment_match'
+        | 'grouped_payment_split'
+        | 'refund_return'
+        | 'confirmed_rejection'
+        | 'ambiguous_hold'
+        | 'human_resolution';
+      match_rule: string;
+      allocated_amount_clp: string;
+      candidate_obligation_ids: string[];
+      ambiguity_reason: string | null;
+      resolution_type:
+        | 'assign_obligations'
+        | 'assign_refund'
+        | 'confirm_rejection'
+        | 'mark_non_payable_expense'
+        | null;
+      cause_code: string;
+      rationale: string | null;
+      actor_id: string;
+      supersedes_allocation_id: string | null;
+      recorded_at: Date;
+    }>(
+      `SELECT id, movement_id, obligation_id, batch_id, allocation_kind, match_rule,
+              allocated_amount_clp, candidate_obligation_ids, ambiguity_reason,
+              resolution_type, cause_code, rationale, actor_id, supersedes_allocation_id, recorded_at
+       FROM reconciliation_allocations
+       ORDER BY recorded_at ASC, id ASC`,
+    );
+
+    const recRunRes = await client.query<{
+      id: string;
+      source_snapshot_id: string | null;
+      account_key: string;
+      currency: string;
+      trigger_kind: 'statement_import' | 'human_resolution';
+      inserted_movements: number;
+      deduplicated_movements: number;
+      auto_allocations_count: number;
+      ambiguous_holds_count: number;
+      control_totals: unknown;
+      payment_instructions_emitted: number;
+      actor_id: string;
+      recorded_at: Date;
+    }>(
+      `SELECT id, source_snapshot_id, account_key, currency, trigger_kind,
+              inserted_movements, deduplicated_movements, auto_allocations_count,
+              ambiguous_holds_count, control_totals, payment_instructions_emitted,
+              actor_id, recorded_at
+       FROM reconciliation_runs
+       ORDER BY recorded_at ASC, id ASC`,
+    );
+
+    const routineTplRes = await client.query<{
+      id: string;
+      template_key: string;
+      version: number;
+      name: string;
+      description: string;
+      schedule_cadence: 'daily' | 'weekly' | 'monthly' | 'manual';
+      required_sources: ('sii_rcv' | 'sii_rpetc' | 'bank_feed')[];
+      rule_specs: unknown;
+      replicated_from_template_key: string | null;
+      created_by_actor_id: string;
+      recorded_at: Date;
+    }>(
+      `SELECT id, template_key, version, name, description, schedule_cadence,
+              required_sources, rule_specs, replicated_from_template_key,
+              created_by_actor_id, recorded_at
+       FROM routine_templates
+       ORDER BY template_key ASC, version ASC, id ASC`,
+    );
+
     const tag = {
       sourceTenantId: scope.tenantId,
       sourceLegalEntityId: scope.legalEntityId,
@@ -527,6 +642,7 @@ export async function exportPortableEntityBundle(
         id: r.id,
         source: r.source,
         status: r.status,
+        currency: r.currency,
         effectiveAt: toIso(r.effective_at),
         recordedAt: toIso(r.recorded_at),
         validUntil: toIso(r.valid_until),
@@ -737,6 +853,80 @@ export async function exportPortableEntityBundle(
         actorRef: anonymizeHistoricalActorRef(r.actor_id),
         recordedAt: toIso(r.recorded_at),
       })),
+      bankStatementMovements: bankMovRes.rows.map((r) => ({
+        ...tag,
+        id: r.id,
+        sourceSnapshotId: r.source_snapshot_id,
+        accountKey: r.account_key,
+        currency: r.currency,
+        fitId: r.fit_id,
+        dedupKey: r.dedup_key,
+        rawHash: r.raw_hash,
+        occurrenceIndex: r.occurrence_index,
+        direction: r.direction,
+        movementKind: r.movement_kind,
+        amountClp: Number(r.amount_clp),
+        postedAt: toIso(r.posted_at),
+        counterpartyRut: r.counterparty_rut,
+        counterpartyName: r.counterparty_name,
+        description: r.description,
+        referenceFolio: r.reference_folio,
+        recordedAt: toIso(r.recorded_at),
+      })),
+      reconciliationAllocations: recAllocRes.rows.map((r) => ({
+        ...tag,
+        id: r.id,
+        movementId: r.movement_id,
+        obligationId: r.obligation_id,
+        batchId: r.batch_id,
+        allocationKind: r.allocation_kind,
+        matchRule: r.match_rule,
+        allocatedAmountClp: Number(r.allocated_amount_clp),
+        candidateObligationIds: r.candidate_obligation_ids ?? [],
+        ambiguityReason: r.ambiguity_reason,
+        resolutionType: r.resolution_type,
+        causeCode: r.cause_code,
+        rationale: r.rationale,
+        actorRef: anonymizeHistoricalActorRef(r.actor_id),
+        supersedesAllocationId: r.supersedes_allocation_id,
+        recordedAt: toIso(r.recorded_at),
+      })),
+      reconciliationRuns: recRunRes.rows.map((r) => ({
+        ...tag,
+        id: r.id,
+        sourceSnapshotId: r.source_snapshot_id,
+        accountKey: r.account_key,
+        currency: r.currency,
+        triggerKind: r.trigger_kind,
+        insertedMovements: r.inserted_movements,
+        deduplicatedMovements: r.deduplicated_movements,
+        autoAllocationsCount: r.auto_allocations_count,
+        ambiguousHoldsCount: r.ambiguous_holds_count,
+        controlTotals:
+          Array.isArray(r.control_totals) ||
+          (r.control_totals !== null && typeof r.control_totals === 'object')
+            ? (r.control_totals as unknown[] | Record<string, unknown>)
+            : [],
+        paymentInstructionsEmitted: r.payment_instructions_emitted as 0,
+        actorRef: anonymizeHistoricalActorRef(r.actor_id),
+        recordedAt: toIso(r.recorded_at),
+      })),
+      routineTemplates: routineTplRes.rows.map((r) => ({
+        ...tag,
+        id: r.id,
+        templateKey: r.template_key,
+        version: r.version,
+        name: r.name,
+        description: r.description,
+        scheduleCadence: r.schedule_cadence,
+        requiredSources: r.required_sources,
+        ruleSpecs: TemplateRuleSpecSchema.array().parse(
+          Array.isArray(r.rule_specs) ? r.rule_specs : [],
+        ),
+        replicatedFromTemplateKey: r.replicated_from_template_key,
+        createdByActorRef: anonymizeHistoricalActorRef(r.created_by_actor_id),
+        recordedAt: toIso(r.recorded_at),
+      })),
     };
 
     const counts: PortableSectionCounts = {
@@ -761,6 +951,10 @@ export async function exportPortableEntityBundle(
       paymentBatchItems: sections.paymentBatchItems.length,
       paymentBatchReceipts: sections.paymentBatchReceipts.length,
       paymentBatchLifecycleEvents: sections.paymentBatchLifecycleEvents.length,
+      bankStatementMovements: sections.bankStatementMovements.length,
+      reconciliationAllocations: sections.reconciliationAllocations.length,
+      reconciliationRuns: sections.reconciliationRuns.length,
+      routineTemplates: sections.routineTemplates.length,
     };
 
     const payload: PortableEntityExportPayload = {
@@ -816,6 +1010,27 @@ function topologicallySortPayeeAccounts(
     visited.add(row.id);
     if (row.supersedesAccountId) {
       const parent = byId.get(row.supersedesAccountId);
+      if (parent) visit(parent);
+    }
+    ordered.push(row);
+  };
+
+  for (const row of rows) visit(row);
+  return ordered;
+}
+
+function topologicallySortReconciliationAllocations(
+  rows: PortableEntityExportPayload['sections']['reconciliationAllocations'],
+): PortableEntityExportPayload['sections']['reconciliationAllocations'] {
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const visited = new Set<string>();
+  const ordered: PortableEntityExportPayload['sections']['reconciliationAllocations'] = [];
+
+  const visit = (row: (typeof rows)[number]) => {
+    if (visited.has(row.id)) return;
+    visited.add(row.id);
+    if (row.supersedesAllocationId) {
+      const parent = byId.get(row.supersedesAllocationId);
       if (parent) visit(parent);
     }
     ordered.push(row);
@@ -914,7 +1129,11 @@ export async function restorePortableEntityBundle(
               (SELECT count(*) FROM rule_versions) +
               (SELECT count(*) FROM decisions) +
               (SELECT count(*) FROM payees) +
-              (SELECT count(*) FROM payment_batches)
+              (SELECT count(*) FROM payment_batches) +
+              (SELECT count(*) FROM bank_statement_movements) +
+              (SELECT count(*) FROM reconciliation_allocations) +
+              (SELECT count(*) FROM reconciliation_runs) +
+              (SELECT count(*) FROM routine_templates)
             )::text AS total`,
           );
           if (Number(existingRes.rows[0]?.total ?? '0') > 0) {
@@ -1013,19 +1232,20 @@ export async function restorePortableEntityBundle(
           );
         }
 
-        // 3. source_snapshots (preserve exact valid_until, effective_at, recorded_at)
+        // 3. source_snapshots (preserve exact valid_until, effective_at, recorded_at, currency)
         for (const r of sections.sourceSnapshots) {
           await client.query(
             `INSERT INTO source_snapshots
-              (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at,
+              (tenant_id, legal_entity_id, id, source, status, currency, effective_at, recorded_at,
                valid_until, payload_sha256, window_start, window_end, account_key, recorded_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
             [
               targetScope.tenantId,
               targetScope.legalEntityId,
               countRemap(r.id),
               r.source,
               r.status,
+              r.currency,
               r.effectiveAt,
               r.recordedAt,
               r.validUntil,
@@ -1426,6 +1646,125 @@ export async function restorePortableEntityBundle(
           );
         }
 
+        // 10. 019 bank statement reconciliation ledger (movements, topologically sorted allocations, runs)
+        for (const r of sections.bankStatementMovements) {
+          await client.query(
+            `INSERT INTO bank_statement_movements
+              (tenant_id, legal_entity_id, id, source_snapshot_id, account_key, currency,
+               fit_id, dedup_key, raw_hash, occurrence_index, direction, movement_kind,
+               amount_clp, posted_at, counterparty_rut, counterparty_name, description,
+               reference_folio, recorded_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+            [
+              targetScope.tenantId,
+              targetScope.legalEntityId,
+              countRemap(r.id),
+              mapId(r.sourceSnapshotId),
+              r.accountKey,
+              r.currency,
+              r.fitId,
+              r.dedupKey,
+              r.rawHash,
+              r.occurrenceIndex,
+              r.direction,
+              r.movementKind,
+              r.amountClp,
+              r.postedAt,
+              r.counterpartyRut,
+              r.counterpartyName,
+              r.description,
+              r.referenceFolio,
+              r.recordedAt,
+            ],
+          );
+        }
+
+        const sortedAllocations = topologicallySortReconciliationAllocations(
+          sections.reconciliationAllocations,
+        );
+        for (const r of sortedAllocations) {
+          await client.query(
+            `INSERT INTO reconciliation_allocations
+              (tenant_id, legal_entity_id, id, movement_id, obligation_id, batch_id,
+               allocation_kind, match_rule, allocated_amount_clp, candidate_obligation_ids,
+               ambiguity_reason, resolution_type, cause_code, rationale, actor_id,
+               supersedes_allocation_id, recorded_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::uuid[], $11, $12, $13, $14, $15, $16, $17)`,
+            [
+              targetScope.tenantId,
+              targetScope.legalEntityId,
+              countRemap(r.id),
+              mapOptId(r.movementId),
+              mapOptId(r.obligationId),
+              mapOptId(r.batchId),
+              r.allocationKind,
+              r.matchRule,
+              r.allocatedAmountClp,
+              r.candidateObligationIds.map(mapId),
+              r.ambiguityReason,
+              r.resolutionType,
+              r.causeCode,
+              r.rationale,
+              r.actorRef,
+              mapOptId(r.supersedesAllocationId),
+              r.recordedAt,
+            ],
+          );
+        }
+
+        for (const r of sections.reconciliationRuns) {
+          await client.query(
+            `INSERT INTO reconciliation_runs
+              (tenant_id, legal_entity_id, id, source_snapshot_id, account_key, currency,
+               trigger_kind, inserted_movements, deduplicated_movements, auto_allocations_count,
+               ambiguous_holds_count, control_totals, payment_instructions_emitted, actor_id, recorded_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14, $15)`,
+            [
+              targetScope.tenantId,
+              targetScope.legalEntityId,
+              countRemap(r.id),
+              mapOptId(r.sourceSnapshotId),
+              r.accountKey,
+              r.currency,
+              r.triggerKind,
+              r.insertedMovements,
+              r.deduplicatedMovements,
+              r.autoAllocationsCount,
+              r.ambiguousHoldsCount,
+              JSON.stringify(r.controlTotals),
+              r.paymentInstructionsEmitted,
+              r.actorRef,
+              r.recordedAt,
+            ],
+          );
+        }
+
+        // 11. 020 portable declarative routine templates (zero entity data)
+        for (const r of sections.routineTemplates) {
+          await client.query(
+            `INSERT INTO routine_templates
+              (id, tenant_id, legal_entity_id, template_key, version, name, description,
+               schedule_cadence, required_sources, rule_specs, replicated_from_template_key,
+               created_by_actor_id, recorded_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text[], $10::jsonb, $11, $12, $13)`,
+            [
+              countRemap(r.id),
+              targetScope.tenantId,
+              targetScope.legalEntityId,
+              r.templateKey,
+              r.version,
+              r.name,
+              r.description,
+              r.scheduleCadence,
+              r.requiredSources,
+              JSON.stringify(r.ruleSpecs),
+              r.replicatedFromTemplateKey,
+              r.createdByActorRef,
+              r.recordedAt,
+            ],
+          );
+        }
+
         return {
           ok: true as const,
           targetTenantId: targetScope.tenantId,
@@ -1541,6 +1880,7 @@ export async function snapshotInstallationDomainState(
     const snapRes = await client.query<{
       source: string;
       status: string;
+      currency: string;
       payload_sha256: string;
       effective_at: Date;
       valid_until: Date;
@@ -1548,7 +1888,7 @@ export async function snapshotInstallationDomainState(
       window_end: Date | null;
       account_key: string | null;
     }>(
-      `SELECT source, status, payload_sha256, effective_at, valid_until,
+      `SELECT source, status, currency, payload_sha256, effective_at, valid_until,
               window_start, window_end, account_key
        FROM source_snapshots
        ORDER BY recorded_at ASC, id ASC`,
@@ -1556,6 +1896,7 @@ export async function snapshotInstallationDomainState(
     const sourcesAndCuts: InstallationSourceCutSummary[] = snapRes.rows.map((r) => ({
       source: r.source,
       status: r.status,
+      currency: r.currency,
       payloadSha256: r.payload_sha256,
       effectiveAt: toIso(r.effective_at),
       validUntil: toIso(r.valid_until),
@@ -1711,6 +2052,120 @@ export async function snapshotInstallationDomainState(
       lifecycleEvents: lifeByBatch.get(b.id) ?? [],
     }));
 
+    const oblBusinessKeyById = new Map(
+      oblRes.rows.map((o) => [o.id, `${o.issuer_rut}|${o.document_type}|${o.folio}`]),
+    );
+
+    const movRes = await client.query<{
+      id: string;
+      account_key: string;
+      currency: string;
+      dedup_key: string;
+      direction: string;
+      movement_kind: string;
+      amount_clp: string;
+      posted_at: Date;
+    }>(
+      `SELECT id, account_key, currency, dedup_key, direction, movement_kind, amount_clp, posted_at
+       FROM bank_statement_movements
+       ORDER BY account_key ASC, currency ASC, dedup_key ASC`,
+    );
+    const movDedupById = new Map(
+      movRes.rows.map((m) => [m.id, `${m.account_key}|${m.currency}|${m.dedup_key}`]),
+    );
+    const reconciliationMovements: InstallationReconciliationMovementSummary[] = movRes.rows.map(
+      (m) => ({
+        accountKey: m.account_key,
+        currency: m.currency,
+        dedupKey: m.dedup_key,
+        direction: m.direction,
+        movementKind: m.movement_kind,
+        amountClp: Number(m.amount_clp),
+        postedAt: toIso(m.posted_at),
+      }),
+    );
+
+    const allocRes = await client.query<{
+      movement_id: string | null;
+      obligation_id: string | null;
+      allocation_kind: string;
+      match_rule: string;
+      allocated_amount_clp: string;
+      resolution_type: string | null;
+      cause_code: string;
+      supersedes_allocation_id: string | null;
+    }>(
+      `SELECT movement_id, obligation_id, allocation_kind, match_rule, allocated_amount_clp,
+              resolution_type, cause_code, supersedes_allocation_id
+       FROM reconciliation_allocations
+       ORDER BY recorded_at ASC, id ASC`,
+    );
+    const reconciliationAllocations: InstallationReconciliationAllocationSummary[] =
+      allocRes.rows.map((a) => ({
+        allocationKind: a.allocation_kind,
+        matchRule: a.match_rule,
+        allocatedAmountClp: Number(a.allocated_amount_clp),
+        resolutionType: a.resolution_type,
+        causeCode: a.cause_code,
+        obligationBusinessKey: a.obligation_id
+          ? (oblBusinessKeyById.get(a.obligation_id) ?? null)
+          : null,
+        movementDedupKey: a.movement_id ? (movDedupById.get(a.movement_id) ?? null) : null,
+        hasSupersedes: a.supersedes_allocation_id !== null,
+      }));
+
+    const runRes = await client.query<{
+      account_key: string;
+      currency: string;
+      trigger_kind: string;
+      inserted_movements: number;
+      deduplicated_movements: number;
+      auto_allocations_count: number;
+      ambiguous_holds_count: number;
+      payment_instructions_emitted: number;
+    }>(
+      `SELECT account_key, currency, trigger_kind, inserted_movements, deduplicated_movements,
+              auto_allocations_count, ambiguous_holds_count, payment_instructions_emitted
+       FROM reconciliation_runs
+       ORDER BY recorded_at ASC, id ASC`,
+    );
+    const reconciliationRuns: InstallationReconciliationRunSummary[] = runRes.rows.map((r) => ({
+      accountKey: r.account_key,
+      currency: r.currency,
+      triggerKind: r.trigger_kind,
+      insertedMovements: r.inserted_movements,
+      deduplicatedMovements: r.deduplicated_movements,
+      autoAllocationsCount: r.auto_allocations_count,
+      ambiguousHoldsCount: r.ambiguous_holds_count,
+      paymentInstructionsEmitted: r.payment_instructions_emitted,
+    }));
+
+    const tplRes = await client.query<{
+      template_key: string;
+      version: number;
+      name: string;
+      schedule_cadence: string;
+      required_sources: string[];
+      rule_specs: unknown;
+      replicated_from_template_key: string | null;
+    }>(
+      `SELECT template_key, version, name, schedule_cadence, required_sources,
+              rule_specs, replicated_from_template_key
+       FROM routine_templates
+       ORDER BY template_key ASC, version ASC`,
+    );
+    const routineTemplates: InstallationRoutineTemplateSummary[] = tplRes.rows.map((t) => ({
+      templateKey: t.template_key,
+      version: t.version,
+      name: t.name,
+      scheduleCadence: t.schedule_cadence,
+      requiredSources: t.required_sources,
+      ruleSpecsDigestSha256: sha256HexPure(
+        canonicalizePortableJson(Array.isArray(t.rule_specs) ? t.rule_specs : []),
+      ),
+      replicatedFromTemplateKey: t.replicated_from_template_key,
+    }));
+
     const permCountRes = await client.query<{ cnt: string }>(
       `SELECT count(*)::text AS cnt FROM scoped_permissions`,
     );
@@ -1723,6 +2178,10 @@ export async function snapshotInstallationDomainState(
       sourcesAndCuts,
       obligations,
       paymentBatches,
+      reconciliationMovements,
+      reconciliationAllocations,
+      reconciliationRuns,
+      routineTemplates,
       activePermissionsCount: Number(permCountRes.rows[0]?.cnt ?? '0'),
       activeMcpKeysCount: options.activeMcpKeysCount ?? 0,
     };

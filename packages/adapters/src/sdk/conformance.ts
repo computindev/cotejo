@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { canonicalJsonString } from '../shared/primitives.js';
 import {
   OPEN_SDK_SCHEMA_VERSION,
   OpenDraftProposalRequestSchema,
@@ -423,21 +424,6 @@ export function evaluateThirdPartyCatalogGate(input: ThirdPartyCatalogGateInput)
   };
 }
 
-function canonicalJsonStringify(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJsonStringify(item)).join(',')}]`;
-  }
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => a.localeCompare(b));
-  return `{${entries
-    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJsonStringify(v)}`)
-    .join(',')}}`;
-}
-
 export function runDualIntegratorConformance(
   input: DualIntegratorConformanceInput,
 ): DualIntegratorConformanceReport {
@@ -551,7 +537,7 @@ export function runDualIntegratorConformance(
   const receiptVerificationMatched =
     enforcesOfflineReceiptPolicy(srcReceipt) &&
     enforcesOfflineReceiptPolicy(dstReceipt) &&
-    canonicalJsonStringify(srcReceipt.report) === canonicalJsonStringify(dstReceipt.report);
+    canonicalJsonString(srcReceipt.report) === canonicalJsonString(dstReceipt.report);
 
   // 6. Safety guards: exercise BOTH integrator drivers directly against an arbitrary-code template
   const arbitraryCodeTemplate: DeclarativeTemplate = {
@@ -674,7 +660,7 @@ export function runDualIntegratorConformance(
     verifyControlOutputDigest(srcControl.response) &&
     verifyControlOutputDigest(dstControl.response) &&
     sourceControlDigest === destinationControlDigest &&
-    canonicalJsonStringify(srcControl.response) === canonicalJsonStringify(dstControl.response);
+    canonicalJsonString(srcControl.response) === canonicalJsonString(dstControl.response);
 
   const sourceTemplateDigest = srcTpl.ok ? srcTpl.result.canonicalOutputSha256 : null;
   const destinationTemplateDigest = dstTpl.ok ? dstTpl.result.canonicalOutputSha256 : null;
@@ -684,7 +670,7 @@ export function runDualIntegratorConformance(
     verifyTemplateOutputDigest(srcTpl.result) &&
     verifyTemplateOutputDigest(dstTpl.result) &&
     sourceTemplateDigest === destinationTemplateDigest &&
-    canonicalJsonStringify(srcTpl.result) === canonicalJsonStringify(dstTpl.result);
+    canonicalJsonString(srcTpl.result) === canonicalJsonString(dstTpl.result);
 
   const distinctIntegratorCount = new Set([
     sourceIntegrator.integratorId,

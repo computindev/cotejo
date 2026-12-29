@@ -2358,4 +2358,88 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
       'obl-es-d',
     ]);
   });
+
+  it('includes competing supplier subsets (C=40 + D=60) when multiple single invoices (A=100, B=100) also match a 100-CLP outflow', () => {
+    const oblA = makeObligation({ id: 'obl-me-a', folio: '9851', issuerRut: '76111222-8', amountClp: 100_000 });
+    const oblB = makeObligation({ id: 'obl-me-b', folio: '9852', issuerRut: '76111222-8', amountClp: 100_000 });
+    const oblC = makeObligation({ id: 'obl-me-c', folio: '9853', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblD = makeObligation({ id: 'obl-me-d', folio: '9854', issuerRut: '76111222-8', amountClp: 60_000 });
+    const mov = makeMovement({
+      id: 'mov-me-100',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin referencia',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC, oblD],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [mov],
+    });
+    expect(props).toHaveLength(1);
+    expect(props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[0]!.candidateObligationIds).toEqual([
+      'obl-me-a',
+      'obl-me-b',
+      'obl-me-c',
+      'obl-me-d',
+    ]);
+  });
+
+  it('marks groupedPaymentMovements returned on a same-run batch refund so a subsequent retry allocates cleanly', () => {
+    const oblA = makeObligation({ id: 'obl-br-a', folio: '9861', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-br-b', folio: '9862', issuerRut: '76111222-8', amountClp: 60_000 });
+    const batch1: ExportedBatchForReconciliation = {
+      batchId: 'batch-br-1',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-br-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-br-b', netAmountClp: 60_000 },
+      ],
+    };
+
+    const movPay = makeMovement({
+      id: 'mov-br-pay',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Pago nomina proveedor uno',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movRet = makeMovement({
+      id: 'mov-br-ret',
+      direction: 'inflow',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Devolucion nomina proveedor',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+    const movRetry = makeMovement({
+      id: 'mov-br-retry',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia reintento proveedor',
+      postedAt: T3,
+      recordedAt: T3,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batch1],
+      existingAllocations: [],
+      newMovements: [movPay, movRet, movRetry],
+    });
+
+    const retryProps = props.filter((p) => p.movementId === 'mov-br-retry');
+    expect(retryProps).toHaveLength(2);
+    expect(retryProps.every((p) => p.allocationKind === 'grouped_payment_split')).toBe(true);
+  });
 });

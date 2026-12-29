@@ -850,6 +850,17 @@ export function matchStatementMovementsToBatchesAndObligations(
       ) {
         const batch = batchReturnCandidates[0]!;
         returnedBatchIds.add(batch.batchId);
+        const batchSig = makeGroupSignature(
+          batch.items.map((i) => ({ obligationId: i.obligationId, amountClp: i.netAmountClp })),
+        );
+        for (const g of groupedPaymentMovements) {
+          if (
+            !g.alreadyReturned &&
+            (g.signature === batchSig || g.items.every((i) => i.batchId === batch.batchId))
+          ) {
+            g.alreadyReturned = true;
+          }
+        }
         for (const item of batch.items) {
           const prop: ProposedStatementAllocation = {
             movementId: mov.id,
@@ -1390,6 +1401,7 @@ export function matchStatementMovementsToBatchesAndObligations(
           new Set([
             ...exactAmountCandidates.map((c) => c.obligation.id),
             ...matchingPriorSupplierGroups.flatMap((g) => g.items.map((i) => i.obligationId)),
+            ...collectCompetingSingleAndSubsetIds(),
           ]),
         ).sort();
         proposals.push({

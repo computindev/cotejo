@@ -1085,10 +1085,22 @@ export function matchStatementMovementsToBatchesAndObligations(
         const hasOnlyFutureBatches =
           batchesByObl.has(target.obligation.id) && matchedBatch === null;
 
-        // Fail-closed on pre-export rejections (posted >24h before every recorded export) AND
-        // partial/inconsistent rejection notices: hold for human review rather than attaching
+        // Fail-closed on pre-export returns/rejections (posted >24h before every recorded export)
+        // AND partial/inconsistent rejection notices: hold for human review rather than attaching
         // historical evidence to a future attempt or authorizing a repeat payment!
-        if (isExplicitRejection && hasOnlyFutureBatches) {
+        if (hasOnlyFutureBatches && target.netPaidClp === 0) {
+          proposals.push({
+            movementId: mov.id,
+            obligationId: null,
+            batchId: null,
+            allocationKind: 'ambiguous_hold',
+            matchRule: 'ambiguous_hold',
+            allocatedAmountClp: mov.amountClp,
+            candidateObligationIds: [target.obligation.id],
+            ambiguityReason: 'MULTIPLE_OUTFLOWS_MATCH_REFUND',
+            causeCode: 'PRE_EXPORT_REJECTION_REQUIRES_HUMAN_REVIEW',
+          });
+        } else if (isExplicitRejection && hasOnlyFutureBatches) {
           proposals.push({
             movementId: mov.id,
             obligationId: null,
@@ -1142,34 +1154,53 @@ export function matchStatementMovementsToBatchesAndObligations(
         )
       ) {
         const batch = batchReturnCandidates[0]!;
-        returnedBatchIds.add(batch.batchId);
-        const batchSig = makeGroupSignature(
-          batch.items.map((i) => ({ obligationId: i.obligationId, amountClp: i.netAmountClp })),
+        const batchIsFuture =
+          batch.recordedAt.getTime() > mov.postedAt.getTime() + 24 * 60 * 60 * 1000;
+        const anyItemOnlyFutureBatches = batch.items.some(
+          (i) => resolveBatchForMovement(i.obligationId, mov.postedAt) === null,
         );
-        for (const g of groupedPaymentMovements) {
-          if (
-            !g.alreadyReturned &&
-            (g.signature === batchSig || g.items.every((i) => i.batchId === batch.batchId))
-          ) {
-            g.alreadyReturned = true;
-          }
-        }
-        for (const item of batch.items) {
-          const prop: ProposedStatementAllocation = {
+        if (batchIsFuture || anyItemOnlyFutureBatches) {
+          proposals.push({
             movementId: mov.id,
-            obligationId: item.obligationId,
-            batchId: batch.batchId,
-            allocationKind: allocKind,
-            matchRule,
-            allocatedAmountClp: item.netAmountClp,
-            candidateObligationIds: batch.items.map((i) => i.obligationId),
-            ambiguityReason: null,
-            causeCode: isExplicitRejection
-              ? 'GROUPED_BATCH_REJECTION_CONFIRMED'
-              : 'GROUPED_BATCH_REFUND_RETURN_MATCHED',
-          };
-          proposals.push(prop);
-          applyProposalToOblIndex(prop, mov);
+            obligationId: null,
+            batchId: null,
+            allocationKind: 'ambiguous_hold',
+            matchRule: 'ambiguous_hold',
+            allocatedAmountClp: mov.amountClp,
+            candidateObligationIds: batch.items.map((i) => i.obligationId).sort(),
+            ambiguityReason: 'MULTIPLE_OUTFLOWS_MATCH_REFUND',
+            causeCode: 'PRE_EXPORT_REJECTION_REQUIRES_HUMAN_REVIEW',
+          });
+        } else {
+          returnedBatchIds.add(batch.batchId);
+          const batchSig = makeGroupSignature(
+            batch.items.map((i) => ({ obligationId: i.obligationId, amountClp: i.netAmountClp })),
+          );
+          for (const g of groupedPaymentMovements) {
+            if (
+              !g.alreadyReturned &&
+              (g.signature === batchSig || g.items.every((i) => i.batchId === batch.batchId))
+            ) {
+              g.alreadyReturned = true;
+            }
+          }
+          for (const item of batch.items) {
+            const prop: ProposedStatementAllocation = {
+              movementId: mov.id,
+              obligationId: item.obligationId,
+              batchId: batch.batchId,
+              allocationKind: allocKind,
+              matchRule,
+              allocatedAmountClp: item.netAmountClp,
+              candidateObligationIds: batch.items.map((i) => i.obligationId),
+              ambiguityReason: null,
+              causeCode: isExplicitRejection
+                ? 'GROUPED_BATCH_REJECTION_CONFIRMED'
+                : 'GROUPED_BATCH_REFUND_RETURN_MATCHED',
+            };
+            proposals.push(prop);
+            applyProposalToOblIndex(prop, mov);
+          }
         }
       } else if (
         candidates.length === 0 &&
@@ -1181,23 +1212,45 @@ export function matchStatementMovementsToBatchesAndObligations(
         )
       ) {
         const grp = supplierGroupedReturnCandidates[0]!;
-        grp.alreadyReturned = true;
-        for (const item of grp.items) {
-          const prop: ProposedStatementAllocation = {
+        const groupIsFuture = grp.postedAtMs > mov.postedAt.getTime() + 24 * 60 * 60 * 1000;
+        const anyItemOnlyFutureBatches =
+          isExplicitRejection &&
+          grp.items.some(
+            (i) =>
+              batchesByObl.has(i.obligationId) &&
+              resolveBatchForMovement(i.obligationId, mov.postedAt) === null,
+          );
+        if (groupIsFuture || anyItemOnlyFutureBatches) {
+          proposals.push({
             movementId: mov.id,
-            obligationId: item.obligationId,
-            batchId: item.batchId ?? resolveBatchIdForMovement(item.obligationId, mov.postedAt),
-            allocationKind: allocKind,
-            matchRule,
-            allocatedAmountClp: item.allocatedAmountClp,
-            candidateObligationIds: grp.items.map((i) => i.obligationId),
-            ambiguityReason: null,
-            causeCode: isExplicitRejection
-              ? 'GROUPED_SUPPLIER_REJECTION_CONFIRMED'
-              : 'GROUPED_SUPPLIER_REFUND_RETURN_MATCHED',
-          };
-          proposals.push(prop);
-          applyProposalToOblIndex(prop, mov);
+            obligationId: null,
+            batchId: null,
+            allocationKind: 'ambiguous_hold',
+            matchRule: 'ambiguous_hold',
+            allocatedAmountClp: mov.amountClp,
+            candidateObligationIds: grp.items.map((i) => i.obligationId).sort(),
+            ambiguityReason: 'MULTIPLE_OUTFLOWS_MATCH_REFUND',
+            causeCode: 'PRE_EXPORT_REJECTION_REQUIRES_HUMAN_REVIEW',
+          });
+        } else {
+          grp.alreadyReturned = true;
+          for (const item of grp.items) {
+            const prop: ProposedStatementAllocation = {
+              movementId: mov.id,
+              obligationId: item.obligationId,
+              batchId: item.batchId ?? resolveBatchIdForMovement(item.obligationId, mov.postedAt),
+              allocationKind: allocKind,
+              matchRule,
+              allocatedAmountClp: item.allocatedAmountClp,
+              candidateObligationIds: grp.items.map((i) => i.obligationId),
+              ambiguityReason: null,
+              causeCode: isExplicitRejection
+                ? 'GROUPED_SUPPLIER_REJECTION_CONFIRMED'
+                : 'GROUPED_SUPPLIER_REFUND_RETURN_MATCHED',
+            };
+            proposals.push(prop);
+            applyProposalToOblIndex(prop, mov);
+          }
         }
       } else if (totalReturnInterpretations >= 1 || allConsolidatedReturnOblIds.length > 0) {
         const allCandIds = Array.from(

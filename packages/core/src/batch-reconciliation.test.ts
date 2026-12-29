@@ -3751,4 +3751,66 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(evaluated.dossiers[0]!.reasonCode).toBe('BANK_STATEMENT_DOES_NOT_COVER_BATCH_DATE');
     expect(evaluated.dossiers[0]!.mayRepeatPayment).toBe(false);
   });
+
+  it('holds a pre-export grouped batch rejection (posted 36h before batch export) for review instead of authorizing repeat payment', () => {
+    const june7 = new Date('2026-06-07T00:00:00Z');
+    const june8 = new Date('2026-06-08T12:00:00Z');
+    const june9 = new Date('2026-06-09T12:00:00Z');
+
+    const oblA = makeObligation({ id: 'obl-pgrej-a', folio: '9945', issuerRut: '76111222-8', amountClp: 40_000, issuedAt: june7 });
+    const oblB = makeObligation({ id: 'obl-pgrej-b', folio: '9946', issuerRut: '76111222-8', amountClp: 60_000, issuedAt: june7 });
+    const batchAB: ExportedBatchForReconciliation = {
+      batchId: 'batch-pgrej-ab',
+      totalAmountClp: 100_000,
+      recordedAt: june8,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-pgrej-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-pgrej-b', netAmountClp: 60_000 },
+      ],
+    };
+    const movPreRej = makeMovement({
+      id: 'mov-pgrej-100',
+      direction: 'inflow',
+      movementKind: 'bank_rejection_notice',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Rechazo nomina bancaria',
+      postedAt: june7,
+      recordedAt: june9,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      existingAllocations: [],
+      newMovements: [movPreRej],
+    });
+    expect(props).toHaveLength(1);
+    expect(props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[0]!.causeCode).toBe('PRE_EXPORT_REJECTION_REQUIRES_HUMAN_REVIEW');
+    expect(props[0]!.candidateObligationIds).toEqual(['obl-pgrej-a', 'obl-pgrej-b']);
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      snapshots: [
+        makeSnapshot({
+          windowStart: june7,
+          windowEnd: june9,
+          recordedAt: june9,
+          validUntil: new Date('2026-06-15T00:00:00Z'),
+        }),
+      ],
+      movements: [movPreRej],
+      allocations: toPersisted(props, june9),
+      evaluatedAt: june9,
+    });
+    for (const d of evaluated.dossiers) {
+      expect(d.status).toBe('unknown');
+      expect(d.mayRepeatPayment).toBe(false);
+    }
+  });
 });

@@ -1353,6 +1353,19 @@ export function validatePortableExportPackageRaw(
   }
   const obligationById = new Map(sections.obligations.map((o) => [o.id, o]));
   const snapshotById = new Map(sections.sourceSnapshots.map((s) => [s.id, s]));
+  const toCoreSnapshot = (
+    snap: PortableEntityExportPayload['sections']['sourceSnapshots'][number],
+  ): SourceSnapshot => ({
+    id: snap.id,
+    source: snap.source,
+    status: snap.status,
+    effectiveAt: new Date(snap.effectiveAt),
+    recordedAt: new Date(snap.recordedAt),
+    validUntil: new Date(snap.validUntil),
+    ...(snap.windowStart ? { windowStart: new Date(snap.windowStart) } : {}),
+    ...(snap.windowEnd ? { windowEnd: new Date(snap.windowEnd) } : {}),
+  });
+  const allCoreSnapshots: SourceSnapshot[] = sections.sourceSnapshots.map(toCoreSnapshot);
   const evidenceById = new Map(sections.evidence.map((e) => [e.id, e]));
   const cessionEvidenceByOblId = new Map<string, number[]>();
   for (const ev of sections.evidence) {
@@ -1440,31 +1453,41 @@ export function validatePortableExportPackageRaw(
         if (link.sourceSnapshotId) {
           const snap = snapshotById.get(link.sourceSnapshotId);
           if (snap) {
-            linkedSnapshots.push({
-              id: snap.id,
-              source: snap.source,
-              status: snap.status,
-              effectiveAt: new Date(snap.effectiveAt),
-              recordedAt: new Date(snap.recordedAt),
-              validUntil: new Date(snap.validUntil),
-              ...(snap.windowStart ? { windowStart: new Date(snap.windowStart) } : {}),
-              ...(snap.windowEnd ? { windowEnd: new Date(snap.windowEnd) } : {}),
-            });
+            linkedSnapshots.push(toCoreSnapshot(snap));
           }
         }
       }
 
-      const coverage = resolveRpetcCoverage({
+      const linkedCoverage = resolveRpetcCoverage({
         from: new Date(obligation.issuedAt),
         snapshots: linkedSnapshots,
         asOfRecordedAt: asmRecordedAt,
         evaluatedAt: asmRecordedAt,
         maxSnapshotAgeMs: DEFAULT_MAX_SNAPSHOT_AGE_MS,
       });
-      if (!coverage.covered || asmCleanValidUntilMs > coverage.validUntil.getTime()) {
+      if (!linkedCoverage.covered || asmCleanValidUntilMs > linkedCoverage.validUntil.getTime()) {
         return failValidation(
           'INVALID_SCHEMA',
-          `Clean cession assessment lacks valid RPETC period coverage at assessment time (${coverage.covered ? 'CLEAN_VALID_UNTIL_EXCEEDS_SNAPSHOT' : coverage.gap}).`,
+          `Clean cession assessment lacks valid linked RPETC period coverage at assessment time (${linkedCoverage.covered ? 'CLEAN_VALID_UNTIL_EXCEEDS_SNAPSHOT' : linkedCoverage.gap}).`,
+        );
+      }
+
+      // Also evaluate against ALL snapshots visible at the historical assessment time so a newer
+      // overlapping partial/failed cut cannot be hidden by omitting it from assessmentEvidence.
+      const allVisibleCoverage = resolveRpetcCoverage({
+        from: new Date(obligation.issuedAt),
+        snapshots: allCoreSnapshots,
+        asOfRecordedAt: asmRecordedAt,
+        evaluatedAt: asmRecordedAt,
+        maxSnapshotAgeMs: DEFAULT_MAX_SNAPSHOT_AGE_MS,
+      });
+      if (
+        !allVisibleCoverage.covered ||
+        asmCleanValidUntilMs > allVisibleCoverage.validUntil.getTime()
+      ) {
+        return failValidation(
+          'INVALID_SCHEMA',
+          `Clean cession assessment is invalidated by historically visible RPETC snapshots (${allVisibleCoverage.covered ? 'CLEAN_VALID_UNTIL_EXCEEDS_SNAPSHOT' : allVisibleCoverage.gap}).`,
         );
       }
     }

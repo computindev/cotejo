@@ -436,6 +436,32 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
       validatePortableExportPackageRaw(JSON.stringify(sealPortableExportPayload(uncoveredWindowPayload))),
     ).toMatchObject({ ok: false, code: 'INVALID_SCHEMA' });
 
+    // 6d. Codex P1 regression: an older complete RPETC snapshot linked in assessmentEvidence MUST NOT
+    //     mask a newer overlapping partial RPETC snapshot also recorded before the clean assessment!
+    const invalidatedByNewerPartial = buildValidPayload();
+    invalidatedByNewerPartial.sections.assessments[0]!.controlKey = 'cl.sii.rpetc_cession';
+    invalidatedByNewerPartial.sections.sourceSnapshots.push({
+      sourceTenantId: TENANT_A,
+      sourceLegalEntityId: ENTITY_A,
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
+      source: 'sii_rpetc',
+      status: 'partial',
+      effectiveAt: '2026-12-28T09:01:30.000Z',
+      recordedAt: '2026-12-28T09:01:30.000Z',
+      validUntil: '2026-12-29T09:01:30.000Z',
+      payloadSha256: 'c'.repeat(64),
+      windowStart: '2026-12-01T00:00:00.000Z',
+      windowEnd: '2026-12-28T23:59:59.000Z',
+      accountKey: null,
+      recordedByRef: anonymizeHistoricalActorRef('upload:owner-a'),
+    });
+    invalidatedByNewerPartial.manifest.counts.sourceSnapshots = 2;
+    expect(
+      validatePortableExportPackageRaw(
+        JSON.stringify(sealPortableExportPayload(invalidatedByNewerPartial)),
+      ),
+    ).toMatchObject({ ok: false, code: 'INVALID_SCHEMA' });
+
     // 7. Codex P2 regression: PORTABLE_EXPORT_MAX_BYTES is aligned with HTTP 8 MiB bodyLimit
     expect(PORTABLE_EXPORT_MAX_BYTES).toBe(8 * 1024 * 1024);
   });

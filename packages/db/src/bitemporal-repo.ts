@@ -11,7 +11,10 @@ import {
   type SourceSnapshot,
 } from '@cotejo/core';
 import { withTenantTx, type TenantScope } from './client.js';
-import { invalidateActiveApprovalBindingsInTx } from './approval-binding-repo.js';
+import {
+  evaluateBoundDecisionsStatusInTx,
+  invalidateActiveApprovalBindingsInTx,
+} from './approval-binding-repo.js';
 
 export interface RecordSnapshotInput {
   id?: string;
@@ -1415,17 +1418,28 @@ export async function loadExportCandidatesAtomic(
         [foundIds],
       );
 
+      const finalNow = reevaluatedIds.size > 0 ? await dbNow(client) : now;
+      const boundStatusByDecId = await evaluateBoundDecisionsStatusInTx(
+        client,
+        scope,
+        decRes.rows.map((r) => r.id),
+        finalNow,
+      );
+
       const decMap = new Map<string, ExportCandidateAtomic['latestDecision']>();
       for (const row of decRes.rows) {
+        const boundStatus = boundStatusByDecId.get(row.id);
+        const effectiveStatus =
+          row.status === 'active' && boundStatus && !boundStatus.valid
+            ? boundStatus.effectiveStatus
+            : row.status;
         decMap.set(row.obligation_id, {
           id: row.id,
           action: row.action,
-          status: row.status,
+          status: effectiveStatus,
           recordedAt: row.recorded_at,
         });
       }
-
-      const finalNow = reevaluatedIds.size > 0 ? await dbNow(client) : now;
 
       const candidates: ExportCandidateAtomic[] = foundIds.map((id) => {
         const obl = oblById.get(id)!;

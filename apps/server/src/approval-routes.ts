@@ -28,6 +28,7 @@ import {
   type CotejoHono,
   type SessionContext,
 } from './http.js';
+import type { StepUpAuthVerifier } from './auth.js';
 
 const UuidSchema = z.string().uuid();
 const IsoDateSchema = z
@@ -212,10 +213,15 @@ function verifyScopedDraft(
 export interface ApprovalRoutesOptions {
   pool: pg.Pool;
   draftSigningSecret: string;
+  /**
+   * Cryptographic / credential re-authentication verifier invoked BEFORE issuing any step-up
+   * challenge. When omitted, `POST /api/approvals/step-up` fails closed with `403`.
+   */
+  verifyStepUpAuth?: StepUpAuthVerifier;
 }
 
 export function registerApprovalRoutes(app: CotejoHono, options: ApprovalRoutesOptions): void {
-  const { pool, draftSigningSecret } = options;
+  const { pool, draftSigningSecret, verifyStepUpAuth } = options;
 
   // -------------------------------------------------------------------------
   // Payee & Destination Account Master (provenance + independent human check)
@@ -398,6 +404,45 @@ export function registerApprovalRoutes(app: CotejoHono, options: ApprovalRoutesO
     const parsed = StepUpBodySchema.safeParse(raw.data);
     if (!parsed.success) {
       return c.json({ error: 'INVALID_BODY', issues: parsed.error.issues }, 400);
+    }
+
+    if (!verifyStepUpAuth) {
+      return c.json(
+        {
+          error: 'STEP_UP_AUTH_VERIFIER_UNAVAILABLE',
+          detail: 'No step-up authentication verifier is configured for this server.',
+        },
+        403,
+      );
+    }
+
+    let verification: { verified: true } | { verified: false; reason: string };
+    try {
+      verification = await verifyStepUpAuth({
+        req: c.req.raw,
+        session,
+        revisionId: parsed.data.revisionId,
+        authMethod: parsed.data.authMethod,
+        reauthProof: parsed.data.reauthProof,
+      });
+    } catch {
+      return c.json(
+        {
+          error: 'STEP_UP_AUTH_FAILED',
+          detail: 'Step-up authentication verification threw an error.',
+        },
+        403,
+      );
+    }
+
+    if (!verification.verified) {
+      return c.json(
+        {
+          error: 'STEP_UP_AUTH_FAILED',
+          detail: verification.reason,
+        },
+        403,
+      );
     }
 
     const challenge = await issueApprovalStepUpChallenge(pool, session.scope, {

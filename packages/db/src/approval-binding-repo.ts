@@ -1751,3 +1751,234 @@ export async function revalidateApprovalBinding(
     { serializeEntityWrites: true },
   );
 }
+
+export interface BoundDecisionStatusEvaluation {
+  bindingId: string;
+  valid: boolean;
+  effectiveStatus: 'active' | 'superseded_by_recheck' | 'revoked';
+  reasons: ApprovalMaterialChangeCode[];
+  validUntil: Date;
+}
+
+/**
+ * Evaluates version-bound approval validity at `evaluatedAt` for a set of decision IDs
+ * inside an existing tenant transaction (read-only safe). Enforces binding expiration,
+ * bound account verification expiration/status, and bound permission expiration/status
+ * WITHOUT requiring a separate `revalidateApprovalBinding` call.
+ */
+export async function evaluateBoundDecisionsStatusInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  decisionIds: readonly string[],
+  evaluatedAt: Date,
+): Promise<Map<string, BoundDecisionStatusEvaluation>> {
+  const result = new Map<string, BoundDecisionStatusEvaluation>();
+  if (decisionIds.length === 0) return result;
+
+  const res = await client.query<{
+    binding_id: string;
+    decision_id: string;
+    valid_until: Date;
+    permission_id: string | null;
+    binding_event_type: ApprovalBindingEventRecord['eventType'];
+    account_event_type: 'proposed' | 'verified' | 'revoked' | 'superseded' | null;
+    account_valid_until: Date | null;
+    permission_event_type: 'granted' | 'updated' | 'revoked' | null;
+    permission_valid_from: Date | null;
+    permission_valid_until: Date | null;
+  }>(
+    `SELECT ab.id AS binding_id,
+            ab.decision_id,
+            ab.valid_until,
+            ab.permission_id,
+            latest_ev.event_type AS binding_event_type,
+            acc_ev.event_type AS account_event_type,
+            acc_ver.valid_until AS account_valid_until,
+            perm_ev.event_type AS permission_event_type,
+            perm_ev.valid_from AS permission_valid_from,
+            perm_ev.valid_until AS permission_valid_until
+       FROM approval_bindings ab
+       JOIN LATERAL (
+         SELECT abe.event_type
+           FROM approval_binding_events abe
+          WHERE abe.tenant_id = ab.tenant_id
+            AND abe.legal_entity_id = ab.legal_entity_id
+            AND abe.binding_id = ab.id
+          ORDER BY abe.event_seq DESC
+          LIMIT 1
+       ) latest_ev ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT pae.event_type
+           FROM payee_account_events pae
+          WHERE pae.tenant_id = ab.tenant_id
+            AND pae.legal_entity_id = ab.legal_entity_id
+            AND pae.account_id = ab.account_id
+          ORDER BY pae.event_seq DESC
+          LIMIT 1
+       ) acc_ev ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT pae.valid_until
+           FROM payee_account_events pae
+          WHERE pae.tenant_id = ab.tenant_id
+            AND pae.legal_entity_id = ab.legal_entity_id
+            AND pae.account_id = ab.account_id
+            AND pae.event_type = 'verified'
+          ORDER BY pae.event_seq DESC
+          LIMIT 1
+       ) acc_ver ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT spe.event_type, spe.valid_from, spe.valid_until
+           FROM scoped_permission_events spe
+          WHERE spe.tenant_id = ab.tenant_id
+            AND spe.legal_entity_id = ab.legal_entity_id
+            AND spe.permission_id = ab.permission_id
+          ORDER BY spe.event_seq DESC
+          LIMIT 1
+       ) perm_ev ON ab.permission_id IS NOT NULL
+      WHERE ab.tenant_id = $1
+        AND ab.legal_entity_id = $2
+        AND ab.decision_id = ANY($3::uuid[])`,
+    [scope.tenantId, scope.legalEntityId, [...decisionIds]],
+  );
+
+  const nowMs = evaluatedAt.getTime();
+  for (const row of res.rows) {
+    const reasons: ApprovalMaterialChangeCode[] = [];
+    const validUntil = new Date(row.valid_until);
+
+    if (validUntil.getTime() <= nowMs) {
+      reasons.push('APPROVAL_EXPIRED');
+    }
+    if (row.binding_event_type !== 'confirmed') {
+      if (row.binding_event_type === 'expired' && !reasons.includes('APPROVAL_EXPIRED')) {
+        reasons.push('APPROVAL_EXPIRED');
+      } else if (row.binding_event_type !== 'expired') {
+        reasons.push('EVIDENCE_CHANGED');
+      }
+    }
+    if (row.account_event_type === 'revoked') {
+      reasons.push('ACCOUNT_REVOKED');
+    } else if (row.account_event_type !== 'verified') {
+      reasons.push('ACCOUNT_UNVERIFIED');
+    }
+    if (!row.account_valid_until || new Date(row.account_valid_until).getTime() <= nowMs) {
+      reasons.push('PAYEE_EXPIRED');
+    }
+    if (row.permission_id !== null) {
+      if (row.permission_event_type === 'revoked') {
+        reasons.push('PERMISSION_REVOKED');
+      } else if (
+        (row.permission_event_type !== 'granted' && row.permission_event_type !== 'updated') ||
+        !row.permission_valid_from ||
+        !row.permission_valid_until ||
+        nowMs < new Date(row.permission_valid_from).getTime() ||
+        nowMs >= new Date(row.permission_valid_until).getTime()
+      ) {
+        reasons.push('PERMISSION_EXPIRED');
+      }
+    }
+
+    const valid = reasons.length === 0;
+    const isRevoked =
+      row.binding_event_type === 'revoked' || row.permission_event_type === 'revoked';
+    result.set(row.decision_id, {
+      bindingId: row.binding_id,
+      valid,
+      effectiveStatus: valid ? 'active' : isRevoked ? 'revoked' : 'superseded_by_recheck',
+      reasons,
+      validUntil,
+    });
+  }
+
+  return result;
+}
+
+export interface ExportBindingViolation {
+  obligationId: string;
+  bindingId: string;
+  decisionId: string;
+  reasons: readonly ApprovalMaterialChangeCode[];
+}
+
+/**
+ * Transactional export gate check: verifies every bound approval linked to the latest decision
+ * of the candidate obligations against full material drift + expiration at `evaluatedAt`.
+ * When `persistInvalidation` is true (inside a serialized write tx), appends immutable expiry /
+ * material-change events to `approval_binding_events` and `decision_events`.
+ */
+export async function verifyBoundApprovalsForExportInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  obligationIds: readonly string[],
+  evaluatedAt: Date,
+  options: { persistInvalidation?: boolean; actorId?: string } = {},
+): Promise<ExportBindingViolation[]> {
+  if (obligationIds.length === 0) return [];
+
+  const latestBindings = await client.query<{
+    binding_id: string;
+    decision_id: string;
+    obligation_id: string;
+  }>(
+    `SELECT ab.id AS binding_id, ab.decision_id, ab.obligation_id
+       FROM (
+         SELECT DISTINCT ON (d.obligation_id) d.id AS decision_id, d.obligation_id
+           FROM decisions d
+          WHERE d.tenant_id = $1
+            AND d.legal_entity_id = $2
+            AND d.obligation_id = ANY($3::uuid[])
+          ORDER BY d.obligation_id, d.recorded_at DESC, d.id DESC
+       ) latest_dec
+       JOIN approval_bindings ab
+         ON ab.tenant_id = $1
+        AND ab.legal_entity_id = $2
+        AND ab.decision_id = latest_dec.decision_id`,
+    [scope.tenantId, scope.legalEntityId, [...obligationIds]],
+  );
+
+  const violations: ExportBindingViolation[] = [];
+  for (const row of latestBindings.rows) {
+    const record = await loadBindingRecordInTx(client, scope, row.binding_id);
+    if (!record) continue;
+
+    const live = await loadApprovalPreviewInTx(
+      client,
+      scope,
+      {
+        obligationId: record.obligationId,
+        permissionId: record.permissionId ?? undefined,
+      },
+      evaluatedAt,
+    );
+    const drift = live
+      ? detectApprovalMaterialDrift(record.snapshot, live.snapshot, evaluatedAt)
+      : { valid: false, changes: ['EVIDENCE_CHANGED' as ApprovalMaterialChangeCode] };
+
+    if (record.status !== 'confirmed' || !drift.valid) {
+      const reasons: ApprovalMaterialChangeCode[] =
+        drift.changes.length > 0 ? [...drift.changes] : ['APPROVAL_EXPIRED'];
+      violations.push({
+        obligationId: record.obligationId,
+        bindingId: record.id,
+        decisionId: record.decisionId,
+        reasons,
+      });
+
+      if (options.persistInvalidation && record.status === 'confirmed') {
+        const onlyExpired = reasons.length === 1 && reasons[0] === 'APPROVAL_EXPIRED';
+        const hasPermRevoked = reasons.includes('PERMISSION_REVOKED');
+        await invalidateActiveApprovalBindingsInTx(client, scope, {
+          bindingId: record.id,
+          reasonCode: reasons[0] ?? 'APPROVAL_EXPIRED',
+          changeCodes: reasons,
+          actorId: options.actorId ?? 'system:export-gate',
+          now: evaluatedAt,
+          eventType: onlyExpired ? 'expired' : 'superseded_material_change',
+          decisionStatus: hasPermRevoked ? 'revoked' : 'superseded_by_recheck',
+        });
+      }
+    }
+  }
+
+  return violations;
+}

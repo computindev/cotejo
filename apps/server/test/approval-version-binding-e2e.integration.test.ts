@@ -7,9 +7,11 @@ import {
   evaluateAndPersistCession,
   ingestObligation,
   recordSourceSnapshot,
+  upsertTenantMembership,
 } from '@cotejo/db';
 import { createDecisionDraft, signDecisionDraftToken } from '@cotejo/mcp';
 import { createCotejoApp } from '../src/app.js';
+import { createCotejoAuth } from '../src/auth.js';
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -17,8 +19,19 @@ const ADMIN_URL =
 const RUNTIME_URL =
   process.env.DATABASE_URL ??
   'postgres://app_runtime:app_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
+const AUTH_URL =
+  process.env.AUTH_DATABASE_URL ??
+  'postgres://auth_runtime:auth_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
 const ORIGIN = 'http://localhost:5173';
 const DRAFT_SECRET = 'synthetic-approval-binding-e2e-secret-32b!';
+const STEP_UP_TEST_SECRET = 'synthetic-step-up-verifier-key-32bytes!';
+
+function signTestStepUpProof(actorId: string, revisionId: string, authMethod: string): string {
+  return crypto
+    .createHmac('sha256', STEP_UP_TEST_SECRET)
+    .update(`${actorId}:${revisionId}:${authMethod}`)
+    .digest('hex');
+}
 
 describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
   let adminPool: pg.Pool;
@@ -125,6 +138,15 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
           role: a.role,
           scope: { tenantId: a.tenantId, legalEntityId: a.legalEntityId },
         };
+      },
+      verifyStepUpAuth: async ({ session, revisionId, authMethod, reauthProof }) => {
+        const expected = signTestStepUpProof(session.actorId, revisionId, authMethod);
+        const a = Buffer.from(reauthProof);
+        const b = Buffer.from(expected);
+        if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+          return { verified: true };
+        }
+        return { verified: false, reason: 'INVALID_STEP_UP_ASSERTION' };
       },
     });
   });
@@ -255,13 +277,25 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
     expect(preview.snapshot.currency).toBe('CLP');
     expect(preview.snapshot.totalNetAmountClp).toBe(1_000_000);
 
+    // Arbitrary unverified 6-char proof MUST fail closed (403) before issuing any challenge
+    const forgedStepUp = await req('/api/approvals/step-up', {
+      actor: 'cfo-1',
+      body: {
+        revisionId: preview.revisionId,
+        authMethod: 'passkey_webauthn',
+        reauthProof: '123456',
+      },
+    });
+    expect(forgedStepUp.status).toBe(403);
+    expect(((await forgedStepUp.json()) as { error: string }).error).toBe('STEP_UP_AUTH_FAILED');
+
     const [su1Res, su2Res] = await Promise.all([
       req('/api/approvals/step-up', {
         actor: 'cfo-1',
         body: {
           revisionId: preview.revisionId,
           authMethod: 'passkey_webauthn',
-          reauthProof: 'webauthn-assertion-cfo-1',
+          reauthProof: signTestStepUpProof('cfo-1', preview.revisionId, 'passkey_webauthn'),
         },
       }),
       req('/api/approvals/step-up', {
@@ -269,7 +303,7 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
         body: {
           revisionId: preview.revisionId,
           authMethod: 'totp_mfa',
-          reauthProof: 'totp-assertion-ctrl-2',
+          reauthProof: signTestStepUpProof('controller-2', preview.revisionId, 'totp_mfa'),
         },
       }),
     ]);
@@ -387,7 +421,7 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
       body: {
         revisionId: prev2.revisionId,
         authMethod: 'hardware_token',
-        reauthProof: 'hw-token-proof-1',
+        reauthProof: signTestStepUpProof('cfo-1', prev2.revisionId, 'hardware_token'),
       },
     });
     const suPerm = (await suPermRes.json()) as { challengeId: string };
@@ -439,7 +473,7 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
       body: {
         revisionId: prev3.revisionId,
         authMethod: 'passkey_webauthn',
-        reauthProof: 'passkey-proof-3',
+        reauthProof: signTestStepUpProof('cfo-1', prev3.revisionId, 'passkey_webauthn'),
       },
     });
     const suCes = (await suCesRes.json()) as { challengeId: string };
@@ -540,7 +574,7 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
       body: {
         revisionId: draftPrev.revisionId,
         authMethod: 'passkey_webauthn',
-        reauthProof: 'passkey-draft-confirm',
+        reauthProof: signTestStepUpProof('cfo-1', draftPrev.revisionId, 'passkey_webauthn'),
       },
     });
     const suDraft = (await suDraftRes.json()) as { challengeId: string };
@@ -564,7 +598,7 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
       body: {
         revisionId: draftPrev.revisionId,
         authMethod: 'passkey_webauthn',
-        reauthProof: 'passkey-draft-replay',
+        reauthProof: signTestStepUpProof('cfo-1', draftPrev.revisionId, 'passkey_webauthn'),
       },
     });
     const suDraft2 = (await suDraft2Res.json()) as { challengeId: string };
@@ -582,5 +616,225 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
     });
     expect(replayDraft.status).toBe(409);
     expect(((await replayDraft.json()) as { error: string }).error).toBe('DRAFT_ALREADY_USED');
+  });
+
+  it('blocks payment batch export when account verification expires before C1 TTL without manual revalidation', async () => {
+    const payeesRes = await req('/api/payees');
+    const { payees } = (await payeesRes.json()) as {
+      payees: Array<{ payee: { payeeId: string } }>;
+    };
+    const payeeId = payees[0]!.payee.payeeId;
+
+    // Propose & independently verify an account whose verification expires in 1.5s (C1 is valid 6h)
+    const shortAccRes = await req(`/api/payees/${payeeId}/accounts`, {
+      actor: 'analyst-1',
+      body: {
+        bankCode: '012',
+        accountType: 'checking',
+        accountNumber: '00123456780099',
+        provenanceSource: 'bank_confirmation',
+        provenanceRef: 'cert-short-expiry',
+      },
+    });
+    expect(shortAccRes.status).toBe(201);
+    const shortAcc = (await shortAccRes.json()) as { account: { accountId: string } };
+    const verifyShort = await req(
+      `/api/payees/${payeeId}/accounts/${shortAcc.account.accountId}/verify`,
+      {
+        actor: 'controller-2',
+        body: {
+          verificationChannel: 'known_callback',
+          verificationRef: 'cb-short-expiry',
+          validUntil: new Date(Date.now() + 1_500).toISOString(),
+        },
+      },
+    );
+    expect(verifyShort.status).toBe(200);
+
+    const inv = await seedCleanInvoice(String(800000 + Math.floor(Math.random() * 99999)));
+    const prevRes = await req('/api/approvals/preview', {
+      actor: 'cfo-1',
+      body: { obligationId: inv.obligationId },
+    });
+    const prev = (await prevRes.json()) as { revisionId: string; approvable: boolean };
+    expect(prev.approvable).toBe(true);
+
+    const suRes = await req('/api/approvals/step-up', {
+      actor: 'cfo-1',
+      body: {
+        revisionId: prev.revisionId,
+        authMethod: 'passkey_webauthn',
+        reauthProof: signTestStepUpProof('cfo-1', prev.revisionId, 'passkey_webauthn'),
+      },
+    });
+    expect(suRes.status).toBe(201);
+    const su = (await suRes.json()) as { challengeId: string };
+
+    const confRes = await req('/api/approvals/confirm', {
+      actor: 'cfo-1',
+      body: {
+        obligationId: inv.obligationId,
+        expectedAssessmentId: inv.assessmentId,
+        expectedRevisionId: prev.revisionId,
+        stepUpChallengeId: su.challengeId,
+        idempotencyKey: `e2e-exp-${crypto.randomUUID()}`,
+        rationale: 'Aprobación con cuenta de vigencia corta',
+      },
+    });
+    expect(confRes.status).toBe(201);
+    const conf = (await confRes.json()) as { id: string };
+
+    // Wait past account verification expiry WITHOUT calling /api/approvals/:id/revalidate
+    await new Promise((resolve) => setTimeout(resolve, 1_750));
+
+    // Preview & export gate MUST block fail-closed!
+    const batchPreview = await req('/api/payment-batches/preview', {
+      actor: 'cfo-1',
+      body: { obligationIds: [inv.obligationId] },
+    });
+    expect(batchPreview.status).toBe(200);
+    const batchPreviewJson = (await batchPreview.json()) as {
+      exportable: boolean;
+      blockedItems: Array<{ obligationId: string; reason: string }>;
+    };
+    expect(batchPreviewJson.exportable).toBe(false);
+    expect(
+      batchPreviewJson.blockedItems.some((b) => b.reason.includes('APPROVAL_BINDING_INVALID')),
+    ).toBe(true);
+
+    const batchExport = await req('/api/export/payment-batch', {
+      actor: 'cfo-1',
+      body: { obligationIds: [inv.obligationId] },
+    });
+    expect(batchExport.status).toBe(409);
+
+    // Export gate also persisted the immutable invalidation event on the binding
+    const afterExport = (await (await req(`/api/approvals/${conf.id}`)).json()) as {
+      status: string;
+      events: Array<{ eventType: string; changeCodes: string[] }>;
+    };
+    expect(afterExport.status).not.toBe('confirmed');
+    expect(afterExport.events.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('verifies real Better-auth password hash for step-up and fails closed when unconfigured or wrong password', async () => {
+    // 1. Server with neither auth nor verifyStepUpAuth MUST fail closed (403)
+    const unconfiguredApp = createCotejoApp({
+      pool: runtimePool,
+      allowedOrigins: [ORIGIN],
+      webBaseUrl: ORIGIN,
+      draftSigningSecret: DRAFT_SECRET,
+      resolveSession: async () => ({
+        actorId: 'cfo-1',
+        role: 'cfo',
+        scope: scopeA1,
+      }),
+    });
+    const fakeRev = `rev_${'a'.repeat(64)}`;
+    const noVerifierRes = await unconfiguredApp.request('/api/approvals/step-up', {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        revisionId: fakeRev,
+        authMethod: 'reauth_password',
+        reauthProof: 'arbitrary-six-char',
+      }),
+    });
+    expect(noVerifierRes.status).toBe(403);
+    expect(((await noVerifierRes.json()) as { error: string }).error).toBe(
+      'STEP_UP_AUTH_VERIFIER_UNAVAILABLE',
+    );
+
+    // 2. Real Better-auth PG17 password verification
+    const authPool = createPool(AUTH_URL);
+    try {
+      const auth = createCotejoAuth({
+        authPool,
+        secret: 'synthetic-better-auth-stepup-secret-32b!',
+        baseURL: ORIGIN,
+        trustedOrigins: [ORIGIN],
+      });
+      const authApp = createCotejoApp({
+        pool: runtimePool,
+        auth,
+        authPool,
+        allowedOrigins: [ORIGIN],
+        webBaseUrl: ORIGIN,
+        draftSigningSecret: DRAFT_SECRET,
+      });
+
+      const email = `stepup-${crypto.randomUUID()}@synthetic.invalid`;
+      const password = 'Synthetic-StepUp-Password-2026!';
+      const signUpRes = await authApp.request('/api/auth/sign-up/email', {
+        method: 'POST',
+        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        body: JSON.stringify({ email, password, name: 'CFO StepUp Test' }),
+      });
+      expect(signUpRes.status).toBe(200);
+      const signUpJson = (await signUpRes.json()) as { user: { id: string } };
+      const setCookie = signUpRes.headers.get('set-cookie') ?? '';
+      const sessionCookie = setCookie.split(';')[0]!;
+
+      await upsertTenantMembership(authPool, {
+        userId: signUpJson.user.id,
+        tenantId: tenantA,
+        legalEntityId: entityA1,
+        role: 'cfo',
+      });
+
+      // Wrong password MUST fail closed (403)
+      const wrongPass = await authApp.request('/api/approvals/step-up', {
+        method: 'POST',
+        headers: {
+          origin: ORIGIN,
+          'content-type': 'application/json',
+          cookie: sessionCookie,
+        },
+        body: JSON.stringify({
+          revisionId: fakeRev,
+          authMethod: 'reauth_password',
+          reauthProof: 'wrong-password-123',
+        }),
+      });
+      expect(wrongPass.status).toBe(403);
+      expect(((await wrongPass.json()) as { error: string }).error).toBe('STEP_UP_AUTH_FAILED');
+
+      // Unconfigured passkey_webauthn without external verifier MUST fail closed (403)
+      const unsupportedMethod = await authApp.request('/api/approvals/step-up', {
+        method: 'POST',
+        headers: {
+          origin: ORIGIN,
+          'content-type': 'application/json',
+          cookie: sessionCookie,
+        },
+        body: JSON.stringify({
+          revisionId: fakeRev,
+          authMethod: 'passkey_webauthn',
+          reauthProof: 'arbitrary-assertion',
+        }),
+      });
+      expect(unsupportedMethod.status).toBe(403);
+
+      // Correct real password succeeds (201)
+      const validPass = await authApp.request('/api/approvals/step-up', {
+        method: 'POST',
+        headers: {
+          origin: ORIGIN,
+          'content-type': 'application/json',
+          cookie: sessionCookie,
+        },
+        body: JSON.stringify({
+          revisionId: fakeRev,
+          authMethod: 'reauth_password',
+          reauthProof: password,
+        }),
+      });
+      expect(validPass.status).toBe(201);
+      const challenge = (await validPass.json()) as { challengeId: string; authMethod: string };
+      expect(challenge.challengeId).toBeTruthy();
+      expect(challenge.authMethod).toBe('reauth_password');
+    } finally {
+      await authPool.end();
+    }
   });
 });

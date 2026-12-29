@@ -14,6 +14,7 @@ import {
   type SourceCoverageStatus,
 } from '@cotejo/core';
 import { withTenantTx, type TenantScope } from './client.js';
+import { evaluateBoundDecisionsStatusInTx } from './approval-binding-repo.js';
 
 /**
  * M10 Semáforo read model. Loads every fact needed by the pure
@@ -342,6 +343,12 @@ export async function loadReadinessFactsInTx(
   const bankById = new Map(bankRes.rows.map((r) => [r.obligation_id, toSafeInt(r.total_clp)]));
   const cesById = new Map(cesRes.rows.map((r) => [r.obligation_id, r]));
   const decById = new Map(decRes.rows.map((r) => [r.obligation_id, r]));
+  const boundStatusByDecId = await evaluateBoundDecisionsStatusInTx(
+    client,
+    scope,
+    decRes.rows.map((r) => r.id),
+    evaluatedAt,
+  );
   const batchById = new Map(batchRes.rows.map((r) => [r.obligation_id, r]));
 
   const items: LoadedReadinessItem[] = oblRes.rows.map((row) => {
@@ -354,6 +361,11 @@ export async function loadReadinessFactsInTx(
         cession.result === 'clean' ||
         ces!.latest_recorded_at.getTime() >= cession.recordedAt.getTime());
     const dec = decById.get(row.id);
+    const boundStatus = dec ? boundStatusByDecId.get(dec.id) : undefined;
+    const effectiveDecStatus =
+      dec && dec.status === 'active' && boundStatus && !boundStatus.valid
+        ? boundStatus.effectiveStatus
+        : dec?.status;
     const batch = batchById.get(row.id);
     const facts: PaymentReadinessFacts = {
       obligationId: row.id,
@@ -373,7 +385,7 @@ export async function loadReadinessFactsInTx(
         ? {
             id: dec.id,
             action: dec.action,
-            status: dec.status,
+            status: effectiveDecStatus!,
             recordedAt: dec.decision_recorded_at,
           }
         : null,

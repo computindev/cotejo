@@ -1,6 +1,8 @@
 import { betterAuth } from 'better-auth';
+import { verifyPassword } from 'better-auth/crypto';
 import type pg from 'pg';
 import { z } from 'zod';
+import type { StepUpAuthMethod } from '@cotejo/core';
 import {
   listUserMemberships,
   verifyMcpApiKey,
@@ -294,5 +296,55 @@ export async function resolveMcpAuth(
       tenantId: human.activeMembership.tenantId,
       legalEntityId: human.activeMembership.legalEntityId,
     },
+  };
+}
+
+export type StepUpAuthVerifier = (input: {
+  req: Request;
+  session: {
+    actorId: string;
+    userId?: string;
+    role?: string;
+    scope: TenantScope;
+  };
+  revisionId: string;
+  authMethod: StepUpAuthMethod;
+  reauthProof: string;
+}) => Promise<{ verified: true } | { verified: false; reason: string }>;
+
+/**
+ * Default fail-closed step-up verifier backed by Better-auth's local PG17 `account` table.
+ * - `reauth_password`: verifies the user's real stored scrypt hash via `better-auth/crypto`'s
+ *   `verifyPassword` (constant-time; never accepts an arbitrary string or unverified session).
+ * - Other methods (`passkey_webauthn`, `totp_mfa`, `hardware_token`) fail closed unless an
+ *   explicit cryptographic verifier is provided via `CreateServerOptions.verifyStepUpAuth`.
+ */
+export function createBetterAuthStepUpVerifier(authPool: pg.Pool): StepUpAuthVerifier {
+  return async ({ session, authMethod, reauthProof }) => {
+    if (authMethod !== 'reauth_password') {
+      return {
+        verified: false,
+        reason: `STEP_UP_METHOD_NOT_CONFIGURED:${authMethod}`,
+      };
+    }
+    if (!session.userId) {
+      return { verified: false, reason: 'STEP_UP_USER_REQUIRED' };
+    }
+    const res = await authPool.query<{ password: string | null }>(
+      `SELECT "password"
+         FROM "account"
+        WHERE "userId" = $1
+          AND "providerId" = 'credential'
+          AND "password" IS NOT NULL
+        ORDER BY "updatedAt" DESC
+        LIMIT 1`,
+      [session.userId],
+    );
+    const hash = res.rows[0]?.password;
+    if (!hash) {
+      return { verified: false, reason: 'STEP_UP_CREDENTIAL_NOT_FOUND' };
+    }
+    const ok = await verifyPassword({ hash, password: reauthProof });
+    return ok ? { verified: true } : { verified: false, reason: 'STEP_UP_INVALID_PASSWORD' };
   };
 }

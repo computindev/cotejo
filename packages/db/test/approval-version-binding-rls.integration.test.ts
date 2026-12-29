@@ -7,6 +7,7 @@ import {
   createPool,
   createRuleVersion,
   evaluateAndPersistCession,
+  evaluateLoadedReadiness,
   getApprovalBindingWithHistory,
   grantScopedPermission,
   ingestObligation,
@@ -15,6 +16,8 @@ import {
   listApprovalBindings,
   listPayeesWithAccounts,
   loadApprovalPreview,
+  loadExportCandidatesAtomic,
+  loadReadinessFactsInTx,
   proposePayeeAccount,
   recordCessionEvidence,
   recordSourceSnapshot,
@@ -531,5 +534,85 @@ describe('PostgreSQL 17 Approval Version Binding & Payee Master (016 FORCE RLS)'
     expect(reval!.valid).toBe(false);
     expect(reval!.status).toBe('superseded_material_change');
     expect(reval!.changes).toContain('PERMISSION_REVOKED');
+  });
+
+  it('enforces binding expiration directly in loadReadinessFactsInTx and loadExportCandidatesAtomic without manual revalidation', async () => {
+    const payees = await listPayeesWithAccounts(runtimePool, scopeA1);
+    const payeeId = payees[0]!.payee.payeeId;
+
+    // Grant a short-lived permission (expires in 1.2s) while C1 clean assessment is valid for 6 hours
+    const shortPerm = await grantScopedPermission(runtimePool, scopeA1, {
+      subjectPersonId: 'cfo-a1',
+      applicationId: 'cotejo-web',
+      deviceId: 'dev-short-ttl',
+      environment: 'local',
+      purpose: 'review_obligations',
+      operations: ['start_review'],
+      allowedFields: ['obligation.folio'],
+      validFrom: new Date(Date.now() - 5_000),
+      validUntil: new Date(Date.now() + 1_200),
+      grantedByActorId: 'owner-a1',
+    });
+
+    // Ensure payee has a long-lived verified account so permission TTL is strictly the earliest bound deadline
+    const acc = await proposePayeeAccount(runtimePool, scopeA1, {
+      payeeId,
+      bankCode: '001',
+      accountType: 'checking',
+      accountNumber: '00777666555444',
+      provenanceSource: 'bank_confirmation',
+      provenanceRef: 'cert-short-perm-test',
+      proposedByActorId: 'analyst-a1',
+    });
+    await verifyPayeeAccount(runtimePool, scopeA1, {
+      payeeId,
+      accountId: acc.account.accountId,
+      verifiedByActorId: 'controller-a1',
+      verifierIsHuman: true,
+      verificationChannel: 'known_callback',
+      verificationRef: 'cb-short-perm-test',
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+    });
+
+    const inv = await seedCleanObligation(scopeA1, `F-EXP-${Date.now()}`);
+    const prev = await loadApprovalPreview(runtimePool, scopeA1, {
+      obligationId: inv.obligationId,
+      permissionId: shortPerm.id,
+    });
+    expect(prev!.approvable).toBe(true);
+    const su = await issueApprovalStepUpChallenge(runtimePool, scopeA1, {
+      actorId: 'cfo-a1',
+      revisionId: prev!.revisionId,
+      authMethod: 'passkey_webauthn',
+    });
+    const bound = await confirmBoundApproval(runtimePool, scopeA1, {
+      obligationId: inv.obligationId,
+      expectedAssessmentId: inv.assessmentId,
+      expectedRevisionId: prev!.revisionId,
+      permissionId: shortPerm.id,
+      stepUpChallengeId: su.challengeId,
+      actorId: 'cfo-a1',
+      actorRole: 'cfo',
+      actorIsHuman: true,
+      idempotencyKey: `exp-${crypto.randomUUID()}`,
+      rationale: 'Aprobación acotada a permiso de corta vigencia',
+    });
+    expect(bound.validUntil.getTime()).toBeLessThan(Date.now() + 5_000);
+
+    // Wait past permission & binding expiry WITHOUT calling revalidateApprovalBinding
+    await new Promise((resolve) => setTimeout(resolve, 1_450));
+
+    const loaded = await withTenantTx(
+      runtimePool,
+      scopeA1,
+      (client) => loadReadinessFactsInTx(client, scopeA1, { obligationIds: [inv.obligationId] }),
+      { readOnly: true },
+    );
+    const evaluated = evaluateLoadedReadiness(loaded)[0]!;
+    expect(evaluated.readiness.exportable).toBe(false);
+    expect(evaluated.readiness.hasActiveApproval).toBe(false);
+
+    const atomic = await loadExportCandidatesAtomic(runtimePool, scopeA1, [inv.obligationId]);
+    expect(atomic.candidates[0]?.latestDecision?.status).not.toBe('active');
   });
 });

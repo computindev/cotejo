@@ -2500,8 +2500,10 @@ export function evaluateDossierWithSingleEngine(input: {
     obligationByTuple.set(key, obl);
   }
 
-  const coreCessions: CessionEvidence[] = [];
-  const recordsByObligationId = new Map<string, UnifiedRpetcCessionRecord[]>();
+  const rawProjectedByObligation = new Map<
+    string,
+    Array<{ readonly evidence: CessionEvidence; readonly record: UnifiedRpetcCessionRecord }>
+  >();
 
   // Include positive debtor cessions from both accepted segments AND quarantined contradictory
   // segments (once historically visible) so an observed cession can never be erased.
@@ -2512,19 +2514,49 @@ export function evaluateDossierWithSingleEngine(input: {
       const obl = obligationByTuple.get(tupleKey);
       if (!obl) continue;
       const legalTimestamp = rec.inscribedAt ?? rec.cessionExecutedAt;
-      coreCessions.push({
-        id: `ces:${seg.segmentId}:${rec.issuerRut}:${rec.documentType}:${rec.folio}:${legalTimestamp}`,
-        obligationId: obl.id,
-        sourceSnapshotId: seg.segmentId,
-        cessionaireRut: rec.cessionaireRut,
-        cessionaireName: rec.cessionaireName,
-        effectiveAt: new Date(legalTimestamp),
-        recordedAt: new Date(seg.ingestedAt),
+      const list = rawProjectedByObligation.get(obl.id) ?? [];
+      list.push({
+        evidence: {
+          id: `ces:${seg.segmentId}:${rec.issuerRut}:${rec.documentType}:${rec.folio}:${legalTimestamp}`,
+          obligationId: obl.id,
+          sourceSnapshotId: seg.segmentId,
+          cessionaireRut: rec.cessionaireRut,
+          cessionaireName: rec.cessionaireName,
+          effectiveAt: new Date(legalTimestamp),
+          recordedAt: new Date(seg.ingestedAt),
+        },
+        record: rec,
       });
-      const existing = recordsByObligationId.get(obl.id) ?? [];
-      existing.push(rec);
-      recordsByObligationId.set(obl.id, existing);
+      rawProjectedByObligation.set(obl.id, list);
     }
+  }
+
+  // Order each obligation's visible cessions by legal chronology (`effectiveAt` -> `cessionExecutedAt`)
+  // and align the chronologically latest cession's effective visibility timestamp with the obligation's
+  // latest visible ingestion so out-of-order monthly imports never misidentify a former assignee as current.
+  const coreCessions: CessionEvidence[] = [];
+  const recordsByObligationId = new Map<string, UnifiedRpetcCessionRecord[]>();
+  for (const [oblId, entries] of rawProjectedByObligation) {
+    entries.sort(
+      (a, b) =>
+        a.evidence.effectiveAt.getTime() - b.evidence.effectiveAt.getTime() ||
+        Date.parse(a.record.cessionExecutedAt) - Date.parse(b.record.cessionExecutedAt) ||
+        a.evidence.recordedAt.getTime() - b.evidence.recordedAt.getTime(),
+    );
+    const maxRecordedMs = Math.max(...entries.map((e) => e.evidence.recordedAt.getTime()));
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i]!;
+      const isChronologicallyLatest = i === entries.length - 1;
+      coreCessions.push(
+        isChronologicallyLatest && entry.evidence.recordedAt.getTime() < maxRecordedMs
+          ? { ...entry.evidence, recordedAt: new Date(maxRecordedMs) }
+          : entry.evidence,
+      );
+    }
+    recordsByObligationId.set(
+      oblId,
+      entries.map((e) => e.record),
+    );
   }
 
   const nowMs = evaluatedAt.getTime();

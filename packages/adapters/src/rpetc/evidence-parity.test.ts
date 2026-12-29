@@ -1292,6 +1292,98 @@ describe('Criterion 2 & 3: Local dossier provenance, cross-entity & contradictor
     expect(docUnrelated.preservedPriorDecisions).toEqual([priorDecisionUnrelated]);
     expect(docUnrelated.requiresHumanReview).toBe(false);
   });
+
+  it('preserves legal cession chronology when an older monthly window is imported after a newer monthly window', () => {
+    const invoice = makeObligation({
+      id: 'obl-chain-4001',
+      folio: '4001',
+      issuedAt: new Date('2026-10-05T00:00:00.000Z'),
+    });
+
+    // November transfer to Factoring B (current assignee) imported FIRST at 10:00Z
+    const novFacts = makeSegmentFacts({
+      segmentId: 'seg-chain-nov',
+      periodFrom: '2026-11-01',
+      periodTo: '2026-11-25',
+      reportCutoffAt: '2026-11-26T09:50:00.000Z',
+      downloadedAt: '2026-11-26T09:55:00.000Z',
+      ingestedAt: '2026-11-26T10:00:00.000Z',
+      records: [
+        makeRecord({
+          folio: '4001',
+          dteIssuedOn: '2026-10-05',
+          cedentRut: CESSIONAIRE_RUT,
+          cessionaireRut: '76000099-K',
+          cessionaireName: 'Factoring B Actual S.A.',
+          cessionExecutedAt: '2026-11-12T10:00:00.000Z',
+          inscribedAt: '2026-11-15T12:00:00.000Z',
+        }),
+      ],
+    });
+    // October transfer to Factoring A (former assignee) imported SECOND at 10:05Z
+    const octFacts = makeSegmentFacts({
+      segmentId: 'seg-chain-oct',
+      periodFrom: '2026-10-01',
+      periodTo: '2026-10-31',
+      reportCutoffAt: '2026-11-26T09:50:00.000Z',
+      downloadedAt: '2026-11-26T10:01:00.000Z',
+      ingestedAt: '2026-11-26T10:05:00.000Z',
+      records: [
+        makeRecord({
+          folio: '4001',
+          dteIssuedOn: '2026-10-05',
+          cedentRut: ISSUER_RUT,
+          cessionaireRut: CESSIONAIRE_RUT,
+          cessionaireName: 'Factoring A Anterior S.A.',
+          cessionExecutedAt: '2026-10-18T10:00:00.000Z',
+          inscribedAt: '2026-10-20T12:00:00.000Z',
+        }),
+      ],
+    });
+
+    let dossier = createLocalRpetcDossier({
+      dossierId: 'dos-chain',
+      legalEntityId: 'entity-01',
+      debtorRut: DEBTOR_RUT,
+    });
+    for (const facts of [novFacts, octFacts]) {
+      const rendered = renderSyntheticRpetcPayload(DEBTOR_RUT, facts, 'portal_txt');
+      const seg = validateAndNormalizeRpetcDownload({
+        metadata: {
+          segmentId: facts.segmentId,
+          legalEntityId: 'entity-01',
+          expectedDebtorRut: DEBTOR_RUT,
+          channel: 'portal_file',
+          declaredFormat: 'portal_txt',
+          fileName: rendered.fileName,
+          sourceRef: `portal:${rendered.fileName}`,
+          reportCutoffAt: facts.reportCutoffAt,
+          downloadedAt: facts.downloadedAt,
+          ingestedAt: facts.ingestedAt,
+        },
+        payload: rendered.payload,
+      });
+      const res = appendSegmentToDossier(dossier, seg);
+      expect(res.ok).toBe(true);
+      if (!res.ok) throw new Error('expected disjoint monthly segment to append');
+      dossier = res.dossier;
+    }
+
+    const evaluated = evaluateDossierWithSingleEngine({
+      dossier,
+      obligations: [invoice],
+      asOfRecordedAt: new Date('2026-11-26T10:10:00.000Z'),
+    });
+    const doc = evaluated.documents[0]!;
+    expect(doc.assessment.result).toBe('exception');
+    // Current assignee MUST be Factoring B (Nov 15), NOT Factoring A (Oct 20) uploaded later!
+    expect(doc.assessment.summary).toContain('Factoring B Actual S.A.');
+    expect(doc.assessment.summary).toContain('76000099-K');
+    expect(doc.matchingCessions.map((c) => c.cessionaireName)).toEqual([
+      'Factoring A Anterior S.A.',
+      'Factoring B Actual S.A.',
+    ]);
+  });
 });
 
 describe('Criterion 4 & Closing Evidence: Portal vs API parity matrix & observation gate', () => {

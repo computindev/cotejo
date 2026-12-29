@@ -17,10 +17,17 @@ export interface UiCheckboxProps {
   readonly onCheckedChange: (checked: boolean) => void;
   readonly label: ReactNode;
   readonly disabled?: boolean;
+  readonly testId?: string;
 }
 
 /** Accessible checkbox primitive styled for Cotejo forms, backed by `@ui-sdk/react/checkbox`. */
-export function UiCheckbox({ checked, onCheckedChange, label, disabled }: UiCheckboxProps) {
+export function UiCheckbox({
+  checked,
+  onCheckedChange,
+  label,
+  disabled,
+  testId,
+}: UiCheckboxProps) {
   const id = useId();
   return (
     <label className="check-row" htmlFor={id}>
@@ -29,6 +36,7 @@ export function UiCheckbox({ checked, onCheckedChange, label, disabled }: UiChec
         className="checkbox"
         checked={checked}
         {...(disabled !== undefined ? { disabled } : {})}
+        {...(testId !== undefined ? { 'data-testid': testId } : {})}
         onCheckedChange={(next) => onCheckedChange(next === true)}
       >
         <CheckboxIndicator className="checkbox-indicator">

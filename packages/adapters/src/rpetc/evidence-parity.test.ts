@@ -976,6 +976,49 @@ describe('Criterion 2 & 3: Local dossier provenance, cross-entity & contradictor
       'RPETC_SNAPSHOT_INCOMPLETE',
     );
     expect(revAtT3.automationState).toBe('observation');
+
+    // Duplicate segmentId with identical TXT bytes but different coverage metadata (e.g. missing
+    // cutoff first, then resubmitted with cutoff or added filters) must NOT be treated as an
+    // idempotent replay — it must reject with CONTRADICTORY_OVERLAP_REJECTED!
+    const segMissingCutoff = validateAndNormalizeRpetcDownload({
+      metadata: {
+        segmentId: 'seg-dup-meta',
+        legalEntityId: 'entity-01',
+        expectedDebtorRut: DEBTOR_RUT,
+        channel: 'portal_file',
+        declaredFormat: 'portal_txt',
+        fileName: emptyATxt.fileName,
+        sourceRef: 'portal:dup-meta-1.txt',
+        reportCutoffAt: null,
+        downloadedAt: emptyAFacts.downloadedAt,
+        ingestedAt: '2026-11-25T15:02:00.000Z',
+      },
+      payload: emptyATxt.payload,
+    });
+    const dup1 = appendSegmentToDossier(baseDossier, segMissingCutoff);
+    expect(dup1.ok).toBe(true);
+    if (!dup1.ok) throw new Error('expected initial incomplete segment to append');
+
+    const segSameBytesNewMeta = validateAndNormalizeRpetcDownload({
+      metadata: {
+        segmentId: 'seg-dup-meta',
+        legalEntityId: 'entity-01',
+        expectedDebtorRut: DEBTOR_RUT,
+        channel: 'portal_file',
+        declaredFormat: 'portal_txt',
+        fileName: emptyATxt.fileName,
+        sourceRef: 'portal:dup-meta-2.txt',
+        reportCutoffAt: emptyAFacts.reportCutoffAt,
+        downloadedAt: emptyAFacts.downloadedAt,
+        ingestedAt: '2026-11-25T15:05:00.000Z',
+      },
+      payload: emptyATxt.payload,
+    });
+    const dup2 = appendSegmentToDossier(dup1.dossier, segSameBytesNewMeta);
+    expect(dup2.ok).toBe(false);
+    if (dup2.ok) throw new Error('expected conflicting metadata for same segmentId to be rejected');
+    expect(dup2.rejectionCode).toBe('CONTRADICTORY_OVERLAP_REJECTED');
+    expect(dup2.dossier.automationState).toBe('observation');
   });
 
   it('explains covered days/roles/documents and blocks clean when a 1-day gap exists in split months', () => {
@@ -1328,6 +1371,58 @@ describe('Criterion 4 & Closing Evidence: Portal vs API parity matrix & observat
       { enforceCorroboratedFormat: false },
     );
     expect(parsedNumXml.records[0]?.cessionaireName).toBe('Factoring A & B & C S.A.');
+
+    // XML 1.0 permits literal '>' in text content, while forbidding literal ']]>' outside CDATA
+    const literalGtXml = renderSyntheticRpetcPayload(
+      DEBTOR_RUT,
+      makeSegmentFacts({
+        segmentId: 'seg-gt-xml',
+        records: [makeRecord({ folio: '2057', cessionaireName: 'Factoring A > B S.A.' })],
+      }),
+      'api_xml',
+    ).payload.replace('Factoring A &gt; B S.A.', 'Factoring A > B S.A.');
+    const parsedGtXml = validateAndNormalizeRpetcDownload(
+      {
+        metadata: {
+          segmentId: 'seg-gt-xml',
+          legalEntityId: 'entity-01',
+          expectedDebtorRut: DEBTOR_RUT,
+          channel: 'rpetc_api',
+          declaredFormat: 'api_xml',
+          fileName: 'gt.xml',
+          sourceRef: 'api:gt.xml',
+          reportCutoffAt: '2026-11-25T15:00:00.000Z',
+          downloadedAt: '2026-11-25T15:01:00.000Z',
+          ingestedAt: '2026-11-25T15:02:00.000Z',
+        },
+        payload: literalGtXml,
+      },
+      { enforceCorroboratedFormat: false },
+    );
+    expect(parsedGtXml.classification).toBe('complete_with_records');
+    expect(parsedGtXml.records[0]?.cessionaireName).toBe('Factoring A > B S.A.');
+
+    const forbiddenCdataEndXml = literalGtXml.replace('Factoring A > B S.A.', 'Factoring ]]> B S.A.');
+    const parsedBadCdata = validateAndNormalizeRpetcDownload(
+      {
+        metadata: {
+          segmentId: 'seg-bad-cdata',
+          legalEntityId: 'entity-01',
+          expectedDebtorRut: DEBTOR_RUT,
+          channel: 'rpetc_api',
+          declaredFormat: 'api_xml',
+          fileName: 'bad-cdata.xml',
+          sourceRef: 'api:bad-cdata.xml',
+          reportCutoffAt: '2026-11-25T15:00:00.000Z',
+          downloadedAt: '2026-11-25T15:01:00.000Z',
+          ingestedAt: '2026-11-25T15:02:00.000Z',
+        },
+        payload: forbiddenCdataEndXml,
+      },
+      { enforceCorroboratedFormat: false },
+    );
+    expect(parsedBadCdata.classification).toBe('incomplete');
+    expect(parsedBadCdata.reasons).toContain('TRUNCATED_XML_PAYLOAD');
   });
 
   it('disables only divergent candidate formats and moves automatic channel to observation on material divergence', () => {

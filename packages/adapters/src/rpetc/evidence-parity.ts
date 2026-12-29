@@ -1249,10 +1249,12 @@ function validateXmlWellFormedness(
 
     const textStart = i;
     while (i < n && xml[i] !== '<') {
-      if (xml[i] === '>') return { ok: false, error: `stray > in text at offset ${i}` };
       i += 1;
     }
     const textChunk = xml.slice(textStart, i);
+    if (textChunk.includes(']]>')) {
+      return { ok: false, error: 'forbidden ]]> sequence in XML text' };
+    }
     if ((stack.length === 0 || rootClosed) && textChunk.trim().length > 0) {
       return { ok: false, error: 'unexpected text outside root element' };
     }
@@ -2252,7 +2254,23 @@ export function appendSegmentToDossier(
 
   const sameIdExisting = dossier.segments.find((s) => s.segmentId === segment.segmentId);
   if (sameIdExisting) {
-    if (sameIdExisting.payloadSha256 === segment.payloadSha256) {
+    const sameList = (a: readonly string[], b: readonly string[]) =>
+      a.length === b.length && [...a].sort().every((v, idx) => v === [...b].sort()[idx]);
+    const isExactReplay =
+      sameIdExisting.payloadSha256 === segment.payloadSha256 &&
+      sameIdExisting.channel === segment.channel &&
+      sameIdExisting.declaredFormat === segment.declaredFormat &&
+      sameIdExisting.classification === segment.classification &&
+      sameIdExisting.coverageStatus === segment.coverageStatus &&
+      sameIdExisting.role === segment.role &&
+      sameIdExisting.periodFrom === segment.periodFrom &&
+      sameIdExisting.periodTo === segment.periodTo &&
+      sameIdExisting.reportCutoffAt === segment.reportCutoffAt &&
+      sameIdExisting.downloadedAt === segment.downloadedAt &&
+      sameIdExisting.validUntil === segment.validUntil &&
+      sameList(sameIdExisting.filtersApplied, segment.filtersApplied) &&
+      sameList(sameIdExisting.reasons, segment.reasons);
+    if (isExactReplay) {
       return { ok: true, dossier, lateArrivalDetected: false };
     }
     const idContradiction: RpetcOverlapContradiction = {
@@ -2262,7 +2280,7 @@ export function appendSegmentToDossier(
       overlapTo: sameIdExisting.periodTo ?? segment.periodTo ?? 'unknown',
       detectedAt: segment.ingestedAt,
       code: 'SAME_CUTOFF_CESSION_FIELD_MISMATCH',
-      detail: `Duplicate segmentId ${segment.segmentId} received with different payloadSha256`,
+      detail: `Duplicate segmentId ${segment.segmentId} received with conflicting payload or coverage metadata`,
     };
     return {
       ok: false,

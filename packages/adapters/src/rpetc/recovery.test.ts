@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   RPETC_DEFAULT_FORMAT_VERSION,
   RPETC_TASK_LIST_EXTRA_SCOPE,
@@ -1375,5 +1375,55 @@ describe('RPETC async recovery 429, 404, expiry, revocation, actor isolation, li
     expect(dl2.code).toBe('MAX_TOTAL_WAIT_EXCEEDED');
     expect(dl2.checkpoint?.state).toBe('halted_timeout');
     expect(dl2.explanation?.coverageStatus).toBe('missing');
+  });
+
+  it('fsyncs the parent directory after atomic rename before acknowledging file-store persistence', () => {
+    const storePath = makeTempStorePath();
+    const store = createFileRpetcRecoveryStore(storePath);
+    const clock = createFakeClock();
+    const sim = createRpetcDebtorSimulator({ environment: 'certification', clock: clock.now });
+    const port = createSimulatedRpetcAsyncPort(sim, { clock: clock.now });
+    const runner = createRpetcAsyncRecoveryRunner({
+      store,
+      port,
+      clock: clock.now,
+      workerId: 'worker-fsync-dir',
+    });
+
+    const events: string[] = [];
+    const origRename = fs.renameSync;
+    const origOpen = fs.openSync;
+    const origFsync = fs.fsyncSync;
+    const dir = path.dirname(storePath);
+    let dirFd: number | null = null;
+    let fsyncedDirAfterRename = false;
+
+    const spyRename = vi.spyOn(fs, 'renameSync').mockImplementation((oldPath, newPath) => {
+      events.push('rename');
+      return origRename(oldPath, newPath);
+    });
+    const spyOpen = vi.spyOn(fs, 'openSync').mockImplementation((p, flags, mode) => {
+      const fd = origOpen(p, flags as fs.PathLike as never, mode as never);
+      if (String(p) === dir) {
+        dirFd = fd;
+      }
+      return fd;
+    });
+    const spyFsync = vi.spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
+      if (dirFd !== null && fd === dirFd && events.includes('rename')) {
+        fsyncedDirAfterRename = true;
+      }
+      return origFsync(fd);
+    });
+
+    try {
+      const res = runner.reserveNewRefresh(makeAccess(), makeIntent({ cycleId: 'fsync-dir-test' }));
+      expect(res.ok).toBe(true);
+      expect(fsyncedDirAfterRename).toBe(true);
+    } finally {
+      spyRename.mockRestore();
+      spyOpen.mockRestore();
+      spyFsync.mockRestore();
+    }
   });
 });

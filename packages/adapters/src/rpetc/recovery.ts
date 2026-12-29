@@ -600,6 +600,20 @@ export function createFileRpetcRecoveryStore(
       fs.closeSync(fd);
     }
     fs.renameSync(tmpPath, resolvedPath);
+    try {
+      const dirFd = fs.openSync(dir, 'r');
+      try {
+        fs.fsyncSync(dirFd);
+      } finally {
+        fs.closeSync(dirFd);
+      }
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      // Only ignore on platforms/filesystems where directory fsync is unsupported (e.g. Windows).
+      if (code !== 'EISDIR' && code !== 'EINVAL' && code !== 'EPERM' && code !== 'EBADF') {
+        throw err;
+      }
+    }
   }
 
   return {

@@ -1,5 +1,12 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
+import {
+  Drawer,
+  DrawerBackdrop,
+  DrawerClose,
+  DrawerContent,
+  DrawerTitle,
+} from '@ui-sdk/react/drawer';
 import { ApiError, fetchObligationAudit, fetchSignedAuditBundle, type SignedAuditBundle } from './api';
 import { useWide } from './browser';
 import { Loading } from './Loading';
@@ -40,8 +47,6 @@ function SignedCopy({ obligationId, asOf }: { obligationId: string; asOf: string
 
 export function AuditDrawer({ obligationId, initialAsOf = '', onClose }: { obligationId: string; initialAsOf?: string; onClose: () => void }) {
   const wide = useWide();
-  const titleId = useId();
-  const panelRef = useRef<HTMLDivElement>(null);
   const [asOf, setAsOf] = useState(initialAsOf.trim());
   const suppliers = useOverview().data?.suppliers;
   const now = useQuery({ queryKey: ['audit', obligationId, 'current'], queryFn: () => fetchObligationAudit(obligationId) });
@@ -50,43 +55,15 @@ export function AuditDrawer({ obligationId, initialAsOf = '', onClose }: { oblig
   const shown = asOf ? then : now;
   const before = asOf && then.data ? recordedState(then.data, Date.parse(asOf)) : null;
 
-  useEffect(() => {
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    panelRef.current?.focus();
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      previous?.focus();
-    };
-  }, [onClose]);
-
   return (
-    <div
-      className="sheet-back"
-      data-side={wide ? 'right' : 'bottom'}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
-      <div
-        ref={panelRef}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        tabIndex={-1}
-        className="sheet digest history"
-      >
+    <Drawer open onOpenChange={(open) => { if (!open) onClose(); }} side={wide ? 'right' : 'bottom'}>
+      <DrawerBackdrop className="sheet-back" />
+      <DrawerContent className="sheet digest history" initialFocus="content">
         <header>
-          <h2 id={titleId} className="section-title">
+          <DrawerTitle className="section-title">
             Historial{invoice ? ` de ${documentName(invoice.documentType).toLowerCase()} ${invoice.folio}` : ''}
-          </h2>
-          <button type="button" className="text-btn" onClick={onClose}>Cerrar</button>
+          </DrawerTitle>
+          <DrawerClose className="text-btn">Cerrar</DrawerClose>
         </header>
         <div className="sheet-body">
           {now.isPending && <Loading label="Cargando el historial…" />}
@@ -151,7 +128,7 @@ export function AuditDrawer({ obligationId, initialAsOf = '', onClose }: { oblig
             </>
           )}
         </div>
-      </div>
-    </div>
+      </DrawerContent>
+    </Drawer>
   );
 }

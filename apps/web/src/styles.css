@@ -2040,18 +2040,31 @@ label.attestation > input,
 }
 
 .sheet-back {
-  position: fixed;
-  inset: 0;
-  z-index: 60;
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
   background: rgb(12 18 32 / 0.5);
 }
 
-.sheet-back[data-side='right'] {
-  align-items: stretch;
-  justify-content: flex-end;
+.alert-dialog {
+  display: grid;
+  gap: 14px;
+  width: min(440px, calc(100vw - 32px));
+  padding: 20px 22px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 18px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-lg);
+}
+
+.copilot-head {
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.copilot-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  gap: 12px;
 }
 
 .sheet {

@@ -10,7 +10,7 @@
 6. **Fail-Closed Payment Export:** `buildPaymentBatchCsv` MUST block the entire batch if ANY obligation is not `clean`, expired, or lacks an `active` `approve_for_payment` decision.
 7. **Strict Layer Boundaries:**
    - `packages/core`: pure TypeScript + Zod only (zero DB, HTTP, `packages/adapters` imports, or `Date.now()`/`new Date()`).
-   - `apps/web`: React + `@ui-sdk/react` + TanStack Router/Query (optional Table) + Zod only (zero `effect`, zero `nuqs`, zero DB imports).
+   - `apps/web`: React + `@ui-sdk/react` (`https://ui-sdk.dev/`) + TanStack Router/Query (optional Table) + Zod only (zero `effect`, zero `nuqs`, zero DB imports). Using React and the TanStack ecosystem does **not** restrict or preclude `@ui-sdk/react` — `@ui-sdk/react` is the designated accessible UI primitives layer (e.g. `Drawer`, `Dialog`, `Switch`, `Popover`, `Tabs`) complementary to React + TanStack Router/Query + Zod.
    - `packages/adapters`: zero network imports (`http`/`https`/`net`/`tls`/`fetch`) outside `live/` and `broker/`; zero wall-clock calls (`Date.now()`/`new Date()`) in deterministic subpackages (`catalog/`, `cycles/`, `open-sync/`, `revenue-cashflow/`, `rpetc/`, `sdk/`, `shared/`).
 
 ## Merge Governance — Fail Closed

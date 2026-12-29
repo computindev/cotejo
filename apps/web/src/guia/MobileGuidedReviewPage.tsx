@@ -1,4 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
+import {
+  Collapsible,
+  CollapsiblePanel,
+  CollapsibleTrigger,
+} from '@ui-sdk/react/collapsible';
+import { Toggle, ToggleGroup } from '@ui-sdk/react/toggle';
 import { formatClp, formatWhen } from '../copy-es';
 import {
   INITIAL_DEMO_FILES_STATE,
@@ -292,19 +298,25 @@ export function MobileGuidedReviewPage({ onBackToApp }: MobileGuidedReviewPagePr
       <main id="guia-main" tabIndex={-1} className="guia-main">
         <section className="guia-section" aria-label="Escenarios de demostración local">
           <h2 className="section-title">Probar escenarios del expediente sintético</h2>
-          <div className="guia-btn-row" role="group" aria-label="Seleccionar escenario sintético">
+          <ToggleGroup<GuidedScenarioId>
+            className="guia-btn-row"
+            aria-label="Seleccionar escenario sintético"
+            value={[snapshot.scenarioId]}
+            deselectable={false}
+            onValueChange={(next) => {
+              if (next[0]) applyPreset(next[0]);
+            }}
+          >
             {SCENARIO_BUTTONS.map((btn) => (
-              <button
+              <Toggle
                 key={btn.id}
-                type="button"
+                value={btn.id}
                 className={`btn btn-sm ${snapshot.scenarioId === btn.id ? 'btn-primary' : ''}`}
-                aria-pressed={snapshot.scenarioId === btn.id}
-                onClick={() => applyPreset(btn.id)}
               >
                 {btn.label}
-              </button>
+              </Toggle>
             ))}
-          </div>
+          </ToggleGroup>
           <p className="muted-text">
             Escenario activo: <strong>{snapshot.scenarioTitle}</strong> · Corte evaluado:{' '}
             {formatWhen(snapshot.evaluatedAt)}
@@ -397,14 +409,18 @@ export function MobileGuidedReviewPage({ onBackToApp }: MobileGuidedReviewPagePr
                       Cargar {src.expectedFileName} (demo)
                     </button>
                   )}
-                  <details className="guia-where-details">
-                    <summary>Dónde descargar este archivo</summary>
-                    <ol>
-                      {src.whereSteps.map((step) => (
-                        <li key={step}>{step}</li>
-                      ))}
-                    </ol>
-                  </details>
+                  <Collapsible className="guia-where-details">
+                    <CollapsibleTrigger className="guia-where-trigger">
+                      Dónde descargar este archivo
+                    </CollapsibleTrigger>
+                    <CollapsiblePanel>
+                      <ol>
+                        {src.whereSteps.map((step) => (
+                          <li key={step}>{step}</li>
+                        ))}
+                      </ol>
+                    </CollapsiblePanel>
+                  </Collapsible>
                 </div>
               </li>
             ))}
@@ -419,22 +435,29 @@ export function MobileGuidedReviewPage({ onBackToApp }: MobileGuidedReviewPagePr
                 Ordenadas por monto en riesgo, conflicto confirmado y vencimiento.
               </p>
             </div>
-            <div className="guia-btn-row" role="group" aria-label="Ordenar facturas">
+            <ToggleGroup<GuidedSortMode>
+              className="guia-btn-row"
+              aria-label="Ordenar facturas"
+              value={[sortMode]}
+              deselectable={false}
+              onValueChange={(next) => {
+                if (next[0]) {
+                  setSortMode(next[0]);
+                  const chosen = SORT_BUTTONS.find((b) => b.id === next[0]);
+                  setAnnouncement(`Lista ordenada por ${chosen?.label ?? next[0]}.`);
+                }
+              }}
+            >
               {SORT_BUTTONS.map((btn) => (
-                <button
+                <Toggle
                   key={btn.id}
-                  type="button"
+                  value={btn.id}
                   className={`btn btn-sm ${sortMode === btn.id ? 'btn-primary' : ''}`}
-                  aria-pressed={sortMode === btn.id}
-                  onClick={() => {
-                    setSortMode(btn.id);
-                    setAnnouncement(`Lista ordenada por ${btn.label}.`);
-                  }}
                 >
                   {btn.label}
-                </button>
+                </Toggle>
               ))}
-            </div>
+            </ToggleGroup>
           </div>
 
           <div className="guia-obligation-list">

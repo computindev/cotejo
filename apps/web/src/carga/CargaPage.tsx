@@ -10,6 +10,7 @@ import {
 } from '../cockpit-api';
 import { SOURCE_COPY, describeError, describeSource, formatDay, invoiceCount } from '../copy-es';
 import { Loading } from '../Loading';
+import { UiCheckbox } from '../ui/controls';
 import { FileCard } from './FileCard';
 
 const STEPS: ReadonlyArray<{
@@ -283,18 +284,11 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
         <section className="card" aria-label="Confirmar la carga">
           {readyCessions.length > 0 && (
             <>
-              <label className="check-row">
-                <input
-                  type="checkbox"
-                  className="checkbox"
-                  checked={attested}
-                  onChange={(e) => setAttested(e.target.checked)}
-                />
-                <span>
-                  Confirmo que los archivos de cesiones se descargaron del SII en la fecha indicada
-                  y que nadie los modificó
-                </span>
-              </label>
+              <UiCheckbox
+                checked={attested}
+                onCheckedChange={setAttested}
+                label="Confirmo que los archivos de cesiones se descargaron del SII en la fecha indicada y que nadie los modificó"
+              />
               {!attested && (
                 <p className="muted-text">
                   Sin esta confirmación se guardan, pero ninguna factura pasa a verde.

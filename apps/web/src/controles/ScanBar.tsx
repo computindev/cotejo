@@ -1,5 +1,6 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { describeError } from '../copy-es';
+import { UiSelect } from '../ui/controls';
 
 /** Runs one control again and says what it found. */
 export function ScanBar({ label, options, value, onChange, unit, scan }: {
@@ -14,12 +15,14 @@ export function ScanBar({ label, options, value, onChange, unit, scan }: {
   const run = useMutation({ mutationFn: scan, onSuccess: () => queryClient.invalidateQueries() });
   return (
     <div className="scan-bar">
-      <label>
-        {label}
-        <select className="select" value={value} onChange={(e) => onChange(Number(e.target.value))}>
-          {options.map((days) => <option key={days} value={days}>{unit(days)}</option>)}
-        </select>
-      </label>
+      <div className="scan-bar-field">
+        <UiSelect
+          label={label}
+          value={String(value)}
+          onValueChange={(next) => onChange(Number(next))}
+          options={options.map((days) => ({ value: String(days), label: unit(days) }))}
+        />
+      </div>
       <button type="button" className="btn" disabled={run.isPending} onClick={() => run.mutate(value)}>
         {run.isPending ? 'Revisando…' : 'Revisar de nuevo'}
       </button>

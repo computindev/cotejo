@@ -17,6 +17,7 @@ import {
   type SourceSnapshot,
 } from '@cotejo/core';
 import { withTenantTx, type TenantScope } from './client.js';
+import { invalidateActiveApprovalBindingsInTx } from './approval-binding-repo.js';
 import { RECORDED_BY_MAX_LENGTH, normalizeOptionalText } from './bitemporal-repo.js';
 
 function normalizeRecordedBy(raw: string | null | undefined): string | null {
@@ -708,6 +709,16 @@ export async function linkCreditNoteToObligation(
             now,
           ],
         );
+      }
+
+      if (!alreadyLinked) {
+        await invalidateActiveApprovalBindingsInTx(client, scope, {
+          obligationId: input.targetObligationId,
+          reasonCode: 'CREDIT_NOTE_LINKED_AMOUNT_CHANGED',
+          changeCodes: ['AMOUNT_CHANGED'],
+          actorId: 'system:credit-note-link',
+          now,
+        });
       }
 
       const ctx = await loadReconciliationContextInTx(client, now);

@@ -48,12 +48,14 @@ import {
   createCotejoMcpServer,
 } from '@cotejo/mcp';
 import {
+  createBetterAuthStepUpVerifier,
   formatSessionApiResponse,
   resolveHumanSession,
   resolveMcpAuth,
   serializeActiveEntityCookie,
   serializeClearActiveEntityCookie,
   type CotejoAuth,
+  type StepUpAuthVerifier,
 } from './auth.js';
 import { registerBatchRoutes } from './batch-routes.js';
 import { jsonCsrfGuard } from './csrf.js';
@@ -72,6 +74,7 @@ import {
   WrongEntityUploadError,
 } from './ingest-service.js';
 import { registerCopilotRoutes, type AssistantLlmConfig } from './copilot-routes.js';
+import { registerApprovalRoutes } from './approval-routes.js';
 import { registerPermissionRoutes } from './permission-routes.js';
 import { registerReviewRoutes } from './review-routes.js';
 import { registerSemaforoRoutes } from './semaforo-routes.js';
@@ -138,6 +141,12 @@ export interface CreateServerOptions {
    * `/api/vault/*` routes fail closed with `503 VAULT_NOT_CONFIGURED`.
    */
   vault?: VaultServicePort;
+  /**
+   * Optional step-up authentication verifier for `POST /api/approvals/step-up`.
+   * Defaults to `createBetterAuthStepUpVerifier(authPool)` when Better-auth is configured;
+   * fails closed when neither is provided.
+   */
+  verifyStepUpAuth?: StepUpAuthVerifier;
 }
 
 const IngestRcvBodySchema = z.object({
@@ -241,6 +250,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     resolveMcpSession,
     onEvent,
     vault,
+    verifyStepUpAuth,
   } = options;
 
   const hasBetterAuth = Boolean(auth && authPool);
@@ -1124,6 +1134,13 @@ export function createCotejoApp(options: CreateServerOptions) {
   registerSemaforoRoutes(app, { pool });
   registerBatchRoutes(app, { pool });
   registerPermissionRoutes(app, { pool });
+  const resolvedStepUpVerifier =
+    verifyStepUpAuth ?? (authPool ? createBetterAuthStepUpVerifier(authPool) : undefined);
+  registerApprovalRoutes(app, {
+    pool,
+    draftSigningSecret: draftLinkSecret,
+    ...(resolvedStepUpVerifier ? { verifyStepUpAuth: resolvedStepUpVerifier } : {}),
+  });
   registerReviewRoutes(app, {
     pool,
     webBaseUrl,

@@ -1509,7 +1509,12 @@ export function project13WeekCashflow(input: {
 
   for (const c of visibleCommitments) {
     const snap = visibleSnapshotById.get(c.snapshotId);
-    if (!snap || snap.completeness !== 'complete') {
+    if (
+      !snap ||
+      snap.sourceKind !== 'payable_commitments' ||
+      (snap.projectId !== null && snap.projectId !== c.projectId) ||
+      snap.completeness !== 'complete'
+    ) {
       suspendedReasonSet.add(`COMMITMENT_SNAPSHOT_MISSING_OR_INCOMPLETE:${c.snapshotId}`);
     } else if (parseIsoUtcMs(snap.validUntil) <= evaluatedAtMs) {
       suspendedReasonSet.add(`COMMITMENT_SNAPSHOT_EXPIRED:${snap.snapshotId}`);

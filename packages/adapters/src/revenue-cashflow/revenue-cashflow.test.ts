@@ -935,6 +935,25 @@ describe('Omitted Revenue Review & 13-Week Cash-Flow Engine (Issue #29)', () => 
       expect(cfExpiredPayable.suspendedReasons).toContain(
         'PAYABLE_COMMITMENTS_SNAPSHOT_EXPIRED:snap-ev-pay-001',
       );
+
+      // 4. Commitment pointing to a non-payable_commitments snapshot (e.g. bank_balance) MUST suspend conclusions
+      const cfWrongSourceKind = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          scheduledCommitments: fixture.cashflowRequest.scheduledCommitments.map((c, idx) =>
+            idx === 0 ? { ...c, snapshotId: 'snap-ev-bank-001' } : c,
+          ),
+        },
+        omissionEvaluation: om,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(cfWrongSourceKind.ok).toBe(true);
+      expect(cfWrongSourceKind.conclusionsSuspended).toBe(true);
+      expect(cfWrongSourceKind.actionable).toBe(false);
+      expect(cfWrongSourceKind.suspendedReasons).toContain(
+        'COMMITMENT_SNAPSHOT_MISSING_OR_INCOMPLETE:snap-ev-bank-001',
+      );
     });
 
     it('merges transitive duplicate-order aliases across external and semantic keys regardless of bridge arrival order', () => {

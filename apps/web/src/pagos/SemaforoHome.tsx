@@ -1,42 +1,49 @@
-import { useState } from 'react';
+import { useState, type CSSProperties, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import {
-  fetchDigest,
-  fetchSemaforo,
-  type ReadinessLight,
-} from '../cockpit-api';
+import { fetchInvoices, type ReadinessLight, type SemaforoResponse } from '../cockpit-api';
 import {
   LIGHT_COPY,
-  SOURCE_COPY,
   describeError,
   describeSource,
   formatClp,
   formatWhen,
   invoiceCount,
 } from '../copy-es';
-import { ShareLinks } from '../revisar/ShareApproval';
+import { Loading } from '../Loading';
 import { BatchReview } from './BatchReview';
-import { InvoiceCard } from './InvoiceCard';
+import { DigestSheet } from './DigestSheet';
+import { FileMonths } from './FileMonths';
+import { CheckLegend, InvoiceGroups } from './InvoiceGroups';
 
-const PAGE_SIZE = 50;
+/** Settled invoices only pile up, so the newest come first and the rest on request. */
+const SETTLED_ROWS = 20;
 const MAIN_LIGHTS = ['verde', 'amarillo', 'rojo'] as const;
 
-function DigestBox() {
-  const digestQuery = useQuery({ queryKey: ['digest'], queryFn: fetchDigest });
-  if (digestQuery.isLoading) return <p className="muted-text">Preparando el resumen…</p>;
-  if (!digestQuery.data) {
+function headline({ summary, blockingPaymentCount = 0 }: SemaforoResponse): ReactNode {
+  const { pendingApprovalCount, pendingApprovalClp, approvedReadyCount, approvedReadyClp } = summary;
+  if (pendingApprovalCount > 0) {
     return (
-      <p className="error-text" role="alert">
-        {describeError(digestQuery.error)}
-      </p>
+      <>
+        {formatClp(pendingApprovalClp)} <span className="mark">por aprobar</span>
+      </>
     );
   }
-  return (
-    <section className="card" aria-label="Resumen del día">
-      <p className="pre-line">{digestQuery.data.plainText}</p>
-      <ShareLinks subject={digestQuery.data.emailSubject} text={digestQuery.data.whatsappText} />
-    </section>
-  );
+  if (approvedReadyCount > 0) {
+    return (
+      <>
+        {formatClp(approvedReadyClp)} <span className="mark">para la nómina</span>
+      </>
+    );
+  }
+  if (blockingPaymentCount > 0) {
+    return (
+      <>
+        {blockingPaymentCount === 1 ? '1 pago' : `${blockingPaymentCount} pagos`}{' '}
+        <span className="mark mark-hold">por revisar</span>
+      </>
+    );
+  }
+  return 'No hay facturas listas para pagar';
 }
 
 export interface SemaforoHomeProps {
@@ -56,14 +63,13 @@ export function SemaforoHome({
   onInspect,
   onAsk,
 }: SemaforoHomeProps) {
-  const [light, setLight] = useState<ReadinessLight>('verde');
-  const [limit, setLimit] = useState(PAGE_SIZE);
+  const [settledRows, setSettledRows] = useState(SETTLED_ROWS);
   const [reviewing, setReviewing] = useState(false);
   const [showDigest, setShowDigest] = useState(false);
 
   const semaforoQuery = useQuery({
-    queryKey: ['semaforo', light, limit],
-    queryFn: () => fetchSemaforo({ light, limit }),
+    queryKey: ['semaforo', 'invoices', settledRows],
+    queryFn: () => fetchInvoices(settledRows),
     placeholderData: (previous) => previous,
     refetchInterval: 60_000,
   });
@@ -81,7 +87,7 @@ export function SemaforoHome({
       </div>
     );
   }
-  if (!data) return <p className="muted-text">Revisando tus facturas…</p>;
+  if (!data) return <Loading label="Revisando tus facturas…" blocks={3} />;
 
   const { summary, coverage } = data;
   if (summary.totalCount === 0) {
@@ -89,7 +95,10 @@ export function SemaforoHome({
       <div className="page">
         <section className="card empty-home">
           <h1 className="page-title">Empieza subiendo tus archivos</h1>
-          <p>Sube primero tu Registro de Compras. Con esas facturas te diremos qué meses de cesiones pedir al SII. No necesitas claves.</p>
+          <p>
+            Sube primero tu Registro de Compras. Con esas facturas te diremos qué meses de cesiones
+            pedir al SII. No necesitas claves.
+          </p>
           <button type="button" className="btn btn-primary btn-lg" onClick={onUpload}>
             Cargar archivos
           </button>
@@ -98,127 +107,126 @@ export function SemaforoHome({
     );
   }
 
-  // While a new tab loads, the previous tab's rows are still in `data`.
-  const items = data.items.filter((item) => item.readiness.light === light);
+  const goTo = (id: string) => document.getElementById(id)?.scrollIntoView({ block: 'start' });
+  // Settled invoices have no balance left, so their block shows what they were worth.
+  const totals: Record<ReadinessLight, number> = {
+    verde: summary.byLight.verde.outstandingClp,
+    amarillo: summary.byLight.amarillo.outstandingClp,
+    rojo: summary.byLight.rojo.outstandingClp,
+    gris: summary.byLight.gris.netClp,
+  };
+  const lights: ReadinessLight[] =
+    summary.byLight.gris.count > 0 ? [...MAIN_LIGHTS, 'gris'] : [...MAIN_LIGHTS];
+  const total = lights.reduce((sum, key) => sum + totals[key], 0);
+  const requiredSources = data.bankCoverage
+    ? (['sii_rcv', 'sii_rpetc', 'bank_feed'] as const)
+    : (['sii_rcv', 'sii_rpetc'] as const);
+  const isStale = requiredSources.some(
+    (source) =>
+      !describeSource(source, coverage, data.rpetcPeriods, data.bankCoverage, data.purchasesHold)
+        .ok,
+  );
+  const nextStep = () => {
+    if (canDecide && summary.approvedReadyCount > 0) {
+      return { label: 'Preparar la nómina', run: () => setReviewing(true) };
+    }
+    if (summary.pendingApprovalCount > 0) {
+      return { label: 'Ver las que faltan por aprobar', run: () => goTo('facturas-verde') };
+    }
+    if (isStale) return { label: 'Actualizar archivos', run: onUpload };
+    return null;
+  };
 
   return (
     <div className="page">
       <div className="page-head">
-        <h1 className="page-title">¿Qué puedo pagar hoy?</h1>
-        <button
-          type="button"
-          className="btn"
-          aria-expanded={showDigest}
-          onClick={() => setShowDigest(!showDigest)}
-        >
-          Resumen del día
-        </button>
+        <div>
+          <h1 className="page-title">{headline(data)}</h1>
+          <p className="muted-text">
+            Revisado el {formatWhen(data.evaluatedAt)} con los archivos que cargaste.
+          </p>
+        </div>
+        <div className="button-row">
+          <button
+            type="button"
+            className="btn"
+            aria-haspopup="dialog"
+            onClick={() => setShowDigest(true)}
+          >
+            Compartir resumen
+          </button>
+          <button type="button" className="btn" onClick={onUpload}>
+            Actualizar archivos
+          </button>
+        </div>
       </div>
-      {showDigest && <DigestBox />}
+      <DigestSheet
+        data={data}
+        companyName={companyName}
+        open={showDigest}
+        onOpenChange={setShowDigest}
+        next={nextStep()}
+      />
 
-      <fieldset className="light-grid" aria-label="Semáforo de pagos">
-        {MAIN_LIGHTS.map((key) => (
+      <fieldset className="money-strip" aria-label="Semáforo de pagos">
+        {lights.map((key) => (
           <button
             key={key}
             type="button"
-            className={`light-card light-${key}`}
-            aria-pressed={light === key}
-            onClick={() => {
-              setLight(key);
-              setLimit(PAGE_SIZE);
-            }}
+            className={`money-block money-${key}`}
+            disabled={summary.byLight[key].count === 0}
+            style={{ '--share': totals[key] / (total || 1) } as CSSProperties}
+            onClick={() => goTo(`facturas-${key}`)}
           >
-            <span className="light-label">
-              <span aria-hidden="true">{LIGHT_COPY[key].icon}</span> {LIGHT_COPY[key].label}
+            <span>
+              <b>{LIGHT_COPY[key].label}</b>
+              <span className="money-count">{invoiceCount(summary.byLight[key].count)}</span>
             </span>
-            <strong className="light-amount">
-              {formatClp(summary.byLight[key].outstandingClp)}
-            </strong>
-            <span>{invoiceCount(summary.byLight[key].count)}</span>
-            <span className="muted-text">{LIGHT_COPY[key].hint}</span>
+            <strong className="money-amount">{formatClp(totals[key])}</strong>
           </button>
         ))}
       </fieldset>
 
-      <section className="source-strip" aria-label="Vigencia de tus archivos">
-        {(['sii_rcv', 'sii_rpetc', 'bank_feed'] as const).map((source) => {
-          const status = describeSource(source, coverage, data.rpetcPeriods);
-          return (
-            <span key={source} className="status-chip">
-              <span aria-hidden="true">{status.ok ? '✓' : '!'}</span> {SOURCE_COPY[source]}:{' '}
-              {status.text}
-            </span>
-          );
-        })}
-        <button type="button" className="btn btn-sm" onClick={onUpload}>
-          Actualizar
-        </button>
-      </section>
-
-      {reviewing ? (
-        <BatchReview onClose={() => setReviewing(false)} onHistory={onHistory} />
-      ) : (
-        canDecide && (
-          <div className="card card-row">
-            <span>
-              {summary.approvedReadyCount > 0
-                ? `Aprobadas: ${formatClp(summary.approvedReadyClp)}`
-                : 'Todavía no hay facturas aprobadas para pagar.'}
-              {summary.pendingApprovalCount > 0 &&
-                ` · Por aprobar: ${invoiceCount(summary.pendingApprovalCount)}`}
-            </span>
-            <button
-              type="button"
-              className="btn btn-success btn-lg"
-              disabled={summary.approvedReadyCount === 0}
-              onClick={() => setReviewing(true)}
-            >
-              Preparar nómina con {summary.approvedReadyCount} aprobadas
-            </button>
-          </div>
-        )
-      )}
-
-      <div className="page-head">
-        <h2 className="section-title">{LIGHT_COPY[light].label}</h2>
-        {summary.byLight.gris.count > 0 && (
+      <CheckLegend />
+      <FileMonths data={data} />
+      {reviewing && <BatchReview onClose={() => setReviewing(false)} onHistory={onHistory} />}
+      {!reviewing && canDecide && summary.approvedReadyCount > 0 && (
+        <div className="card card-row">
+          <span className="ink">
+            <b>{formatClp(summary.approvedReadyClp)}</b> con aprobación de una persona
+          </span>
           <button
             type="button"
-            className="btn btn-sm btn-ghost"
-            aria-pressed={light === 'gris'}
-            onClick={() => setLight('gris')}
+            className="btn btn-success btn-lg"
+            onClick={() => setReviewing(true)}
           >
-            Sin pago pendiente ({summary.byLight.gris.count})
+            Preparar nómina con {summary.approvedReadyCount}{' '}
+            {summary.approvedReadyCount === 1 ? 'aprobada' : 'aprobadas'}
           </button>
-        )}
-      </div>
+        </div>
+      )}
+
       {semaforoQuery.isError && (
         <p className="error-text" role="alert">
           No pudimos actualizar. Estás viendo los datos de {formatWhen(data.evaluatedAt)}.
         </p>
       )}
-      {items.length === 0 && !semaforoQuery.isPlaceholderData && (
-        <p className="card">No hay facturas en este grupo.</p>
-      )}
-      <ul className="plain-list" aria-label={`Facturas: ${LIGHT_COPY[light].label}`}>
-        {items.map((item) => (
-          <InvoiceCard
-            key={item.obligationId}
-            item={item}
-            companyName={companyName}
-            canDecide={canDecide}
-            onInspect={onInspect}
-            onAsk={onAsk}
-          />
-        ))}
-      </ul>
-      {data.totalFiltered > limit && limit < 500 && (
-        <button
-          type="button"
-          className="btn"
-          onClick={() => setLimit(Math.min(limit + PAGE_SIZE, 500))}
-        >
-          Ver más
+      {lights.map((key) => (
+        <InvoiceGroups
+          key={key}
+          light={key}
+          items={data.items.filter((item) => item.readiness.light === key)}
+          totals={summary.byLight[key]}
+          coverage={coverage}
+          companyName={companyName}
+          canDecide={canDecide}
+          onInspect={onInspect}
+          onAsk={onAsk}
+        />
+      ))}
+      {summary.byLight.gris.count > settledRows && (
+        <button type="button" className="btn fit" onClick={() => setSettledRows(settledRows + 100)}>
+          Cargar facturas más antiguas
         </button>
       )}
     </div>

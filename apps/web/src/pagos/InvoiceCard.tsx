@@ -1,9 +1,37 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { buildDecisionIdempotencyKey, submitHumanDecision, type DecisionAction } from '../api';
-import type { SemaforoItem } from '../cockpit-api';
-import { LIGHT_COPY, STATE_COPY, describeError, formatClp, formatDay, formatWhen } from '../copy-es';
+import type { ReadinessCheck, SemaforoItem } from '../cockpit-api';
+import { CHECK_COPY, CONTROL_COPY, describeError, formatClp, formatDay } from '../copy-es';
+import { Icon } from '../Icon';
 import { ShareApproval } from '../revisar/ShareApproval';
+
+export const CONTROLS = ['cession', 'creditNotes', 'bank', 'duplicate', 'approval'] as const;
+
+const SIGN: Record<ReadinessCheck, ReactNode> = {
+  ok: <Icon name="check" />,
+  missing: null,
+  review: '!',
+  conflict: <Icon name="no" />,
+};
+
+/** The sign tells the states apart without colour. */
+export function CheckMark({
+  check,
+  label,
+  wide,
+}: {
+  check: ReadinessCheck;
+  label?: string;
+  wide?: boolean;
+}) {
+  return (
+    <span className={`check check-${check}${wide ? ' check-wide' : ''}`}>
+      {SIGN[check]}
+      {label && <span className="sr-only">{label}</span>}
+    </span>
+  );
+}
 
 /** Same states the server accepts for an approval link. */
 const APPROVABLE_STATES: ReadonlySet<string> = new Set(['por_aprobar', 'vence_pronto', 'en_nomina']);
@@ -21,7 +49,7 @@ export function InvoiceCard({ item, companyName, canDecide, onInspect, onAsk }: 
   const [panel, setPanel] = useState<'approve' | 'share' | null>(null);
   const [rationale, setRationale] = useState('');
   const { readiness } = item;
-  const copy = STATE_COPY[readiness.state];
+  const { light, checks } = readiness;
   const approvable =
     APPROVABLE_STATES.has(readiness.state) && item.cessionAssessmentId !== null;
 
@@ -48,71 +76,60 @@ export function InvoiceCard({ item, companyName, canDecide, onInspect, onAsk }: 
   });
 
   return (
-    <li className={`card invoice-card light-${readiness.light}`}>
-      <div className="card-head">
+    <li className="invoice-row">
+      <div className="invoice-line">
         <div>
-          <h3 className="card-title break-word">{item.issuerName ?? item.issuerRut}</h3>
+          <h4 className="card-title break-word">{item.issuerName ?? item.issuerRut}</h4>
           <p className="muted-text">
-            Factura {item.folio}
+            Factura {item.folio} · {formatDay(item.issuedAt.slice(0, 10))}
             {item.issuerName ? ` · ${item.issuerRut}` : ''}
           </p>
         </div>
-        <strong className="amount">{formatClp(readiness.outstandingClp)}</strong>
-      </div>
-      <p>
-        <span aria-hidden="true">{LIGHT_COPY[readiness.light].icon}</span>{' '}
-        <strong>{copy.label}.</strong> {copy.explain}
-        {readiness.light === 'verde' && readiness.validUntil && (
-          <> Vigente hasta {formatWhen(readiness.validUntil)}.</>
-        )}
-      </p>
-
-      {readiness.light === 'verde' && item.cessionSources.length > 0 && (
-        <details className="tech-details">
-          <summary>¿Qué archivos lo respaldan?</summary>
-          <ul>
-            {item.cessionSources.map((source) => (
-              <li key={source.snapshotId}>
-                Cesiones del SII
-                {source.from && source.to
-                  ? ` del ${formatDay(source.from)} al ${formatDay(source.to)}`
-                  : ''}
-                . Descargado el {formatWhen(source.downloadedAt)}
-                {source.recordedBy ? `, subido por ${source.recordedBy}` : ''}.
+        <strong className="amount">
+          {formatClp(light === 'gris' ? readiness.netPayableClp : readiness.outstandingClp)}
+        </strong>
+        {light !== 'gris' && (
+          <ul className="checks" aria-label={`Controles de la factura ${item.folio}`}>
+            {CONTROLS.map((control) => (
+              <li key={control} className={control === 'approval' ? 'check-person' : undefined}>
+                <span className="check-name">{CONTROL_COPY[control]}</span>
+                <CheckMark check={checks[control]} label={`: ${CHECK_COPY[checks[control]]}`} />
               </li>
             ))}
           </ul>
-        </details>
-      )}
-
-      <div className="button-row">
-        {approvable && canDecide && (
-          <button type="button" className="btn btn-success" onClick={() => setPanel('approve')}>
-            Aprobar
-          </button>
         )}
-        {approvable && (
-          <button type="button" className="btn" onClick={() => setPanel('share')}>
-            Pedir aprobación
+        <div className="invoice-actions">
+          {approvable && canDecide && (
+            <button
+              type="button"
+              className="btn btn-sm btn-success"
+              onClick={() => setPanel('approve')}
+            >
+              Aprobar
+            </button>
+          )}
+          {approvable && (
+            <button type="button" className="btn btn-sm" onClick={() => setPanel('share')}>
+              Pedir aprobación
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => onAsk(item.obligationId, `¿Por qué está así la factura ${item.folio}?`)}
+          >
+            ¿Por qué?
           </button>
-        )}
-        <button
-          type="button"
-          className="btn btn-ghost"
-          onClick={() => onAsk(item.obligationId, `¿Por qué está así la factura ${item.folio}?`)}
-        >
-          ¿Por qué?
-        </button>
-        <button
-          type="button"
-          className="btn btn-ghost"
-          onClick={() => onInspect(item.obligationId)}
-        >
-          Ver historial
-        </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => onInspect(item.obligationId)}
+          >
+            Historial
+          </button>
+        </div>
       </div>
-
-      {panel === 'approve' && (
+      {approvable && panel === 'approve' && (
         <form
           className="share-box"
           aria-label={`Aprobar la factura ${item.folio}`}
@@ -152,17 +169,9 @@ export function InvoiceCard({ item, companyName, canDecide, onInspect, onAsk }: 
           )}
         </form>
       )}
-      {panel === 'share' && (
+      {approvable && panel === 'share' && (
         <ShareApproval item={item} companyName={companyName} onClose={() => setPanel(null)} />
       )}
-
-      <details className="tech-details">
-        <summary>Detalle técnico</summary>
-        <p className="mono break-word">
-          {item.documentType} · {readiness.state} · {item.cessionReasonCode ?? 'sin evaluación'}
-          {readiness.blockers.length > 0 ? ` · ${readiness.blockers.join(', ')}` : ''}
-        </p>
-      </details>
     </li>
   );
 }

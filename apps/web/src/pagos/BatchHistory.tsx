@@ -1,12 +1,12 @@
-import { useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { downloadText } from '../browser';
 import { downloadBatchCsv, fetchBatch, fetchBatches } from '../cockpit-api';
 import { describeError, formatClp, formatWhen, invoiceCount } from '../copy-es';
+import { Loading } from '../Loading';
 
 function BatchItems({ batchId }: { batchId: string }) {
   const batchQuery = useQuery({ queryKey: ['batch', batchId], queryFn: () => fetchBatch(batchId) });
-  if (batchQuery.isLoading) return <p className="muted-text">Cargando…</p>;
+  if (batchQuery.isPending) return <Loading label="Cargando las facturas…" rows={2} />;
   if (batchQuery.isError) {
     return (
       <p className="error-text" role="alert">
@@ -29,7 +29,6 @@ function BatchItems({ batchId }: { batchId: string }) {
 }
 
 export function BatchHistory() {
-  const [openId, setOpenId] = useState<string | null>(null);
   const batchesQuery = useQuery({ queryKey: ['batches'], queryFn: fetchBatches });
   const download = useMutation({
     mutationFn: async (batch: { id: string; recordedAt: string }) => {
@@ -44,7 +43,7 @@ export function BatchHistory() {
       <h1 className="page-title">Nóminas</h1>
       <p className="muted-text">Las nóminas que ya descargaste. No se pueden modificar.</p>
 
-      {batchesQuery.isLoading && <p className="muted-text">Cargando…</p>}
+      {batchesQuery.isPending && <Loading label="Cargando las nóminas…" />}
       {batchesQuery.isError && (
         <p className="error-text" role="alert">
           {describeError(batchesQuery.error)}
@@ -80,20 +79,9 @@ export function BatchHistory() {
               >
                 Descargar de nuevo
               </button>
-              <button
-                type="button"
-                className="btn btn-ghost"
-                aria-expanded={openId === batch.id}
-                onClick={() => setOpenId(openId === batch.id ? null : batch.id)}
-              >
-                {openId === batch.id ? 'Ocultar facturas' : 'Ver facturas'}
-              </button>
             </div>
-            {openId === batch.id && <BatchItems batchId={batch.id} />}
-            <details className="tech-details">
-              <summary>Detalle técnico</summary>
-              <p className="mono break-word">SHA-256 {batch.csvSha256}</p>
-            </details>
+            <BatchItems batchId={batch.id} />
+            <p className="muted-text break-word">Huella SHA-256 del archivo: {batch.csvSha256}</p>
           </li>
         ))}
       </ul>

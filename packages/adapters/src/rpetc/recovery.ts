@@ -398,6 +398,7 @@ export function createInMemoryRpetcRecoveryStore(): RpetcRecoveryStore {
 export interface FileRecoveryStoreLockOptions {
   readonly maxLockRetries?: number;
   readonly lockRetryDelayMs?: number;
+  readonly emptyLockGraceMs?: number;
 }
 
 const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
@@ -418,9 +419,10 @@ function isPidDead(pid: number): boolean {
 }
 
 /**
- * Local durable JSON file store using an exclusive interprocess lockfile plus
- * atomic write+rename so concurrent worker processes serialize every
- * read-modify-write cycle without losing updates or granting duplicate leases.
+ * Local durable JSON file store using atomic link-based exclusive interprocess
+ * locking (never exposing empty lockfiles), serialized stale/empty lock
+ * reclamation, and atomic write+rename so concurrent worker processes cannot
+ * overwrite checkpoints or unlink a replacement owner's live lock.
  */
 export function createFileRpetcRecoveryStore(
   filePath: string,
@@ -428,43 +430,130 @@ export function createFileRpetcRecoveryStore(
 ): RpetcRecoveryStore {
   const resolvedPath = path.resolve(filePath);
   const lockPath = `${resolvedPath}.lock`;
+  const reclaimPath = `${resolvedPath}.lock.reclaim`;
   const maxLockRetries = lockOptions.maxLockRetries ?? 500;
   const lockRetryDelayMs = lockOptions.lockRetryDelayMs ?? 10;
+  const emptyLockGraceMs = lockOptions.emptyLockGraceMs ?? 25;
+
+  function parseLockOwner(raw: string): { readonly pid: number; readonly token: string } | null {
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) return null;
+    const [pidPart, tokenPart = ''] = trimmed.split(':');
+    const pid = Number.parseInt(pidPart ?? '', 10);
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    return { pid, token: tokenPart };
+  }
+
+  function tryPublishAtomicLock(targetPath: string, ownerContent: string): boolean {
+    const initPath = `${targetPath}.init.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+    const fd = fs.openSync(initPath, 'wx', 0o600);
+    try {
+      fs.writeFileSync(fd, ownerContent, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.linkSync(initPath, targetPath);
+      return true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+        return false;
+      }
+      throw err;
+    } finally {
+      try {
+        fs.unlinkSync(initPath);
+      } catch {
+        // Ignore ENOENT.
+      }
+    }
+  }
+
+  function unlinkIfOwned(targetPath: string, expectedContent: string): void {
+    try {
+      if (fs.readFileSync(targetPath, 'utf8') === expectedContent) {
+        fs.unlinkSync(targetPath);
+      }
+    } catch {
+      // Ignore ENOENT if already removed.
+    }
+  }
+
+  function tryReclaimStaleOrEmptyLock(): void {
+    const reclaimToken = `${process.pid}:${crypto.randomBytes(8).toString('hex')}\n`;
+    let acquiredReclaim = tryPublishAtomicLock(reclaimPath, reclaimToken);
+    if (!acquiredReclaim) {
+      // Recover an abandoned reclaim lock only if its recorded owner PID is dead.
+      try {
+        const reclaimOwner = parseLockOwner(fs.readFileSync(reclaimPath, 'utf8'));
+        if (reclaimOwner && isPidDead(reclaimOwner.pid)) {
+          fs.unlinkSync(reclaimPath);
+          acquiredReclaim = tryPublishAtomicLock(reclaimPath, reclaimToken);
+        }
+      } catch {
+        // Reclaim lock released concurrently.
+      }
+    }
+    if (!acquiredReclaim) return;
+
+    try {
+      let statBefore: fs.Stats;
+      let rawBefore: string;
+      try {
+        statBefore = fs.statSync(lockPath);
+        rawBefore = fs.readFileSync(lockPath, 'utf8');
+      } catch {
+        return; // Lock already released cleanly.
+      }
+
+      const owner = parseLockOwner(rawBefore);
+      if (owner) {
+        if (isPidDead(owner.pid)) {
+          try {
+            fs.unlinkSync(lockPath);
+          } catch {
+            // Ignore ENOENT.
+          }
+        }
+        return;
+      }
+
+      // Empty or truncated lockfile from an interrupted acquisition: confirm the exact same
+      // inode remains uninitialized across the grace window before reclaiming it.
+      sleepSyncMs(emptyLockGraceMs);
+      try {
+        const statAfter = fs.statSync(lockPath);
+        const rawAfter = fs.readFileSync(lockPath, 'utf8');
+        if (statAfter.ino === statBefore.ino && parseLockOwner(rawAfter) === null) {
+          fs.unlinkSync(lockPath);
+        }
+      } catch {
+        // Released concurrently.
+      }
+    } finally {
+      unlinkIfOwned(reclaimPath, reclaimToken);
+    }
+  }
 
   function withFileLock<T>(fn: () => T): T {
     const dir = path.dirname(resolvedPath);
     fs.mkdirSync(dir, { recursive: true });
 
+    const ownerContent = `${process.pid}:${crypto.randomBytes(8).toString('hex')}\n`;
     let acquired = false;
     for (let attempt = 0; attempt <= maxLockRetries; attempt += 1) {
-      try {
-        const fd = fs.openSync(lockPath, 'wx', 0o600);
-        try {
-          fs.writeFileSync(fd, `${process.pid}\n`, 'utf8');
-          fs.fsyncSync(fd);
-        } finally {
-          fs.closeSync(fd);
-        }
+      if (tryPublishAtomicLock(lockPath, ownerContent)) {
         acquired = true;
         break;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
-          throw err;
-        }
-        // Recover stale lockfiles left behind by a dead OS process.
-        try {
-          const rawOwner = fs.readFileSync(lockPath, 'utf8').trim();
-          const ownerPid = Number.parseInt(rawOwner, 10);
-          if (rawOwner.length > 0 && isPidDead(ownerPid)) {
-            fs.unlinkSync(lockPath);
-            continue;
-          }
-        } catch {
-          // Lock was released or unreadable concurrently; retry cleanly.
-        }
-        if (attempt < maxLockRetries) {
-          sleepSyncMs(lockRetryDelayMs);
-        }
+      }
+      tryReclaimStaleOrEmptyLock();
+      if (tryPublishAtomicLock(lockPath, ownerContent)) {
+        acquired = true;
+        break;
+      }
+      if (attempt < maxLockRetries) {
+        sleepSyncMs(lockRetryDelayMs);
       }
     }
 
@@ -475,11 +564,7 @@ export function createFileRpetcRecoveryStore(
     try {
       return fn();
     } finally {
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // Ignore ENOENT if cleaned up externally.
-      }
+      unlinkIfOwned(lockPath, ownerContent);
     }
   }
 
@@ -2512,6 +2597,25 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
             };
           }
           const delayMs = computeBoundedBackoffMs(policy, nextPollCount - 1);
+          if (exceedsMaxTotalWait(current, afterTime, delayMs, policy)) {
+            const timedOut = commitUpdate(
+              current,
+              {
+                state: 'halted_timeout',
+                pollCount: nextPollCount,
+                lastFailureCode: 'MAX_TOTAL_WAIT_EXCEEDED',
+                lastFailureMessage: `Next retry delay (${delayMs}ms) exceeds maxTotalWaitMs budget`,
+              },
+              afterTime,
+            );
+            hook('after_status_persisted', timedOut);
+            return {
+              ok: false,
+              code: 'MAX_TOTAL_WAIT_EXCEEDED',
+              checkpoint: timedOut,
+              explanation: explainIntentState(timedOut, afterTime),
+            };
+          }
           const nextAt = new Date(afterTime.getTime() + delayMs).toISOString();
           const retryLater = commitUpdate(
             current,
@@ -2717,6 +2821,27 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
             };
           }
           const delayMs = computeBoundedBackoffMs(policy, hits - 1);
+          if (exceedsMaxTotalWait(current, afterTime, delayMs, policy)) {
+            const timedOut = commitUpdate(
+              current,
+              {
+                state: 'halted_timeout',
+                pollCount: nextPollCount,
+                rateLimitHits: hits,
+                lastUpstreamStatus: 'ERROR',
+                lastFailureCode: 'RETRY_AFTER_EXCEEDS_MAX_WAIT',
+                lastFailureMessage: `Backoff delay (${delayMs}ms) exceeds maxTotalWaitMs budget`,
+              },
+              afterTime,
+            );
+            hook('after_status_persisted', timedOut);
+            return {
+              ok: false,
+              code: 'RETRY_AFTER_EXCEEDS_MAX_WAIT',
+              checkpoint: timedOut,
+              explanation: explainIntentState(timedOut, afterTime),
+            };
+          }
           const nextAt = new Date(afterTime.getTime() + delayMs).toISOString();
           const backedOff = commitUpdate(
             current,
@@ -2977,6 +3102,24 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
         };
       }
 
+      if (now.getTime() - Date.parse(current.reservedAt) > policy.maxTotalWaitMs) {
+        const timedOut = commitUpdate(
+          current,
+          {
+            state: 'halted_timeout',
+            lastFailureCode: 'MAX_TOTAL_WAIT_EXCEEDED',
+            lastFailureMessage: 'Bounded total wait budget exceeded before report download',
+          },
+          now,
+        );
+        return {
+          ok: false,
+          code: 'MAX_TOTAL_WAIT_EXCEEDED',
+          checkpoint: timedOut,
+          explanation: explainIntentState(timedOut, now),
+        };
+      }
+
       if (
         current.nextActionNotBeforeAt !== null &&
         Date.parse(current.nextActionNotBeforeAt) > now.getTime()
@@ -3153,11 +3296,51 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
           };
         }
         if (downloadRes.failureKind === 'lost_response') {
-          const delayMs = computeBoundedBackoffMs(policy, 0);
+          const nextPollCount = current.pollCount + 1;
+          if (nextPollCount >= policy.maxPolls) {
+            const limited = commitUpdate(
+              current,
+              {
+                state: 'halted_poll_limit',
+                pollCount: nextPollCount,
+                lastFailureCode: 'MAX_POLLS_EXCEEDED',
+                lastFailureMessage: downloadRes.message,
+              },
+              afterTime,
+            );
+            hook('after_download_persisted', limited);
+            return {
+              ok: false,
+              code: 'MAX_POLLS_EXCEEDED',
+              checkpoint: limited,
+              explanation: explainIntentState(limited, afterTime),
+            };
+          }
+          const delayMs = computeBoundedBackoffMs(policy, nextPollCount - 1);
+          if (exceedsMaxTotalWait(current, afterTime, delayMs, policy)) {
+            const timedOut = commitUpdate(
+              current,
+              {
+                state: 'halted_timeout',
+                pollCount: nextPollCount,
+                lastFailureCode: 'MAX_TOTAL_WAIT_EXCEEDED',
+                lastFailureMessage: `Lost download backoff (${delayMs}ms) exceeds maxTotalWaitMs budget`,
+              },
+              afterTime,
+            );
+            hook('after_download_persisted', timedOut);
+            return {
+              ok: false,
+              code: 'MAX_TOTAL_WAIT_EXCEEDED',
+              checkpoint: timedOut,
+              explanation: explainIntentState(timedOut, afterTime),
+            };
+          }
           const nextAt = new Date(afterTime.getTime() + delayMs).toISOString();
           const retryable = commitUpdate(
             current,
             {
+              pollCount: nextPollCount,
               nextActionNotBeforeAt: nextAt,
               lastFailureCode: 'LOST_DOWNLOAD_RESPONSE',
               lastFailureMessage: downloadRes.message,

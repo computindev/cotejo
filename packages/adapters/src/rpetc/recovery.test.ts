@@ -1162,6 +1162,7 @@ describe('RPETC async recovery 429, 404, expiry, revocation, actor isolation, li
     const storeStale = createFileRpetcRecoveryStore(storePath, {
       maxLockRetries: 2,
       lockRetryDelayMs: 5,
+      emptyLockGraceMs: 10,
     });
     const clock = createFakeClock();
     const access = makeAccess();
@@ -1177,12 +1178,22 @@ describe('RPETC async recovery 429, 404, expiry, revocation, actor isolation, li
       true,
     );
 
+    // Verify an empty 0-byte lockfile left by an interrupted acquisition is also recovered cleanly!
+    writeFileSync(lockPath, '', 'utf8');
+    expect(runner.reserveNewRefresh(access, makeIntent({ cycleId: 'empty-lock-recovery' })).ok).toBe(
+      true,
+    );
+
     // Active lock held by current live PID must block concurrent acquirer cleanly.
-    writeFileSync(lockPath, `${process.pid}\n`, 'utf8');
+    writeFileSync(lockPath, `${process.pid}:live-token\n`, 'utf8');
     expect(() =>
       runner.reserveNewRefresh(access, makeIntent({ cycleId: 'blocked-by-live-lock' })),
     ).toThrow(/RECOVERY_STORE_LOCK_TIMEOUT/);
     rmSync(lockPath, { force: true });
+
+    // Seed a dead-PID stale lockfile BEFORE spawning two concurrent processes so BOTH processes
+    // race through serialized stale-lock reclamation without removing each other's live lock!
+    writeFileSync(lockPath, '99999999:dead-owner\n', 'utf8');
 
     // Real cross-process concurrency test: two child processes race against the SAME checkpoint
     // file — both attempting to reserve the SAME shared intent AND 10 disjoint intents each!
@@ -1293,11 +1304,76 @@ describe('RPETC async recovery 429, 404, expiry, revocation, actor isolation, li
     const [resA, resB] = await Promise.all([runChild('proc-A'), runChild('proc-B')]);
 
     // Strictly ONE process won the shared reservation, strictly ONE won the active lease,
-    // and ZERO disjoint checkpoints were lost (1 stale + 1 shared + 10 A + 10 B = 22 total)!
+    // and ZERO disjoint checkpoints were lost (1 stale + 1 empty + 1 shared + 10 A + 10 B = 23 total)!
     expect([resA.sharedReserved, resB.sharedReserved].filter(Boolean)).toHaveLength(1);
     expect([resA.leaseWon, resB.leaseWon].filter(Boolean)).toHaveLength(1);
     expect(resA.ownReserved).toBe(10);
     expect(resB.ownReserved).toBe(10);
-    expect(storeStale.listAll()).toHaveLength(22);
+    expect(storeStale.listAll()).toHaveLength(23);
+  });
+
+  it('enforces maxTotalWaitMs on repeated lost download responses even when task TTL is much longer', () => {
+    const clock = createFakeClock();
+    const store = createInMemoryRpetcRecoveryStore();
+    const simulator = createRpetcDebtorSimulator({
+      environment: 'certification',
+      clock: clock.now,
+      defaultScript: {
+        queuedPolls: 0,
+        processingPolls: 0,
+        terminalState: 'ready',
+        taskTtlMs: 15 * 60 * 1000,
+        records: [makeSyntheticCession()],
+      },
+    });
+    const basePort = createSimulatedRpetcAsyncPort(simulator, { clock: clock.now });
+    const alwaysLoseDownloadPort: RpetcAsyncTransportPort = {
+      environment: basePort.environment,
+      createDebtorReport: (a, r) => basePort.createDebtorReport(a, r),
+      getReportStatus: (a, r) => basePort.getReportStatus(a, r),
+      downloadReport: () => ({
+        ok: false,
+        failureKind: 'lost_response',
+        message: 'Simulated persistent download transport drop',
+        retryable: true,
+      }),
+    };
+
+    const runner = createRpetcAsyncRecoveryRunner({
+      store,
+      port: alwaysLoseDownloadPort,
+      clock: clock.now,
+      workerId: 'worker-lost-dl-budget',
+      policy: {
+        initialDelayMs: 10_000,
+        multiplier: 2,
+        maxDelayMs: 30_000,
+        maxTotalWaitMs: 30_000,
+        maxPolls: 20,
+      },
+    });
+    const access = makeAccess();
+    const intent = makeIntent({ cycleId: 'lost-download-budget-01' });
+    const { intentKey } = computeIntentKey(intent);
+
+    expect(runner.reserveNewRefresh(access, intent).ok).toBe(true);
+    expect(runner.dispatchCreateTask(access, intentKey, 'new_refresh').ok).toBe(true);
+    const poll = runner.pollTaskStatus(access, intentKey);
+    expect(poll.ok).toBe(true);
+    const token = poll.data?.ephemeralDownloadToken;
+
+    // 1st lost download at t=0s schedules 20s backoff (pollCount=2 -> 10s*2^1 = 20s <= 30s budget).
+    const dl1 = runner.downloadTaskReport(access, intentKey, token);
+    expect(dl1.ok).toBe(false);
+    expect(dl1.code).toBe('DOWNLOAD_TRANSIENT_BACKOFF');
+
+    // Advance to t=21s: 2nd lost download would require 30s backoff (21s + 30s = 51s > 30s budget)
+    // -> MUST halt immediately in halted_timeout instead of retrying up to the 15-minute task TTL!
+    clock.advanceSeconds(21);
+    const dl2 = runner.downloadTaskReport(access, intentKey, token);
+    expect(dl2.ok).toBe(false);
+    expect(dl2.code).toBe('MAX_TOTAL_WAIT_EXCEEDED');
+    expect(dl2.checkpoint?.state).toBe('halted_timeout');
+    expect(dl2.explanation?.coverageStatus).toBe('missing');
   });
 });

@@ -25,3 +25,4 @@ export * from './batch-reconciliation.js';
 export * from './multicompany-isolation.js';
 export * from './portable-export.js';
 export * from './contract-manifest.js';
+export * from './shared-schemas.js';

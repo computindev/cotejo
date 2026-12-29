@@ -9,7 +9,9 @@
  */
 import dgram from 'node:dgram';
 import dns from 'node:dns';
+import dnsPromises from 'node:dns/promises';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import net from 'node:net';
 
 const LOOPBACK_HOSTS = new Set([
@@ -154,9 +156,19 @@ function wrapPromiseDnsMethod(targetObj, method, labelPrefix) {
 for (const method of DNS_HOST_METHODS) {
   wrapCallbackDnsMethod(dns, method, 'dns');
   wrapPromiseDnsMethod(dns.promises, method, 'dns.promises');
+  if (dnsPromises !== dns.promises) {
+    wrapPromiseDnsMethod(dnsPromises, method, 'dns.promises');
+  }
   wrapCallbackDnsMethod(dns.Resolver?.prototype, method, 'dns.Resolver');
   wrapPromiseDnsMethod(dns.promises?.Resolver?.prototype, method, 'dns.promises.Resolver');
+  if (dnsPromises?.Resolver?.prototype && dnsPromises.Resolver.prototype !== dns.promises?.Resolver?.prototype) {
+    wrapPromiseDnsMethod(dnsPromises.Resolver.prototype, method, 'dns.promises.Resolver');
+  }
 }
+
+// Synchronize Node's named ESM builtin bindings (e.g. `import { lookup, resolveMx } from 'node:dns'`
+// and `import { resolveAny } from 'node:dns/promises'`) so named imports see the guarded wrappers.
+syncBuiltinESMExports();
 
 // 4. Guard globalThis.fetch
 if (typeof globalThis.fetch === 'function') {

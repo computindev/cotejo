@@ -186,7 +186,8 @@ function makeRpetcTxt(rows, { from, to }) {
 function verifyEgressGuardSelfTest() {
   const probeCode = `
     import dgram from 'node:dgram';
-    import dns from 'node:dns';
+    import dns, { lookup as namedLookup, resolveMx as namedResolveMx } from 'node:dns';
+    import { resolveAny as namedPromiseResolveAny } from 'node:dns/promises';
     import net from 'node:net';
     let fetchBlocked = false;
     try { await fetch('https://example.invalid/probe'); } catch (e) { fetchBlocked = e?.code === 'EGRESS_BLOCKED'; }
@@ -201,11 +202,45 @@ function verifyEgressGuardSelfTest() {
     });
     let resolverAnyBlocked = false;
     try { await new dns.promises.Resolver().resolveAny('example.invalid'); } catch (e) { resolverAnyBlocked = e?.code === 'EGRESS_BLOCKED'; }
+    let namedLookupBlocked = false;
+    await new Promise((resolve) => {
+      namedLookup('example.invalid', (e) => {
+        namedLookupBlocked = e?.code === 'EGRESS_BLOCKED';
+        resolve();
+      });
+    });
+    let namedResolveMxBlocked = false;
+    await new Promise((resolve) => {
+      namedResolveMx('example.invalid', (e) => {
+        namedResolveMxBlocked = e?.code === 'EGRESS_BLOCKED';
+        resolve();
+      });
+    });
+    let namedPromiseResolveAnyBlocked = false;
+    try { await namedPromiseResolveAny('example.invalid'); } catch (e) { namedPromiseResolveAnyBlocked = e?.code === 'EGRESS_BLOCKED'; }
     let udpBlocked = false;
     const sock = dgram.createSocket('udp4');
     try { sock.send(Buffer.from('x'), 53, '198.51.100.1'); } catch (e) { udpBlocked = e?.code === 'EGRESS_BLOCKED'; } finally { sock.close(); }
-    if (!fetchBlocked || !tcpBlocked || !resolverMxBlocked || !resolverAnyBlocked || !udpBlocked) {
-      console.error(JSON.stringify({ fetchBlocked, tcpBlocked, resolverMxBlocked, resolverAnyBlocked, udpBlocked }));
+    if (
+      !fetchBlocked ||
+      !tcpBlocked ||
+      !resolverMxBlocked ||
+      !resolverAnyBlocked ||
+      !namedLookupBlocked ||
+      !namedResolveMxBlocked ||
+      !namedPromiseResolveAnyBlocked ||
+      !udpBlocked
+    ) {
+      console.error(JSON.stringify({
+        fetchBlocked,
+        tcpBlocked,
+        resolverMxBlocked,
+        resolverAnyBlocked,
+        namedLookupBlocked,
+        namedResolveMxBlocked,
+        namedPromiseResolveAnyBlocked,
+        udpBlocked,
+      }));
       process.exit(1);
     }
     console.log('EGRESS_GUARD_SELF_TEST_OK');

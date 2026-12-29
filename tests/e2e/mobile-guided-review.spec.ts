@@ -136,6 +136,14 @@ test.describe('Issue #15: Mobile guided review from files to decision', () => {
     await page.keyboard.press('Space');
     await expect(sortExpiryBtn).toHaveAttribute('aria-pressed', 'true');
 
+    // Collapsible download steps open & close with proper aria-expanded state.
+    const whereTrigger = page.getByRole('button', { name: 'Dónde descargar este archivo' }).first();
+    await expect(whereTrigger).toHaveAttribute('aria-expanded', 'false');
+    await whereTrigger.click();
+    await expect(whereTrigger).toHaveAttribute('aria-expanded', 'true');
+    await whereTrigger.click();
+    await expect(whereTrigger).toHaveAttribute('aria-expanded', 'false');
+
     // Offline mode: browser disconnects from network; local guided review continues seamlessly!
     await context.setOffline(true);
     await expect(

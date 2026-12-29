@@ -1342,14 +1342,25 @@ export function matchStatementMovementsToBatchesAndObligations(
     };
 
     // If a distinct outflow matches an already-allocated (non-returned) grouped batch total with
-    // no open batch candidate, NEVER drop it — and ALSO collect every competing open single invoice
-    // or supplier subset (e.g. unexported C=100) so every potentially paid obligation is blocked
-    // pending human review!
+    // no open batch candidate, NEVER drop it — and ALSO collect every competing open single invoice,
+    // supplier subset, OR open partial-payment target for `txRut` so every potentially paid
+    // obligation is blocked pending human review!
     if (batchCandidates.length === 0 && nonReturnedPaidBatches.length >= 1 && !txFolio) {
+      const openSupplierIdsForDupBatch = txRut
+        ? oblIndex
+            .filter(
+              (o) =>
+                o.rut === txRut &&
+                o.remainingClp > 0 &&
+                isWithinDateWindow(mov.postedAt, o.obligation.issuedAt),
+            )
+            .map((o) => o.obligation.id)
+        : [];
       const dupBatchOblIds = Array.from(
         new Set([
           ...nonReturnedPaidBatches.flatMap((b) => b.items.map((i) => i.obligationId)),
           ...collectCompetingSingleAndSubsetIds(),
+          ...openSupplierIdsForDupBatch,
         ]),
       ).sort();
       proposals.push({
@@ -1673,7 +1684,8 @@ export function matchStatementMovementsToBatchesAndObligations(
 
       // If a distinct outflow matches a previously allocated supplier-grouped payment OR an
       // unreversed individual installment for this supplier, NEVER silently drop it (and never
-      // auto-guess if an open subset also matches): hold all involved obligations for review!
+      // auto-guess if an open subset or open partial-payment target exists): hold all involved
+      // obligations — including every open obligation for `txRut` within the date window — for review!
       if (matchingPriorSupplierGroups.length > 0 || matchingPriorInstallmentOblIds.length > 0) {
         const subsetCheck =
           openSupplierObls.length >= 2
@@ -1683,6 +1695,7 @@ export function matchStatementMovementsToBatchesAndObligations(
           new Set([
             ...matchingPriorSupplierGroups.flatMap((g) => g.items.map((i) => i.obligationId)),
             ...matchingPriorInstallmentOblIds,
+            ...openSupplierObls.map((o) => o.obligationId),
             ...(subsetCheck.searchTruncated
               ? subsetCheck.eligibleObligationIds
               : subsetCheck.subsets.flatMap((s) => s.map((i) => i.obligationId))),

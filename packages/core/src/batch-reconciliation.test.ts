@@ -2964,4 +2964,113 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
 
     expect(props).toHaveLength(0);
   });
+
+  it('includes open partial-payment target B=100 in prior-installment duplicate hold when A=100 was settled by 40+60 and a folio-less 40 outflow arrives', () => {
+    const oblA = makeObligation({ id: 'obl-pip-a', folio: '9913', issuerRut: '76111222-8', amountClp: 100_000 });
+    const oblB = makeObligation({ id: 'obl-pip-b', folio: '9914', issuerRut: '76111222-8', amountClp: 100_000 });
+
+    const movA1 = makeMovement({
+      id: 'mov-pip-a1',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9913',
+      description: 'Abono Factura 9913',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movA2 = makeMovement({
+      id: 'mov-pip-a2',
+      amountClp: 60_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9913',
+      description: 'Saldo Factura 9913',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const mov40 = makeMovement({
+      id: 'mov-pip-40',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin referencia',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movA1, movA2, mov40],
+    });
+
+    const thirdProps = props.filter((p) => p.movementId === 'mov-pip-40');
+    expect(thirdProps).toHaveLength(1);
+    expect(thirdProps[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(thirdProps[0]!.candidateObligationIds).toEqual(['obl-pip-a', 'obl-pip-b']);
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [movA1, movA2, mov40],
+      allocations: toPersisted(props, T2),
+      evaluatedAt: T2,
+    });
+    expect(evaluated.unresolvedAmbiguities).toHaveLength(1);
+    for (const d of evaluated.dossiers) {
+      expect(d.status).toBe('unknown');
+      expect(d.mayRepeatPayment).toBe(false);
+    }
+  });
+
+  it('includes open partial-payment target C=200 in duplicate grouped-batch hold when same-supplier batch {A=40, B=60} was paid and a folio-less 100 outflow arrives', () => {
+    const oblA = makeObligation({ id: 'obl-dupbo-a', folio: '9915', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-dupbo-b', folio: '9916', issuerRut: '76111222-8', amountClp: 60_000 });
+    const oblC = makeObligation({ id: 'obl-dupbo-c', folio: '9917', issuerRut: '76111222-8', amountClp: 200_000 });
+    const batchAB: ExportedBatchForReconciliation = {
+      batchId: 'batch-dupbo-ab',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-dupbo-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-dupbo-b', netAmountClp: 60_000 },
+      ],
+    };
+    const movPay1 = makeMovement({
+      id: 'mov-dupbo-1',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Pago nomina proveedor',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movPay2 = makeMovement({
+      id: 'mov-dupbo-2',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin referencia',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      existingAllocations: [],
+      newMovements: [movPay1, movPay2],
+    });
+
+    const secondProps = props.filter((p) => p.movementId === 'mov-dupbo-2');
+    expect(secondProps).toHaveLength(1);
+    expect(secondProps[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(secondProps[0]!.candidateObligationIds).toEqual([
+      'obl-dupbo-a',
+      'obl-dupbo-b',
+      'obl-dupbo-c',
+    ]);
+  });
 });

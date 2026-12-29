@@ -3,6 +3,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  computeCatalogDigest,
+  computeGovernanceReviewDigest,
+  type CapabilityCatalog,
+} from '@cotejo/adapters';
 import { CLI_VERSION, EXIT_CODES, canonicalizeJson, runCli, type FetchLike } from './index.js';
 
 interface CapturedRun {
@@ -1220,6 +1225,201 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
     expect(JSON.parse(brokenBundle.stderr)).toMatchObject({
       ok: false,
       code: 'PARSE_ERROR',
+    });
+  });
+
+  it('catalog discovers versioned capabilities 100% offline with zero network, credentials, or business calls', async () => {
+    let fetchCalls = 0;
+    const poisonedFetch: FetchLike = async () => {
+      fetchCalls += 1;
+      throw new Error('Network call MUST NOT happen during catalog discovery');
+    };
+
+    const res = await execCli(['catalog'], {
+      env: {},
+      fetchImpl: poisonedFetch,
+    });
+    expect(res.code).toBe(EXIT_CODES.OK);
+    expect(res.stderr).toBe('');
+    expect(fetchCalls).toBe(0);
+
+    const parsed = JSON.parse(res.stdout) as {
+      ok: boolean;
+      command: string;
+      schemaVersion: string;
+      catalogVersion: string;
+      publishedOn: string;
+      discoveryGuarantees: Record<string, boolean>;
+      governance: { reviewRequiredDigest: string; catalogDigest: string };
+      summary: {
+        totalOperations: number;
+        availableInProductionCount: number;
+        liveConnectionsVerifiedCount: number;
+      };
+      operations: Array<{
+        operationId: string;
+        domain: string;
+        accessMode: string;
+        availabilityStatus: string;
+        availableInProduction: boolean;
+        officialSource: { reviewedOn: string };
+        syntheticExample?: { syntheticOnly: boolean };
+      }>;
+    };
+
+    expect(parsed.ok).toBe(true);
+    expect(parsed.command).toBe('catalog');
+    expect(parsed.schemaVersion).toBe('cotejo.capability_catalog.v1');
+    expect(parsed.publishedOn).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+    expect(parsed.discoveryGuarantees).toEqual({
+      requiresAccount: false,
+      requiresCredentials: false,
+      requiresNetwork: false,
+      executesBusinessActions: false,
+    });
+    expect(parsed.summary.totalOperations).toBe(7);
+    expect(parsed.summary.availableInProductionCount).toBe(3);
+    expect(parsed.summary.liveConnectionsVerifiedCount).toBe(0);
+    expect(parsed.governance.reviewRequiredDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(parsed.governance.catalogDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(parsed.operations.every((op) => op.syntheticExample?.syntheticOnly === true)).toBe(true);
+
+    // Filter by domain + --no-examples
+    const rpetcRes = await execCli(['catalog', '--domain', 'sii_rpetc_debtor', '--no-examples'], {
+      env: {},
+      fetchImpl: poisonedFetch,
+    });
+    expect(rpetcRes.code).toBe(EXIT_CODES.OK);
+    expect(fetchCalls).toBe(0);
+    const rpetcJson = JSON.parse(rpetcRes.stdout) as {
+      operations: Array<Record<string, unknown>>;
+    };
+    expect(rpetcJson.operations.map((o) => o['operationId'])).toEqual([
+      'sii.rpetc.debtor.file_import',
+      'sii.rpetc.debtor.contract_simulator',
+      'sii.rpetc.debtor.api_evaluation',
+    ]);
+    expect(rpetcJson.operations.every((o) => !('syntheticExample' in o))).toBe(true);
+
+    // Pretty output works offline too
+    const prettyRes = await execCli(['catalog', '--pretty'], {
+      env: {},
+      fetchImpl: poisonedFetch,
+    });
+    expect(prettyRes.code).toBe(EXIT_CODES.OK);
+    expect(fetchCalls).toBe(0);
+    expect(prettyRes.stdout).toContain('Cotejo Capability Catalog');
+    expect(prettyRes.stdout).toContain('sii.rpetc.debtor.contract_simulator');
+    expect(prettyRes.stdout).toContain('simulation_only');
+
+    // Unknown operation fails with OPERATION_NOT_FOUND (exit 1)
+    const missingOp = await execCli(['catalog', '--operation', 'does.not.exist'], {
+      env: {},
+      fetchImpl: poisonedFetch,
+    });
+    expect(missingOp.code).toBe(EXIT_CODES.ERROR);
+    expect(JSON.parse(missingOp.stderr)).toMatchObject({
+      ok: false,
+      code: 'OPERATION_NOT_FOUND',
+    });
+    expect(fetchCalls).toBe(0);
+  });
+
+  it('catalog --verify-manifest validates baseline and fails closed on unknown version, invalid manifest, or governance drift', async () => {
+    const poisonedFetch: FetchLike = async () => {
+      throw new Error('Network call MUST NOT happen during --verify-manifest');
+    };
+
+    // Export current catalog payload as a valid candidate manifest
+    const baselineRes = await execCli(['catalog'], { env: {}, fetchImpl: poisonedFetch });
+    const raw = JSON.parse(baselineRes.stdout) as Record<string, unknown>;
+    const validCatalog = {
+      schemaVersion: raw['schemaVersion'],
+      catalogVersion: raw['catalogVersion'],
+      publishedOn: raw['publishedOn'],
+      discoveryGuarantees: raw['discoveryGuarantees'],
+      governance: raw['governance'],
+      operations: raw['operations'],
+    };
+
+    const validPath = path.join(tmpDir, 'catalog-valid.json');
+    await fs.writeFile(validPath, JSON.stringify(validCatalog, null, 2), 'utf8');
+    const okRes = await execCli(['catalog', '--verify-manifest', validPath], {
+      env: {},
+      fetchImpl: poisonedFetch,
+    });
+    expect(okRes.code).toBe(EXIT_CODES.OK);
+    expect(JSON.parse(okRes.stdout)).toMatchObject({
+      ok: true,
+      command: 'catalog',
+      mode: 'verify-manifest',
+      activated: true,
+    });
+
+    // Unknown schemaVersion -> exit 2 (UNKNOWN_CATALOG_VERSION)
+    const unknownVerPath = path.join(tmpDir, 'catalog-unknown-version.json');
+    await fs.writeFile(
+      unknownVerPath,
+      JSON.stringify({ ...validCatalog, schemaVersion: 'cotejo.capability_catalog.v99' }, null, 2),
+      'utf8',
+    );
+    const badVerRes = await execCli(['catalog', '--verify-manifest', unknownVerPath], {
+      env: {},
+      fetchImpl: poisonedFetch,
+    });
+    expect(badVerRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(JSON.parse(badVerRes.stdout)).toMatchObject({
+      ok: false,
+      activated: false,
+      code: 'UNKNOWN_CATALOG_VERSION',
+    });
+
+    // Tampered destination without review -> exit 2 (CATALOG_DIGEST_MISMATCH or GOVERNANCE_REVIEW_REQUIRED)
+    const tamperedCatalog = structuredClone(validCatalog) as {
+      operations: Array<{ operationId: string; destinations: { allowedHosts: string[] } }>;
+    };
+    tamperedCatalog.operations
+      .find((o) => o.operationId === 'bank.banco_chile.pull_adapter')!
+      .destinations.allowedHosts.push('rogue.example.com');
+    const tamperedPath = path.join(tmpDir, 'catalog-tampered.json');
+    await fs.writeFile(tamperedPath, JSON.stringify(tamperedCatalog, null, 2), 'utf8');
+    const tamperedRes = await execCli(['catalog', '--verify-manifest', tamperedPath], {
+      env: {},
+      fetchImpl: poisonedFetch,
+    });
+    expect(tamperedRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(JSON.parse(tamperedRes.stdout)).toMatchObject({
+      ok: false,
+      activated: false,
+      code: 'CATALOG_DIGEST_MISMATCH',
+    });
+
+    // Recomputed digests with unreviewed destination change -> exit 2 (GOVERNANCE_REVIEW_REQUIRED)
+    const unreviewedCatalog = structuredClone(validCatalog) as unknown as CapabilityCatalog;
+    unreviewedCatalog.operations
+      .find((o) => o.operationId === 'bank.banco_chile.pull_adapter')!
+      .destinations.allowedHosts.push('unreviewed.bancochile.cl');
+    unreviewedCatalog.governance.reviewRequiredDigest = computeGovernanceReviewDigest(
+      unreviewedCatalog.operations,
+    );
+    unreviewedCatalog.governance.catalogDigest = computeCatalogDigest(unreviewedCatalog);
+    const unreviewedPath = path.join(tmpDir, 'catalog-unreviewed-governance.json');
+    await fs.writeFile(unreviewedPath, JSON.stringify(unreviewedCatalog, null, 2), 'utf8');
+    const unreviewedRes = await execCli(['catalog', '--verify-manifest', unreviewedPath], {
+      env: {},
+      fetchImpl: poisonedFetch,
+    });
+    expect(unreviewedRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(JSON.parse(unreviewedRes.stdout)).toMatchObject({
+      ok: false,
+      activated: false,
+      code: 'GOVERNANCE_REVIEW_REQUIRED',
+      diff: {
+        hasGovernanceChanges: true,
+        changedOperations: [
+          { operationId: 'bank.banco_chile.pull_adapter', changedFields: ['destinations'] },
+        ],
+      },
     });
   });
 });

@@ -1597,43 +1597,81 @@ export async function runCli(
       ) {
         const validReceipt = SignedReviewReceiptSchema.safeParse(parsedReceipt);
         const rawStatusUrl = parsed.flags.get('status-url');
-        const configuredBaseUrl = parsed.global.url ?? env['COTEJO_URL'];
-        const receiptEndpoint = validReceipt.success
-          ? validReceipt.data.payload.issuer.statusEndpoint ?? null
-          : null;
-        const targetUrlStr =
+        const explicitStatusUrl =
           typeof rawStatusUrl === 'string' && rawStatusUrl.trim().length > 0
             ? rawStatusUrl.trim()
-            : configuredBaseUrl
-              ? `${configuredBaseUrl.replace(/\/+$/, '')}/api/review-receipts/status`
-              : receiptEndpoint;
+            : null;
+        const explicitUrl = parsed.global.url?.trim() || null;
+        const envUrl = env['COTEJO_URL']?.trim() || null;
+        const configuredBaseUrl = explicitUrl ?? envUrl;
+
+        // Security invariant: NEVER forward verifier credentials to a receipt-supplied
+        // `issuer.statusEndpoint` without an explicitly configured destination
+        // (`--status-url`, `--url`, or `COTEJO_URL`).
+        const targetUrlStr =
+          explicitStatusUrl ??
+          (configuredBaseUrl
+            ? `${configuredBaseUrl.replace(/\/+$/, '')}/api/review-receipts/status`
+            : null);
 
         if (!targetUrlStr) {
           report = applyReceiptCurrencyLookup(report, {
             kind: 'unreachable',
             error:
-              'No status endpoint configured (provide --status-url, --url, or issuer.statusEndpoint).',
+              'CURRENCY_STATUS_ORIGIN_UNTRUSTED: provide --status-url, --url, or COTEJO_URL explicitly; credentials are never forwarded to a receipt-supplied issuer.statusEndpoint.',
           });
         } else {
           try {
             const targetUrl = new URL(targetUrlStr);
-            const liveClient = new CotejoHttpClient({
-              baseUrl: targetUrl.origin,
-              apiKey: parsed.global.apiKey ?? env['COTEJO_API_KEY'],
-              cookie: parsed.global.cookie ?? env['COTEJO_COOKIE'],
-              fetchImpl: deps.fetchImpl,
-            });
-            const response = await liveClient.getJson(targetUrl.pathname, {
-              obligationId: report.obligationId ?? undefined,
-              assessmentId: report.assessmentId ?? undefined,
-              controlKey: report.controlKey ?? undefined,
-              kid: report.localVerification.kid ?? undefined,
-              decisionId:
-                validReceipt.success && validReceipt.data.payload.review.decision
-                  ? validReceipt.data.payload.review.decision.decisionId
-                  : undefined,
-            });
-            report = applyReceiptCurrencyLookup(report, { kind: 'response', response });
+            if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+              throw new Error(`Unsupported status URL protocol "${targetUrl.protocol}".`);
+            }
+
+            // Ambient env credentials (COTEJO_API_KEY / COTEJO_COOKIE) are bound to
+            // COTEJO_URL / --url origin and MUST NOT leak to a different --status-url origin
+            // unless the caller passed explicit --api-key / --cookie flags for this call.
+            const hasExplicitCred = Boolean(parsed.global.apiKey || parsed.global.cookie);
+            let envCredOriginMatches = true;
+            if (explicitStatusUrl && !hasExplicitCred) {
+              if (!configuredBaseUrl) {
+                envCredOriginMatches = false;
+              } else {
+                try {
+                  envCredOriginMatches = new URL(configuredBaseUrl).origin === targetUrl.origin;
+                } catch {
+                  envCredOriginMatches = false;
+                }
+              }
+            }
+
+            const hasAmbientCred = Boolean(env['COTEJO_API_KEY'] || env['COTEJO_COOKIE']);
+            if (!hasExplicitCred && hasAmbientCred && !envCredOriginMatches) {
+              report = applyReceiptCurrencyLookup(report, {
+                kind: 'unreachable',
+                error:
+                  'CURRENCY_CREDENTIAL_ORIGIN_MISMATCH: refusing to send ambient COTEJO_API_KEY/COTEJO_COOKIE to an explicit --status-url origin different from COTEJO_URL/--url; pass --api-key or --cookie explicitly.',
+              });
+            } else {
+              const liveClient = new CotejoHttpClient({
+                baseUrl: targetUrl.origin,
+                apiKey:
+                  parsed.global.apiKey ?? (envCredOriginMatches ? env['COTEJO_API_KEY'] : undefined),
+                cookie:
+                  parsed.global.cookie ?? (envCredOriginMatches ? env['COTEJO_COOKIE'] : undefined),
+                fetchImpl: deps.fetchImpl,
+              });
+              const response = await liveClient.getJson(targetUrl.pathname, {
+                obligationId: report.obligationId ?? undefined,
+                assessmentId: report.assessmentId ?? undefined,
+                controlKey: report.controlKey ?? undefined,
+                kid: report.localVerification.kid ?? undefined,
+                decisionId:
+                  validReceipt.success && validReceipt.data.payload.review.decision
+                    ? validReceipt.data.payload.review.decision.decisionId
+                    : undefined,
+              });
+              report = applyReceiptCurrencyLookup(report, { kind: 'response', response });
+            }
           } catch (err) {
             report = applyReceiptCurrencyLookup(report, {
               kind: 'unreachable',

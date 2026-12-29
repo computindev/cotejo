@@ -39,7 +39,8 @@ const CurrencyQuerySchema = z.object({
   obligationId: z.string().uuid(),
   assessmentId: z.string().uuid(),
   controlKey: z.string().min(1).max(120).default('cl.sii.rpetc_cession'),
-  kid: z.string().min(2).max(128).optional(),
+  /** Required so live currency checks can NEVER skip signing-key revocation verification. */
+  kid: z.string().min(2).max(128),
   decisionId: z.string().uuid().optional(),
 });
 
@@ -55,8 +56,7 @@ function resolveKeyStatusInKeyring(
   keyring: ReceiptKeyringConfig | null,
   kid: string | undefined,
 ): 'active' | 'rotated_grace' | 'revoked' | 'unknown' {
-  if (!keyring) return 'unknown';
-  if (!kid) return 'active';
+  if (!keyring || !kid) return 'unknown';
   if (keyring.activeKey.kid === kid) return 'active';
   const historical = keyring.historicalKeys?.find((k) => k.kid === kid);
   return historical ? historical.status : 'unknown';

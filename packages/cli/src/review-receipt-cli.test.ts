@@ -128,8 +128,70 @@ describe('CLI verify-receipt (standalone account-free verifier + currency lookup
     expect(expired.json?.authorization?.blockedReason).toBe('RECEIPT_LOCALLY_EXPIRED');
   });
 
-  it('handles disconnected verifier, superseded review, response mismatch, and confirmed current status under --check-currency', async () => {
+  it('handles disconnected verifier, untrusted statusEndpoint, credential origin mismatch, superseded review, and confirmed current status under --check-currency', async () => {
     const receiptPath = path.join(VECTORS_DIR, 'valid-receipt.synthetic.json');
+    const EXPLICIT_STATUS_URL = 'https://issuer-alfa.example.test/api/review-receipts/status';
+
+    // 0a. P1 regression: NEVER forward credentials to receipt-supplied issuer.statusEndpoint
+    // without explicit --status-url / --url / COTEJO_URL
+    const untrustedSpy = vi.fn();
+    let untrustedOut = '';
+    const untrustedCode = await runCli(
+      ['verify-receipt', receiptPath, '--trust-store', TRUST_STORE, '--as-of', AS_OF, '--check-currency'],
+      {
+        env: {
+          COTEJO_API_KEY: 'ctk_secret_local_key_must_not_leak',
+          COTEJO_COOKIE: 'better-auth.session_token=secret-cookie',
+        },
+        fetchImpl: untrustedSpy,
+        stdout: (s) => {
+          untrustedOut += s;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(untrustedSpy).not.toHaveBeenCalled();
+    expect(untrustedCode).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    const untrustedJson = JSON.parse(untrustedOut) as Record<string, any>;
+    expect(untrustedJson.currencyVerification).toMatchObject({
+      mode: 'online_unreachable',
+      status: 'unknown',
+      reasonCode: 'CURRENCY_LOOKUP_UNAVAILABLE',
+    });
+    expect(untrustedJson.currencyVerification.detail).toContain('CURRENCY_STATUS_ORIGIN_UNTRUSTED');
+
+    // 0b. P1 regression: NEVER forward ambient COTEJO_API_KEY/COTEJO_COOKIE to a --status-url
+    // pointing to a different origin than COTEJO_URL
+    const mismatchSpy = vi.fn();
+    let mismatchOut = '';
+    const mismatchCode = await runCli(
+      [
+        'verify-receipt',
+        receiptPath,
+        '--trust-store',
+        TRUST_STORE,
+        '--as-of',
+        AS_OF,
+        '--check-currency',
+        '--status-url',
+        EXPLICIT_STATUS_URL,
+      ],
+      {
+        env: {
+          COTEJO_URL: 'https://my-own-cotejo.example.test',
+          COTEJO_API_KEY: 'ctk_my_own_key_must_not_leak_cross_origin',
+        },
+        fetchImpl: mismatchSpy,
+        stdout: (s) => {
+          mismatchOut += s;
+        },
+        stderr: () => {},
+      },
+    );
+    expect(mismatchSpy).not.toHaveBeenCalled();
+    expect(mismatchCode).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    const mismatchJson = JSON.parse(mismatchOut) as Record<string, any>;
+    expect(mismatchJson.currencyVerification.detail).toContain('CURRENCY_CREDENTIAL_ORIGIN_MISMATCH');
 
     // 1. Disconnected verifier (network failure) -> exit 2, status=unknown, blocked
     const disconnected = await execCli(
@@ -141,6 +203,8 @@ describe('CLI verify-receipt (standalone account-free verifier + currency lookup
         '--as-of',
         AS_OF,
         '--check-currency',
+        '--status-url',
+        EXPLICIT_STATUS_URL,
         '--api-key',
         'ctk_synthetic_readonly_key',
       ],
@@ -166,6 +230,8 @@ describe('CLI verify-receipt (standalone account-free verifier + currency lookup
         '--as-of',
         AS_OF,
         '--check-currency',
+        '--status-url',
+        EXPLICIT_STATUS_URL,
         '--api-key',
         'ctk_synthetic_readonly_key',
       ],
@@ -206,6 +272,8 @@ describe('CLI verify-receipt (standalone account-free verifier + currency lookup
         '--as-of',
         AS_OF,
         '--check-currency',
+        '--status-url',
+        EXPLICIT_STATUS_URL,
         '--api-key',
         'ctk_synthetic_readonly_key',
       ],

@@ -9,6 +9,7 @@ import {
 } from '@cotejo/adapters';
 import {
   assertRuntimeRole,
+  computeAuditBundleContentSha256,
   createPool,
   verifySignedAuditBundle,
 } from '@cotejo/db';
@@ -168,9 +169,11 @@ describe('Issue #25: Portable Ed25519 Review Receipts E2E (PG17 + FORCE RLS)', (
     expect(rcvRes.status).toBe(200);
     const obligationId = rcvRes.json.results[0].obligationId as string;
 
+    const rpetcContent = siiCessionsTxt([], { rut: '76111222-8' });
+    const rpetcSha256 = crypto.createHash('sha256').update(rpetcContent, 'utf8').digest('hex');
     const rpetcRes = await post('/api/ingest/rpetc', {
       format: 'csv',
-      content: siiCessionsTxt([], { rut: '76111222-8' }),
+      content: rpetcContent,
       status: 'complete',
       downloadedAt: new Date().toISOString(),
     });
@@ -209,24 +212,34 @@ describe('Issue #25: Portable Ed25519 Review Receipts E2E (PG17 + FORCE RLS)', (
     expect(extRes.headers.get('x-cotejo-receipt-alg')).toBe('EdDSA');
     const extReceipt = (await extRes.json()) as Json;
 
-    // Minimal projection guarantees: no folio, issuerRut, amountClp, actorId, or raw cartola
+    // Minimal projection guarantees: no folio, issuerRut, amountClp, actorId, or raw cartola,
+    // AND includes the snapshot-only supporting RPETC coverage link (`evidenceId: null`).
     expect(extReceipt.payload.audience).toBe('external_counterparty');
     expect(extReceipt.payload.purpose).toBe('verification_only');
     expect(extReceipt.payload.subject.folio).toBeUndefined();
     expect(extReceipt.payload.subject.issuerRut).toBeUndefined();
     expect(extReceipt.payload.subject.amountClp).toBeUndefined();
     expect(extReceipt.payload.review.decision.actorId).toBeUndefined();
+    expect(extReceipt.payload.review.evidence).toEqual([
+      expect.objectContaining({
+        evidenceId: null,
+        kind: 'sii_rpetc_snapshot',
+        source: 'sii_rpetc',
+        sourceSnapshotId: rpetcRes.json.snapshotId,
+        payloadSha256: rpetcSha256,
+      }),
+    ]);
     expect(extReceipt.payload.subject.documentRefHash).toBe(
       computeDocumentRefHash({
-        issuerRut: '66666666-6',
+        issuerRut: '066.666.666-6',
         documentType: 'dte_33',
-        folio: '4010',
+        folio: '004010',
         amountClp: 1_500_000,
         issuedAt: '2026-11-01T00:00:00.000Z',
       }),
     );
 
-    // 4. Emit auditor receipt and verify internal HMAC audit bundle compatibility
+    // 4. Emit auditor receipt and verify reproducible HMAC audit bundle cross-link even when downloaded later
     const audRes = await app.request(
       `/api/obligations/${obligationId}/review-receipt?audience=auditor&asOf=${encodeURIComponent(extReceipt.payload.review.asOfRecordedAt)}`,
     );
@@ -239,14 +252,18 @@ describe('Issue #25: Portable Ed25519 Review Receipts E2E (PG17 + FORCE RLS)', (
     });
     expect(audReceipt.payload.review.decision.actorId).toBe('cfo@alfa.test');
 
+    // Wait briefly so the independent audit-bundle download gets a strictly newer `exportedAt`
+    await new Promise((r) => setTimeout(r, 25));
     const hmacRes = await app.request(
       `/api/obligations/${obligationId}/audit-bundle?asOf=${encodeURIComponent(extReceipt.payload.review.asOfRecordedAt)}`,
     );
     expect(hmacRes.status).toBe(200);
     const hmacBundle = (await hmacRes.json()) as Json;
     expect(verifySignedAuditBundle(hmacBundle, HMAC_SECRET)).toMatchObject({ valid: true, reason: 'OK' });
-    expect(audReceipt.payload.review.auditBundleRef).toMatchObject({
+    expect(audReceipt.payload.review.auditBundleRef).toEqual({
       schemaVersion: 'cotejo.audit_bundle.v1',
+      asOfRecordedAt: hmacBundle.payload.asOfRecordedAt,
+      contentSha256: computeAuditBundleContentSha256(hmacBundle.payload),
       keyFingerprint: hmacBundle.integrity.keyFingerprint,
     });
 
@@ -284,6 +301,18 @@ describe('Issue #25: Portable Ed25519 Review Receipts E2E (PG17 + FORCE RLS)', (
       headers: { 'x-unauth': '1' },
     });
     expect(unauthStatus.status).toBe(401);
+
+    // Omitting kid MUST fail closed (400 INVALID_QUERY) so revoked-key checks can never be skipped
+    const missingKidParams = new URLSearchParams({
+      obligationId,
+      assessmentId: cleanAssessmentId,
+      controlKey: 'cl.sii.rpetc_cession',
+    });
+    const missingKidRes = await app.request(`/api/review-receipts/status?${missingKidParams}`, {
+      headers: { authorization: `Bearer ${BEARER_A_READ}` },
+    });
+    expect(missingKidRes.status).toBe(400);
+    expect(await missingKidRes.json()).toMatchObject({ error: 'INVALID_QUERY' });
 
     // Cross-tenant Org B -> not_found under PG17 FORCE RLS
     const crossTenantStatus = await app.request(`/api/review-receipts/status?${statusParams}`, {
@@ -451,5 +480,115 @@ describe('Issue #25: Portable Ed25519 Review Receipts E2E (PG17 + FORCE RLS)', (
       mayAuthorizePayment: false,
       grantsSourceFileAccess: false,
     });
+
+    // 10. P2 regression: bound-decision expiry (payee verification expires before cession TTL)
+    // is evaluated live without requiring a persisted invalidation event.
+    const boundOrg = await seedOrg('Sintetica Bound Expiry SpA', '33333333-3');
+    const boundApp = createCotejoApp({
+      pool: runtimePool,
+      allowedOrigins: [ORIGIN],
+      webBaseUrl: ORIGIN,
+      draftSigningSecret: HMAC_SECRET,
+      receiptKeyring: () => activeKeyring,
+      resolveSession: async (req) => ({
+        actorId: req.headers.get('x-actor') ?? 'cfo@bound.test',
+        userId: req.headers.get('x-actor') ?? 'u-bound',
+        role: 'cfo',
+        scope: boundOrg,
+      }),
+      verifyStepUpAuth: async () => ({ verified: true }),
+    });
+    const bPost = async (path: string, body: unknown, actor = 'cfo@bound.test') => {
+      const res = await boundApp.request(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: ORIGIN, 'x-actor': actor },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, json: (await res.json()) as Json };
+    };
+
+    const bRcv = await bPost('/api/ingest/rcv', {
+      csv: [
+        RCV_HEADER,
+        '33;22.222.222-2;Proveedor Bound SpA;4199;01/11/2026;01/11/2026;800000',
+      ].join('\n'),
+    });
+    const bOblId = bRcv.json.results[0].obligationId as string;
+    await bPost('/api/ingest/rpetc', {
+      format: 'csv',
+      content: siiCessionsTxt([], { rut: '33333333-3' }),
+      status: 'complete',
+      downloadedAt: new Date().toISOString(),
+      validForHours: 24, // Long assessment TTL (24h)
+    });
+
+    const payee = await bPost('/api/payees', {
+      issuerRut: '22222222-2',
+      legalName: 'Proveedor Bound SpA',
+      provenanceSource: 'supplier_onboarding',
+      provenanceRef: 'onb-bound-1',
+    }, 'analyst@bound.test');
+    expect(payee.status).toBe(201);
+    const acc = await bPost(`/api/payees/${payee.json.payeeId}/accounts`, {
+      bankCode: '001',
+      accountType: 'checking',
+      accountNumber: '001122334455',
+      provenanceSource: 'bank_confirmation',
+      provenanceRef: 'cert-bound-1',
+    }, 'analyst@bound.test');
+    expect(acc.status).toBe(201);
+    const verifyAcc = await bPost(
+      `/api/payees/${payee.json.payeeId}/accounts/${acc.json.account.accountId}/verify`,
+      {
+        verificationChannel: 'known_callback',
+        verificationRef: 'cb-short-ttl',
+        validUntil: new Date(Date.now() + 900).toISOString(), // Expires in ~0.9s (< 24h cession TTL!)
+      },
+      'controller@bound.test',
+    );
+    expect(verifyAcc.status).toBe(200);
+
+    const bQueue = (await (await boundApp.request('/api/queue?results=clean')).json()) as Json;
+    const bAssessmentId = bQueue.items.find((i: Json) => i.obligationId === bOblId)
+      ?.latestAssessment?.id as string;
+    expect(bAssessmentId).toBeTruthy();
+
+    const preview = await bPost('/api/approvals/preview', { obligationId: bOblId });
+    expect(preview.status).toBe(200);
+    const stepUp = await bPost('/api/approvals/step-up', {
+      revisionId: preview.json.revisionId,
+      authMethod: 'passkey_webauthn',
+      reauthProof: 'valid-test-proof',
+    });
+    expect(stepUp.status).toBe(201);
+    const confirm = await bPost('/api/approvals/confirm', {
+      obligationId: bOblId,
+      expectedAssessmentId: bAssessmentId,
+      expectedRevisionId: preview.json.revisionId,
+      stepUpChallengeId: stepUp.json.challengeId,
+      idempotencyKey: `bound-confirm-${crypto.randomUUID()}`,
+      rationale: 'Bound approval with short payee verification TTL',
+    });
+    expect(confirm.status).toBe(201);
+
+    const bReceipt = (await (
+      await boundApp.request(`/api/obligations/${bOblId}/review-receipt`)
+    ).json()) as Json;
+    expect(bReceipt.payload.review.decision?.decisionId).toBeTruthy();
+
+    // Wait for payee verification TTL to expire while cession assessment TTL (24h) is still fresh
+    await new Promise((r) => setTimeout(r, 1100));
+    const bStatus = (await (
+      await boundApp.request(
+        `/api/review-receipts/status?obligationId=${bOblId}&assessmentId=${bReceipt.payload.review.assessmentId}&controlKey=cl.sii.rpetc_cession&kid=${bReceipt.proof.kid}&decisionId=${bReceipt.payload.review.decision.decisionId}`,
+      )
+    ).json()) as Json;
+    expect(bStatus).toMatchObject({
+      status: 'expired',
+      decisionStatus: 'superseded_by_recheck',
+      mayAuthorizePayment: false,
+      grantsSourceFileAccess: false,
+    });
+    expect(bStatus.reasonCode).toMatch(/^BOUND_DECISION_EXPIRED:/);
   });
 });

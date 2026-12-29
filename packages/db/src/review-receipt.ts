@@ -7,6 +7,7 @@ import {
   ReceiptCurrencyResponseSchema,
   ReviewReceiptPayloadSchema,
   buildCanonicalOrganizationId,
+  buildDocumentRefCanonicalInput,
   type ControlResult,
   type DocumentType,
   type ReceiptAudience,
@@ -14,7 +15,11 @@ import {
   type ReceiptEvidencePointer,
   type ReviewReceiptPayload,
 } from '@cotejo/core';
-import { buildSignedAuditBundle } from './audit-bundle.js';
+import {
+  buildSignedAuditBundle,
+  computeAuditBundleContentSha256,
+} from './audit-bundle.js';
+import { evaluateBoundDecisionsStatusInTx } from './approval-binding-repo.js';
 import { withTenantTx, type TenantScope } from './client.js';
 
 export interface BuildReviewReceiptOptions {
@@ -34,19 +39,6 @@ export interface BuildReviewReceiptOptions {
   hmacSigningSecret?: string | undefined;
 }
 
-function normalizeRutForDocRef(raw: string): string {
-  const cleaned = raw.trim().replace(/\./g, '').toUpperCase();
-  return cleaned;
-}
-
-function canonicalizeFolioForDocRef(raw: string): string {
-  const trimmed = raw.trim();
-  if (/^\d+$/.test(trimmed)) {
-    return trimmed.replace(/^0+(?=\d)/, '');
-  }
-  return trimmed;
-}
-
 function computeDbDocumentRefHash(input: {
   issuerRut: string;
   documentType: DocumentType;
@@ -54,12 +46,9 @@ function computeDbDocumentRefHash(input: {
   amountClp: number;
   issuedAt: Date;
 }): string {
-  const rut = normalizeRutForDocRef(input.issuerRut);
-  const folio = canonicalizeFolioForDocRef(input.folio);
-  const issuedIsoDay = input.issuedAt.toISOString().slice(0, 10);
   return crypto
     .createHash('sha256')
-    .update(`cotejo:doc-ref:v1|${rut}|${input.documentType}|${folio}|${input.amountClp}|${issuedIsoDay}`, 'utf8')
+    .update(buildDocumentRefCanonicalInput(input), 'utf8')
     .digest('hex');
 }
 
@@ -140,35 +129,48 @@ export async function buildReviewReceiptPayload(
       if (!latestAss) return null;
       const prevAss = assRes.rows[1] ?? null;
 
-      // Minimal evidence pointers only — never read or project raw `evidence.payload` blobs.
+      // Project ONLY the selected assessment's supporting `assessment_evidence` links,
+      // including snapshot-only links (`evidence_id IS NULL`) that justify clean verdicts.
+      // Never read or project raw `evidence.payload` blobs.
       const evRes = await client.query<{
-        id: string;
-        kind: string;
+        evidence_id: string | null;
+        ev_kind: string | null;
         source_snapshot_id: string;
-        effective_at: Date;
-        recorded_at: Date;
+        ev_effective_at: Date | null;
+        ev_recorded_at: Date | null;
         snap_source: string | null;
         snap_payload_sha256: string | null;
+        snap_effective_at: Date | null;
+        snap_recorded_at: Date | null;
         snap_valid_until: Date | null;
       }>(
         `SELECT
-            e.id,
-            e.kind,
-            e.source_snapshot_id,
-            e.effective_at,
-            e.recorded_at,
+            ae.evidence_id,
+            e.kind AS ev_kind,
+            COALESCE(ae.source_snapshot_id, e.source_snapshot_id) AS source_snapshot_id,
+            e.effective_at AS ev_effective_at,
+            e.recorded_at AS ev_recorded_at,
             s.source AS snap_source,
             s.payload_sha256 AS snap_payload_sha256,
+            s.effective_at AS snap_effective_at,
+            s.recorded_at AS snap_recorded_at,
             s.valid_until AS snap_valid_until
-           FROM evidence e
+           FROM assessment_evidence ae
+           LEFT JOIN evidence e
+             ON e.tenant_id = ae.tenant_id
+            AND e.legal_entity_id = ae.legal_entity_id
+            AND e.id = ae.evidence_id
            LEFT JOIN source_snapshots s
-             ON s.tenant_id = e.tenant_id
-            AND s.legal_entity_id = e.legal_entity_id
-            AND s.id = e.source_snapshot_id
-          WHERE e.obligation_id = $1
-            AND e.recorded_at <= $2
-          ORDER BY e.recorded_at ASC, e.id ASC`,
-        [obligationId, cutoff],
+             ON s.tenant_id = ae.tenant_id
+            AND s.legal_entity_id = ae.legal_entity_id
+            AND s.id = COALESCE(ae.source_snapshot_id, e.source_snapshot_id)
+          WHERE ae.assessment_id = $1
+            AND COALESCE(ae.source_snapshot_id, e.source_snapshot_id) IS NOT NULL
+          ORDER BY
+            COALESCE(e.recorded_at, s.recorded_at) ASC,
+            COALESCE(ae.source_snapshot_id, e.source_snapshot_id) ASC,
+            ae.evidence_id ASC NULLS FIRST`,
+        [latestAss.id],
       );
 
       const decRes = await client.query<{
@@ -238,7 +240,8 @@ export async function buildReviewReceiptPayload(
     if (hmacBundle) {
       auditBundleRef = {
         schemaVersion: hmacBundle.payload.schemaVersion,
-        payloadSha256: hmacBundle.integrity.payloadSha256,
+        asOfRecordedAt: hmacBundle.payload.asOfRecordedAt,
+        contentSha256: computeAuditBundleContentSha256(hmacBundle.payload),
         keyFingerprint: hmacBundle.integrity.keyFingerprint,
       };
     }
@@ -268,19 +271,25 @@ export async function buildReviewReceiptPayload(
       : {}),
   };
 
-  const evidence: ReceiptEvidencePointer[] = snapshot.evidence.map((e) => ({
-    evidenceId: e.id,
-    kind: e.kind,
-    source: mapEvidenceSource(e.snap_source),
-    sourceSnapshotId: e.source_snapshot_id,
-    payloadSha256:
-      e.snap_payload_sha256 && /^[0-9a-f]{64}$/.test(e.snap_payload_sha256)
-        ? e.snap_payload_sha256
-        : null,
-    effectiveAt: e.effective_at.toISOString(),
-    recordedAt: e.recorded_at.toISOString(),
-    validUntil: e.snap_valid_until ? e.snap_valid_until.toISOString() : null,
-  }));
+  const evidence: ReceiptEvidencePointer[] = snapshot.evidence.map((e) => {
+    const source = mapEvidenceSource(e.snap_source);
+    const kind = e.ev_kind ?? (e.snap_source ? `${e.snap_source}_snapshot` : 'source_snapshot');
+    const effectiveAt = e.ev_effective_at ?? e.snap_effective_at ?? snapshot.cutoff;
+    const recordedAt = e.ev_recorded_at ?? e.snap_recorded_at ?? snapshot.cutoff;
+    return {
+      evidenceId: e.evidence_id,
+      kind,
+      source,
+      sourceSnapshotId: e.source_snapshot_id,
+      payloadSha256:
+        e.snap_payload_sha256 && /^[0-9a-f]{64}$/.test(e.snap_payload_sha256)
+          ? e.snap_payload_sha256
+          : null,
+      effectiveAt: effectiveAt.toISOString(),
+      recordedAt: recordedAt.toISOString(),
+      validUntil: e.snap_valid_until ? e.snap_valid_until.toISOString() : null,
+    };
+  });
 
   const decision = snapshot.latestDecision
     ? {
@@ -463,12 +472,13 @@ export async function checkReviewReceiptCurrency(
       );
       const latestAss = latestAssRes.rows[0]!;
 
-      // Check latest decision status (for explicit decisionId if given, else latest decision on this obligation).
+      // Check latest decision status (for explicit decisionId if given, else latest decision on this assessment).
       const decStatusRes = await client.query<{
+        decision_id: string;
         status: 'active' | 'superseded_by_recheck' | 'revoked' | 'overridden';
       }>(
         input.decisionId
-          ? `SELECT de.status
+          ? `SELECT d.id AS decision_id, de.status
                FROM decision_events de
                JOIN decisions d
                  ON d.tenant_id = de.tenant_id
@@ -477,7 +487,7 @@ export async function checkReviewReceiptCurrency(
               WHERE d.id = $1 AND d.obligation_id = $2
               ORDER BY de.recorded_at DESC, de.id DESC
               LIMIT 1`
-          : `SELECT de.status
+          : `SELECT d.id AS decision_id, de.status
                FROM decision_events de
                JOIN decisions d
                  ON d.tenant_id = de.tenant_id
@@ -488,7 +498,53 @@ export async function checkReviewReceiptCurrency(
               LIMIT 1`,
         [input.decisionId ?? input.assessmentId, input.obligationId],
       );
-      const decisionStatus = decStatusRes.rows[0]?.status ?? null;
+      const decRow = decStatusRes.rows[0] ?? null;
+      let decisionStatus = decRow?.status ?? null;
+      let boundValidUntil: Date | null = null;
+      let boundExpiryFailure: {
+        status: 'revoked' | 'expired' | 'superseded';
+        reasonCode: string;
+        validUntil: Date;
+      } | null = null;
+
+      if (decRow && decisionStatus === 'active') {
+        const boundMap = await evaluateBoundDecisionsStatusInTx(
+          client,
+          scope,
+          [decRow.decision_id],
+          checkedAt,
+        );
+        const boundEval = boundMap.get(decRow.decision_id);
+        if (boundEval) {
+          boundValidUntil = boundEval.validUntil;
+          if (!boundEval.valid) {
+            decisionStatus = boundEval.effectiveStatus;
+            const expiryOnly =
+              boundEval.reasons.length > 0 &&
+              boundEval.reasons.every(
+                (r) =>
+                  r === 'APPROVAL_EXPIRED' ||
+                  r === 'PAYEE_EXPIRED' ||
+                  r === 'PERMISSION_EXPIRED',
+              );
+            boundExpiryFailure = {
+              status:
+                boundEval.effectiveStatus === 'revoked'
+                  ? 'revoked'
+                  : expiryOnly
+                    ? 'expired'
+                    : 'superseded',
+              reasonCode:
+                boundEval.effectiveStatus === 'revoked'
+                  ? 'BOUND_DECISION_REVOKED'
+                  : expiryOnly
+                    ? `BOUND_DECISION_EXPIRED:${boundEval.reasons[0]}`
+                    : `BOUND_DECISION_INVALIDATED:${boundEval.reasons[0] ?? 'EVIDENCE_CHANGED'}`,
+              validUntil: boundEval.validUntil,
+            };
+          }
+        }
+      }
 
       if (latestAss.id !== refAss.id) {
         return ReceiptCurrencyResponseSchema.parse({
@@ -525,6 +581,29 @@ export async function checkReviewReceiptCurrency(
           supersededByAssessmentId: null,
           supersededAt: null,
           decisionStatus: null,
+          mayAuthorizePayment: false,
+          grantsSourceFileAccess: false,
+        });
+      }
+
+      if (boundExpiryFailure) {
+        return ReceiptCurrencyResponseSchema.parse({
+          schemaVersion: REVIEW_RECEIPT_STATUS_SCHEMA_VERSION,
+          checkedAt: checkedAt.toISOString(),
+          organizationId,
+          obligationId: input.obligationId,
+          assessmentId: input.assessmentId,
+          controlKey: input.controlKey,
+          status: boundExpiryFailure.status,
+          reasonCode: boundExpiryFailure.reasonCode,
+          keyStatus: input.keyStatus,
+          currentValidUntil:
+            boundExpiryFailure.status === 'expired'
+              ? boundExpiryFailure.validUntil.toISOString()
+              : null,
+          supersededByAssessmentId: null,
+          supersededAt: null,
+          decisionStatus,
           mayAuthorizePayment: false,
           grantsSourceFileAccess: false,
         });
@@ -610,6 +689,11 @@ export async function checkReviewReceiptCurrency(
         });
       }
 
+      const effectiveValidUntil =
+        boundValidUntil && boundValidUntil.getTime() < refAss.clean_valid_until.getTime()
+          ? boundValidUntil
+          : refAss.clean_valid_until;
+
       return ReceiptCurrencyResponseSchema.parse({
         schemaVersion: REVIEW_RECEIPT_STATUS_SCHEMA_VERSION,
         checkedAt: checkedAt.toISOString(),
@@ -620,7 +704,7 @@ export async function checkReviewReceiptCurrency(
         status: 'current',
         reasonCode: 'RECEIPT_CURRENT',
         keyStatus: input.keyStatus,
-        currentValidUntil: refAss.clean_valid_until.toISOString(),
+        currentValidUntil: effectiveValidUntil.toISOString(),
         supersededByAssessmentId: null,
         supersededAt: null,
         decisionStatus,

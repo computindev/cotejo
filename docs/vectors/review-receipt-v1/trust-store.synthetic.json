@@ -14,9 +14,9 @@
           "publicKeyJwk": {
             "kty": "OKP",
             "crv": "Ed25519",
-            "x": "3P4OnP6JhIqjBa2l3PvYIx-u6stYn_gXCLt01T6bDCo"
+            "x": "8veVnBjBNeFVSpQMZGiI8W-G-fww4k_WNXkH0vIzqN0"
           },
-          "keyThumbprint": "KcDwvILuC8RlNLVTn3pOrBLLAENDd8lAcmex_bx2Dxc",
+          "keyThumbprint": "PygVzrlVtPJDwFM5aBs-ZZtqVyPzrEOg0COoaIwhvyw",
           "validFrom": "2026-06-01T00:00:00.000Z"
         },
         {
@@ -25,9 +25,9 @@
           "publicKeyJwk": {
             "kty": "OKP",
             "crv": "Ed25519",
-            "x": "dYJZEoblEtkFIeO2PeUBJwOd0uCXvF_y-Q0hArZPBv0"
+            "x": "Oxwp-o4eD6bpj8VkiAevoVpphAx8FKNdgu-kyQ9MrAo"
           },
-          "keyThumbprint": "HcCUTuHA5PTU1qt21t_EPwh3vL2ZOdDDZJLMHo7W25I",
+          "keyThumbprint": "_8og_M-qJw59wi2ADWgwkHSbygV-BuGlrJ5LyGcZ69g",
           "validFrom": "2026-01-01T00:00:00.000Z",
           "retiredAt": "2026-11-30T23:59:59.000Z"
         },
@@ -37,9 +37,9 @@
           "publicKeyJwk": {
             "kty": "OKP",
             "crv": "Ed25519",
-            "x": "yasyPxUyuqYR1HsdDKbWEpfseiKCZcTdafbb6BVne_M"
+            "x": "XK90NGMHgDrzo0TBJ7_38hGt4y2vM97eEP_61X_Hz8I"
           },
-          "keyThumbprint": "L_R5SfePYBBbNJhV82vCLOy3O84eHEgXApyg8vfqLp8",
+          "keyThumbprint": "JlaCI4tQm9qF6r4j2fu15_TdgBt7SlkiOBIh6IrarXc",
           "validFrom": "2026-01-01T00:00:00.000Z",
           "revokedAt": "2026-12-15T10:00:00.000Z",
           "revocationReason": "Synthetic key compromise drill"
@@ -58,9 +58,9 @@
           "publicKeyJwk": {
             "kty": "OKP",
             "crv": "Ed25519",
-            "x": "wEKrZT8FoNjTxgIdeFt6TIKTiQatyf0M8tazSXQBI2k"
+            "x": "wUDNaRRV5Iq6rq6qT6U27pQje2nLc2stRmXVSxnsc74"
           },
-          "keyThumbprint": "YJAk6NFQ6nmgpdUkh4XrbMiTl5c7mKs67alq7lJXWBw",
+          "keyThumbprint": "jr6M0zQ4WMm3U2hNhNRGLjS_EpPTow0riCFA48Klebo",
           "validFrom": "2026-01-01T00:00:00.000Z"
         }
       ]

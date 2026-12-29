@@ -41,6 +41,39 @@ const KeyIdSchema = z
   .regex(/^[a-zA-Z0-9._:-]+$/, 'Expected key identifier (kid)');
 
 /**
+ * Single source of truth for the canonical input hashed by `subject.documentRefHash`
+ * across both `@cotejo/db` (issuer) and `@cotejo/adapters` (verifier).
+ * Matches `@cotejo/adapters`'s `normalizeRut` (strip non-[0-9kK], uppercase, strip leading zeros)
+ * and `canonicalizeFolio` (trim, strip leading zeros preserving '0').
+ */
+export function buildDocumentRefCanonicalInput(input: {
+  issuerRut: string;
+  documentType: z.infer<typeof DocumentTypeSchema>;
+  folio: string;
+  amountClp: number;
+  issuedAt: Date | string;
+}): string {
+  const cleanedRut = input.issuerRut.replace(/[^0-9kK]/g, '').toUpperCase();
+  if (cleanedRut.length < 2) {
+    throw new Error(`Invalid Chilean RUT: "${input.issuerRut}"`);
+  }
+  const rutBody = cleanedRut.slice(0, -1).replace(/^0+/, '') || '0';
+  const rutDv = cleanedRut.slice(-1);
+  const normalizedRut = `${rutBody}-${rutDv}`;
+
+  const trimmedFolio = input.folio.trim();
+  const strippedFolio = trimmedFolio.replace(/^0+/, '');
+  const canonicalFolio = trimmedFolio.length === 0 ? '' : strippedFolio.length > 0 ? strippedFolio : '0';
+
+  const issuedIsoDay =
+    typeof input.issuedAt === 'string'
+      ? input.issuedAt.slice(0, 10)
+      : input.issuedAt.toISOString().slice(0, 10);
+
+  return `cotejo:doc-ref:v1|${normalizedRut}|${input.documentType}|${canonicalFolio}|${input.amountClp}|${issuedIsoDay}`;
+}
+
+/**
  * Canonical organization identifier bound into both the receipt payload (`issuer.organizationId`),
  * the JWS protected header (`iss`), and every entry in the verifier's trust store.
  * Prevents cross-organization key confusion even when two orgs share one trust store.
@@ -84,7 +117,8 @@ export type ReceiptSubject = z.infer<typeof ReceiptSubjectSchema>;
 
 export const ReceiptEvidencePointerSchema = z
   .object({
-    evidenceId: z.string().uuid(),
+    /** Null for snapshot-only coverage links (e.g. clean RPETC snapshots with zero cession rows). */
+    evidenceId: z.string().uuid().nullable(),
     kind: z.string().min(1).max(100),
     source: z.enum(['sii_rcv', 'sii_rpetc', 'bank_feed', 'derived']),
     sourceSnapshotId: z.string().uuid(),
@@ -127,7 +161,12 @@ export type ReceiptSupersedes = z.infer<typeof ReceiptSupersedesSchema>;
 export const ReceiptAuditBundleLinkSchema = z
   .object({
     schemaVersion: z.literal('cotejo.audit_bundle.v1'),
-    payloadSha256: HexSha256Schema,
+    asOfRecordedAt: IsoUtcTimestampSchema,
+    /**
+     * Reproducible SHA-256 of canonical `cotejo.audit_bundle.v1` content excluding
+     * export-time `exportedAt`, so any later download at `asOfRecordedAt` matches identically.
+     */
+    contentSha256: HexSha256Schema,
     keyFingerprint: HexFingerprint16Schema,
   })
   .strict();

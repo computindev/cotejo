@@ -10,6 +10,7 @@ import {
   ReviewReceiptProtectedHeaderSchema,
   SignedReviewReceiptSchema,
   TrustedIssuerRegistrySchema,
+  buildDocumentRefCanonicalInput,
   canonicalizeReceiptJson,
   deriveReceiptAuthorization,
   type DocumentType,
@@ -24,8 +25,6 @@ import {
   type TrustedIssuerRegistry,
   type TrustedKeyStatus,
 } from '@cotejo/core';
-import { canonicalizeFolio } from './folio.js';
-import { normalizeRut } from './rut.js';
 
 function sha256Hex(input: string): string {
   return crypto.createHash('sha256').update(input, 'utf8').digest('hex');
@@ -69,15 +68,7 @@ export function computeDocumentRefHash(input: {
   amountClp: number;
   issuedAt: Date | string;
 }): string {
-  const rut = normalizeRut(input.issuerRut);
-  const folio = canonicalizeFolio(input.folio);
-  const issuedIsoDay =
-    typeof input.issuedAt === 'string'
-      ? input.issuedAt.slice(0, 10)
-      : input.issuedAt.toISOString().slice(0, 10);
-  return sha256Hex(
-    `cotejo:doc-ref:v1|${rut}|${input.documentType}|${folio}|${input.amountClp}|${issuedIsoDay}`,
-  );
+  return sha256Hex(buildDocumentRefCanonicalInput(input));
 }
 
 export interface GeneratedReceiptKeyPair {

@@ -27,7 +27,7 @@
       "validUntil": "2026-12-27T11:55:00.000Z",
       "evidence": [
         {
-          "evidenceId": "dddddddd-dddd-4ddd-8ddd-ddddddddddd1",
+          "evidenceId": null,
           "kind": "sii_rpetc_snapshot",
           "source": "sii_rpetc",
           "sourceSnapshotId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1",
@@ -51,7 +51,8 @@
       },
       "auditBundleRef": {
         "schemaVersion": "cotejo.audit_bundle.v1",
-        "payloadSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "asOfRecordedAt": "2026-12-28T13:55:00.000Z",
+        "contentSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         "keyFingerprint": "0123456789abcdef"
       }
     }
@@ -59,9 +60,9 @@
   "proof": {
     "algorithm": "EdDSA",
     "kid": "org-a-ed25519-2026-02",
-    "keyThumbprint": "KcDwvILuC8RlNLVTn3pOrBLLAENDd8lAcmex_bx2Dxc",
-    "payloadSha256": "1c199e780dffde969ab13d5c245156b77d90289f0b42e36ac6412e8ed040d3f5",
+    "keyThumbprint": "PygVzrlVtPJDwFM5aBs-ZZtqVyPzrEOg0COoaIwhvyw",
+    "payloadSha256": "c7fa11c7c4484ede7ad534d09055a098b0f72391c5cd0bd63fdc615b0948bfa0",
     "protected": "eyJhbGciOiJFZERTQSIsImlzcyI6InVybjpjb3Rlam86b3JnOjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMToyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIiLCJraWQiOiJvcmctYS1lZDI1NTE5LTIwMjYtMDIiLCJ0eXAiOiJjb3Rlam8ucmV2aWV3X3JlY2VpcHQudjErandzIn0",
-    "signature": "9o23AJ3uCojYB9TET7KmAFomVeFmkXbmeRwzO6gcxmZG90LhtsZHs6cti7sFuSPALZmUxTCWBerTEF3QunL8AA"
+    "signature": "QallXU9beH3Dc0BKlETQYP_t71za4rYIEy-I12IxK6n1aCU2wVsLKaKBMOGM164ZGbwuiGlskSc5PeSAWe4XCA"
   }
 }

@@ -34,10 +34,10 @@ Definido con Zod `.strict()` en [`packages/core/src/review-receipt.ts`](../packa
 | `review.reasonCode` | `string` | Código estructurado de causa. |
 | `review.asOfRecordedAt` | `ISO-8601 UTC` | Corte bitemporal exacto (`AS OF`) de la revisión. |
 | `review.validUntil` | `ISO-8601 UTC \| null` | Vencimiento estricto (obligatorio si `clean`, obligatorio `null` si no es `clean`). |
-| `review.evidence[]` | `{ evidenceId, kind, source, sourceSnapshotId, payloadSha256, effectiveAt, recordedAt, validUntil }[]` | Punteros mínimos a snapshots verificables (nunca filas crudas de cartolas o DTE). |
+| `review.evidence[]` | `{ evidenceId (uuid \| null), kind, source, sourceSnapshotId, payloadSha256, effectiveAt, recordedAt, validUntil }[]` | Punteros mínimos a `assessment_evidence` de la evaluación seleccionada (incluyendo enlaces snapshot-only con `evidenceId: null` para snapshots RPETC limpios sin filas de cesión; nunca filas crudas de cartolas o DTE). |
 | `review.decision` | `{ decisionId, action, status, recordedAt, actorId? } \| null` | Proyección mínima de la decisión humana si existía al corte. |
 | `review.supersedes` | `{ previousAssessmentId, previousDecisionId, previousReceiptId, reason } \| null` | Vínculo explícito con la versión anterior reemplazada en el ledger bitemporal. |
-| `review.auditBundleRef` | `{ schemaVersion: "cotejo.audit_bundle.v1", payloadSha256, keyFingerprint }` (opcional) | Vínculo criptográfico con el paquete interno HMAC (`cotejo.audit_bundle.v1`) sin revelar el secreto HMAC ni el expediente completo. |
+| `review.auditBundleRef` | `{ schemaVersion: "cotejo.audit_bundle.v1", asOfRecordedAt, contentSha256, keyFingerprint }` (opcional) | Vínculo criptográfico reproducible con el paquete interno HMAC (`cotejo.audit_bundle.v1`), excluyendo `exportedAt` para que cualquier descarga posterior al mismo `asOfRecordedAt` coincida exactamente sin revelar el secreto HMAC. |
 
 ### 1.2 Divulgación por audiencia (`RECEIPT_AUDIENCE_DISCLOSURE_POLICY`)
 
@@ -66,7 +66,10 @@ Implementado sobre `node:crypto` nativo de Node 22+ (OpenSSL mantenido, cero dep
   - `revoked`: declara `revokedAt` y `revocationReason`; falla cerrado (`KEY_REVOKED`) para todo comprobante firmado por esa clave tanto localmente como en `GET /api/review-receipts/status`.
 - **Compatibilidad con el paquete HMAC interno (`cotejo.audit_bundle.v1`):**
   - El paquete interno HMAC (`GET /api/obligations/:id/audit-bundle`, `POST /api/audit-bundles/verify`, `cotejo verify-bundle`) permanece 100% compatible e intacto.
-  - Cuando el emisor emite un comprobante Ed25519, puede adjuntar `review.auditBundleRef` (`payloadSha256` + `keyFingerprint` HMAC) para correlación interna sin entregar jamás el secreto HMAC al tercero verificador.
+  - Cuando el emisor emite un comprobante Ed25519, puede adjuntar `review.auditBundleRef` (`asOfRecordedAt` + `contentSha256` reproducible excluyendo `exportedAt` + `keyFingerprint` HMAC) para correlación exacta con cualquier descarga posterior al mismo `asOfRecordedAt`, sin entregar jamás el secreto HMAC al tercero verificador.
+- **Protección de credenciales en consulta de vigencia (`--check-currency`):**
+  - El verificador CLI **nunca** envía `COTEJO_API_KEY` ni `COTEJO_COOKIE` al `issuer.statusEndpoint` declarado dentro de un comprobante sin un destino explícito (`--status-url`, `--url` o `COTEJO_URL`).
+  - Si `--status-url` apunta a un origen distinto de `COTEJO_URL`/`--url`, el verificador rechaza reenviar credenciales ambientales (`CURRENCY_CREDENTIAL_ORIGIN_MISMATCH`) y exige pasar `--api-key` o `--cookie` explícitamente para ese origen.
 
 ---
 

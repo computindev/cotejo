@@ -43,6 +43,7 @@ const MORE_VIEWS: ReadonlyArray<[AppView, string]> = [
 
 /** Mirrors the server's roles only to hide buttons; the server enforces them. */
 const FINANCE_ROLES: ReadonlySet<string> = new Set(['owner', 'admin', 'cfo', 'controller']);
+const INVITATION_ADMIN_ROLES: ReadonlySet<string> = new Set(['owner', 'admin']);
 const REVIEW_ROLES: ReadonlySet<string> = new Set([
   'owner',
   'admin',
@@ -178,6 +179,7 @@ export function AppShell({
   const membership = memberships.find((m) => `${m.tenantId}:${m.legalEntityId}` === scopeKey);
   const companyName = activeScope.legalName ?? membership?.legalName ?? 'tu empresa';
   const canDecide = FINANCE_ROLES.has(membership?.role ?? '');
+  const canManageInvitations = INVITATION_ADMIN_ROLES.has(membership?.role ?? '');
   const canReviewTemplates = REVIEW_ROLES.has(membership?.role ?? '');
   const backToInbox = () => onChangeView('inbox');
 
@@ -186,7 +188,7 @@ export function AppShell({
       case 'multicompany':
         return (
           <MulticompanyPanel
-            canManageInvitations={canDecide}
+            canManageInvitations={canManageInvitations}
             canReviewTemplates={canReviewTemplates}
             onSwitchEntity={(target) => switchMutation.mutate(target)}
             onInspectObligation={setAuditId}

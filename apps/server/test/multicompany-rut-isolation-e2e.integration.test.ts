@@ -479,7 +479,36 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
       validUntil,
     });
     expect(ctrlInvite.status).toBe(403);
-    expect(ctrlInvite.json.error).toBe('CAPABILITY_NOT_GRANTED');
+    expect(ctrlInvite.json.error).toBe('FORBIDDEN_ROLE');
+
+    // Regression (Codex P1): controller (even unrestricted) cannot self-invite or escalate to owner!
+    expect(
+      (await verifier1.agent.req('POST', '/api/session/active-entity', scope1)).status,
+    ).toBe(200);
+    const controllerSelfEscalate = await verifier1.agent.req('POST', '/api/multicompany/invitations', {
+      firmId: 'firm-norte',
+      firmName: 'Estudio Contable Norte',
+      inviteeUserId: verifier1Id,
+      inviteeEmail: verifier1Email,
+      role: 'owner',
+      validFrom,
+      validUntil,
+    });
+    expect(controllerSelfEscalate.status).toBe(403);
+    expect(controllerSelfEscalate.json.error).toBe('FORBIDDEN_ROLE');
+
+    // Owner cannot self-invite either (`403 SELF_INVITATION_FORBIDDEN`)
+    const ownerSelfInvite = await owner1.agent.req('POST', '/api/multicompany/invitations', {
+      firmId: 'firm-norte',
+      firmName: 'Estudio Contable Norte',
+      inviteeUserId: owner1Id,
+      inviteeEmail: owner1Email,
+      role: 'owner',
+      validFrom,
+      validUntil,
+    });
+    expect(ownerSelfInvite.status).toBe(403);
+    expect(ownerSelfInvite.json.error).toBe('SELF_INVITATION_FORBIDDEN');
 
     const ctrlDecision = await restrictedCtrl.agent.req('POST', '/api/decisions', {
       obligationId: obl1ReadyId,
@@ -1053,16 +1082,18 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
       200,
     );
 
-    // Regression (PR Lens #2): entities/remove with a specific firmId preserves membership when
-    // another firm still holds an active invitation for the same user on Entity 1, and removes
-    // membership once the last active invitation is removed!
+    // Regression (PR Lens #2 + Codex P2): dual-firm invitations with DIFFERENT roles!
+    // contributor1 already holds active 'document_contributor' from 'firm-norte'.
+    // Adding a lower-privilege 'viewer' invitation from 'firm-alpha' must NOT downgrade
+    // membership, and removing 'firm-alpha' must preserve 'document_contributor' capability
+    // (uploads still succeed!), until 'firm-norte' is also removed.
     const dualFirmAlpha = await owner1.agent.req('POST', '/api/multicompany/invitations', {
       firmId: 'firm-alpha',
       firmName: 'Estudio Alpha',
       inviteeUserId: contributor1Id,
       inviteeEmail: contributor1Email,
-      role: 'document_contributor',
-      capabilities: ['read', 'contribute_documents'],
+      role: 'viewer',
+      capabilities: ['read'],
       validFrom,
       validUntil,
     });
@@ -1074,11 +1105,20 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
       reasonCode: 'REMOVE_ALPHA_KEEP_NORTE',
     });
     expect(removeAlphaOnly.status).toBe(200);
-    // contributor1 still holds active invitation from 'firm-norte', so membership MUST stay!
+    // contributor1 still holds active 'document_contributor' invitation from 'firm-norte'!
     expect(removeAlphaOnly.json.membershipRemoved).toBe(false);
+    expect(removeAlphaOnly.json.reconciledRole).toBe('document_contributor');
     expect((await contributor1.agent.req('GET', '/api/multicompany/mobile-summary')).status).toBe(
       200,
     );
+    expect(
+      (
+        await contributor1.agent.req('POST', '/api/uploads/preview', {
+          filename: 'still-allowed.csv',
+          contentBase64: Buffer.from('Tipo Doc;RUT Proveedor;Folio\n', 'utf8').toString('base64'),
+        })
+      ).status,
+    ).toBe(200);
 
     // Removing the remaining firm ('firm-norte') removes membership immediately!
     const removeNorte = await owner1.agent.req('POST', '/api/multicompany/entities/remove', {
@@ -1088,6 +1128,7 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     });
     expect(removeNorte.status).toBe(200);
     expect(removeNorte.json.membershipRemoved).toBe(true);
+    expect(removeNorte.json.reconciledRole).toBeNull();
     expect((await contributor1.agent.req('GET', '/api/multicompany/mobile-summary')).status).toBe(
       403,
     );

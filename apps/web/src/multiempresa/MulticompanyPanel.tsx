@@ -47,6 +47,8 @@ export interface MulticompanyPanelProps {
   readonly onInspectObligation: (obligationId: string) => void;
 }
 
+const MOBILE_PAGE_SIZE = 50;
+
 export function MulticompanyPanel({
   canManageInvitations,
   canReviewTemplates,
@@ -55,6 +57,7 @@ export function MulticompanyPanel({
 }: MulticompanyPanelProps) {
   const queryClient = useQueryClient();
   const [sortMode, setSortMode] = useState<MulticompanySortMode>('urgency');
+  const [offset, setOffset] = useState(0);
   const [lastSeenRevision, setLastSeenRevision] = useState<string | null>(null);
   const [targetEntityKey, setTargetEntityKey] = useState<string>('');
   const [templateKeyInput, setTemplateKeyInput] = useState('rutina-semanal-pagos');
@@ -73,8 +76,13 @@ export function MulticompanyPanel({
   });
 
   const summaryQuery = useQuery({
-    queryKey: ['multicompany', 'mobile-summary', sortMode, lastSeenRevision],
-    queryFn: () => fetchMobileSummary(sortMode, lastSeenRevision),
+    queryKey: ['multicompany', 'mobile-summary', sortMode, offset, lastSeenRevision],
+    queryFn: () =>
+      fetchMobileSummary(sortMode, {
+        previousRevisionId: lastSeenRevision,
+        limit: MOBILE_PAGE_SIZE,
+        offset,
+      }),
     retry: false,
   });
 
@@ -355,9 +363,10 @@ export function MulticompanyPanel({
                 <h2 className="section-title">
                   Pendientes de {summary.entityScope.legalName} ({summary.totals.totalPendingCount})
                 </h2>
-                {summary.pagination.hasMore && (
-                  <p className="muted-text">
-                    Mostrando {summary.pagination.returnedCount} de{' '}
+                {(summary.pagination.hasMore || summary.pagination.offset > 0) && (
+                  <p className="muted-text" data-testid="mc-pagination-status">
+                    Mostrando {summary.pagination.offset + 1}–
+                    {summary.pagination.offset + summary.pagination.returnedCount} de{' '}
                     {summary.pagination.totalPendingCount} pendientes ordenados.
                   </p>
                 )}
@@ -374,7 +383,10 @@ export function MulticompanyPanel({
                     type="button"
                     className={`btn btn-sm ${sortMode === opt.id ? 'btn-primary' : ''}`}
                     aria-pressed={sortMode === opt.id}
-                    onClick={() => setSortMode(opt.id)}
+                    onClick={() => {
+                      setSortMode(opt.id);
+                      setOffset(0);
+                    }}
                   >
                     {opt.label}
                   </button>
@@ -519,6 +531,31 @@ export function MulticompanyPanel({
                     )}
                   </article>
                 ))}
+              </div>
+            )}
+
+            {(summary.pagination.offset > 0 || summary.pagination.hasMore) && (
+              <div
+                className="mc-item-actions"
+                style={{ marginTop: '0.75rem' }}
+                data-testid="mc-pagination-controls"
+              >
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={summary.pagination.offset === 0}
+                  onClick={() => setOffset(Math.max(0, summary.pagination.offset - MOBILE_PAGE_SIZE))}
+                >
+                  Página anterior
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={!summary.pagination.hasMore}
+                  onClick={() => setOffset(summary.pagination.offset + MOBILE_PAGE_SIZE)}
+                >
+                  Siguiente página
+                </button>
               </div>
             )}
           </section>

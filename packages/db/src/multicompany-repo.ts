@@ -632,11 +632,30 @@ export async function evaluateUserEntityInvitation(
         return { invitation, evaluation, evaluatedAt };
       });
 
-      // Prefer a currently valid allowed invitation (e.g. when a user was invited by
-      // two firms and only one firm's invitation was removed); otherwise prefer any
-      // active invitation (to surface capability blockers accurately), then latest terminal.
-      const allowedMatch = evaluated.find((e) => e.evaluation.allowed);
-      if (allowedMatch) return allowedMatch;
+      // When a user holds multiple currently valid invitations on the same entity (e.g. from
+      // two firms), combine their allowed effective capabilities and mobile fields across all
+      // currently valid invitations so adding a narrower second firm never shadows the first,
+      // and revoking a broader firm immediately drops its extra capabilities.
+      const allowedMatches = evaluated.filter((e) => e.evaluation.allowed);
+      if (allowedMatches.length > 0) {
+        const unionCaps = Array.from(
+          new Set(allowedMatches.flatMap((m) => m.evaluation.effectiveCapabilities)),
+        );
+        const unionFields = Array.from(
+          new Set(allowedMatches.flatMap((m) => m.evaluation.allowedMobileFields)),
+        );
+        const primary = allowedMatches[0]!;
+        return {
+          invitation: primary.invitation,
+          evaluation: {
+            allowed: true,
+            blockers: [],
+            effectiveCapabilities: unionCaps,
+            allowedMobileFields: unionFields,
+          },
+          evaluatedAt,
+        };
+      }
       const activeMatch = evaluated.find((e) => e.invitation.status === 'active');
       return activeMatch ?? evaluated[0]!;
     },

@@ -129,9 +129,79 @@ const MobileSummaryQuerySchema = z.object({
   offset: z.coerce.number().int().min(0).default(0),
 });
 
+const INVITATION_ADMIN_ROLES = ['owner', 'admin'] as const;
+
+const ROLE_AUTHORITY_RANK: Readonly<Record<EntityInvitationRole, number>> = Object.freeze({
+  viewer: 1,
+  document_contributor: 2,
+  analyst: 3,
+  controller: 4,
+  cfo: 5,
+  admin: 6,
+  owner: 7,
+});
+
 function toEntityInvitationRole(raw: string | undefined): EntityInvitationRole {
   const parsed = EntityInvitationRoleSchema.safeParse(raw);
   return parsed.success ? parsed.data : 'viewer';
+}
+
+/**
+ * Reconciles `tenant_memberships` and entity-scoped MCP keys with the user's remaining
+ * active (non-revoked, non-removed) invitations for `scope`.
+ * - If zero active invitations remain: deletes the membership and revokes entity MCP keys.
+ * - Otherwise: sets `tenant_memberships.role` to the highest-ranked role among the
+ *   remaining active invitations so neither adding a lower-privilege second firm nor
+ *   revoking one firm leaves `tenant_memberships.role` out of sync.
+ */
+async function reconcileMembershipWithActiveInvitations(
+  pool: pg.Pool,
+  authPool: pg.Pool,
+  scope: TenantScope,
+  userId: string,
+): Promise<{
+  membershipRemoved: boolean;
+  mcpKeysRevoked: number;
+  reconciledRole: EntityInvitationRole | null;
+}> {
+  const remaining = await listEntityInvitations(pool, scope, { inviteeUserId: userId });
+  const nowMs = Date.now();
+  const active = remaining.filter(
+    (inv) =>
+      inv.status === 'active' &&
+      inv.validFrom.getTime() <= nowMs &&
+      inv.validUntil.getTime() > nowMs,
+  );
+
+  if (active.length === 0) {
+    const removed = await deleteTenantMembership(authPool, userId, scope);
+    const revokedKeys = await revokeUserMcpApiKeysForScope(authPool, scope, userId);
+    return {
+      membershipRemoved: removed.removed,
+      mcpKeysRevoked: revokedKeys.revokedCount,
+      reconciledRole: null,
+    };
+  }
+
+  active.sort((a, b) => ROLE_AUTHORITY_RANK[b.role] - ROLE_AUTHORITY_RANK[a.role]);
+  const reconciledRole = active[0]!.role;
+  const userExists = await authPool.query<{ id: string }>(
+    `SELECT id FROM "user" WHERE id = $1 LIMIT 1`,
+    [userId],
+  );
+  if (userExists.rows[0]) {
+    await upsertTenantMembership(authPool, {
+      userId,
+      tenantId: scope.tenantId,
+      legalEntityId: scope.legalEntityId,
+      role: reconciledRole,
+    });
+  }
+  return {
+    membershipRemoved: false,
+    mcpKeysRevoked: 0,
+    reconciledRole,
+  };
 }
 
 function mapSourceCoverage(
@@ -600,7 +670,7 @@ export function registerMulticompanyRoutes(
   // -------------------------------------------------------------------------
   // Separate Per-Company Invitations & Removal (Reserved to Entity Owners/Admins)
   // -------------------------------------------------------------------------
-  app.get('/api/multicompany/invitations', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
+  app.get('/api/multicompany/invitations', requireRoles(INVITATION_ADMIN_ROLES), async (c) => {
     const session = c.get('session');
     const [invitations, auditTrail] = await Promise.all([
       listEntityInvitations(pool, session.scope),
@@ -609,13 +679,52 @@ export function registerMulticompanyRoutes(
     return c.json({ count: invitations.length, invitations, auditTrail });
   });
 
-  app.post('/api/multicompany/invitations', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
+  app.post('/api/multicompany/invitations', requireRoles(INVITATION_ADMIN_ROLES), async (c) => {
     const session = c.get('session');
     const raw = await parseJsonBody(c);
     if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
     const body = CreateInvitationBodySchema.safeParse(raw.data);
     if (!body.success) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+    }
+
+    // Prevent self-invitation / self-escalation and enforce caller authority ceiling.
+    if (session.userId && body.data.inviteeUserId === session.userId) {
+      return c.json(
+        {
+          error: 'SELF_INVITATION_FORBIDDEN',
+          detail: 'Callers cannot invite themselves or rewrite their own role/capabilities.',
+        },
+        403,
+      );
+    }
+    const callerRole = toEntityInvitationRole(session.role);
+    if (ROLE_AUTHORITY_RANK[body.data.role] > ROLE_AUTHORITY_RANK[callerRole]) {
+      return c.json(
+        {
+          error: 'ROLE_ESCALATION_FORBIDDEN',
+          callerRole,
+          requestedRole: body.data.role,
+        },
+        403,
+      );
+    }
+    const callerCapabilities = new Set(
+      session.capabilities ?? capabilitiesForRole(callerRole),
+    );
+    const requestedCaps =
+      body.data.capabilities && body.data.capabilities.length > 0
+        ? body.data.capabilities
+        : capabilitiesForRole(body.data.role);
+    const escalatedCaps = requestedCaps.filter((cap) => !callerCapabilities.has(cap));
+    if (escalatedCaps.length > 0) {
+      return c.json(
+        {
+          error: 'CAPABILITY_ESCALATION_FORBIDDEN',
+          escalatedCapabilities: escalatedCaps,
+        },
+        403,
+      );
     }
 
     try {
@@ -637,18 +746,12 @@ export function registerMulticompanyRoutes(
 
       if (authPool) {
         try {
-          const userExists = await authPool.query<{ id: string }>(
-            `SELECT id FROM "user" WHERE id = $1 LIMIT 1`,
-            [body.data.inviteeUserId],
+          await reconcileMembershipWithActiveInvitations(
+            pool,
+            authPool,
+            session.scope,
+            body.data.inviteeUserId,
           );
-          if (userExists.rows[0]) {
-            await upsertTenantMembership(authPool, {
-              userId: body.data.inviteeUserId,
-              tenantId: session.scope.tenantId,
-              legalEntityId: session.scope.legalEntityId,
-              role: body.data.role,
-            });
-          }
         } catch (authErr) {
           // Compensate in append-only ledger so no orphaned active invitation survives
           // if the least-privilege auth_runtime pool fails after app_runtime committed.
@@ -675,7 +778,7 @@ export function registerMulticompanyRoutes(
 
   app.post(
     '/api/multicompany/invitations/:id/revoke',
-    requireRoles(FINANCIAL_MUTATION_ROLES),
+    requireRoles(INVITATION_ADMIN_ROLES),
     async (c) => {
       const session = c.get('session');
       const parsedId = UuidSchema.safeParse(c.req.param('id'));
@@ -697,25 +800,17 @@ export function registerMulticompanyRoutes(
 
         let membershipRemoved = false;
         let mcpKeysRevoked = 0;
+        let reconciledRole: EntityInvitationRole | null = null;
         if (authPool) {
-          const remaining = await listEntityInvitations(pool, session.scope, {
-            inviteeUserId: result.invitation.inviteeUserId,
-          });
-          const hasOtherActive = remaining.some((inv) => inv.status === 'active');
-          if (!hasOtherActive) {
-            const removed = await deleteTenantMembership(
-              authPool,
-              result.invitation.inviteeUserId,
-              session.scope,
-            );
-            membershipRemoved = removed.removed;
-            const revokedKeys = await revokeUserMcpApiKeysForScope(
-              authPool,
-              session.scope,
-              result.invitation.inviteeUserId,
-            );
-            mcpKeysRevoked = revokedKeys.revokedCount;
-          }
+          const reconciled = await reconcileMembershipWithActiveInvitations(
+            pool,
+            authPool,
+            session.scope,
+            result.invitation.inviteeUserId,
+          );
+          membershipRemoved = reconciled.membershipRemoved;
+          mcpKeysRevoked = reconciled.mcpKeysRevoked;
+          reconciledRole = reconciled.reconciledRole;
         }
 
         const { notice } = await recordExternalNoticeDispatch(pool, session.scope, {
@@ -726,7 +821,13 @@ export function registerMulticompanyRoutes(
         });
 
         return c.json(
-          { ...result, membershipRemoved, mcpKeysRevoked, externalNotice: notice },
+          {
+            ...result,
+            membershipRemoved,
+            mcpKeysRevoked,
+            reconciledRole,
+            externalNotice: notice,
+          },
           200,
         );
       } catch (err) {
@@ -736,7 +837,7 @@ export function registerMulticompanyRoutes(
     },
   );
 
-  app.post('/api/multicompany/entities/remove', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
+  app.post('/api/multicompany/entities/remove', requireRoles(INVITATION_ADMIN_ROLES), async (c) => {
     const session = c.get('session');
     const raw = await parseJsonBody(c);
     if (!raw.ok) return c.json({ error: 'INVALID_JSON' }, 400);
@@ -767,25 +868,17 @@ export function registerMulticompanyRoutes(
 
     let membershipRemoved = false;
     let mcpKeysRevoked = 0;
+    let reconciledRole: EntityInvitationRole | null = null;
     if (authPool) {
-      const remaining = await listEntityInvitations(pool, session.scope, {
-        inviteeUserId: body.data.targetUserId,
-      });
-      const hasOtherActive = remaining.some((inv) => inv.status === 'active');
-      if (!hasOtherActive) {
-        const removed = await deleteTenantMembership(
-          authPool,
-          body.data.targetUserId,
-          session.scope,
-        );
-        membershipRemoved = removed.removed;
-        const revokedKeys = await revokeUserMcpApiKeysForScope(
-          authPool,
-          session.scope,
-          body.data.targetUserId,
-        );
-        mcpKeysRevoked = revokedKeys.revokedCount;
-      }
+      const reconciled = await reconcileMembershipWithActiveInvitations(
+        pool,
+        authPool,
+        session.scope,
+        body.data.targetUserId,
+      );
+      membershipRemoved = reconciled.membershipRemoved;
+      mcpKeysRevoked = reconciled.mcpKeysRevoked;
+      reconciledRole = reconciled.reconciledRole;
     }
 
     const { notice } = await recordExternalNoticeDispatch(pool, session.scope, {
@@ -801,6 +894,7 @@ export function registerMulticompanyRoutes(
       revokedInvitationIds: revokedIds,
       membershipRemoved,
       mcpKeysRevoked,
+      reconciledRole,
       auditPreservedForEntityOwners: true,
       externalNotice: notice,
     });

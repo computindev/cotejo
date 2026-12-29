@@ -223,10 +223,16 @@ export function fetchMulticompanyPortfolio(): Promise<PortfolioResponse> {
 
 export function fetchMobileSummary(
   sort: MulticompanySortMode,
-  previousRevisionId?: string | null,
+  options?: {
+    previousRevisionId?: string | null;
+    limit?: number;
+    offset?: number;
+  },
 ): Promise<AuthorizedMobileSummary> {
   const params = new URLSearchParams({ sort });
-  if (previousRevisionId) params.set('previousRevisionId', previousRevisionId);
+  if (options?.previousRevisionId) params.set('previousRevisionId', options.previousRevisionId);
+  if (options?.limit !== undefined) params.set('limit', String(options.limit));
+  if (options?.offset !== undefined) params.set('offset', String(options.offset));
   return getJson(`/api/multicompany/mobile-summary?${params.toString()}`, AuthorizedMobileSummarySchema);
 }
 

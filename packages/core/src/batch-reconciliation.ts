@@ -1370,7 +1370,8 @@ export function evaluateBatchReconciliationDossiers(
     const remainingBalanceClp = Math.max(0, netPayableClp - netPaidClp);
 
     let hasConfirmedRejectionForLatestAttempt = false;
-    let hasFullRefundForLatestAttempt = false;
+    let latestAttemptGrossPaidClp = 0;
+    let latestAttemptRefundedClp = 0;
 
     const appliesToLatestAttempt = (alloc: PersistedAllocationRecord): boolean => {
       if (!latestBatch) return true;
@@ -1385,18 +1386,28 @@ export function evaluateBatchReconciliationDossiers(
     };
 
     for (const alloc of oblAllocs) {
+      if (!appliesToLatestAttempt(alloc)) continue;
       if (
+        alloc.allocationKind === 'payment_match' ||
+        alloc.allocationKind === 'grouped_payment_split' ||
+        (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'assign_obligations')
+      ) {
+        latestAttemptGrossPaidClp += alloc.allocatedAmountClp;
+      } else if (
         alloc.allocationKind === 'refund_return' ||
         (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'assign_refund')
       ) {
-        if (appliesToLatestAttempt(alloc)) hasFullRefundForLatestAttempt = true;
+        latestAttemptRefundedClp += alloc.allocatedAmountClp;
       } else if (
         alloc.allocationKind === 'confirmed_rejection' ||
         (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'confirm_rejection')
       ) {
-        if (appliesToLatestAttempt(alloc)) hasConfirmedRejectionForLatestAttempt = true;
+        hasConfirmedRejectionForLatestAttempt = true;
       }
     }
+
+    const hasFullRefundForLatestAttempt =
+      latestAttemptGrossPaidClp > 0 && latestAttemptRefundedClp >= latestAttemptGrossPaidClp;
 
     let status: BatchReconciliationStatus;
     let reasonCode: string;
@@ -1419,10 +1430,7 @@ export function evaluateBatchReconciliationDossiers(
       status = 'partially_paid';
       reasonCode =
         refundedClp > 0 ? 'PARTIALLY_PAID_AFTER_REFUND' : 'PARTIALLY_PAID_IN_STATEMENT';
-    } else if (
-      hasConfirmedRejectionForLatestAttempt ||
-      (hasFullRefundForLatestAttempt && grossPaidClp > 0 && refundedClp >= grossPaidClp)
-    ) {
+    } else if (hasConfirmedRejectionForLatestAttempt || hasFullRefundForLatestAttempt) {
       status = 'confirmed_rejected';
       reasonCode = hasConfirmedRejectionForLatestAttempt
         ? 'BANK_REJECTION_CONFIRMED'

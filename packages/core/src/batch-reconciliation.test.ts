@@ -1324,4 +1324,108 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(props[0]!.ambiguityReason).toBe('MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT');
     expect(props[0]!.candidateObligationIds).toEqual(['obl-pp-a', 'obl-pp-b']);
   });
+
+  it('requires latest attempt own payment and full refund before returning confirmed_rejected (partial return on retry without debit stays unknown)', () => {
+    const obl = makeObligation({ id: 'obl-part-retry', folio: '9971', amountClp: 100_000 });
+    const batchA: ExportedBatchForReconciliation = {
+      batchId: 'batch-pr-a',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-part-retry', netAmountClp: 100_000 }],
+    };
+    const batchB: ExportedBatchForReconciliation = {
+      batchId: 'batch-pr-b',
+      totalAmountClp: 100_000,
+      recordedAt: T2,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-part-retry', netAmountClp: 100_000 }],
+    };
+
+    const allocs: PersistedAllocationRecord[] = [
+      {
+        id: 'alloc-a-pay',
+        movementId: 'mov-a-pay',
+        obligationId: 'obl-part-retry',
+        batchId: 'batch-pr-a',
+        allocationKind: 'payment_match',
+        matchRule: 'unique_folio_and_rut',
+        allocatedAmountClp: 100_000,
+        candidateObligationIds: ['obl-part-retry'],
+        ambiguityReason: null,
+        resolutionType: null,
+        causeCode: 'MATCHED_BY_UNIQUE_FOLIO_AND_RUT',
+        rationale: null,
+        actorId: 'system',
+        supersedesAllocationId: null,
+        recordedAt: T1,
+      },
+      {
+        id: 'alloc-a-ret',
+        movementId: 'mov-a-ret',
+        obligationId: 'obl-part-retry',
+        batchId: 'batch-pr-a',
+        allocationKind: 'refund_return',
+        matchRule: 'unique_refund_return_match',
+        allocatedAmountClp: 100_000,
+        candidateObligationIds: ['obl-part-retry'],
+        ambiguityReason: null,
+        resolutionType: null,
+        causeCode: 'BANK_REFUND_RETURN_MATCHED',
+        rationale: null,
+        actorId: 'system',
+        supersedesAllocationId: null,
+        recordedAt: T1,
+      },
+      // Partial 40k return on Batch B WITHOUT Batch B debit -> MUST NOT authorize retry!
+      {
+        id: 'alloc-b-part-ret',
+        movementId: 'mov-b-part-ret',
+        obligationId: 'obl-part-retry',
+        batchId: 'batch-pr-b',
+        allocationKind: 'refund_return',
+        matchRule: 'unique_refund_return_match',
+        allocatedAmountClp: 40_000,
+        candidateObligationIds: ['obl-part-retry'],
+        ambiguityReason: null,
+        resolutionType: null,
+        causeCode: 'BANK_REFUND_RETURN_MATCHED',
+        rationale: null,
+        actorId: 'system',
+        supersedesAllocationId: null,
+        recordedAt: T3,
+      },
+    ];
+
+    const res = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batchA, batchB],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T3, recordedAt: T3 })],
+      movements: [
+        makeMovement({ id: 'mov-a-pay', amountClp: 100_000, postedAt: T1, recordedAt: T1 }),
+        makeMovement({
+          id: 'mov-a-ret',
+          direction: 'inflow',
+          movementKind: 'refund_or_return_inflow',
+          amountClp: 100_000,
+          postedAt: T1,
+          recordedAt: T1,
+        }),
+        makeMovement({
+          id: 'mov-b-part-ret',
+          direction: 'inflow',
+          movementKind: 'refund_or_return_inflow',
+          amountClp: 40_000,
+          postedAt: T3,
+          recordedAt: T3,
+        }),
+      ],
+      allocations: allocs,
+      evaluatedAt: T3,
+    });
+
+    expect(res.dossiers[0]!.status).toBe('unknown');
+    expect(res.dossiers[0]!.mayRepeatPayment).toBe(false);
+  });
 });

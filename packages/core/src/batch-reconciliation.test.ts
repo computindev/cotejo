@@ -1573,4 +1573,217 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(eff.netPaidClp).toBe(100_000);
     expect(eff.reversedAmountByAllocationId).toEqual({ 'alloc-old-40': 40_000 });
   });
+
+  it('holds partial rejection notices (40 CLP on 100-CLP exported attempt) for review and never authorizes repeat payment', () => {
+    const obl = makeObligation({ id: 'obl-part-rej', folio: '9951', issuerRut: '76111222-8', amountClp: 100_000 });
+    const batch: ExportedBatchForReconciliation = {
+      batchId: 'batch-part-rej',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-part-rej', netAmountClp: 100_000 }],
+    };
+    const partialRejMov = makeMovement({
+      id: 'mov-part-rej-40',
+      direction: 'inflow',
+      movementKind: 'bank_rejection_notice',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9951',
+      description: 'Rechazo parcial TEF Factura 9951',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+
+    // 1. Matcher MUST hold partial rejection for human review instead of auto-confirming rejection
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch],
+      existingAllocations: [],
+      newMovements: [partialRejMov],
+    });
+    expect(props).toHaveLength(1);
+    expect(props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[0]!.causeCode).toBe('PARTIAL_OR_INCONSISTENT_REJECTION_REQUIRES_HUMAN_REVIEW');
+
+    // 2. Defense in depth: even if a 40-CLP confirmed_rejection is persisted directly,
+    // dossier MUST stay `unknown` with `mayRepeatPayment: false` because 60 CLP is unconfirmed!
+    const persistedPartialRej: PersistedAllocationRecord[] = [
+      {
+        id: 'alloc-part-rej',
+        movementId: 'mov-part-rej-40',
+        obligationId: 'obl-part-rej',
+        batchId: 'batch-part-rej',
+        allocationKind: 'confirmed_rejection',
+        matchRule: 'human_assigned',
+        allocatedAmountClp: 40_000,
+        candidateObligationIds: ['obl-part-rej'],
+        ambiguityReason: null,
+        resolutionType: null,
+        causeCode: 'PARTIAL_REJECTION',
+        rationale: null,
+        actorId: 'cfo',
+        supersedesAllocationId: null,
+        recordedAt: T1,
+      },
+    ];
+    const res = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [partialRejMov],
+      allocations: persistedPartialRej,
+      evaluatedAt: T2,
+    });
+    expect(res.dossiers[0]!.status).toBe('unknown');
+    expect(res.dossiers[0]!.mayRepeatPayment).toBe(false);
+  });
+
+  it('reconciles a full return of a supplier-grouped payment (40 + 60 = 100 without a multi-item exported batch)', () => {
+    const oblA = makeObligation({ id: 'obl-sg-a', folio: '9961', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-sg-b', folio: '9962', issuerRut: '76111222-8', amountClp: 60_000 });
+    const movPay = makeMovement({
+      id: 'mov-sg-pay',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia consolidada proveedor',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movRet = makeMovement({
+      id: 'mov-sg-ret',
+      direction: 'inflow',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Devolucion transferencia proveedor',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    // Step 1: Match the grouped outflow first (unique_supplier_grouped_payment)
+    const payProps = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movPay],
+    });
+    expect(payProps).toHaveLength(2);
+    expect(payProps.every((p) => p.matchRule === 'unique_supplier_grouped_payment')).toBe(true);
+
+    const payAllocs = toPersisted(payProps, T1);
+
+    // Step 2: Subsequent 100-CLP return naming that supplier MUST split across BOTH A (40k) and B (60k)!
+    const retProps = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: payAllocs,
+      newMovements: [movRet],
+      movementPostedAtById: new Map([['mov-sg-pay', T1]]),
+    });
+    expect(retProps).toHaveLength(2);
+    expect(retProps.every((p) => p.allocationKind === 'refund_return')).toBe(true);
+
+    const allAllocs = [...payAllocs, ...toPersisted(retProps, T2)];
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [movPay, movRet],
+      allocations: allAllocs,
+      evaluatedAt: T2,
+    });
+    for (const d of evaluated.dossiers) {
+      expect(d.status).toBe('confirmed_rejected');
+      expect(d.netPaidClp).toBe(0);
+    }
+    expect(evaluated.dossiers.find((d) => d.obligationId === 'obl-sg-a')!.remainingBalanceClp).toBe(40_000);
+    expect(evaluated.dossiers.find((d) => d.obligationId === 'obl-sg-b')!.remainingBalanceClp).toBe(60_000);
+  });
+
+  it('scopes exported batch totals per account in multi-account same-currency reconciliation without false differences', () => {
+    const oblA = makeObligation({ id: 'obl-ma-a', folio: '9971', issuerRut: '76111222-8', amountClp: 100_000 });
+    const oblB = makeObligation({ id: 'obl-ma-b', folio: '9972', issuerRut: '77111222-6', amountClp: 200_000 });
+    const oblC = makeObligation({ id: 'obl-ma-c', folio: '9973', issuerRut: '78111222-4', amountClp: 50_000 });
+    const batchA: ExportedBatchForReconciliation = {
+      batchId: 'batch-ma-a',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-ma-a', netAmountClp: 100_000 }],
+    };
+    const batchB: ExportedBatchForReconciliation = {
+      batchId: 'batch-ma-b',
+      totalAmountClp: 200_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-ma-b', netAmountClp: 200_000 }],
+    };
+    const batchCUnobserved: ExportedBatchForReconciliation = {
+      batchId: 'batch-ma-c',
+      totalAmountClp: 50_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-ma-c', netAmountClp: 50_000 }],
+    };
+
+    const movA = makeMovement({
+      id: 'mov-ma-a',
+      accountKey: 'cta-clp-A',
+      currency: 'CLP',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9971',
+      description: 'TEF Factura 9971',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movB = makeMovement({
+      id: 'mov-ma-b',
+      accountKey: 'cta-clp-B',
+      currency: 'CLP',
+      amountClp: 200_000,
+      counterpartyRut: '77111222-6',
+      referenceFolio: '9972',
+      description: 'TEF Factura 9972',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [batchA, batchB, batchCUnobserved],
+      existingAllocations: [],
+      newMovements: [movA, movB],
+    });
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [batchA, batchB, batchCUnobserved],
+      snapshots: [
+        makeSnapshot({ id: 'snap-ma-a', accountKey: 'cta-clp-A', currency: 'CLP', windowStart: T0, windowEnd: T2, recordedAt: T2 }),
+        makeSnapshot({ id: 'snap-ma-b', accountKey: 'cta-clp-B', currency: 'CLP', windowStart: T0, windowEnd: T2, recordedAt: T2 }),
+      ],
+      movements: [movA, movB],
+      allocations: toPersisted(props, T1),
+      evaluatedAt: T2,
+    });
+
+    expect(evaluated.controlTotalsByAccount).toHaveLength(2);
+    const totA = evaluated.controlTotalsByAccount.find((c) => c.accountKey === 'cta-clp-A')!;
+    const totB = evaluated.controlTotalsByAccount.find((c) => c.accountKey === 'cta-clp-B')!;
+    expect(totA.exportedBatchesTotalClp).toBe(100_000);
+    expect(totA.netStatementOutflowsTotalClp).toBe(100_000);
+    expect(totA.differenceExportedVsNetObservedClp).toBe(0);
+    expect(totA.unassignedExportedBatchesTotalClp).toBe(50_000);
+    expect(totB.exportedBatchesTotalClp).toBe(200_000);
+    expect(totB.netStatementOutflowsTotalClp).toBe(200_000);
+    expect(totB.differenceExportedVsNetObservedClp).toBe(0);
+    expect(totB.unassignedExportedBatchesTotalClp).toBe(50_000);
+  });
 });

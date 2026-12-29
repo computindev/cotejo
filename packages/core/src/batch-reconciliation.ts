@@ -172,6 +172,12 @@ export interface AccountCurrencyControlTotals {
   snapshotCount: number;
   latestSnapshotId: string | null;
   exportedBatchesTotalClp: number;
+  /**
+   * Exported batch amount in this currency not yet attributable to any specific account when
+   * multiple accounts share the same currency (exposed separately so each account's
+   * `differenceExportedVsNetObservedClp` never compares entity-wide exports against one account).
+   */
+  unassignedExportedBatchesTotalClp: number;
   statementOutflowsTotalClp: number;
   statementRefundsInflowsTotalClp: number;
   netStatementOutflowsTotalClp: number;
@@ -445,7 +451,10 @@ export function matchStatementMovementsToBatchesAndObligations(
   };
 
   // Map obligation -> all exported batches containing it (sorted newest-first)
-  const batchesByObl = new Map<string, Array<{ batchId: string; recordedAt: Date }>>();
+  const batchesByObl = new Map<
+    string,
+    Array<{ batchId: string; recordedAt: Date; netAmountClp: number }>
+  >();
   const sortedBatches = [...input.exportedBatches].sort(
     (a, b) => b.recordedAt.getTime() - a.recordedAt.getTime() || a.batchId.localeCompare(b.batchId),
   );
@@ -453,7 +462,11 @@ export function matchStatementMovementsToBatchesAndObligations(
     for (const item of batch.items) {
       const list = batchesByObl.get(item.obligationId) ?? [];
       if (!list.some((x) => x.batchId === batch.batchId)) {
-        list.push({ batchId: batch.batchId, recordedAt: batch.recordedAt });
+        list.push({
+          batchId: batch.batchId,
+          recordedAt: batch.recordedAt,
+          netAmountClp: item.netAmountClp,
+        });
       }
       batchesByObl.set(item.obligationId, list);
     }
@@ -464,16 +477,98 @@ export function matchStatementMovementsToBatchesAndObligations(
    * with `postedAt` (so a historical June 3 rejection imported after a June 8 retry links to
    * the June 2 attempt, NEVER the June 8 retry).
    */
-  const resolveBatchIdForMovement = (obligationId: string, postedAt: Date): string | null => {
+  const resolveBatchForMovement = (
+    obligationId: string,
+    postedAt: Date,
+  ): { batchId: string; recordedAt: Date; netAmountClp: number } | null => {
     const batches = batchesByObl.get(obligationId);
     if (!batches || batches.length === 0) return null;
     const cutoffMs = postedAt.getTime() + 24 * 60 * 60 * 1000;
     const compatible = batches.find((b) => b.recordedAt.getTime() <= cutoffMs);
-    if (compatible) return compatible.batchId;
+    if (compatible) return compatible;
     // If postedAt precedes every batch (e.g., date-only CSV on a recent export), link to the
     // earliest attempt rather than a newer retry.
-    return batches[batches.length - 1]!.batchId;
+    return batches[batches.length - 1]!;
   };
+  const resolveBatchIdForMovement = (obligationId: string, postedAt: Date): string | null =>
+    resolveBatchForMovement(obligationId, postedAt)?.batchId ?? null;
+
+  // Track previously allocated multi-obligation grouped payments (e.g. `unique_supplier_grouped_payment`
+  // or human-assigned splits) so returns of those grouped outflows can be reconciled or held for review
+  // even when the obligations were NOT exported together in one multi-item batch.
+  interface GroupedPaymentGroup {
+    movementId: string;
+    totalAmountClp: number;
+    postedAtMs: number;
+    items: Array<{ obligationId: string; allocatedAmountClp: number; batchId: string | null }>;
+    supplierRuts: Set<string>;
+    signature: string;
+    alreadyReturned: boolean;
+  }
+  const makeGroupSignature = (
+    items: ReadonlyArray<{ obligationId: string; amountClp: number }>,
+  ): string =>
+    items
+      .map((i) => `${i.obligationId}:${i.amountClp}`)
+      .sort()
+      .join('|');
+
+  const groupedPaymentMovements: GroupedPaymentGroup[] = [];
+  const registerGroupedPaymentMovement = (
+    movementId: string,
+    postedAtMs: number,
+    items: Array<{ obligationId: string; allocatedAmountClp: number; batchId: string | null }>,
+  ): void => {
+    if (items.length < 2) return;
+    const totalAmountClp = items.reduce((s, i) => s + i.allocatedAmountClp, 0);
+    const supplierRuts = new Set(
+      items
+        .map((i) => oblById.get(i.obligationId)?.rut)
+        .filter((r): r is string => Boolean(r)),
+    );
+    const signature = makeGroupSignature(
+      items.map((i) => ({ obligationId: i.obligationId, amountClp: i.allocatedAmountClp })),
+    );
+    groupedPaymentMovements.push({
+      movementId,
+      totalAmountClp,
+      postedAtMs,
+      items,
+      supplierRuts,
+      signature,
+      alreadyReturned: false,
+    });
+  };
+
+  {
+    const existingGroupedByMov = new Map<
+      string,
+      {
+        postedAtMs: number;
+        items: Array<{ obligationId: string; allocatedAmountClp: number; batchId: string | null }>;
+      }
+    >();
+    for (const alloc of input.existingAllocations) {
+      if (!alloc.movementId || !alloc.obligationId) continue;
+      const isGroupedSplit =
+        alloc.allocationKind === 'grouped_payment_split' ||
+        (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'assign_obligations');
+      if (!isGroupedSplit) continue;
+      const existing = existingGroupedByMov.get(alloc.movementId) ?? {
+        postedAtMs: postedAtById.get(alloc.movementId)?.getTime() ?? alloc.recordedAt.getTime(),
+        items: [],
+      };
+      existing.items.push({
+        obligationId: alloc.obligationId,
+        allocatedAmountClp: alloc.allocatedAmountClp,
+        batchId: alloc.batchId,
+      });
+      existingGroupedByMov.set(alloc.movementId, existing);
+    }
+    for (const [movId, g] of existingGroupedByMov.entries()) {
+      registerGroupedPaymentMovement(movId, g.postedAtMs, g.items);
+    }
+  }
 
   const proposals: ProposedStatementAllocation[] = [];
   const sortedMovements = [...input.newMovements]
@@ -558,27 +653,81 @@ export function matchStatementMovementsToBatchesAndObligations(
           })
         : [];
 
-      const totalReturnInterpretations = candidates.length + batchReturnCandidates.length;
+      const batchReturnSignatures = new Set(
+        batchReturnCandidates.map((b) =>
+          makeGroupSignature(b.items.map((i) => ({ obligationId: i.obligationId, amountClp: i.netAmountClp }))),
+        ),
+      );
+
+      // Also consider returns of previously allocated supplier-grouped payments (not in one multi-item batch)
+      const supplierGroupedReturnCandidates = !txFolio
+        ? groupedPaymentMovements.filter((g) => {
+            if (
+              g.alreadyReturned ||
+              batchReturnSignatures.has(g.signature) ||
+              Math.abs(g.totalAmountClp - mov.amountClp) > toleranceClp ||
+              mov.postedAt.getTime() < g.postedAtMs - 2 * 24 * 60 * 60 * 1000
+            ) {
+              return false;
+            }
+            // Only match a grouped payment whose items still have sufficient netPaidClp to reverse
+            const stillPaid = g.items.every(
+              (i) => (oblById.get(i.obligationId)?.netPaidClp ?? 0) >= i.allocatedAmountClp - toleranceClp,
+            );
+            if (!stillPaid) return false;
+            if (txRut) {
+              return g.supplierRuts.size === 1 && g.supplierRuts.has(txRut);
+            }
+            return true;
+          })
+        : [];
+
+      const totalGroupedReturnCandidates =
+        batchReturnCandidates.length + supplierGroupedReturnCandidates.length;
+      const totalReturnInterpretations = candidates.length + totalGroupedReturnCandidates;
       const hasGroupedReturnEvidence = GROUPED_BATCH_RE.test(mov.description) || Boolean(txRut);
 
-      if (candidates.length === 1 && batchReturnCandidates.length === 0) {
+      if (candidates.length === 1 && totalGroupedReturnCandidates === 0) {
         const target = candidates[0]!;
-        const prop: ProposedStatementAllocation = {
-          movementId: mov.id,
-          obligationId: target.obligation.id,
-          batchId: resolveBatchIdForMovement(target.obligation.id, mov.postedAt),
-          allocationKind: allocKind,
-          matchRule,
-          allocatedAmountClp: mov.amountClp,
-          candidateObligationIds: [target.obligation.id],
-          ambiguityReason: null,
-          causeCode: isExplicitRejection ? 'BANK_REJECTION_CONFIRMED' : 'BANK_REFUND_RETURN_MATCHED',
-        };
-        proposals.push(prop);
-        applyProposalToOblIndex(prop, mov);
+        const matchedBatch = resolveBatchForMovement(target.obligation.id, mov.postedAt);
+        const requiredAttemptClp = matchedBatch ? matchedBatch.netAmountClp : target.netPayableClp;
+
+        // Fail-closed on partial or inconsistent rejection notices: a 40-CLP rejection against a
+        // 100-CLP exported obligation MUST be held for human review rather than confirming the
+        // entire exported attempt as rejected and authorizing a repeat payment!
+        if (isExplicitRejection && Math.abs(mov.amountClp - requiredAttemptClp) > toleranceClp) {
+          proposals.push({
+            movementId: mov.id,
+            obligationId: null,
+            batchId: null,
+            allocationKind: 'ambiguous_hold',
+            matchRule: 'ambiguous_hold',
+            allocatedAmountClp: mov.amountClp,
+            candidateObligationIds: [target.obligation.id],
+            ambiguityReason: 'MULTIPLE_OUTFLOWS_MATCH_REFUND',
+            causeCode: 'PARTIAL_OR_INCONSISTENT_REJECTION_REQUIRES_HUMAN_REVIEW',
+          });
+        } else {
+          const prop: ProposedStatementAllocation = {
+            movementId: mov.id,
+            obligationId: target.obligation.id,
+            batchId: matchedBatch?.batchId ?? null,
+            allocationKind: allocKind,
+            matchRule,
+            allocatedAmountClp: mov.amountClp,
+            candidateObligationIds: [target.obligation.id],
+            ambiguityReason: null,
+            causeCode: isExplicitRejection
+              ? 'BANK_REJECTION_CONFIRMED'
+              : 'BANK_REFUND_RETURN_MATCHED',
+          };
+          proposals.push(prop);
+          applyProposalToOblIndex(prop, mov);
+        }
       } else if (
         candidates.length === 0 &&
         batchReturnCandidates.length === 1 &&
+        supplierGroupedReturnCandidates.length === 0 &&
         hasGroupedReturnEvidence
       ) {
         const batch = batchReturnCandidates[0]!;
@@ -599,11 +748,37 @@ export function matchStatementMovementsToBatchesAndObligations(
           proposals.push(prop);
           applyProposalToOblIndex(prop, mov);
         }
+      } else if (
+        candidates.length === 0 &&
+        batchReturnCandidates.length === 0 &&
+        supplierGroupedReturnCandidates.length === 1 &&
+        hasGroupedReturnEvidence
+      ) {
+        const grp = supplierGroupedReturnCandidates[0]!;
+        grp.alreadyReturned = true;
+        for (const item of grp.items) {
+          const prop: ProposedStatementAllocation = {
+            movementId: mov.id,
+            obligationId: item.obligationId,
+            batchId: item.batchId ?? resolveBatchIdForMovement(item.obligationId, mov.postedAt),
+            allocationKind: allocKind,
+            matchRule,
+            allocatedAmountClp: item.allocatedAmountClp,
+            candidateObligationIds: grp.items.map((i) => i.obligationId),
+            ambiguityReason: null,
+            causeCode: isExplicitRejection
+              ? 'GROUPED_SUPPLIER_REJECTION_CONFIRMED'
+              : 'GROUPED_SUPPLIER_REFUND_RETURN_MATCHED',
+          };
+          proposals.push(prop);
+          applyProposalToOblIndex(prop, mov);
+        }
       } else if (totalReturnInterpretations >= 1) {
         const allCandIds = Array.from(
           new Set([
             ...candidates.map((c) => c.obligation.id),
             ...batchReturnCandidates.flatMap((b) => b.items.map((i) => i.obligationId)),
+            ...supplierGroupedReturnCandidates.flatMap((g) => g.items.map((i) => i.obligationId)),
           ]),
         ).sort();
         proposals.push({
@@ -616,29 +791,40 @@ export function matchStatementMovementsToBatchesAndObligations(
           candidateObligationIds: allCandIds,
           ambiguityReason: 'MULTIPLE_OUTFLOWS_MATCH_REFUND',
           causeCode:
-            batchReturnCandidates.length > 0
+            totalGroupedReturnCandidates > 0
               ? 'AMBIGUOUS_GROUPED_REFUND_REQUIRES_HUMAN_REVIEW'
               : 'AMBIGUOUS_REFUND_REQUIRES_HUMAN_REVIEW',
         });
       } else if (!txFolio) {
         // Plausible partial return/rejection without folio:
         // e.g. a 40-CLP return naming a supplier whose paid/exported invoice is 100 CLP, or a
-        // grouped return inflow smaller than an exported multi-item batch. Hold for human review
-        // instead of silently dropping the return and leaving the obligation marked `paid`.
-        const partialReturnOblIds = txRut
-          ? oblIndex
-              .filter(
-                (o) =>
-                  o.rut === txRut &&
-                  (o.netPaidClp > mov.amountClp + toleranceClp ||
-                    (batchesByObl.has(o.obligation.id) &&
-                      o.netPayableClp > mov.amountClp + toleranceClp)),
-              )
-              .map((o) => o.obligation.id)
-          : GROUPED_BATCH_RE.test(mov.description)
-            ? Array.from(
-                new Set(
-                  sortedBatches
+        // grouped return inflow smaller than an exported multi-item batch or supplier-grouped payment.
+        // Hold for human review instead of silently dropping the return and leaving obligations `paid`.
+        const matchingGroupedPartialIds = groupedPaymentMovements
+          .filter(
+            (g) =>
+              !g.alreadyReturned &&
+              g.totalAmountClp > mov.amountClp + toleranceClp &&
+              mov.postedAt.getTime() >= g.postedAtMs - 2 * 24 * 60 * 60 * 1000 &&
+              (txRut ? g.supplierRuts.has(txRut) : GROUPED_BATCH_RE.test(mov.description)),
+          )
+          .flatMap((g) => g.items.map((i) => i.obligationId));
+
+        const partialReturnOblIds = Array.from(
+          new Set([
+            ...matchingGroupedPartialIds,
+            ...(txRut
+              ? oblIndex
+                  .filter(
+                    (o) =>
+                      o.rut === txRut &&
+                      (o.netPaidClp > mov.amountClp + toleranceClp ||
+                        (batchesByObl.has(o.obligation.id) &&
+                          o.netPayableClp > mov.amountClp + toleranceClp)),
+                  )
+                  .map((o) => o.obligation.id)
+              : GROUPED_BATCH_RE.test(mov.description)
+                ? sortedBatches
                     .filter(
                       (b) =>
                         b.currency === mov.currency &&
@@ -646,10 +832,10 @@ export function matchStatementMovementsToBatchesAndObligations(
                         b.totalAmountClp > mov.amountClp + toleranceClp &&
                         mov.postedAt.getTime() >= b.recordedAt.getTime() - 2 * 24 * 60 * 60 * 1000,
                     )
-                    .flatMap((b) => b.items.map((i) => i.obligationId)),
-                ),
-              )
-            : [];
+                    .flatMap((b) => b.items.map((i) => i.obligationId))
+                : []),
+          ]),
+        ).sort();
 
         if (partialReturnOblIds.length > 0) {
           proposals.push({
@@ -659,7 +845,7 @@ export function matchStatementMovementsToBatchesAndObligations(
             allocationKind: 'ambiguous_hold',
             matchRule: 'ambiguous_hold',
             allocatedAmountClp: mov.amountClp,
-            candidateObligationIds: Array.from(new Set(partialReturnOblIds)).sort(),
+            candidateObligationIds: partialReturnOblIds,
             ambiguityReason: 'MULTIPLE_OUTFLOWS_MATCH_REFUND',
             causeCode: 'PARTIAL_REFUND_WITHOUT_FOLIO_REQUIRES_HUMAN_REVIEW',
           });
@@ -857,6 +1043,15 @@ export function matchStatementMovementsToBatchesAndObligations(
           proposals.push(prop);
           applyProposalToOblIndex(prop, mov);
         }
+        registerGroupedPaymentMovement(
+          mov.id,
+          mov.postedAt.getTime(),
+          batch.items.map((i) => ({
+            obligationId: i.obligationId,
+            allocatedAmountClp: i.netAmountClp,
+            batchId: batch.batchId,
+          })),
+        );
         continue;
       }
 
@@ -977,11 +1172,17 @@ export function matchStatementMovementsToBatchesAndObligations(
         const subsetResult = findMatchingSubsets(openSupplierObls, mov.amountClp, toleranceClp);
         if (!subsetResult.searchTruncated && subsetResult.subsets.length === 1) {
           const subset = subsetResult.subsets[0]!;
+          const splitItems: Array<{
+            obligationId: string;
+            allocatedAmountClp: number;
+            batchId: string | null;
+          }> = [];
           for (const item of subset) {
+            const itemBatchId = resolveBatchIdForMovement(item.obligationId, mov.postedAt);
             const prop: ProposedStatementAllocation = {
               movementId: mov.id,
               obligationId: item.obligationId,
-              batchId: resolveBatchIdForMovement(item.obligationId, mov.postedAt),
+              batchId: itemBatchId,
               allocationKind: 'grouped_payment_split',
               matchRule: 'unique_supplier_grouped_payment',
               allocatedAmountClp: item.remainingClp,
@@ -991,7 +1192,13 @@ export function matchStatementMovementsToBatchesAndObligations(
             };
             proposals.push(prop);
             applyProposalToOblIndex(prop, mov);
+            splitItems.push({
+              obligationId: item.obligationId,
+              allocatedAmountClp: item.remainingClp,
+              batchId: itemBatchId,
+            });
           }
+          registerGroupedPaymentMovement(mov.id, mov.postedAt.getTime(), splitItems);
           continue;
         }
         const totalOpenSupplierClp = openSupplierObls.reduce((s, o) => s + o.remainingClp, 0);
@@ -1320,7 +1527,10 @@ export function evaluateBatchReconciliationDossiers(
   }
 
   const batchIdsByObl = new Map<string, string[]>();
-  const latestBatchByObl = new Map<string, { batchId: string; recordedAt: Date }>();
+  const latestBatchByObl = new Map<
+    string,
+    { batchId: string; recordedAt: Date; itemNetAmountClp: number }
+  >();
   for (const b of input.exportedBatches) {
     for (const item of b.items) {
       const list = batchIdsByObl.get(item.obligationId) ?? [];
@@ -1332,7 +1542,11 @@ export function evaluateBatchReconciliationDossiers(
         b.recordedAt.getTime() > prev.recordedAt.getTime() ||
         (b.recordedAt.getTime() === prev.recordedAt.getTime() && b.batchId > prev.batchId)
       ) {
-        latestBatchByObl.set(item.obligationId, { batchId: b.batchId, recordedAt: b.recordedAt });
+        latestBatchByObl.set(item.obligationId, {
+          batchId: b.batchId,
+          recordedAt: b.recordedAt,
+          itemNetAmountClp: item.netAmountClp,
+        });
       }
     }
   }
@@ -1421,7 +1635,7 @@ export function evaluateBatchReconciliationDossiers(
     const { grossPaidClp, refundedClp, netPaidClp } = totals;
     const remainingBalanceClp = Math.max(0, netPayableClp - netPaidClp);
 
-    let hasConfirmedRejectionForLatestAttempt = false;
+    let latestAttemptConfirmedRejectedClp = 0;
     let latestAttemptGrossPaidClp = 0;
     let latestAttemptRefundedClp = 0;
 
@@ -1454,12 +1668,18 @@ export function evaluateBatchReconciliationDossiers(
         alloc.allocationKind === 'confirmed_rejection' ||
         (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'confirm_rejection')
       ) {
-        hasConfirmedRejectionForLatestAttempt = true;
+        latestAttemptConfirmedRejectedClp += alloc.allocatedAmountClp;
       }
     }
 
+    const requiredAttemptAmountClp = latestBatch ? latestBatch.itemNetAmountClp : netPayableClp;
+    const hasConfirmedRejectionForLatestAttempt =
+      latestAttemptConfirmedRejectedClp > 0 &&
+      latestAttemptConfirmedRejectedClp >= requiredAttemptAmountClp - toleranceClp;
     const hasFullRefundForLatestAttempt =
-      latestAttemptGrossPaidClp > 0 && latestAttemptRefundedClp >= latestAttemptGrossPaidClp;
+      latestAttemptGrossPaidClp > 0 &&
+      latestAttemptRefundedClp >= latestAttemptGrossPaidClp - toleranceClp &&
+      latestAttemptGrossPaidClp >= requiredAttemptAmountClp - toleranceClp;
 
     let status: BatchReconciliationStatus;
     let reasonCode: string;
@@ -1575,6 +1795,86 @@ export function evaluateBatchReconciliationDossiers(
     totalExportedByCurrency.set(cur, (totalExportedByCurrency.get(cur) ?? 0) + b.totalAmountClp);
   }
 
+  // Scope exported batch totals to each `(accountKey, currency)` bucket so multiple accounts in
+  // the same currency never duplicate the entity-wide exported total and report false differences.
+  // When > 1 account exists for a currency, attribute each batch/item to the account whose
+  // allocations observed it, and expose any still-unobserved exported amount separately via
+  // `unassignedExportedBatchesTotalClp`.
+  const accountCountByCurrency = new Map<string, number>();
+  for (const bucket of accountBuckets.values()) {
+    accountCountByCurrency.set(
+      bucket.currency,
+      (accountCountByCurrency.get(bucket.currency) ?? 0) + 1,
+    );
+  }
+
+  const accountByMovementId = new Map<string, string>(
+    input.movements.map((m) => [m.id, m.accountKey || defaultAccountKey]),
+  );
+  const accountsByBatchId = new Map<string, Set<string>>();
+  const accountByBatchAndObl = new Map<string, string>();
+  for (const a of input.allocations) {
+    if (!a.batchId || !a.movementId) continue;
+    const acct = accountByMovementId.get(a.movementId);
+    if (!acct) continue;
+    const set = accountsByBatchId.get(a.batchId) ?? new Set<string>();
+    set.add(acct);
+    accountsByBatchId.set(a.batchId, set);
+    if (a.obligationId) {
+      const key = `${a.batchId}|${a.obligationId}`;
+      const isPay =
+        a.allocationKind === 'payment_match' ||
+        a.allocationKind === 'grouped_payment_split' ||
+        (a.allocationKind === 'human_resolution' && a.resolutionType === 'assign_obligations');
+      if (isPay || !accountByBatchAndObl.has(key)) {
+        accountByBatchAndObl.set(key, acct);
+      }
+    }
+  }
+
+  const exportedByAccountCurrency = new Map<string, number>();
+  const unassignedExportedByCurrency = new Map<string, number>();
+  for (const b of input.exportedBatches) {
+    const cur = (b.currency || defaultCurrency).toUpperCase();
+    const acctCount = accountCountByCurrency.get(cur) ?? 0;
+    if (acctCount <= 1) continue;
+
+    const batchAccts = accountsByBatchId.get(b.batchId);
+    if (batchAccts && batchAccts.size === 1) {
+      const soleAcct = [...batchAccts][0]!;
+      const key = `${soleAcct}|${cur}`;
+      exportedByAccountCurrency.set(
+        key,
+        (exportedByAccountCurrency.get(key) ?? 0) + b.totalAmountClp,
+      );
+    } else if (batchAccts && batchAccts.size > 1) {
+      let attributedSum = 0;
+      for (const item of b.items) {
+        const itemAcct = accountByBatchAndObl.get(`${b.batchId}|${item.obligationId}`);
+        if (itemAcct) {
+          const key = `${itemAcct}|${cur}`;
+          exportedByAccountCurrency.set(
+            key,
+            (exportedByAccountCurrency.get(key) ?? 0) + item.netAmountClp,
+          );
+          attributedSum += item.netAmountClp;
+        }
+      }
+      const rem = Math.max(0, b.totalAmountClp - attributedSum);
+      if (rem > 0) {
+        unassignedExportedByCurrency.set(
+          cur,
+          (unassignedExportedByCurrency.get(cur) ?? 0) + rem,
+        );
+      }
+    } else {
+      unassignedExportedByCurrency.set(
+        cur,
+        (unassignedExportedByCurrency.get(cur) ?? 0) + b.totalAmountClp,
+      );
+    }
+  }
+
   const controlTotalsByAccount: AccountCurrencyControlTotals[] = [...accountBuckets.values()]
     .sort((a, b) => a.accountKey.localeCompare(b.accountKey) || a.currency.localeCompare(b.currency))
     .map((bucket) => {
@@ -1676,7 +1976,13 @@ export function evaluateBatchReconciliationDossiers(
         0,
         statementOutflowsTotalClp - statementRefundsInflowsTotalClp,
       );
-      const exportedBatchesTotalClp = totalExportedByCurrency.get(bucket.currency) ?? 0;
+      const acctCountForCur = accountCountByCurrency.get(bucket.currency) ?? 1;
+      const exportedBatchesTotalClp =
+        acctCountForCur <= 1
+          ? (totalExportedByCurrency.get(bucket.currency) ?? 0)
+          : (exportedByAccountCurrency.get(`${bucket.accountKey}|${bucket.currency}`) ?? 0);
+      const unassignedExportedBatchesTotalClp =
+        acctCountForCur <= 1 ? 0 : (unassignedExportedByCurrency.get(bucket.currency) ?? 0);
 
       return {
         accountKey: bucket.accountKey,
@@ -1687,6 +1993,7 @@ export function evaluateBatchReconciliationDossiers(
         snapshotCount: snaps.length,
         latestSnapshotId: latest?.id ?? null,
         exportedBatchesTotalClp,
+        unassignedExportedBatchesTotalClp,
         statementOutflowsTotalClp,
         statementRefundsInflowsTotalClp,
         netStatementOutflowsTotalClp,

@@ -138,3 +138,75 @@ Cubierto de forma determinista y sin red en `packages/adapters/src/open-sync/ope
 - Reintentos fuera de orden (entrega de secuencia 2 antes que secuencia 1, revisión antigua entre dispositivos de la misma empresa).
 - Revocación concurrente de un dispositivo mientras tiene un mensaje en cola y en vuelo, continuando el segundo dispositivo de la misma empresa sin interrupción.
 - Bloqueo de ataques entre empresas y recuperación desde respaldo previo a la revocación verificando `revokedPermissionsRestored === 0`.
+
+---
+
+## 8. Contrato standalone verificable fuera del monorepo (`@cotejo/open-sync-v1-contract`)
+
+Un implementador independiente puede validar mensajes `cotejo.open_sync.v1` sin instalar el servidor, sin base de datos, sin credenciales y sin acceso a red mediante el artefacto local reproducible generado desde `packages/adapters/src/open-sync/standalone.ts` (nunca publicado en registros externos como npm; `origin.registryPublished === false`).
+
+### 8.1 Inventario mínimo permitido (y exclusiones verificadas)
+
+| Categoría | Contenido exacto del artefacto |
+|---|---|
+| **Runtime ESM autocontenido** | `dist/index.js` — empaquetado desde `consumer-{types,schemas,crypto,validator,conformance,provenance}.ts` + `standalone.ts`, con única dependencia externa `node:crypto` y `zod` embebido. |
+| **Tipos TypeScript estrictos** | `types/*.d.ts` — declaraciones estrictas autocontenidas sin referencias a `@cotejo/*` ni dependencias externas de tipos. |
+| **Manifiesto y procedencia** | `manifest/oss-contract-manifest.json`, `checksums.sha256`, `provenance.json` y firma separada `provenance.sig` (Ed25519). |
+| **Vectores sintéticos y secuencia** | `vectors/trust-bindings.synthetic.json`, los 16 vectores `vectors/*.synthetic.json` (sin alterar un solo byte firmado) y `vectors/sequence.json` con el orden determinista, estado inicial y reloj inyectado. |
+| **Metadatos del paquete** | `package.json`, `LICENSE` (Apache-2.0) y `README.md`. |
+
+**Exclusiones forzadas programáticamente:** el consumidor standalone **NO** incluye motor financiero (`packages/core`), controles remotos, acceso al firmante ni claves privadas (`signOpenSyncEnvelope`, `generateDeviceEd25519KeyPair`, `createPrivateKey`, `crypto.sign`), bóveda de credenciales, base de datos ni ninguna vía de aprobación o pago.
+
+### 8.2 Empaquetado local reproducible (sin publicar en registros externos)
+
+```bash
+# Construir el artefacto local y su archivo .tgz POSIX ustar determinista
+node scripts/build-open-sync-contract.mjs \
+  --out dist/open-sync-v1-contract \
+  --version 1.0.0 \
+  --tarball dist/cotejo-open-sync-v1-contract-1.0.0.tgz
+
+# Comprobar reproducibilidad bit a bit con dos compilaciones independientes
+node scripts/build-open-sync-contract.mjs --out /tmp/os-build-a/pkg --tarball /tmp/os-build-a/contract.tgz
+node scripts/build-open-sync-contract.mjs --out /tmp/os-build-b/pkg --tarball /tmp/os-build-b/contract.tgz
+sha256sum /tmp/os-build-a/contract.tgz /tmp/os-build-b/contract.tgz
+```
+
+Ambas compilaciones (sobre el mismo `commitSha` y versión) producen exactamente el mismo `artifactSha256`, `checksums.sha256`, `provenance.json` y SHA-256 del archivo `.tgz`.
+
+### 8.3 Verificación offline desde un consumidor limpio
+
+El verificador aislado `scripts/verify-open-sync-contract.mjs` (autodescubierto por `pnpm verify:drills --offline`) ejecuta automáticamente todo el ciclo sin red:
+
+```bash
+node scripts/verify-open-sync-contract.mjs
+# o junto a todos los verificadores offline:
+pnpm verify:drills --offline
+```
+
+Desde cualquier directorio limpio fuera del monorepo (sin `node_modules`, sin servidor y sin red):
+
+1. **Extraer e inspeccionar integridad POSIX:**
+   ```bash
+   mkdir -p /tmp/clean-consumer && tar -xzf cotejo-open-sync-v1-contract-1.0.0.tgz -C /tmp/clean-consumer --strip-components=1
+   (cd /tmp/clean-consumer && sha256sum -c checksums.sha256)
+   ```
+2. **Verificar procedencia, origen fijado y versión compatible (`verifyOpenSyncContractProvenance`):**
+   - Fijar `expectedRepository: "computindev/cotejo"`, `expectedPackageName: "@cotejo/open-sync-v1-contract"`, `expectedProtocolVersion: "cotejo.open_sync.v1"`, `supportedContractMajorVersion: 1` y la clave pública Ed25519 autorizada.
+   - Validar el ajuste exacto contra `manifest/oss-contract-manifest.json` (`manifestSha256`, `openSyncDigestSha256`, `syncStatusDigestSha256`) y `OPEN_SYNC_DISCLOSURE_CONTRACT.contractDigestSha256`.
+   - Cualquier archivo alterado, firma faltante/inválida, origen distinto, deriva del manifiesto o versión incompatible (`cotejo.open_sync.v2` o major `2.0.0`) se rechaza en modo fail-closed.
+3. **Ejecutar la secuencia completa de vectores (`vectors/sequence.json`):**
+   - Cargar `vectors/trust-bindings.synthetic.json` (4 dispositivos vinculados en 2 entidades sintéticas) y ejecutar los 16 pasos de `vectors/sequence.json` mediante `runOpenSyncConformanceSuite(...)` con reloj inyectado (`evaluatedAt`) y precondiciones declaradas (`seedEnvelopes`, `revokeDeviceIds`, `pauseGlobal`).
+   - Confirmar aceptación de `held` y `ready` preservando los bytes firmados intactos (`signedBytesUnmodified: true`) y rechazo exacto de vencimiento (`MESSAGE_EXPIRED`, `STATUS_ALREADY_EXPIRED`), repetición (`REPLAY_MESSAGE_ID`, `NON_MONOTONIC_SEQUENCE`, `STALE_REVISION_REJECTED`), revocación (`DEVICE_REVOKED`), entidad/clave incorrecta (`CROSS_ENTITY_DEVICE_MISMATCH`, `DEVICE_KEY_MISMATCH`), campos adicionales (`UNDECLARED_FIELD_REJECTED`, `DUPLICATE_JSON_KEY`), directivas remotas, secretos, firma manipulada y pausa global.
+
+### 8.4 Actualización controlada y vuelta atrás (rollback) a la versión anterior
+
+1. **Registro antes de actualizar (pinning):** conservar siempre el archivo `.tgz` de la versión aprobada anterior (p. ej. `1.0.0`), su `tarballSha256`, su `artifactSha256` y la lista firmada de revocaciones (`revocations.json` + `revocations.sig`).
+2. **Actualización a una nueva versión local (p. ej. `1.0.1`):**
+   - Construir u obtener el nuevo `.tgz` en un directorio temporal separado (nunca sobreescribir en sitio el directorio activo).
+   - Ejecutar `sha256sum -c checksums.sha256`, `verifyOpenSyncContractProvenance(...)` (incluyendo `revocations.json`) y `runOpenSyncConformanceSuite(...)` sobre los 16 vectores en aislamiento sin red.
+   - Promover el nuevo directorio solo si **todos** los controles pasan con cero fallas y `compatibleMajor === 1`.
+3. **Vuelta atrás (rollback) a la versión anterior aprobada:**
+   - Si una versión nueva presenta regresión o aparece revocada en `revocations.json` (`ARTIFACT_VERSION_REVOKED`), detener el reemplazo y restaurar el `.tgz` fijado de la versión anterior (`1.0.0`) en un directorio limpio.
+   - Re-verificar `sha256sum <tarball-anterior.tgz>` contra el hash registrado, `sha256sum -c checksums.sha256`, `verifyOpenSyncContractProvenance(...)` con la lista de revocaciones vigente (confirmando que la versión anterior sigue aprobada) y la suite `vectors/sequence.json`.
+   - Cambiar la referencia local del consumidor al directorio restaurado. Como el consumidor es exclusivamente de verificación sin estado financiero propio, el rollback no altera expedientes locales ni requiere migraciones.

@@ -424,7 +424,7 @@ export function matchStatementMovementsToBatchesAndObligations(
     runningAllocsByObl.set(alloc.obligationId, list);
   }
 
-  const initialReversedByAllocId = new Map<string, number>();
+  const reversedByAllocId = new Map<string, number>();
   const oblIndex = payableObligations.map((obl) => {
     const cn = cnByObl.get(obl.id) ?? 0;
     const netPayableClp = Math.max(0, obl.amountClp - cn);
@@ -433,10 +433,7 @@ export function matchStatementMovementsToBatchesAndObligations(
       postedAtById,
     );
     for (const [allocId, revAmt] of Object.entries(eff.reversedAmountByAllocationId)) {
-      initialReversedByAllocId.set(
-        allocId,
-        (initialReversedByAllocId.get(allocId) ?? 0) + revAmt,
-      );
+      reversedByAllocId.set(allocId, (reversedByAllocId.get(allocId) ?? 0) + revAmt);
     }
     return {
       obligation: obl,
@@ -449,18 +446,109 @@ export function matchStatementMovementsToBatchesAndObligations(
   });
   const oblById = new Map(oblIndex.map((x) => [x.obligation.id, x]));
 
+  // Track previously allocated multi-obligation grouped payments (e.g. `unique_supplier_grouped_payment`,
+  // `unique_batch_grouped_payment`, or human-assigned splits) and batch split allocations so
+  // returns—whether consolidated OR split into per-invoice folio refunds—consistently update
+  // `alreadyReturned` and `returnedBatchIds` in both single-run and multi-run execution.
+  interface GroupedPaymentGroup {
+    movementId: string;
+    totalAmountClp: number;
+    postedAtMs: number;
+    items: Array<{
+      allocId: string;
+      obligationId: string;
+      allocatedAmountClp: number;
+      batchId: string | null;
+    }>;
+    supplierRuts: Set<string>;
+    signature: string;
+    alreadyReturned: boolean;
+  }
+  const makeGroupSignature = (
+    items: ReadonlyArray<{ obligationId: string; amountClp: number }>,
+  ): string =>
+    items
+      .map((i) => `${i.obligationId}:${i.amountClp}`)
+      .sort()
+      .join('|');
+
+  const groupedPaymentMovements: GroupedPaymentGroup[] = [];
+  const splitAllocsByBatch = new Map<
+    string,
+    Array<{ id: string; allocatedAmountClp: number }>
+  >();
+  const returnedBatchIds = new Set<string>();
+
+  const refreshGroupedReturnStates = (): void => {
+    for (const g of groupedPaymentMovements) {
+      if (
+        !g.alreadyReturned &&
+        g.items.length >= 2 &&
+        g.items.every(
+          (i) => (reversedByAllocId.get(i.allocId) ?? 0) >= i.allocatedAmountClp - toleranceClp,
+        )
+      ) {
+        g.alreadyReturned = true;
+      }
+    }
+    for (const [bId, allocs] of splitAllocsByBatch.entries()) {
+      if (
+        !returnedBatchIds.has(bId) &&
+        allocs.length > 0 &&
+        allocs.every(
+          (a) => (reversedByAllocId.get(a.id) ?? 0) >= a.allocatedAmountClp - toleranceClp,
+        )
+      ) {
+        returnedBatchIds.add(bId);
+      }
+    }
+  };
+
+  const registerGroupedPaymentMovement = (
+    movementId: string,
+    postedAtMs: number,
+    items: Array<{
+      allocId: string;
+      obligationId: string;
+      allocatedAmountClp: number;
+      batchId: string | null;
+    }>,
+    alreadyReturned = false,
+  ): void => {
+    if (items.length < 2) return;
+    const totalAmountClp = items.reduce((s, i) => s + i.allocatedAmountClp, 0);
+    const supplierRuts = new Set(
+      items
+        .map((i) => oblById.get(i.obligationId)?.rut)
+        .filter((r): r is string => Boolean(r)),
+    );
+    const signature = makeGroupSignature(
+      items.map((i) => ({ obligationId: i.obligationId, amountClp: i.allocatedAmountClp })),
+    );
+    groupedPaymentMovements.push({
+      movementId,
+      totalAmountClp,
+      postedAtMs,
+      items,
+      supplierRuts,
+      signature,
+      alreadyReturned,
+    });
+  };
+
   let syntheticAllocSeq = 0;
   const applyProposalToOblIndex = (
     prop: ProposedStatementAllocation,
     mov: StatementMovementRecord,
-  ): void => {
-    if (!prop.obligationId) return;
+  ): string | null => {
+    if (!prop.obligationId) return null;
     const target = oblById.get(prop.obligationId);
-    if (!target) return;
+    if (!target) return null;
     syntheticAllocSeq += 1;
+    const allocId = `proposal:${syntheticAllocSeq}:${mov.id}`;
     const list = runningAllocsByObl.get(prop.obligationId) ?? [];
     list.push({
-      id: `proposal:${syntheticAllocSeq}:${mov.id}`,
+      id: allocId,
       movementId: prop.movementId,
       batchId: prop.batchId,
       allocationKind: prop.allocationKind,
@@ -473,6 +561,11 @@ export function matchStatementMovementsToBatchesAndObligations(
     const eff = computeEffectiveAllocationTotals(list, postedAtById);
     target.netPaidClp = eff.netPaidClp;
     target.remainingClp = Math.max(0, target.netPayableClp - eff.netPaidClp);
+    for (const a of list) {
+      reversedByAllocId.set(a.id, eff.reversedAmountByAllocationId[a.id] ?? 0);
+    }
+    refreshGroupedReturnStates();
+    return allocId;
   };
 
   // Map obligation -> all exported batches containing it (sorted newest-first)
@@ -514,54 +607,6 @@ export function matchStatementMovementsToBatchesAndObligations(
   const resolveBatchIdForMovement = (obligationId: string, postedAt: Date): string | null =>
     resolveBatchForMovement(obligationId, postedAt)?.batchId ?? null;
 
-  // Track previously allocated multi-obligation grouped payments (e.g. `unique_supplier_grouped_payment`
-  // or human-assigned splits) so returns of those grouped outflows can be reconciled or held for review
-  // even when the obligations were NOT exported together in one multi-item batch.
-  interface GroupedPaymentGroup {
-    movementId: string;
-    totalAmountClp: number;
-    postedAtMs: number;
-    items: Array<{ obligationId: string; allocatedAmountClp: number; batchId: string | null }>;
-    supplierRuts: Set<string>;
-    signature: string;
-    alreadyReturned: boolean;
-  }
-  const makeGroupSignature = (
-    items: ReadonlyArray<{ obligationId: string; amountClp: number }>,
-  ): string =>
-    items
-      .map((i) => `${i.obligationId}:${i.amountClp}`)
-      .sort()
-      .join('|');
-
-  const groupedPaymentMovements: GroupedPaymentGroup[] = [];
-  const registerGroupedPaymentMovement = (
-    movementId: string,
-    postedAtMs: number,
-    items: Array<{ obligationId: string; allocatedAmountClp: number; batchId: string | null }>,
-    alreadyReturned = false,
-  ): void => {
-    if (items.length < 2) return;
-    const totalAmountClp = items.reduce((s, i) => s + i.allocatedAmountClp, 0);
-    const supplierRuts = new Set(
-      items
-        .map((i) => oblById.get(i.obligationId)?.rut)
-        .filter((r): r is string => Boolean(r)),
-    );
-    const signature = makeGroupSignature(
-      items.map((i) => ({ obligationId: i.obligationId, amountClp: i.allocatedAmountClp })),
-    );
-    groupedPaymentMovements.push({
-      movementId,
-      totalAmountClp,
-      postedAtMs,
-      items,
-      supplierRuts,
-      signature,
-      alreadyReturned,
-    });
-  };
-
   {
     const existingGroupedByMov = new Map<
       string,
@@ -576,6 +621,11 @@ export function matchStatementMovementsToBatchesAndObligations(
       }
     >();
     for (const alloc of input.existingAllocations) {
+      if (alloc.batchId && alloc.allocationKind === 'grouped_payment_split') {
+        const list = splitAllocsByBatch.get(alloc.batchId) ?? [];
+        list.push({ id: alloc.id, allocatedAmountClp: alloc.allocatedAmountClp });
+        splitAllocsByBatch.set(alloc.batchId, list);
+      }
       if (!alloc.movementId || !alloc.obligationId) continue;
       const isGroupedSplit =
         alloc.allocationKind === 'grouped_payment_split' ||
@@ -594,47 +644,9 @@ export function matchStatementMovementsToBatchesAndObligations(
       existingGroupedByMov.set(alloc.movementId, existing);
     }
     for (const [movId, g] of existingGroupedByMov.entries()) {
-      const wasFullyReversed =
-        g.items.length >= 2 &&
-        g.items.every(
-          (i) => (initialReversedByAllocId.get(i.allocId) ?? 0) >= i.allocatedAmountClp - toleranceClp,
-        );
-      registerGroupedPaymentMovement(
-        movId,
-        g.postedAtMs,
-        g.items.map(({ obligationId, allocatedAmountClp, batchId }) => ({
-          obligationId,
-          allocatedAmountClp,
-          batchId,
-        })),
-        wasFullyReversed,
-      );
+      registerGroupedPaymentMovement(movId, g.postedAtMs, g.items);
     }
-  }
-
-  // Reconstruct which already-allocated grouped batches were fully returned/reversed
-  // so non-returned paid batches compete with newly exported same-total batches while
-  // fully returned batches never block a legitimate retry batch.
-  const returnedBatchIds = new Set<string>();
-  {
-    const splitAllocsByBatch = new Map<string, PersistedAllocationRecord[]>();
-    for (const alloc of input.existingAllocations) {
-      if (alloc.batchId && alloc.allocationKind === 'grouped_payment_split') {
-        const list = splitAllocsByBatch.get(alloc.batchId) ?? [];
-        list.push(alloc);
-        splitAllocsByBatch.set(alloc.batchId, list);
-      }
-    }
-    for (const [bId, allocs] of splitAllocsByBatch.entries()) {
-      if (
-        allocs.length > 0 &&
-        allocs.every(
-          (a) => (initialReversedByAllocId.get(a.id) ?? 0) >= a.allocatedAmountClp - toleranceClp,
-        )
-      ) {
-        returnedBatchIds.add(bId);
-      }
-    }
+    refreshGroupedReturnStates();
   }
 
   const proposals: ProposedStatementAllocation[] = [];
@@ -926,9 +938,10 @@ export function matchStatementMovementsToBatchesAndObligations(
               : 'AMBIGUOUS_REFUND_REQUIRES_HUMAN_REVIEW',
         });
       } else if (!txFolio) {
-        // Plausible partial return/rejection without folio:
-        // e.g. a 40-CLP return naming a supplier whose paid/exported invoice is 100 CLP, or a
-        // grouped return inflow smaller than an exported multi-item batch or supplier-grouped payment.
+        // Plausible partial OR consolidated return/rejection without folio:
+        //  - partial return (e.g. 40 CLP against a paid 100-CLP invoice or grouped payment), OR
+        //  - consolidated return of separately allocated payments for the same supplier
+        //    (e.g. 40-CLP + 60-CLP separate outflows receiving one 100-CLP return without folio).
         // Hold for human review instead of silently dropping the return and leaving obligations `paid`.
         const matchingGroupedPartialIds = groupedPaymentMovements
           .filter(
@@ -940,31 +953,42 @@ export function matchStatementMovementsToBatchesAndObligations(
           )
           .flatMap((g) => g.items.map((i) => i.obligationId));
 
+        let supplierReturnHoldIds: string[] = [];
+        if (txRut) {
+          const supplierReturnable = oblIndex.filter(
+            (o) =>
+              o.rut === txRut &&
+              isChronologicallyEligibleForReturn(o, mov.postedAt) &&
+              (o.netPaidClp > 0 || batchesByObl.has(o.obligation.id)),
+          );
+          const combinedReturnableClp = supplierReturnable.reduce(
+            (sum, o) =>
+              sum + Math.max(o.netPaidClp, batchesByObl.has(o.obligation.id) ? o.netPayableClp : 0),
+            0,
+          );
+          if (
+            supplierReturnable.length > 0 &&
+            combinedReturnableClp >= mov.amountClp - toleranceClp
+          ) {
+            supplierReturnHoldIds = supplierReturnable.map((o) => o.obligation.id);
+          }
+        }
+
         const partialReturnOblIds = Array.from(
           new Set([
             ...matchingGroupedPartialIds,
-            ...(txRut
-              ? oblIndex
+            ...supplierReturnHoldIds,
+            ...(!txRut && GROUPED_BATCH_RE.test(mov.description)
+              ? sortedBatches
                   .filter(
-                    (o) =>
-                      o.rut === txRut &&
-                      isChronologicallyEligibleForReturn(o, mov.postedAt) &&
-                      (o.netPaidClp > mov.amountClp + toleranceClp ||
-                        (batchesByObl.has(o.obligation.id) &&
-                          o.netPayableClp > mov.amountClp + toleranceClp)),
+                    (b) =>
+                      b.currency === mov.currency &&
+                      b.items.length >= 2 &&
+                      b.totalAmountClp > mov.amountClp + toleranceClp &&
+                      mov.postedAt.getTime() >= b.recordedAt.getTime() - 2 * 24 * 60 * 60 * 1000,
                   )
-                  .map((o) => o.obligation.id)
-              : GROUPED_BATCH_RE.test(mov.description)
-                ? sortedBatches
-                    .filter(
-                      (b) =>
-                        b.currency === mov.currency &&
-                        b.items.length >= 2 &&
-                        b.totalAmountClp > mov.amountClp + toleranceClp &&
-                        mov.postedAt.getTime() >= b.recordedAt.getTime() - 2 * 24 * 60 * 60 * 1000,
-                    )
-                    .flatMap((b) => b.items.map((i) => i.obligationId))
-                : []),
+                  .flatMap((b) => b.items.map((i) => i.obligationId))
+              : []),
           ]),
         ).sort();
 
@@ -1246,6 +1270,12 @@ export function matchStatementMovementsToBatchesAndObligations(
       ) {
         const batch = batchCandidates[0]!;
         allocatedBatchIds.add(batch.batchId);
+        const batchGroupItems: Array<{
+          allocId: string;
+          obligationId: string;
+          allocatedAmountClp: number;
+          batchId: string | null;
+        }> = [];
         for (const item of batch.items) {
           const prop: ProposedStatementAllocation = {
             movementId: mov.id,
@@ -1259,17 +1289,20 @@ export function matchStatementMovementsToBatchesAndObligations(
             causeCode: 'MATCHED_BY_UNIQUE_GROUPED_BATCH_TOTAL',
           };
           proposals.push(prop);
-          applyProposalToOblIndex(prop, mov);
+          const allocId = applyProposalToOblIndex(prop, mov);
+          if (allocId) {
+            batchGroupItems.push({
+              allocId,
+              obligationId: item.obligationId,
+              allocatedAmountClp: item.netAmountClp,
+              batchId: batch.batchId,
+            });
+            const bList = splitAllocsByBatch.get(batch.batchId) ?? [];
+            bList.push({ id: allocId, allocatedAmountClp: item.netAmountClp });
+            splitAllocsByBatch.set(batch.batchId, bList);
+          }
         }
-        registerGroupedPaymentMovement(
-          mov.id,
-          mov.postedAt.getTime(),
-          batch.items.map((i) => ({
-            obligationId: i.obligationId,
-            allocatedAmountClp: i.netAmountClp,
-            batchId: batch.batchId,
-          })),
-        );
+        registerGroupedPaymentMovement(mov.id, mov.postedAt.getTime(), batchGroupItems);
         continue;
       }
 
@@ -1463,6 +1496,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         if (!subsetResult.searchTruncated && subsetResult.subsets.length === 1) {
           const subset = subsetResult.subsets[0]!;
           const splitItems: Array<{
+            allocId: string;
             obligationId: string;
             allocatedAmountClp: number;
             batchId: string | null;
@@ -1481,12 +1515,20 @@ export function matchStatementMovementsToBatchesAndObligations(
               causeCode: 'MATCHED_BY_UNIQUE_SUPPLIER_GROUPED_SUM',
             };
             proposals.push(prop);
-            applyProposalToOblIndex(prop, mov);
-            splitItems.push({
-              obligationId: item.obligationId,
-              allocatedAmountClp: item.remainingClp,
-              batchId: itemBatchId,
-            });
+            const allocId = applyProposalToOblIndex(prop, mov);
+            if (allocId) {
+              splitItems.push({
+                allocId,
+                obligationId: item.obligationId,
+                allocatedAmountClp: item.remainingClp,
+                batchId: itemBatchId,
+              });
+              if (itemBatchId) {
+                const bList = splitAllocsByBatch.get(itemBatchId) ?? [];
+                bList.push({ id: allocId, allocatedAmountClp: item.remainingClp });
+                splitAllocsByBatch.set(itemBatchId, bList);
+              }
+            }
           }
           registerGroupedPaymentMovement(mov.id, mov.postedAt.getTime(), splitItems);
           continue;

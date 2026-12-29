@@ -2442,4 +2442,113 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(retryProps).toHaveLength(2);
     expect(retryProps.every((p) => p.allocationKind === 'grouped_payment_split')).toBe(true);
   });
+
+  it('refreshes grouped-payment returned state when reversed via separate per-invoice folio refunds in the same run', () => {
+    const oblA = makeObligation({ id: 'obl-pir-a', folio: '9871', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-pir-b', folio: '9872', issuerRut: '76111222-8', amountClp: 60_000 });
+    const batch1: ExportedBatchForReconciliation = {
+      batchId: 'batch-pir-1',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-pir-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-pir-b', netAmountClp: 60_000 },
+      ],
+    };
+
+    const movPay = makeMovement({
+      id: 'mov-pir-pay',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Pago nomina proveedor',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movRetA = makeMovement({
+      id: 'mov-pir-ret-a',
+      direction: 'inflow',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9871',
+      description: 'Devolucion Factura 9871',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+    const movRetB = makeMovement({
+      id: 'mov-pir-ret-b',
+      direction: 'inflow',
+      amountClp: 60_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9872',
+      description: 'Devolucion Factura 9872',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+    const movRetry = makeMovement({
+      id: 'mov-pir-retry',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia reintento proveedor',
+      postedAt: T3,
+      recordedAt: T3,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batch1],
+      existingAllocations: [],
+      newMovements: [movPay, movRetA, movRetB, movRetry],
+    });
+
+    const retryProps = props.filter((p) => p.movementId === 'mov-pir-retry');
+    expect(retryProps).toHaveLength(2);
+    expect(retryProps.every((p) => p.allocationKind === 'grouped_payment_split')).toBe(true);
+  });
+
+  it('holds a consolidated 100-CLP return without folio when same-supplier 40-CLP and 60-CLP invoices were paid via separate outflows', () => {
+    const oblA = makeObligation({ id: 'obl-crsep-a', folio: '9881', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-crsep-b', folio: '9882', issuerRut: '76111222-8', amountClp: 60_000 });
+    const movPayA = makeMovement({
+      id: 'mov-crsep-a',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9881',
+      description: 'TEF Factura 9881',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movPayB = makeMovement({
+      id: 'mov-crsep-b',
+      amountClp: 60_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9882',
+      description: 'TEF Factura 9882',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movConsolidatedRet = makeMovement({
+      id: 'mov-crsep-ret100',
+      direction: 'inflow',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Devolucion consolidada proveedor sin referencia',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movPayA, movPayB, movConsolidatedRet],
+    });
+
+    const retProps = props.filter((p) => p.movementId === 'mov-crsep-ret100');
+    expect(retProps).toHaveLength(1);
+    expect(retProps[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(retProps[0]!.candidateObligationIds).toEqual(['obl-crsep-a', 'obl-crsep-b']);
+  });
 });

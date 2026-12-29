@@ -21,6 +21,7 @@ import {
  *      confirmed cession evidence                                  -> rojo     / cedida
  *   3. C3 exception | active `mark_duplicate` | C2
  *      DUPLICATE_PAYMENT_DETECTED / OVERPAYMENT_IGNORING_CREDIT_NOTE -> rojo   / duplicada
+ *      (a mere economic candidate paid for its exact net goes on to rule 5)
  *   4. C4 CREDIT_NOTE_INOPONIBLE_LEY_19983                         -> rojo     / nota_credito
  *   5. matched confirmed bank outflows >= netPayable (> 0)         -> gris     / pagada
  *      (derived from `bank_tx` evidence, NEVER from the C2 verdict, so a later
@@ -366,7 +367,15 @@ export function evaluatePaymentReadiness(
         : 'OVERPAYMENT_IGNORING_CREDIT_NOTE',
     );
   }
-  if (dupBlockers.length > 0) {
+  // Looking like another invoice says nothing about one already paid exactly:
+  // the unpaid twin keeps the duplicate alert while the exact-net paid invoice reads `pagada`.
+  const isPaidCandidate =
+    dupBlockers.length === 1 &&
+    c3?.result === 'exception' &&
+    c3.reasonCode === 'ECONOMIC_DUPLICATE_CANDIDATE' &&
+    paidClp > 0 &&
+    paidClp === netPayableClp;
+  if (dupBlockers.length > 0 && !isPaidCandidate) {
     return build('duplicada', dupBlockers, 'review_duplicate');
   }
 

@@ -888,4 +888,90 @@ describe('sniffFinancialFile — precedence, fail-closed rejections and cross-RU
       FILE_FORMAT_COMPATIBILITY_MATRIX.some((entry) => entry.id === 'sii_rpetc_txt_deudor_unfiltered'),
     ).toBe(true);
   });
+
+  describe('bank CSV heading holder RUT (unlabeled and leading-zero RUTs)', () => {
+    const makeBankCsv = (headingLine: string) =>
+      [
+        headingLine,
+        'Fecha;Detalle Movimiento;Cheque o Cargo;Deposito o Abono;Saldo',
+        `23/11/2026;PAGO:PROVEEDOR ${OTHER_COMPANY_RUT};3640;0;31965`,
+        '25/11/2026;DEPOSITO EN EFECTIVO;0;20000;51965',
+      ].join('\r\n');
+
+    it('accepts unlabeled leading-zero RUT matching the active company and refuses another company on both sniff and detect helpers', () => {
+      const ownCsv = makeBankCsv(`EMPRESA EJEMPLO SpA (0${EXPECTED_ENTITY_RUT}) cta:000012345678`);
+      expect(
+        sniffFinancialFile({
+          filename: 'cartola.xls',
+          contentText: ownCsv,
+          expectedEntityRut: EXPECTED_ENTITY_RUT,
+        }),
+      ).toMatchObject({
+        kind: 'bank_csv',
+        detectedHolderRut: EXPECTED_ENTITY_RUT,
+        crossRutMismatch: null,
+      });
+      expect(
+        detectBankStatementEntityMismatch({
+          filename: 'cartola.xls',
+          contentText: ownCsv,
+          expectedEntityRut: EXPECTED_ENTITY_RUT,
+        }),
+      ).toBeNull();
+
+      const otherCsv = makeBankCsv(`OTRA EMPRESA SpA (0${OTHER_COMPANY_RUT}) cta:000012345678`);
+      expect(
+        sniffFinancialFile({
+          filename: 'cartola.xls',
+          contentText: otherCsv,
+          expectedEntityRut: EXPECTED_ENTITY_RUT,
+        }).crossRutMismatch,
+      ).toEqual({
+        expectedRut: EXPECTED_ENTITY_RUT,
+        detectedRut: OTHER_COMPANY_RUT,
+      });
+      expect(
+        detectBankStatementEntityMismatch({
+          filename: 'cartola.xls',
+          contentText: otherCsv,
+          expectedEntityRut: EXPECTED_ENTITY_RUT,
+        }),
+      ).toEqual({
+        expectedRut: EXPECTED_ENTITY_RUT,
+        detectedRut: OTHER_COMPANY_RUT,
+      });
+    });
+
+    it('accepts when multiple heading RUTs include the active company and ignores dated movement lines above columns', () => {
+      const multiCsv = makeBankCsv(
+        `EMPRESA EJEMPLO SpA (0${OTHER_COMPANY_RUT}) (0${EXPECTED_ENTITY_RUT})`,
+      );
+      expect(
+        sniffFinancialFile({ contentText: multiCsv, expectedEntityRut: EXPECTED_ENTITY_RUT })
+          .crossRutMismatch,
+      ).toBeNull();
+      expect(
+        detectBankStatementEntityMismatch({
+          contentText: multiCsv,
+          expectedEntityRut: EXPECTED_ENTITY_RUT,
+        }),
+      ).toBeNull();
+
+      const datedAbove = [
+        `22/11/2026;PAGO RUT ${OTHER_COMPANY_RUT};100`,
+        'Fecha;Descripción;Cargo;Abono',
+        '23/11/2026;TEF;100;',
+      ].join('\n');
+      expect(
+        sniffFinancialFile({ contentText: datedAbove, expectedEntityRut: EXPECTED_ENTITY_RUT })
+          .crossRutMismatch,
+      ).toBeNull();
+      expect(
+        detectBankStatementEntityMismatch({
+          contentText: datedAbove,
+          expectedEntityRut: EXPECTED_ENTITY_RUT,
+        }),
+      ).toBeNull();
+    });
+  });
 });

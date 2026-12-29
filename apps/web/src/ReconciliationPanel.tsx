@@ -524,11 +524,11 @@ export function ReconciliationPanel({
                 <label className="file-label">
                   <input
                     type="file"
-                    accept=".csv,.ofx,.qfx,.txt,text/csv,application/x-ofx"
+                    accept=".csv,.ofx,.qfx,.txt,.xls,text/csv,application/x-ofx"
                     className="file-input-hidden"
                     onChange={(e) => void handleFileChange(e)}
                   />
-                  Seleccionar archivo (.csv / .ofx / .qfx)
+                  Seleccionar archivo (.csv / .ofx / .qfx / .xls de texto)
                 </label>
 
                 <button

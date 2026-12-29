@@ -172,23 +172,43 @@ function sanitizeRow(row: Record<string, unknown>): SniffedSampleRow {
 
 function findValidRuts(text: string): string[] {
   const found: string[] = [];
-  for (const m of text.matchAll(/(?<![\d.])(\d{1,2}\.?\d{3}\.?\d{3}-[\dkK])(?![\dkK])/g)) {
+  for (const m of text.matchAll(/(?<![\d.])(0*\d{1,2}\.?\d{3}\.?\d{3}-[\dkK])(?![\dkK])/g)) {
     if (isValidRut(m[1]!)) found.push(normalizeRut(m[1]!));
   }
   return found;
 }
 
-/** Labeled holder RUTs in preamble lines: "RUT: 76.086.428-5", "Rut Titular; 76086428-5". */
+/** Labeled holder RUTs in preamble lines: "RUT: 76.086.428-5", "Rut Titular; 076086428-5". */
 function findLabeledHolderRuts(lines: readonly string[]): string[] {
   const found: string[] = [];
   const re =
-    /\b(?:r\.?u\.?t\.?)(?:\s+(?:del\s+)?(?:titular|empresa|cliente|contribuyente|receptor))?\s*[:;#,-]?\s*"?(\d{1,2}\.?\d{3}\.?\d{3}-?[\dkK])\b/gi;
+    /\b(?:r\.?u\.?t\.?)(?:\s+(?:del\s+)?(?:titular|empresa|cliente|contribuyente|receptor))?\s*[:;#,-]?\s*"?(0*\d{1,2}\.?\d{3}\.?\d{3}-?[\dkK])\b/gi;
   for (const line of lines) {
     for (const m of line.matchAll(re)) {
       if (isValidRut(m[1]!)) found.push(normalizeRut(m[1]!));
     }
   }
   return found;
+}
+
+/** "10/12/2026", "2026-12-10" or "10/12" at the start of a line; a RUT or account number is not one. */
+const STARTS_WITH_DATE =
+  /^[\s;,"]*(?:\d{4}[/.-]\d{1,2}[/.-]\d{1,2}|\d{1,2}[/.-]\d{1,2}(?:[/.-]\d{2,4})?)(?![\d/.-])/;
+
+/**
+ * Extracts holder RUT candidates from bank CSV heading lines above the column header.
+ * Banks often print the holder RUT without a "RUT:" label (including leading zeros such as `(076086428-5)`).
+ * Dated lines above the columns are movements whose RUT belongs to a supplier, never the account holder.
+ * If multiple heading RUTs appear and one matches `expectedEntityRut`, returns `[expectedRut]`.
+ */
+function findBankHeadingHolderRuts(
+  preamble: readonly string[],
+  expectedEntityRut: string | null | undefined,
+): string[] {
+  const expectedRut = safeNormalizeRut(expectedEntityRut ?? undefined);
+  const heading = preamble.filter((line) => !STARTS_WITH_DATE.test(line));
+  const named = [...findLabeledHolderRuts(heading), ...heading.flatMap(findValidRuts)];
+  return expectedRut && named.includes(expectedRut) ? [expectedRut] : named;
 }
 
 interface CsvClassification {
@@ -334,7 +354,7 @@ export function detectBankStatementEntityMismatch(input: {
     const lines = splitNonEmptyLines(input.contentText.replace(/^\uFEFF/, ''));
     const header = locateBankCsvHeader(lines);
     const preamble = header ? lines.slice(0, header.headerIdx) : lines.slice(0, Math.min(lines.length, 15));
-    candidates.push(...findLabeledHolderRuts(preamble));
+    candidates.push(...findBankHeadingHolderRuts(preamble, input.expectedEntityRut));
   }
   return resolveCrossRutMismatch(candidates, input.expectedEntityRut).crossRutMismatch;
 }
@@ -562,7 +582,11 @@ export function sniffFinancialFile(input: SniffFinancialFileInput): SniffedFinan
     return reject('unknown', 'UNRECOGNIZED_FORMAT', GUIDANCE.UNRECOGNIZED_FORMAT);
   }
   const preamble = lines.slice(0, csv.headerIdx);
-  holderCandidates.push(...findLabeledHolderRuts(preamble));
+  if (csv.kind === 'bank_csv') {
+    holderCandidates.push(...findBankHeadingHolderRuts(preamble, input.expectedEntityRut));
+  } else {
+    holderCandidates.push(...findLabeledHolderRuts(preamble));
+  }
 
   if (csv.kind === 'rcv_ventas') {
     return reject('unsupported', 'RCV_VENTAS_NOT_SUPPORTED', GUIDANCE.RCV_VENTAS_NOT_SUPPORTED);

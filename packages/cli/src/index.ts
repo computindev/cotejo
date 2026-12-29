@@ -746,7 +746,7 @@ function serializeCheckFile(
 
   try {
     if (effectiveKind === 'rcv') {
-      const parsed = parseSiiRcvCsv(content);
+      const parsed = parseSiiRcvCsv(content, { filename: path.basename(filePath) });
       if (parsed.error) {
         throw new CliError('PARSE_ERROR', parsed.error.guidanceEs);
       }

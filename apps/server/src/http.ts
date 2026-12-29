@@ -29,7 +29,11 @@ export function decisionFailure(err: unknown): {
   body: { error: string; detail?: string };
 } {
   const detail = err instanceof Error ? err.message : String(err);
-  for (const error of ['STALE_ASSESSMENT_CAS', 'APPROVAL_REQUIRES_FRESH_CLEAN']) {
+  for (const error of [
+    'STALE_ASSESSMENT_CAS',
+    'APPROVAL_REQUIRES_FRESH_CLEAN',
+    'APPROVAL_BLOCKED',
+  ]) {
     if (detail.includes(error)) return { status: 409, body: { error, detail } };
   }
   if (detail.includes('duplicate key') || detail.includes('idempotency_key')) {

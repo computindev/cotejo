@@ -2,7 +2,7 @@
 // coverage, CAS decision approval & late-cession invalidation state machine.
 //
 // Mirrors:
-//   - packages/core/src/evaluate-cession.ts
+//   - packages/core/src/evaluate-cession.ts and rpetc-coverage.ts
 //   - packages/db/src/bitemporal-repo.ts (CAS + advisory lock + append-only events)
 //   - packages/db/test/bitemporal-rls.integration.test.ts (Anchor Test)
 
@@ -10,6 +10,7 @@ let clock = 0; // bounded discrete ticks: 0..3
 let snapshotSeq = 0; // monotonic ingestion sequence (bounded <= 3)
 let snapshotStatus = 'none'; // 'none' | 'partial' | 'complete'
 let snapshotValidUntil = 0;
+let snapshotCoversIssueDate = false; // do the files reach back to the invoice's issue date?
 let cessionEffectiveAt = 0; // 0 = none
 let cessionRecordedAt = 0; // 0 = none
 
@@ -55,6 +56,17 @@ export const ingestCompleteSnapshot = () => {
     snapshotSeq = snapshotSeq + 1;
     snapshotStatus = 'complete';
     snapshotValidUntil = clock + 1;
+    snapshotCoversIssueDate = true;
+  }
+};
+
+/** A complete file for some months only (the SII exports one month per query). */
+export const ingestCompleteSnapshotWithGap = () => {
+  if (clock >= 1 && clock < 3 && snapshotSeq < 3) {
+    snapshotSeq = snapshotSeq + 1;
+    snapshotStatus = 'complete';
+    snapshotValidUntil = clock + 1;
+    snapshotCoversIssueDate = false;
   }
 };
 
@@ -82,7 +94,11 @@ export const evaluateControl = () => {
     if (decisionStatus === 'active' && decisionAssessmentAt <= cessionRecordedAt) {
       decisionStatus = 'superseded_by_recheck';
     }
-  } else if (snapshotStatus === 'complete' && snapshotValidUntil >= clock) {
+  } else if (
+    snapshotStatus === 'complete' &&
+    snapshotValidUntil >= clock &&
+    snapshotCoversIssueDate
+  ) {
     nextResult = 'clean';
     nextValidUntil = snapshotValidUntil;
     backedByComplete = true;
@@ -136,6 +152,7 @@ export const upToDateCleanMatchesCurrentTruth = () =>
     assessmentRecordedAt === clock
   ) ||
   (snapshotStatus === 'complete' &&
+    snapshotCoversIssueDate &&
     cleanValidUntil >= clock &&
     cessionRecordedAt === 0);
 

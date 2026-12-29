@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { buildDecisionIdempotencyKey, submitHumanDecision, type DecisionAction } from '../api';
 import type { SemaforoItem } from '../cockpit-api';
-import { LIGHT_COPY, STATE_COPY, describeError, formatClp, formatWhen } from '../copy-es';
+import { LIGHT_COPY, STATE_COPY, describeError, formatClp, formatDay, formatWhen } from '../copy-es';
 import { ShareApproval } from '../revisar/ShareApproval';
 
 /** Same states the server accepts for an approval link. */
@@ -66,6 +66,24 @@ export function InvoiceCard({ item, companyName, canDecide, onInspect, onAsk }: 
           <> Vigente hasta {formatWhen(readiness.validUntil)}.</>
         )}
       </p>
+
+      {readiness.light === 'verde' && item.cessionSources.length > 0 && (
+        <details className="tech-details">
+          <summary>¿Qué archivos lo respaldan?</summary>
+          <ul>
+            {item.cessionSources.map((source) => (
+              <li key={source.snapshotId}>
+                Cesiones del SII
+                {source.from && source.to
+                  ? ` del ${formatDay(source.from)} al ${formatDay(source.to)}`
+                  : ''}
+                . Descargado el {formatWhen(source.downloadedAt)}
+                {source.recordedBy ? `, subido por ${source.recordedBy}` : ''}.
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
 
       <div className="button-row">
         {approvable && canDecide && (

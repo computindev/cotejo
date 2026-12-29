@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  evaluateReplacementBatchExportGate,
   FOUR_FILE_CYCLES_SCHEMA_VERSION,
   loadAndVerifyFourFileCyclesBundle,
   runFourSyntheticFileCyclesOffline,
@@ -78,5 +79,76 @@ describe('Four Synthetic File Cycles — Offline Deterministic Verifier (Issue #
     expect(run1.cycle4Subchecks.isBankConfirmation).toBe(false);
     expect(run1.cycle4Subchecks.bankConfirmationStatus).toBe('not_confirmed_by_bank');
     expect(run1.cycle4Subchecks.folio8041ExcludedFromCsv).toBe(true);
+  });
+
+  it('enforces evaluateReplacementBatchExportGate with zero CSV bytes until the exact replacement revision is approved', () => {
+    const now = new Date('2026-12-28T14:07:00.000Z');
+    const cleanCandidates = [
+      {
+        obligationId: '11111111-1111-4111-8111-111111111111',
+        issuerRut: '76555444-6',
+        issuerName: 'Proveedor Sintetico Austral SpA',
+        documentType: 'dte_33' as const,
+        folio: '8001',
+        amountClp: 415_000,
+        latestAssessment: {
+          id: '22222222-2222-4222-8222-222222222222',
+          result: 'clean' as const,
+          reasonCode: 'NO_CESSION_WITH_COMPLETE_SNAPSHOT',
+          cleanValidUntil: new Date('2026-12-29T12:00:00.000Z'),
+        },
+        latestDecision: {
+          id: '33333333-3333-4333-8333-333333333333',
+          action: 'approve_for_payment' as const,
+          status: 'active' as const,
+        },
+      },
+    ];
+
+    const unapproved = evaluateReplacementBatchExportGate({
+      currentBatchRevisionId: 'batch_new_30',
+      proposal: {
+        previousBatchRevisionId: 'batch_old_31',
+        proposedBatchRevisionId: 'batch_new_30',
+        status: 'proposed',
+        approvedBatchRevisionId: null,
+      },
+      candidates: cleanCandidates,
+      evaluatedAt: now,
+    });
+    expect(unapproved.ok).toBe(false);
+    expect(unapproved.error).toBe('BATCH_REVISION_REQUIRES_NEW_APPROVAL');
+    expect(unapproved.csv).toBeNull();
+
+    const staleRevisionApproval = evaluateReplacementBatchExportGate({
+      currentBatchRevisionId: 'batch_new_30',
+      proposal: {
+        previousBatchRevisionId: 'batch_old_31',
+        proposedBatchRevisionId: 'batch_new_30',
+        status: 'approved',
+        approvedBatchRevisionId: 'batch_old_31',
+      },
+      candidates: cleanCandidates,
+      evaluatedAt: now,
+    });
+    expect(staleRevisionApproval.ok).toBe(false);
+    expect(staleRevisionApproval.error).toBe('BATCH_REVISION_REQUIRES_NEW_APPROVAL');
+    expect(staleRevisionApproval.csv).toBeNull();
+
+    const explicitlyApproved = evaluateReplacementBatchExportGate({
+      currentBatchRevisionId: 'batch_new_30',
+      proposal: {
+        previousBatchRevisionId: 'batch_old_31',
+        proposedBatchRevisionId: 'batch_new_30',
+        status: 'approved',
+        approvedBatchRevisionId: 'batch_new_30',
+      },
+      candidates: cleanCandidates,
+      evaluatedAt: now,
+    });
+    expect(explicitlyApproved.ok).toBe(true);
+    expect(explicitlyApproved.exportedCount).toBe(1);
+    expect(explicitlyApproved.totalAmountClp).toBe(415_000);
+    expect(explicitlyApproved.csv).toContain(';8001;');
   });
 });

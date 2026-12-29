@@ -145,6 +145,73 @@ export interface FourFileCyclesRunReport {
   ];
 }
 
+export interface ReplacementBatchProposal {
+  readonly previousBatchRevisionId: string;
+  readonly proposedBatchRevisionId: string;
+  readonly status: 'proposed' | 'approved';
+  readonly approvedBatchRevisionId: string | null;
+}
+
+export type ReplacementBatchExportGateResult =
+  | {
+      readonly ok: false;
+      readonly error: 'BATCH_REVISION_REQUIRES_NEW_APPROVAL' | 'PAYMENT_BATCH_BLOCKED';
+      readonly csv: null;
+      readonly exportedCount: 0;
+      readonly totalAmountClp: 0;
+    }
+  | {
+      readonly ok: true;
+      readonly error: null;
+      readonly csv: string;
+      readonly exportedCount: number;
+      readonly totalAmountClp: number;
+    };
+
+/**
+ * Mirrors the server's replacement-proposal approval gate (`batch-routes.ts`):
+ * refuses to emit ANY CSV bytes for a replacement batch revision unless the proposal has
+ * been explicitly approved for the exact current `currentBatchRevisionId`, and only then
+ * delegates to `buildPaymentBatchCsv`.
+ */
+export function evaluateReplacementBatchExportGate(input: {
+  readonly currentBatchRevisionId: string | null;
+  readonly proposal: ReplacementBatchProposal;
+  readonly candidates: readonly PaymentBatchCandidate[];
+  readonly evaluatedAt: Date;
+}): ReplacementBatchExportGateResult {
+  if (
+    input.currentBatchRevisionId === null ||
+    input.proposal.status !== 'approved' ||
+    input.proposal.approvedBatchRevisionId !== input.currentBatchRevisionId
+  ) {
+    return {
+      ok: false,
+      error: 'BATCH_REVISION_REQUIRES_NEW_APPROVAL',
+      csv: null,
+      exportedCount: 0,
+      totalAmountClp: 0,
+    };
+  }
+  const res = buildPaymentBatchCsv(input.candidates, input.evaluatedAt);
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: 'PAYMENT_BATCH_BLOCKED',
+      csv: null,
+      exportedCount: 0,
+      totalAmountClp: 0,
+    };
+  }
+  return {
+    ok: true,
+    error: null,
+    csv: res.csv,
+    exportedCount: res.exportedCount,
+    totalAmountClp: res.totalAmountClp,
+  };
+}
+
 function sha256Hex(raw: string): string {
   return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
 }
@@ -712,10 +779,19 @@ export function runFourSyntheticFileCyclesOffline(
   );
   const replacement30Obls = obligations.filter((o) => Number(o.folio) <= 8030);
   const proposed30BatchRevisionId = eval3.readyBatchRevisionId;
-  // Exporting the 30-invoice replacement with stale Cycle 1 batch revision approval MUST fail closed
-  const staleBatchApprovalMatches =
-    proposed30BatchRevisionId !== null &&
-    proposed30BatchRevisionId === eval1.readyBatchRevisionId;
+  // Exercise the actual replacement-approval export gate with the unapproved proposal (and stale rev31)
+  const replacementProposal: ReplacementBatchProposal = {
+    previousBatchRevisionId: eval1.readyBatchRevisionId ?? '',
+    proposedBatchRevisionId: proposed30BatchRevisionId ?? '',
+    status: 'proposed',
+    approvedBatchRevisionId: null,
+  };
+  const unapproved30Gate = evaluateReplacementBatchExportGate({
+    currentBatchRevisionId: proposed30BatchRevisionId,
+    proposal: replacementProposal,
+    candidates: toBatchCandidates(replacement30Obls, eval3, decisions1),
+    evaluatedAt: t3,
+  });
 
   const cycle3Report: CycleOutcomeReport = {
     cycle: 3,
@@ -727,11 +803,14 @@ export function runFourSyntheticFileCyclesOffline(
     approvedReadyClp: eval3.summary.approvedReadyClp,
     entityRevisionId: eval3.entityRevisionId,
     readyBatchRevisionId: proposed30BatchRevisionId,
-    exportAllowed: false,
-    exportedCsvRowCount: 0,
-    exportedTotalClp: 0,
-    exportedCsvSha256: null,
-    causes: [c1_8041.reasonCode, 'BATCH_REVISION_REQUIRES_NEW_APPROVAL'],
+    exportAllowed: csv3Obsolete31.ok || unapproved30Gate.ok,
+    exportedCsvRowCount: unapproved30Gate.exportedCount,
+    exportedTotalClp: unapproved30Gate.totalAmountClp,
+    exportedCsvSha256: unapproved30Gate.ok ? sha256Hex(unapproved30Gate.csv) : null,
+    causes: [
+      c1_8041.reasonCode,
+      unapproved30Gate.ok ? 'UNEXPECTED_EXPORT_ALLOWED' : unapproved30Gate.error,
+    ],
     provenance: [
       {
         source: 'sii_rpetc',
@@ -772,10 +851,18 @@ export function runFourSyntheticFileCyclesOffline(
     decisionsByObl: decisions4,
     bankSnapshotPartial: bank4Partial,
   });
-  const csv4 = buildPaymentBatchCsv(
-    toBatchCandidates(replacement30Obls, eval4, decisions4),
-    t4,
-  );
+  const approvedReplacementProposal: ReplacementBatchProposal = {
+    previousBatchRevisionId: eval1.readyBatchRevisionId ?? '',
+    proposedBatchRevisionId: eval4.readyBatchRevisionId ?? '',
+    status: 'approved',
+    approvedBatchRevisionId: eval4.readyBatchRevisionId,
+  };
+  const csv4 = evaluateReplacementBatchExportGate({
+    currentBatchRevisionId: eval4.readyBatchRevisionId,
+    proposal: approvedReplacementProposal,
+    candidates: toBatchCandidates(replacement30Obls, eval4, decisions4),
+    evaluatedAt: t4,
+  });
 
   const cycle4Report: CycleOutcomeReport = {
     cycle: 4,
@@ -850,12 +937,15 @@ export function runFourSyntheticFileCyclesOffline(
       obsolete31BatchBlockedZeroBytes: !csv3Obsolete31.ok && csv3Obsolete31.csv === null,
       proposedReplacementCount: replacement30Obls.length,
       proposedReplacementClp: replacement30Obls.reduce((sum, o) => sum + o.amountClp, 0),
-      unapprovedReplacementBlockedZeroBytes: !staleBatchApprovalMatches,
+      unapprovedReplacementBlockedZeroBytes:
+        !unapproved30Gate.ok &&
+        unapproved30Gate.error === 'BATCH_REVISION_REQUIRES_NEW_APPROVAL' &&
+        unapproved30Gate.csv === null,
     },
     cycle4Subchecks: {
       isBankConfirmation: false,
       bankConfirmationStatus: 'not_confirmed_by_bank',
-      folio8041ExcludedFromCsv: csv4.ok && !csv4.csv.includes(',8041,'),
+      folio8041ExcludedFromCsv: csv4.ok && !csv4.csv.includes(';8041;'),
     },
     cycles: [cycle1Report, cycle2Report, cycle3Report, cycle4Report],
   };

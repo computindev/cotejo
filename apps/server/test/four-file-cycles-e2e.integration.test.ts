@@ -583,7 +583,7 @@ describe('Four Synthetic File Cycles E2E — Server + Web Read-Model + MCP Parit
     const batch30Id = export30Res.headers.get('x-cotejo-batch-id')!;
     const csv30 = await export30Res.text();
     expect(csv30.trim().split('\n')).toHaveLength(31);
-    expect(csv30).not.toContain(',8041,');
+    expect(csv30).not.toContain(';8041;');
 
     // Replay same export idempotencyKey + re-import files -> ZERO duplicate payment batches or obligations
     const replayExport30 = await req('/api/export/payment-batch', {

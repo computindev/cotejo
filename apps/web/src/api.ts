@@ -11,6 +11,7 @@ export type AppView =
   | 'reconciliation'
   | 'duplicates'
   | 'claim-window'
+  | 'cuenta'
   | 'policies'
   | 'keys';
 
@@ -117,6 +118,7 @@ export const AuditObligationSchema = z.object({
 
 export const AuditAssessmentSchema = z.object({
   id: z.string(),
+  controlKey: z.string().default('cl.sii.rpetc_cession'),
   result: ControlResultSchema,
   reasonCode: z.string(),
   summary: z.string(),
@@ -439,19 +441,19 @@ export function normalizeRutClient(raw: string): string {
 export function describePolicyReason(reason: string): string {
   switch (reason) {
     case 'CANNOT_SKIP_PROPOSE_STAGE':
-      return 'No se puede saltar desde shadow a enforce; la regla debe pasar primero por propose.';
+      return 'La regla tiene que proponer antes de ser de confianza.';
     case 'INSUFFICIENT_SHADOW_MATCHES':
     case 'INSUFFICIENT_SHADOW_EVIDENCE_FOR_PROPOSE':
-      return 'Evidencia insuficiente: se requiere al menos 1 coincidencia en shadow (shadowMatches ≥ 1) para promover a propose.';
+      return 'Le falta un acierto para empezar a proponer.';
     case 'INSUFFICIENT_SHADOW_EVIDENCE_FOR_ENFORCE':
-      return 'Evidencia insuficiente: se requieren al menos 2 coincidencias (shadowMatches ≥ 2) sin conflictos para promover a enforce.';
+      return 'Necesita 2 aciertos y ningún error para ser de confianza.';
     case 'SHADOW_CONFLICTS_PRESENT':
     case 'SHADOW_CONFLICTS_BLOCK_ENFORCE':
-      return 'Existen conflictos registrados (shadowConflicts > 0); resuelva o cree una nueva regla antes de promover.';
+      return 'La regla ya se equivocó. Archívala y crea una más precisa.';
     case 'ARCHIVED_RULE_IS_TERMINAL':
-      return 'Las reglas archivadas son terminales e inmutables; no admiten nuevas transiciones ni eventos.';
+      return 'Una regla archivada ya no se puede cambiar.';
     case 'POLICY_ALREADY_EXISTS':
-      return 'Ya existe una regla con ese ruleKey en esta entidad legal.';
+      return 'Esa regla ya existe.';
     case 'PROMOTED_TO_PROPOSE':
       return 'Regla promovida a modo propose.';
     case 'PROMOTED_TO_ENFORCE':
@@ -601,13 +603,15 @@ function domainPostInit(body: unknown): RequestInit {
   };
 }
 
-export async function fetchQueue(filter: 'exceptions' | 'all'): Promise<QueueItem[]> {
-  const qs = filter === 'exceptions' ? '?results=exception,missing_evidence' : '';
-  const res = await fetch(`/api/queue${qs}`, domainGetInit());
-  if (!res.ok) throw await parseApiError(res, 'Queue fetch failed');
-  const parsed = QueueResponseSchema.parse(await res.json());
-  return parsed.items;
+export const LIST_LIMIT = 500;
+
+async function getList<T>(path: string, schema: z.ZodType<T, z.ZodTypeDef, unknown>): Promise<T> {
+  const res = await fetch(path, domainGetInit());
+  if (!res.ok) throw await parseApiError(res, 'List fetch failed');
+  return schema.parse(await res.json());
 }
+
+export const fetchQueue = () => getList(`/api/queue?limit=${LIST_LIMIT}`, QueueResponseSchema);
 
 export async function submitHumanDecision(input: {
   obligationId: string;
@@ -1164,16 +1168,8 @@ export function summarizeReconciliationItems(items: readonly ReconciliationItem[
   };
 }
 
-export async function fetchReconciliation(
-  filter: 'exceptions' | 'all',
-): Promise<ReconciliationResponse> {
-  const qs = filter === 'exceptions' ? '?results=exception,missing_evidence' : '';
-  const res = await fetch(`/api/reconciliation${qs}`, domainGetInit());
-  if (!res.ok) {
-    throw await parseApiError(res, 'Reconciliation fetch failed');
-  }
-  return ReconciliationResponseSchema.parse(await res.json());
-}
+export const fetchReconciliation = () =>
+  getList('/api/reconciliation', ReconciliationResponseSchema);
 
 export async function ingestBankStatement(input: {
   format: BankStatementFormat;
@@ -1632,24 +1628,11 @@ export function summarizeDuplicateItems(
   };
 }
 
-export async function fetchDuplicates(
-  filter: 'exceptions' | 'all',
-  windowDays?: number,
-): Promise<DuplicatesResponse> {
-  const parts: string[] = [];
-  if (filter === 'exceptions') {
-    parts.push('results=exception,missing_evidence');
-  }
-  if (windowDays !== undefined && Number.isFinite(windowDays) && windowDays >= 0) {
-    parts.push(`windowDays=${encodeURIComponent(String(Math.floor(windowDays)))}`);
-  }
-  const qs = parts.length > 0 ? `?${parts.join('&')}` : '';
-  const res = await fetch(`/api/duplicates${qs}`, domainGetInit());
-  if (!res.ok) {
-    throw await parseApiError(res, 'Duplicates fetch failed');
-  }
-  return DuplicatesResponseSchema.parse(await res.json());
-}
+export const fetchDuplicates = (windowDays = 7) =>
+  getList(
+    `/api/duplicates?windowDays=${encodeURIComponent(String(Math.floor(windowDays)))}&limit=${LIST_LIMIT}`,
+    DuplicatesResponseSchema,
+  );
 
 export async function scanDuplicates(windowDays?: number): Promise<ScanDuplicatesResponse> {
   const payload =
@@ -1694,6 +1677,8 @@ export const ClaimWindowItemSchema = z.object({
   isCeded: z.boolean(),
   linkedCreditNoteCount: z.number().int().nonnegative(),
   latestAssessment: ClaimWindowAssessmentSummarySchema.nullable(),
+  /** Optional live verdict when returned by the server; falls back to `latestAssessment`. */
+  live: ClaimWindowAssessmentSummarySchema.pick({ result: true, reasonCode: true }).optional(),
 });
 export type ClaimWindowItem = z.infer<typeof ClaimWindowItemSchema>;
 
@@ -1889,16 +1874,8 @@ export function summarizeClaimWindowItems(
   };
 }
 
-export async function fetchClaimWindow(
-  filter: 'exceptions' | 'all',
-): Promise<ClaimWindowResponse> {
-  const qs = filter === 'exceptions' ? '?results=exception,missing_evidence' : '';
-  const res = await fetch(`/api/claim-window${qs}`, domainGetInit());
-  if (!res.ok) {
-    throw await parseApiError(res, 'Claim window fetch failed');
-  }
-  return ClaimWindowResponseSchema.parse(await res.json());
-}
+export const fetchClaimWindow = () =>
+  getList(`/api/claim-window?limit=${LIST_LIMIT}`, ClaimWindowResponseSchema);
 
 export async function scanClaimWindow(
   urgentThresholdDays?: number,

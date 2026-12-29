@@ -26,6 +26,7 @@ export function SignInPanel() {
   return (
     <section className="auth-card" aria-label="Inicio de sesión">
       <div className="auth-card-head">
+        <strong className="app-brand" aria-hidden="true">Cotejo</strong>
         <h1 className="auth-card-title">Iniciar sesión en Cotejo</h1>
         <p className="cotejo-subtitle">Revisa qué facturas puedes pagar hoy.</p>
       </div>

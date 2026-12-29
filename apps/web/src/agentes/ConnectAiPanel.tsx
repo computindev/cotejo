@@ -72,8 +72,7 @@ export function ConnectAiPanel() {
 
   return (
     <div className="page">
-      <h1 className="page-title">Conectar otro asistente</h1>
-      <p>Puede consultar y preparar solicitudes. No puede aprobar ni pagar.</p>
+      <p className="lead">Conecta Claude o Cursor a esta empresa. Puede consultar y preparar solicitudes. No puede aprobar ni pagar.</p>
 
       <fieldset className="chip-row" aria-label="Asistente">
         {CLIENTS.map((c) => (
@@ -137,7 +136,7 @@ export function ConnectAiPanel() {
         )}
       </section>
       <p className="muted-text">
-        Para revocar una clave, abre <a href="/?view=keys">Claves MCP</a>.
+        Para revocar una clave, abre <a href="/configuracion/claves">Claves</a>.
       </p>
     </div>
   );

@@ -3,6 +3,7 @@ import {
   resolveRpetcCoverage,
   type RpetcCoverageGap,
 } from './rpetc-coverage.js';
+export { DEFAULT_MAX_SNAPSHOT_AGE_MS } from './rpetc-coverage.js';
 import {
   type CessionAssessment,
   type CessionEvidence,

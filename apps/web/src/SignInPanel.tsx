@@ -97,6 +97,13 @@ export function SignInPanel() {
           <em>Andino Inmobiliaria Ltda</em>.
         </div>
       )}
+
+      <div className="auth-demo-hint">
+        <strong>¿Prefieres probar sin cuenta ni claves?</strong>{' '}
+        <a className="btn btn-sm" href="/guia">
+          Abrir revisión móvil guiada (demo local)
+        </a>
+      </div>
     </section>
   );
 }

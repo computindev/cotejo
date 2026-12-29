@@ -424,7 +424,7 @@ describe('Omitted Revenue Review & 13-Week Cash-Flow Engine (Issue #29)', () => 
       expect(freshRun.omissionEvaluation.confirmedOmissions).toHaveLength(2);
     });
 
-    it('downgrades unbilled delivered work to missing_evidence when invoice_ledger snapshot is missing or incomplete', () => {
+    it('downgrades unbilled delivered work to missing_evidence and suspends conclusions when invoice_ledger snapshot is missing or incomplete', () => {
       const fixture = buildEventProductionFixture();
       const incompleteDataset: OmittedRevenueDataset = {
         ...fixture.dataset,
@@ -438,11 +438,69 @@ describe('Omitted Revenue Review & 13-Week Cash-Flow Engine (Issue #29)', () => 
         authorityRegistry: fixture.authorityRegistry,
       });
       expect(res.ok).toBe(true);
+      expect(res.conclusionsSuspended).toBe(true);
+      expect(res.actionable).toBe(false);
+      expect(res.suspendedReasons).toContain('INVOICE_LEDGER_MISSING_OR_INCOMPLETE:snap-ev-inv-001');
       expect(res.confirmedOmissions).toHaveLength(0);
       expect(res.totalConfirmedOmittedClp).toBe(0);
       expect(
         res.discardedAlerts.filter((a) => a.reasonCode === 'INVOICE_LEDGER_MISSING_OR_INCOMPLETE'),
       ).toHaveLength(2);
+
+      // Downstream 13-week projection MUST also suspend conclusions when invoice_ledger is incomplete
+      const cfPartial = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          ledgerSnapshots: incompleteDataset.ledgerSnapshots,
+        },
+        omissionEvaluation: res,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(cfPartial.ok).toBe(true);
+      expect(cfPartial.conclusionsSuspended).toBe(true);
+      expect(cfPartial.actionable).toBe(false);
+      expect(cfPartial.suspendedReasons).toContain(
+        'INVOICE_LEDGER_MISSING_OR_INCOMPLETE:snap-ev-inv-001',
+      );
+
+      // Even when NO order has unbilled work, a completely missing invoice_ledger MUST suspend conclusions
+      const fullyBilledOnlyDataset: OmittedRevenueDataset = {
+        ...fixture.dataset,
+        orders: fixture.dataset.orders.filter((o) => o.orderId === 'ord-ev-004'),
+        deliveries: fixture.dataset.deliveries.filter((d) => d.orderId === 'ord-ev-004'),
+        receptions: fixture.dataset.receptions.filter((r) => r.orderId === 'ord-ev-004'),
+        changeOrders: [],
+        invoices: fixture.dataset.invoices.filter((i) => i.orderId === 'ord-ev-004'),
+        payments: fixture.dataset.payments.filter((p) => p.orderId === 'ord-ev-004'),
+        ledgerSnapshots: fixture.dataset.ledgerSnapshots.filter(
+          (s) => s.sourceKind !== 'invoice_ledger',
+        ),
+      };
+      const missingLedgerRes = evaluateOmittedRevenue({
+        dataset: fullyBilledOnlyDataset,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(missingLedgerRes.ok).toBe(true);
+      expect(missingLedgerRes.conclusionsSuspended).toBe(true);
+      expect(missingLedgerRes.actionable).toBe(false);
+      expect(missingLedgerRes.suspendedReasons).toContain(
+        'INVOICE_LEDGER_MISSING_OR_INCOMPLETE:proj-ev-festival-sur',
+      );
+
+      const missingLedgerCf = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          ledgerSnapshots: fullyBilledOnlyDataset.ledgerSnapshots,
+        },
+        omissionEvaluation: missingLedgerRes,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(missingLedgerCf.ok).toBe(true);
+      expect(missingLedgerCf.conclusionsSuspended).toBe(true);
+      expect(missingLedgerCf.actionable).toBe(false);
     });
 
     it('rejects timestamp mismatch between omission evaluation and 13-week projection', () => {
@@ -674,6 +732,132 @@ describe('Omitted Revenue Review & 13-Week Cash-Flow Engine (Issue #29)', () => 
       expect(prop1.omittedAmountClp).toBe(4_500_000);
       // Remaining committed receivable on inv-ev-001 drops from 6M to 5M
       expect(res.totalCommittedReceivablesClp).toBe(5_000_000);
+    });
+
+    it('preserves invoices and payments attached to a duplicate order ID by resolving them to the canonical order', () => {
+      const fixture = buildEventProductionFixture();
+      const datasetWithInvoiceOnDup: OmittedRevenueDataset = {
+        ...fixture.dataset,
+        invoices: [
+          ...fixture.dataset.invoices,
+          {
+            invoiceId: 'inv-ev-002-on-dup',
+            tenantId: fixture.dataset.tenantId,
+            legalEntityId: fixture.dataset.legalEntityId,
+            projectId: fixture.dataset.requestedProjectIds[0]!,
+            orderId: 'ord-ev-002-dup',
+            coveredChangeOrderIds: [],
+            invoiceNumber: 'F-EV-1002-DUPREF',
+            status: 'issued',
+            amountClp: 4_800_000,
+            dueDate: '2026-11-24', // Week 4
+            recordedAt: '2026-11-02T14:00:00.000Z',
+            effectiveAt: '2026-11-02T14:00:00.000Z',
+            evidenceSha256: sha256HexOfCanonical('inv-ev-002-on-dup'),
+          },
+        ],
+        payments: [
+          ...fixture.dataset.payments,
+          {
+            paymentId: 'pay-ev-002-on-dup',
+            tenantId: fixture.dataset.tenantId,
+            legalEntityId: fixture.dataset.legalEntityId,
+            projectId: fixture.dataset.requestedProjectIds[0]!,
+            orderId: 'ord-ev-002-dup',
+            invoiceId: 'inv-ev-002-on-dup',
+            amountClp: 1_800_000,
+            settlementStatus: 'confirmed',
+            settledDate: '2026-11-03',
+            recordedAt: '2026-11-03T10:00:00.000Z',
+            effectiveAt: '2026-11-03T10:00:00.000Z',
+            evidenceSha256: sha256HexOfCanonical('pay-ev-002-on-dup'),
+          },
+        ],
+      };
+
+      const om = evaluateOmittedRevenue({
+        dataset: datasetWithInvoiceOnDup,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(om.ok).toBe(true);
+      // ord-ev-002 is now fully billed through the canonicalized invoice -> only ord-ev-001 (3.5M) remains omitted
+      expect(om.confirmedOmissions.map((p) => p.orderId)).toEqual(['ord-ev-001']);
+      expect(om.totalConfirmedOmittedClp).toBe(3_500_000);
+      // Neither the invoice nor its payment is discarded as an orphan
+      expect(
+        om.discardedAlerts.some((a) => a.reasonCode === 'ORPHAN_STAGE_REFERENCE'),
+      ).toBe(false);
+      // Remaining 3.0M receivable (4.8M - 1.8M) flows into derivedInvoiceReceivables under canonical ord-ev-002
+      const dupInvRec = om.derivedInvoiceReceivables.find(
+        (r) => r.invoiceId === 'inv-ev-002-on-dup',
+      );
+      expect(dupInvRec).toBeDefined();
+      expect(dupInvRec!.orderId).toBe('ord-ev-002');
+      expect(dupInvRec!.remainingReceivableClp).toBe(3_000_000);
+
+      const cf = project13WeekCashflow({
+        request: fixture.cashflowRequest,
+        omissionEvaluation: om,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(cf.ok).toBe(true);
+      const base = cf.scenarios.find((s) => s.scenarioId === 'base_committed')!;
+      // Base Week 13 improves by +3.0M from -1.5M to +1.5M
+      expect(base.week13EndingBalanceClp).toBe(1_500_000);
+    });
+
+    it('suppresses scheduled receivables for invoices already fully settled in the 6-stage evidence chain', () => {
+      const fixture = buildEventProductionFixture();
+      const om = evaluateOmittedRevenue({
+        dataset: fixture.dataset,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(om.ok).toBe(true);
+      expect(om.reconciledInvoiceIds).toContain('inv-ev-004');
+
+      // Inject a stale scheduled receivable for fully-paid inv-ev-004 (CLP 3.0M)
+      const cfWithStaleScheduled = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          scheduledCommitments: [
+            ...fixture.cashflowRequest.scheduledCommitments,
+            {
+              commitmentId: 'cmt-ev-stale-paid-inv-004',
+              tenantId: fixture.dataset.tenantId,
+              legalEntityId: fixture.dataset.legalEntityId,
+              projectId: fixture.dataset.requestedProjectIds[0]!,
+              direction: 'inflow',
+              category: 'issued_invoice_receivable',
+              counterpartyRef: 'cli-ev-municipio-sintetico',
+              description: 'Copia programada obsoleta de factura ya pagada F-EV-1004',
+              amountClp: 3_000_000,
+              dueDate: '2026-11-18', // Week 3
+              sourceRecordId: 'inv-ev-004',
+              snapshotId: 'snap-ev-pay-001',
+              recordedAt: '2026-11-01T10:30:00.000Z',
+              effectiveAt: '2026-11-01T10:30:00.000Z',
+              evidenceSha256: sha256HexOfCanonical('cmt-ev-stale-paid-inv-004'),
+            },
+          ],
+        },
+        omissionEvaluation: om,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+
+      expect(cfWithStaleScheduled.ok).toBe(true);
+      const base = cfWithStaleScheduled.scenarios.find((s) => s.scenarioId === 'base_committed')!;
+      // Must NOT restore CLP 3,000,000 of phantom cash inflow in Week 3 or Week 13
+      expect(base.weeks[2]!.endingScenarioBalanceClp).toBe(11_800_000);
+      expect(base.week13EndingBalanceClp).toBe(-1_500_000);
+      const allAdjSourceIds = cfWithStaleScheduled.commitments.flatMap((w) =>
+        w.adjustments.map((a) => a.sourceRecordId),
+      );
+      expect(allAdjSourceIds).not.toContain('cmt-ev-stale-paid-inv-004');
+      expect(allAdjSourceIds).not.toContain('inv-ev-004');
     });
   });
 });

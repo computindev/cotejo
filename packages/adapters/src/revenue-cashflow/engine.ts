@@ -181,6 +181,7 @@ export interface OmittedRevenueEvaluationResult {
   readonly confirmedOmissions: readonly HumanReviewProposal[];
   readonly discardedAlerts: readonly DiscardedAlert[];
   readonly reconciledOrders: readonly ReconciledOrderSummary[];
+  readonly reconciledInvoiceIds: readonly string[];
   readonly derivedInvoiceReceivables: readonly DerivedInvoiceReceivable[];
   readonly totalConfirmedOmittedClp: number;
   readonly totalDiscardedAmountClp: number;
@@ -239,6 +240,7 @@ function buildErrorOmissionResult(params: {
     confirmedOmissions: [],
     discardedAlerts: [],
     reconciledOrders: [],
+    reconciledInvoiceIds: [],
     derivedInvoiceReceivables: [],
     totalConfirmedOmittedClp: 0,
     totalDiscardedAmountClp: 0,
@@ -431,6 +433,7 @@ export function evaluateOmittedRevenue(input: {
   // 5. Deduplicate orders by externalOrderNumber OR semantic tuple (projectId, clientRef, scopeKey, baseAmountClp)
   const canonicalOrders: PurchaseOrderRecord[] = [];
   const canonicalOrderById = new Map<string, PurchaseOrderRecord>();
+  const duplicateOrderToCanonicalId = new Map<string, string>();
   const seenExternalOrderKey = new Map<string, string>();
   const seenSemanticOrderKey = new Map<string, string>();
 
@@ -440,7 +443,8 @@ export function evaluateOmittedRevenue(input: {
   const derivedInvoiceReceivables: DerivedInvoiceReceivable[] = [];
   const suspendedReasonSet = new Set<string>();
 
-  // Check project-level invoice_ledger snapshot expiry upfront so expired ledgers ALWAYS suspend conclusions
+  // Check project-level invoice_ledger snapshot presence, completeness, and expiry upfront
+  // so missing, incomplete, or expired ledgers ALWAYS suspend conclusions.
   for (const projectId of ds.requestedProjectIds) {
     const projectInvoiceSnap = selectLatestVisibleSnapshot(
       ds.ledgerSnapshots,
@@ -448,11 +452,17 @@ export function evaluateOmittedRevenue(input: {
       projectId,
       asOfRecordedAtMs,
     );
-    if (
-      projectInvoiceSnap !== null &&
-      parseIsoUtcMs(projectInvoiceSnap.validUntil) <= evaluatedAtMs
-    ) {
-      suspendedReasonSet.add(`INVOICE_LEDGER_SNAPSHOT_EXPIRED:${projectInvoiceSnap.snapshotId}`);
+    if (projectInvoiceSnap === null) {
+      suspendedReasonSet.add(`INVOICE_LEDGER_MISSING_OR_INCOMPLETE:${projectId}`);
+    } else {
+      if (projectInvoiceSnap.completeness !== 'complete') {
+        suspendedReasonSet.add(
+          `INVOICE_LEDGER_MISSING_OR_INCOMPLETE:${projectInvoiceSnap.snapshotId}`,
+        );
+      }
+      if (parseIsoUtcMs(projectInvoiceSnap.validUntil) <= evaluatedAtMs) {
+        suspendedReasonSet.add(`INVOICE_LEDGER_SNAPSHOT_EXPIRED:${projectInvoiceSnap.snapshotId}`);
+      }
     }
   }
 
@@ -464,6 +474,7 @@ export function evaluateOmittedRevenue(input: {
     const duplicateOf = existingByExt ?? existingBySem ?? null;
 
     if (duplicateOf !== null) {
+      duplicateOrderToCanonicalId.set(order.orderId, duplicateOf);
       discardedAlerts.push({
         alertId: `alrt-${sha256HexOfCanonical(['dup', order.orderId, duplicateOf]).slice(0, 12)}`,
         tenantId: order.tenantId,
@@ -489,16 +500,17 @@ export function evaluateOmittedRevenue(input: {
     canonicalOrderById.set(order.orderId, order);
   }
 
-  // Flag any orphan stage records pointing to a non-existent/cross-project orderId
-  const flagOrphan = (
+  // Resolve orderId through duplicate-to-canonical mapping and flag true orphans
+  const resolveCanonicalOrderOrFlagOrphan = (
     kind: EvidenceRefSummary['kind'],
     recordId: string,
     projectId: string,
     orderId: string,
     amountClp: number,
     evidenceSha256: string,
-  ): boolean => {
-    const parent = canonicalOrderById.get(orderId);
+  ): string | null => {
+    const canonicalOrderId = duplicateOrderToCanonicalId.get(orderId) ?? orderId;
+    const parent = canonicalOrderById.get(canonicalOrderId);
     if (!parent || parent.projectId !== projectId) {
       discardedAlerts.push({
         alertId: `alrt-${sha256HexOfCanonical(['orphan', kind, recordId]).slice(0, 12)}`,
@@ -514,86 +526,121 @@ export function evaluateOmittedRevenue(input: {
         explanation: `Registro '${recordId}' (${kind}) referencia la orden '${orderId}' sin vínculo canónico en el proyecto '${projectId}'.`,
         evidenceRefs: [{ kind, recordId, evidenceSha256 }],
       });
-      return true;
+      return null;
     }
-    return false;
+    return canonicalOrderId;
   };
 
   const receptionsByOrder = new Map<string, ReceptionRecord[]>();
   for (const rec of visibleReceptions) {
-    if (flagOrphan('reception', rec.receptionId, rec.projectId, rec.orderId, rec.acceptedAmountClp, rec.evidenceSha256)) {
-      continue;
-    }
-    const list = receptionsByOrder.get(rec.orderId) ?? [];
+    const canonicalOrderId = resolveCanonicalOrderOrFlagOrphan(
+      'reception',
+      rec.receptionId,
+      rec.projectId,
+      rec.orderId,
+      rec.acceptedAmountClp,
+      rec.evidenceSha256,
+    );
+    if (canonicalOrderId === null) continue;
+    const list = receptionsByOrder.get(canonicalOrderId) ?? [];
     list.push(rec);
-    receptionsByOrder.set(rec.orderId, list);
+    receptionsByOrder.set(canonicalOrderId, list);
   }
 
   const deliveriesByOrder = new Map<string, ServiceDeliveryRecord[]>();
   for (const del of visibleDeliveries) {
-    if (flagOrphan('delivery', del.deliveryId, del.projectId, del.orderId, del.deliveredAmountClp, del.evidenceSha256)) {
-      continue;
-    }
-    const list = deliveriesByOrder.get(del.orderId) ?? [];
+    const canonicalOrderId = resolveCanonicalOrderOrFlagOrphan(
+      'delivery',
+      del.deliveryId,
+      del.projectId,
+      del.orderId,
+      del.deliveredAmountClp,
+      del.evidenceSha256,
+    );
+    if (canonicalOrderId === null) continue;
+    const list = deliveriesByOrder.get(canonicalOrderId) ?? [];
     list.push(del);
-    deliveriesByOrder.set(del.orderId, list);
+    deliveriesByOrder.set(canonicalOrderId, list);
   }
 
   const changesByOrder = new Map<string, ApprovedChangeOrderRecord[]>();
   for (const chg of visibleChanges) {
-    if (flagOrphan('approved_change_order', chg.changeOrderId, chg.projectId, chg.orderId, chg.deltaAmountClp, chg.evidenceSha256)) {
-      continue;
-    }
-    const list = changesByOrder.get(chg.orderId) ?? [];
+    const canonicalOrderId = resolveCanonicalOrderOrFlagOrphan(
+      'approved_change_order',
+      chg.changeOrderId,
+      chg.projectId,
+      chg.orderId,
+      chg.deltaAmountClp,
+      chg.evidenceSha256,
+    );
+    if (canonicalOrderId === null) continue;
+    const list = changesByOrder.get(canonicalOrderId) ?? [];
     list.push(chg);
-    changesByOrder.set(chg.orderId, list);
+    changesByOrder.set(canonicalOrderId, list);
   }
 
   const invoicesByOrder = new Map<string, SalesInvoiceRecord[]>();
   const visibleInvoiceById = new Map<string, SalesInvoiceRecord>();
+  const invoiceCanonicalOrderById = new Map<string, string>();
+  const reconciledInvoiceIds: string[] = [];
   for (const inv of visibleInvoices) {
-    if (flagOrphan('sales_invoice', inv.invoiceId, inv.projectId, inv.orderId, inv.amountClp, inv.evidenceSha256)) {
-      continue;
-    }
-    const list = invoicesByOrder.get(inv.orderId) ?? [];
+    const canonicalOrderId = resolveCanonicalOrderOrFlagOrphan(
+      'sales_invoice',
+      inv.invoiceId,
+      inv.projectId,
+      inv.orderId,
+      inv.amountClp,
+      inv.evidenceSha256,
+    );
+    if (canonicalOrderId === null) continue;
+    const list = invoicesByOrder.get(canonicalOrderId) ?? [];
     list.push(inv);
-    invoicesByOrder.set(inv.orderId, list);
+    invoicesByOrder.set(canonicalOrderId, list);
     visibleInvoiceById.set(inv.invoiceId, inv);
+    invoiceCanonicalOrderById.set(inv.invoiceId, canonicalOrderId);
+    reconciledInvoiceIds.push(inv.invoiceId);
   }
 
   const paymentsByOrder = new Map<string, PaymentReceiptRecord[]>();
   const paymentsByInvoice = new Map<string, PaymentReceiptRecord[]>();
   for (const pay of visiblePayments) {
+    const canonicalOrderId = resolveCanonicalOrderOrFlagOrphan(
+      'payment_receipt',
+      pay.paymentId,
+      pay.projectId,
+      pay.orderId,
+      pay.amountClp,
+      pay.evidenceSha256,
+    );
+    if (canonicalOrderId === null) continue;
     const parentInvoice = visibleInvoiceById.get(pay.invoiceId);
+    const parentInvoiceCanonicalOrderId = invoiceCanonicalOrderById.get(pay.invoiceId);
     if (
-      flagOrphan('payment_receipt', pay.paymentId, pay.projectId, pay.orderId, pay.amountClp, pay.evidenceSha256) ||
       !parentInvoice ||
-      parentInvoice.orderId !== pay.orderId ||
+      parentInvoiceCanonicalOrderId !== canonicalOrderId ||
       parentInvoice.projectId !== pay.projectId
     ) {
-      if (canonicalOrderById.has(pay.orderId) && (!parentInvoice || parentInvoice.orderId !== pay.orderId)) {
-        discardedAlerts.push({
-          alertId: `alrt-${sha256HexOfCanonical(['orphan-pay-inv', pay.paymentId]).slice(0, 12)}`,
-          tenantId: ds.tenantId,
-          legalEntityId: ds.legalEntityId,
-          projectId: pay.projectId,
-          orderId: pay.orderId,
-          relatedRecordId: pay.paymentId,
-          category: 'missing_evidence',
-          reasonCode: 'ORPHAN_STAGE_REFERENCE',
-          affectedAmountClp: pay.amountClp,
-          duplicateOfOrderId: null,
-          explanation: `Abono '${pay.paymentId}' referencia la factura '${pay.invoiceId}' sin coincidencia en la orden '${pay.orderId}'.`,
-          evidenceRefs: [
-            { kind: 'payment_receipt', recordId: pay.paymentId, evidenceSha256: pay.evidenceSha256 },
-          ],
-        });
-      }
+      discardedAlerts.push({
+        alertId: `alrt-${sha256HexOfCanonical(['orphan-pay-inv', pay.paymentId]).slice(0, 12)}`,
+        tenantId: ds.tenantId,
+        legalEntityId: ds.legalEntityId,
+        projectId: pay.projectId,
+        orderId: canonicalOrderId,
+        relatedRecordId: pay.paymentId,
+        category: 'missing_evidence',
+        reasonCode: 'ORPHAN_STAGE_REFERENCE',
+        affectedAmountClp: pay.amountClp,
+        duplicateOfOrderId: null,
+        explanation: `Abono '${pay.paymentId}' referencia la factura '${pay.invoiceId}' sin coincidencia en la orden '${canonicalOrderId}'.`,
+        evidenceRefs: [
+          { kind: 'payment_receipt', recordId: pay.paymentId, evidenceSha256: pay.evidenceSha256 },
+        ],
+      });
       continue;
     }
-    const orderList = paymentsByOrder.get(pay.orderId) ?? [];
+    const orderList = paymentsByOrder.get(canonicalOrderId) ?? [];
     orderList.push(pay);
-    paymentsByOrder.set(pay.orderId, orderList);
+    paymentsByOrder.set(canonicalOrderId, orderList);
 
     const invList = paymentsByInvoice.get(pay.invoiceId) ?? [];
     invList.push(pay);
@@ -996,6 +1043,7 @@ export function evaluateOmittedRevenue(input: {
     confirmedOmissions,
     discardedAlerts,
     reconciledOrders,
+    reconciledInvoiceIds: [...reconciledInvoiceIds].sort(),
     derivedInvoiceReceivables,
     totalConfirmedOmittedClp,
     totalDiscardedAmountClp,
@@ -1411,11 +1459,13 @@ export function project13WeekCashflow(input: {
     committedByWeek.set(w, []);
   }
   const beyondHorizonCommitments: CashflowAdjustmentLineage[] = [];
-  const derivedInvoiceIds = new Set<string>();
+  // Track ALL reconciled invoices (including fully paid, voided, and credit-note-offset)
+  // so their reconciled balance (including zero) always takes precedence over scheduled copies.
+  const reconciledInvoiceIds = new Set<string>(om.reconciledInvoiceIds ?? []);
   const receivableAdjustmentIds = new Set<string>();
 
   for (const rec of om.derivedInvoiceReceivables) {
-    derivedInvoiceIds.add(rec.invoiceId);
+    reconciledInvoiceIds.add(rec.invoiceId);
     const { weekIndex, overdueRolledToWeek1 } = resolveWeekBucketIndex(rec.dueDate, anchorMs);
     const adj: CashflowAdjustmentLineage = {
       adjustmentId: `adj-${sha256HexOfCanonical(['rec', rec.invoiceId, weekIndex]).slice(0, 12)}`,
@@ -1440,8 +1490,8 @@ export function project13WeekCashflow(input: {
   }
 
   for (const c of visibleCommitments) {
-    // Avoid double-counting an invoice receivable already derived from the 6-stage chain
-    if (c.category === 'issued_invoice_receivable' && derivedInvoiceIds.has(c.sourceRecordId)) {
+    // Avoid duplicating or resurrecting an invoice already reconciled by the 6-stage chain
+    if (c.category === 'issued_invoice_receivable' && reconciledInvoiceIds.has(c.sourceRecordId)) {
       continue;
     }
     const { weekIndex, overdueRolledToWeek1 } = resolveWeekBucketIndex(c.dueDate, anchorMs);

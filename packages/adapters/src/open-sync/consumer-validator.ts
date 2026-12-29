@@ -50,6 +50,10 @@ const ALLOWED_ENVELOPE_KEYS = new Set([
 ]);
 
 const ALLOWED_PAYLOAD_KEYS = new Set<string>(OPEN_SYNC_ALLOWED_PAYLOAD_FIELDS);
+const PROJECTION_RETENTION_MS =
+  OPEN_SYNC_DISCLOSURE_CONTRACT.retention.syncedStatusProjectionMaxDays * 24 * 60 * 60 * 1000;
+const AUDIT_RETENTION_MS =
+  OPEN_SYNC_DISCLOSURE_CONTRACT.retention.technicalAuditMetadataMaxDays * 24 * 60 * 60 * 1000;
 
 function entityKey(tenantId: string, legalEntityId: string): string {
   return `${tenantId}:${legalEntityId}`;
@@ -98,6 +102,12 @@ export interface OpenSyncConsumerValidator {
           readonly reason: string;
         },
   ): PauseState;
+  pruneExpiredRetention(): {
+    readonly purgedProjectionCount: number;
+    readonly purgedAuditEventCount: number;
+    readonly tombstonesPreserved: true;
+    readonly watermarksPreserved: true;
+  };
   listProjections(tenantId: string, legalEntityId: string): readonly SyncedStatusProjection[];
   getDeviceBinding(tenantId: string, legalEntityId: string, deviceId: string): DeviceBinding | null;
   getTombstones(): readonly RevocationTombstone[];
@@ -140,11 +150,51 @@ export function createOpenSyncConsumerValidator(
 
   const nowIso = () => clock().toISOString();
 
+  const purgeExpiredRetention = (): {
+    readonly purgedProjectionCount: number;
+    readonly purgedAuditEventCount: number;
+    readonly tombstonesPreserved: true;
+    readonly watermarksPreserved: true;
+  } => {
+    const nowMs = clock().getTime();
+    let purgedProjectionCount = 0;
+    for (const [ck, proj] of projectionsByCase.entries()) {
+      if (nowMs - Date.parse(proj.acceptedAt) >= PROJECTION_RETENTION_MS) {
+        projectionsByCase.delete(ck);
+        purgedProjectionCount += 1;
+      }
+    }
+
+    let purgedAuditEventCount = 0;
+    if (auditEvents.length > 0) {
+      let writeIdx = 0;
+      for (let readIdx = 0; readIdx < auditEvents.length; readIdx += 1) {
+        const ev = auditEvents[readIdx]!;
+        if (nowMs - Date.parse(ev.at) >= AUDIT_RETENTION_MS) {
+          purgedAuditEventCount += 1;
+        } else {
+          auditEvents[writeIdx] = ev;
+          writeIdx += 1;
+        }
+      }
+      auditEvents.length = writeIdx;
+    }
+
+    // Revocation tombstones and replay/sequence/revision watermarks are NEVER purged by retention.
+    return {
+      purgedProjectionCount,
+      purgedAuditEventCount,
+      tombstonesPreserved: true,
+      watermarksPreserved: true,
+    };
+  };
+
   const recordAudit = (
     kind: OpenSyncConsumerAuditEvent['kind'],
     code: string,
     ctx: { tenantId?: string | null; legalEntityId?: string | null; deviceId?: string | null } = {},
   ) => {
+    purgeExpiredRetention();
     auditEvents.push({
       at: nowIso(),
       kind,
@@ -631,7 +681,12 @@ export function createOpenSyncConsumerValidator(
       return structuredClone(state);
     },
 
+    pruneExpiredRetention() {
+      return purgeExpiredRetention();
+    },
+
     listProjections(tenantId: string, legalEntityId: string) {
+      purgeExpiredRetention();
       return [...projectionsByCase.values()]
         .filter((p) => p.tenantId === tenantId && p.legalEntityId === legalEntityId)
         .map((p) => structuredClone(p));
@@ -647,6 +702,7 @@ export function createOpenSyncConsumerValidator(
     },
 
     getAuditEvents() {
+      purgeExpiredRetention();
       return auditEvents.map((ev) => structuredClone(ev));
     },
 

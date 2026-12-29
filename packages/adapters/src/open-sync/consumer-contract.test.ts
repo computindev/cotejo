@@ -429,4 +429,55 @@ describe('standalone Open Sync v1 consumer — validator edge cases', () => {
       },
     });
   });
+
+  it('enforces 7-day projection retention and 30-day audit retention while preserving tombstones and replay watermarks', () => {
+    let now = new Date('2026-04-01T12:02:00.000Z');
+    const validator = createOpenSyncConsumerValidator({ clock: () => now });
+    const trust = ConformanceTrustBindingsFileSchema.parse(
+      JSON.parse(fs.readFileSync(path.join(VECTORS_DIR, 'trust-bindings.synthetic.json'), 'utf8')),
+    );
+    const heldVec = ConformanceVectorFileSchema.parse(
+      JSON.parse(fs.readFileSync(path.join(VECTORS_DIR, 'valid-status-held.synthetic.json'), 'utf8')),
+    );
+    const b0 = trust.bindings[0]!;
+    const b1 = trust.bindings[1]!;
+    expect(validator.bindDevice(b0).ok).toBe(true);
+    expect(validator.bindDevice(b1).ok).toBe(true);
+    expect(validator.ingestEnvelope(heldVec.envelope as OpenSyncEnvelope).ok).toBe(true);
+    expect(
+      validator.revokeDevice({
+        tenantId: b1.tenantId,
+        legalEntityId: b1.legalEntityId,
+        deviceId: b1.deviceId,
+        actorId: b1.actorId,
+        reason: 'retention_regression_test',
+      }).ok,
+    ).toBe(true);
+
+    expect(validator.listProjections(b0.tenantId, b0.legalEntityId)).toHaveLength(1);
+    expect(validator.getAuditEvents().length).toBeGreaterThanOrEqual(4);
+    expect(validator.getTombstones()).toHaveLength(1);
+
+    // Advance 7 days: synced status projection expires, audit metadata and tombstones remain
+    now = new Date('2026-04-08T12:02:00.000Z');
+    expect(validator.listProjections(b0.tenantId, b0.legalEntityId)).toHaveLength(0);
+    expect(validator.getAuditEvents().length).toBeGreaterThanOrEqual(4);
+    expect(validator.getTombstones()).toHaveLength(1);
+
+    // Advance 30 days: old audit events are pruned, tombstones remain, revoked device still cannot re-bind
+    now = new Date('2026-05-02T12:02:00.000Z');
+    expect(validator.getAuditEvents()).toHaveLength(0);
+    expect(validator.getTombstones()).toHaveLength(1);
+    expect(validator.bindDevice(b1)).toMatchObject({
+      ok: false,
+      code: 'REVOKED_PERMISSION_CANNOT_BE_REVIVED',
+    });
+
+    // Advance clock back only to verify replay watermark was never purged by retention
+    now = new Date('2026-04-01T12:03:00.000Z');
+    expect(validator.ingestEnvelope(heldVec.envelope as OpenSyncEnvelope)).toMatchObject({
+      ok: false,
+      code: 'REPLAY_MESSAGE_ID',
+    });
+  });
 });

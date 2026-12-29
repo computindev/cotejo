@@ -8,8 +8,13 @@ import crypto from 'node:crypto';
 // zero network/fs I/O, zero wall-clock calls.
 // ---------------------------------------------------------------------------
 
+declare const __COTEJO_OPEN_SYNC_PACKAGE_VERSION__: string | undefined;
+
 export const OPEN_SYNC_CONTRACT_PACKAGE_NAME = '@cotejo/open-sync-v1-contract' as const;
-export const OPEN_SYNC_CONTRACT_PACKAGE_VERSION = '1.0.0' as const;
+export const OPEN_SYNC_CONTRACT_PACKAGE_VERSION: string =
+  typeof __COTEJO_OPEN_SYNC_PACKAGE_VERSION__ === 'string'
+    ? __COTEJO_OPEN_SYNC_PACKAGE_VERSION__
+    : '1.0.0';
 export const OPEN_SYNC_CONTRACT_MAJOR_VERSION = 1 as const;
 export const OPEN_SYNC_CONTRACT_ARTIFACT_SCHEMA_VERSION =
   'cotejo.open_sync_contract_artifact.v1' as const;

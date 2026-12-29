@@ -344,6 +344,9 @@ export async function buildOpenSyncContractArtifact({
     sourcemap: false,
     legalComments: 'none',
     metafile: true,
+    define: {
+      __COTEJO_OPEN_SYNC_PACKAGE_VERSION__: JSON.stringify(version),
+    },
   });
 
   const inputPaths = Object.keys(metafile.inputs).map((p) => p.split(path.sep).join('/'));
@@ -439,6 +442,25 @@ export async function buildOpenSyncContractArtifact({
   } finally {
     fs.rmSync(tmpTsConfigDir, { recursive: true, force: true });
   }
+
+  // Align emitted declaration version literal with the requested artifact build version.
+  const consumerTypesDtsPath = path.join(resolvedOutDir, 'types/open-sync/consumer-types.d.ts');
+  const consumerTypesDts = fs.readFileSync(consumerTypesDtsPath, 'utf8');
+  const alignedDts = consumerTypesDts
+    .replace(
+      /export declare const OPEN_SYNC_CONTRACT_PACKAGE_VERSION:\s*string;/,
+      `export declare const OPEN_SYNC_CONTRACT_PACKAGE_VERSION = ${JSON.stringify(version)};`,
+    )
+    .replace(
+      /readonly packageVersion:\s*string;/,
+      `readonly packageVersion: ${JSON.stringify(version)};`,
+    );
+  assert.ok(
+    alignedDts.includes(`OPEN_SYNC_CONTRACT_PACKAGE_VERSION = ${JSON.stringify(version)};`) &&
+      alignedDts.includes(`readonly packageVersion: ${JSON.stringify(version)};`),
+    'Failed to align emitted consumer-types.d.ts packageVersion with requested build version',
+  );
+  fs.writeFileSync(consumerTypesDtsPath, alignedDts, 'utf8');
 
   // 3. Copy LICENSE, oss-contract-manifest.json, and unmodified synthetic vectors.
   fs.copyFileSync(path.join(repoRoot, 'LICENSE'), path.join(resolvedOutDir, 'LICENSE'));

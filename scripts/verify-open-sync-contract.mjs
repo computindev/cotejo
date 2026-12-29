@@ -418,6 +418,14 @@ const validV101 = contract.verifyOpenSyncContractProvenance({
 });
 assert.equal(validV101.ok, true, 'Valid v1.0.1 upgrade failed provenance verification: ' + JSON.stringify(validV101.failures));
 
+// Verify non-default build version (1.0.1) runtime & .d.ts metadata match requested version
+const contractV101 = await import('./pkg-v1.0.1/dist/index.js');
+assert.equal(contractV101.OPEN_SYNC_CONTRACT_PACKAGE_VERSION, '1.0.1');
+assert.equal(contractV101.OPEN_SYNC_CONSUMER_CAPABILITIES.packageVersion, '1.0.1');
+const v101Dts = fs.readFileSync(path.join(cfg.dirs.v101, 'types/open-sync/consumer-types.d.ts'), 'utf8');
+assert.ok(v101Dts.includes('OPEN_SYNC_CONTRACT_PACKAGE_VERSION = "1.0.1";'));
+assert.ok(v101Dts.includes('readonly packageVersion: "1.0.1";'));
+
 // C. Negative provenance & version incompatibility checks (fail closed)
 // C1. Tampered artifact file
 const tamperedFileInputs = readBundleInputs(cfg.dirs.v1);

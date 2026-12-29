@@ -61,6 +61,9 @@ jobs:
       - name: Verify OSS Package Allowlist, SBOM, Provenance & Test Registry Rehearsal
         run: pnpm verify:oss-package
 
+      - name: Compare self-hosted and limited-sync artifacts
+        run: pnpm build:limited-sync && pnpm verify:profiles
+
       - name: Apply PostgreSQL 17 Migrations (Idempotent)
         run: pnpm db:migrate
 
@@ -78,3 +81,61 @@ jobs:
 
       - name: Real-Browser Playwright E2E Suite (Single-Origin Server)
         run: pnpm test:browser
+
+      # Last step: only this job's disposable PostgreSQL service.
+      - name: Verify startup and effective SQL privileges of both distributions
+        run: |
+          db=127.0.0.1:5439/cotejo_dev
+          limited_db=127.0.0.1:5439/cotejo_limited_test
+          export DATABASE_URL="postgres://app_runtime:app_runtime_dev_only@$db"
+          auth=auth_runtime:auth_runtime_dev_only
+          export DATABASE_AUTH_URL="postgres://$auth@$db"
+          export DATABASE_LIMITED_URL="postgres://app_runtime:app_runtime_dev_only@$limited_db"
+          admin() {
+            PGPASSWORD=postgres_dev_only psql -X -v ON_ERROR_STOP=1 \
+              -h 127.0.0.1 -p 5439 -U postgres -d "$1" -c "$2"
+          }
+          # Full self-hosted database must be refused even after revoking vault grants.
+          DATABASE_LIMITED_URL="$DATABASE_URL" node scripts/verify-profile-start.mjs --refuse
+          admin cotejo_dev 'REVOKE EXECUTE ON FUNCTION
+            vault.enforce_credential_lock_event() FROM PUBLIC'
+          DATABASE_LIMITED_URL="$DATABASE_URL" node scripts/verify-profile-start.mjs --refuse
+
+          # Dedicated empty database for limited-sync.
+          admin postgres 'CREATE DATABASE cotejo_limited_test'
+          # View in public exposing a restricted table must be refused.
+          admin cotejo_limited_test 'CREATE SCHEMA vault_probe;
+            CREATE TABLE vault_probe.secrets(ciphertext text, wrapped_dek text);
+            CREATE VIEW public.leak_view AS SELECT ciphertext, wrapped_dek FROM vault_probe.secrets;
+            GRANT SELECT ON public.leak_view TO app_runtime'
+          node scripts/verify-profile-start.mjs --refuse
+          admin cotejo_limited_test 'DROP VIEW public.leak_view'
+
+          # SECURITY DEFINER function in public must be refused (even via PUBLIC EXECUTE).
+          admin cotejo_limited_test 'CREATE FUNCTION public.leak_fn() RETURNS text
+            LANGUAGE sql SECURITY DEFINER AS $$ SELECT ciphertext FROM vault_probe.secrets LIMIT 1 $$'
+          node scripts/verify-profile-start.mjs --refuse
+          admin cotejo_limited_test 'DROP FUNCTION public.leak_fn()'
+
+          # Table or column-only SELECT in public must be refused.
+          admin cotejo_limited_test 'CREATE TABLE public.account(id int, access_token text);
+            GRANT SELECT (access_token) ON public.account TO app_runtime'
+          node scripts/verify-profile-start.mjs --refuse
+          admin cotejo_limited_test 'DROP TABLE public.account'
+
+          # Sequence privilege in public must be refused.
+          admin cotejo_limited_test 'CREATE SEQUENCE public.probe_seq;
+            GRANT USAGE ON SEQUENCE public.probe_seq TO app_runtime'
+          node scripts/verify-profile-start.mjs --refuse
+          admin cotejo_limited_test 'DROP SEQUENCE public.probe_seq; DROP SCHEMA vault_probe CASCADE'
+
+          # Role membership with NOINHERIT + SET must be refused.
+          admin cotejo_limited_test 'GRANT auth_runtime TO app_runtime WITH INHERIT FALSE, SET TRUE'
+          node scripts/verify-profile-start.mjs --refuse
+          admin cotejo_limited_test 'REVOKE auth_runtime FROM app_runtime'
+
+          # Disallowed URL parameters (sslkey) and unlisted env secrets must be refused on clean DB.
+          node scripts/verify-profile-start.mjs --refuse-config
+
+          # Clean empty DB starts limited-sync on loopback only, while self-hosted starts on cotejo_dev.
+          node scripts/verify-profile-start.mjs

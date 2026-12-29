@@ -3658,4 +3658,97 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(retProps[0]!.allocationKind).toBe('ambiguous_hold');
     expect(retProps[0]!.candidateObligationIds).toEqual(['obl-cpb-a', 'obl-cpb-b', 'obl-cpb-c']);
   });
+
+  it('holds a standalone RUT-less/folio-less 40-CLP partial return against a paid 100-CLP invoice in the fallback branch', () => {
+    const obl = makeObligation({ id: 'obl-spr-1', folio: '9943', issuerRut: '76111222-8', amountClp: 100_000 });
+    const movPay = makeMovement({
+      id: 'mov-spr-pay',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9943',
+      description: 'TEF Factura 9943',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movRetNoRut = makeMovement({
+      id: 'mov-spr-ret40',
+      direction: 'inflow',
+      amountClp: 40_000,
+      counterpartyRut: null,
+      referenceFolio: null,
+      description: 'Devolucion transferencia',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movPay, movRetNoRut],
+    });
+
+    const retProps = props.filter((p) => p.movementId === 'mov-spr-ret40');
+    expect(retProps).toHaveLength(1);
+    expect(retProps[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(retProps[0]!.causeCode).toBe('PARTIAL_REFUND_WITHOUT_FOLIO_REQUIRES_HUMAN_REVIEW');
+    expect(retProps[0]!.candidateObligationIds).toEqual(['obl-spr-1']);
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [movPay, movRetNoRut],
+      allocations: toPersisted(props, T2),
+      evaluatedAt: T2,
+    });
+    expect(evaluated.dossiers[0]!.status).toBe('unknown');
+    expect(evaluated.dossiers[0]!.mayRepeatPayment).toBe(false);
+  });
+
+  it('reports missing_evidence / BANK_STATEMENT_DOES_NOT_COVER_BATCH_DATE when the only complete statement starts AFTER the batch export date', () => {
+    const june2 = new Date('2026-06-02T12:00:00Z');
+    const june3 = new Date('2026-06-03T00:00:00Z');
+    const june5 = new Date('2026-06-05T23:59:59Z');
+    const june10 = new Date('2026-06-10T00:00:00Z');
+
+    const obl = makeObligation({
+      id: 'obl-wstart-1',
+      folio: '9944',
+      issuerRut: '76111222-8',
+      amountClp: 100_000,
+      issuedAt: june2,
+    });
+    const batch: ExportedBatchForReconciliation = {
+      batchId: 'batch-wstart-1',
+      totalAmountClp: 100_000,
+      recordedAt: june2,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-wstart-1', netAmountClp: 100_000 }],
+    };
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch],
+      snapshots: [
+        makeSnapshot({
+          id: 'snap-june3-5',
+          windowStart: june3,
+          windowEnd: june5,
+          recordedAt: june5,
+          validUntil: june10,
+        }),
+      ],
+      movements: [],
+      allocations: [],
+      evaluatedAt: june5,
+    });
+
+    expect(evaluated.dossiers[0]!.status).toBe('missing_evidence');
+    expect(evaluated.dossiers[0]!.reasonCode).toBe('BANK_STATEMENT_DOES_NOT_COVER_BATCH_DATE');
+    expect(evaluated.dossiers[0]!.mayRepeatPayment).toBe(false);
+  });
 });

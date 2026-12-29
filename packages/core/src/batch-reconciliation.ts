@@ -1262,12 +1262,14 @@ export function matchStatementMovementsToBatchesAndObligations(
 
         const partialReturnOblIds = Array.from(
           new Set([
+            ...competingPartialRefundIds,
             ...matchingGroupedPartialIds,
             ...supplierReturnHoldIds,
             ...(!txRut && GROUPED_BATCH_RE.test(mov.description)
               ? sortedBatches
                   .filter(
                     (b) =>
+                      !returnedBatchIds.has(b.batchId) &&
                       b.currency === mov.currency &&
                       b.items.length >= 2 &&
                       b.totalAmountClp > mov.amountClp + toleranceClp &&
@@ -2201,14 +2203,20 @@ export function evaluateBatchReconciliationDossiers(
       return {
         hasCompleteFresh: false,
         reasonIfIncomplete: 'BANK_STATEMENT_MISSING' as const,
-        maxCompleteWindowEndMs: null as number | null,
+        coversBatchDate: (_batchMs: number) => false,
       };
     }
     // Latest snapshot per accountKey within this currency
     const latestByAccount = new Map<string, StatementScopeSnapshot>();
+    const completeSnapsByAccount = new Map<string, StatementScopeSnapshot[]>();
     for (const s of snaps) {
       const acc = s.accountKey || defaultAccountKey;
       if (!latestByAccount.has(acc)) latestByAccount.set(acc, s);
+      if (s.status === 'complete') {
+        const list = completeSnapsByAccount.get(acc) ?? [];
+        list.push(s);
+        completeSnapsByAccount.set(acc, list);
+      }
     }
     const latestPerAccount = [...latestByAccount.values()];
     const anyIncomplete = latestPerAccount.some((s) => s.status !== 'complete');
@@ -2216,7 +2224,7 @@ export function evaluateBatchReconciliationDossiers(
       return {
         hasCompleteFresh: false,
         reasonIfIncomplete: 'BANK_STATEMENT_INCOMPLETE' as const,
-        maxCompleteWindowEndMs: null as number | null,
+        coversBatchDate: (_batchMs: number) => false,
       };
     }
     const anyExpired = latestPerAccount.some((s) => s.validUntil.getTime() < evalMs);
@@ -2224,20 +2232,22 @@ export function evaluateBatchReconciliationDossiers(
       return {
         hasCompleteFresh: false,
         reasonIfIncomplete: 'BANK_STATEMENT_EXPIRED' as const,
-        maxCompleteWindowEndMs: null as number | null,
+        coversBatchDate: (_batchMs: number) => false,
       };
     }
-    let maxWindowEndMs: number | null = null;
-    for (const s of latestPerAccount) {
-      if (s.windowEnd) {
-        const ms = s.windowEnd.getTime();
-        if (maxWindowEndMs === null || ms > maxWindowEndMs) maxWindowEndMs = ms;
-      }
-    }
+    const accountKeys = [...latestByAccount.keys()];
     return {
       hasCompleteFresh: true,
       reasonIfIncomplete: null,
-      maxCompleteWindowEndMs: maxWindowEndMs,
+      coversBatchDate: (batchMs: number) =>
+        accountKeys.every((acc) => {
+          const accComplete = completeSnapsByAccount.get(acc) ?? [];
+          return accComplete.some(
+            (s) =>
+              (s.windowStart === null || s.windowStart.getTime() <= batchMs) &&
+              (s.windowEnd === null || s.windowEnd.getTime() >= batchMs),
+          );
+        }),
     };
   };
 
@@ -2349,9 +2359,7 @@ export function evaluateBatchReconciliationDossiers(
       // Exported in a batch, complete statement exists, yet no outflow and no rejection notice observed -> unknown!
       const batchRecordedAt = latestBatch?.recordedAt;
       const statementCoversBatchDate =
-        curCoverage.maxCompleteWindowEndMs === null ||
-        !batchRecordedAt ||
-        curCoverage.maxCompleteWindowEndMs >= batchRecordedAt.getTime();
+        !batchRecordedAt || curCoverage.coversBatchDate(batchRecordedAt.getTime());
       if (!statementCoversBatchDate) {
         status = 'missing_evidence';
         reasonCode = 'BANK_STATEMENT_DOES_NOT_COVER_BATCH_DATE';

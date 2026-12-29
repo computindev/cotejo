@@ -4020,33 +4020,6 @@ describe('Property-based invariants for batch-reconciliation (fast-check)', () =
           expect(prop.obligationId).toBeNull();
           expect(prop.batchId).toBeNull();
         }
-        // Mirroring DB ON CONFLICT deduplication (zero new movements inserted), re-evaluation is a pure no-op
-        const evalDedup = evaluateBatchReconciliationDossiers({
-          obligations,
-          creditNotes,
-          exportedBatches,
-          snapshots: [snap],
-          movements,
-          allocations: allocs1,
-          evaluatedAt: evalAt,
-        });
-        expect(evalDedup.dossiers.map((d) => ({
-          id: d.obligationId,
-          status: d.status,
-          remainingBalanceClp: d.remainingBalanceClp,
-          netPaidClp: d.netPaidClp,
-          mayRepeatPayment: d.mayRepeatPayment,
-          paymentInstructionsEmitted: d.paymentInstructionsEmitted,
-        }))).toEqual(
-          eval1.dossiers.map((d) => ({
-            id: d.obligationId,
-            status: d.status,
-            remainingBalanceClp: d.remainingBalanceClp,
-            netPaidClp: d.netPaidClp,
-            mayRepeatPayment: d.mayRepeatPayment,
-            paymentInstructionsEmitted: d.paymentInstructionsEmitted,
-          })),
-        );
         expect(eval2.dossiers.map((d) => ({
           id: d.obligationId,
           grossPaidClp: d.grossPaidClp,

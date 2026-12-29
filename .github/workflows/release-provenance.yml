@@ -62,8 +62,13 @@ jobs:
             const outDir = path.resolve("dist-release");
             const repo = process.env.GITHUB_REPOSITORY || "computindev/cotejo";
             const ref = process.env.GITHUB_REF || "refs/heads/main";
+            const isTagPush = ref.startsWith("refs/tags/v");
             const builderIdentity = `https://github.com/${repo}/.github/workflows/release-provenance.yml@${ref}`;
             const privateKeyPem = process.env.OSS_PROVENANCE_PRIVATE_KEY_PEM?.trim() || undefined;
+            if (isTagPush && !privateKeyPem) {
+              console.error("MISSING_PRIVATE_KEY_PEM: tagged v* releases require OSS_PROVENANCE_PRIVATE_KEY_PEM so provenance.sig can pass offline verifyReleaseBundle.");
+              process.exit(1);
+            }
             const { signed } = createReleaseManifests({
               distDir: path.resolve("dist-server"),
               outDir,
@@ -83,9 +88,7 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            dist-release/checksums.sha256
-            dist-release/sbom.cdx.json
-            dist-release/provenance.json
+            dist-release/*
 
       - name: Preserve verified distribution and attested manifests as workflow artifact
         uses: actions/upload-artifact@v4

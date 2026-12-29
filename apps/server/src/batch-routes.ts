@@ -75,6 +75,10 @@ function describeBlocker(
     case 'DUPLICATE_PAYMENT_DETECTED':
     case 'OVERPAYMENT_IGNORING_CREDIT_NOTE':
       return `RECONCILIATION_BLOCKED:${blocker}`;
+    case 'UNLINKED_CREDIT_NOTE':
+    case 'AMBIGUOUS_BANK_PAYMENT':
+    case 'RCV_SNAPSHOT_PARTIAL':
+      return blocker;
     default:
       return blocker;
   }
@@ -196,6 +200,48 @@ async function evaluateBatchInTx(
 
   const items = sortedIds.flatMap((id) => itemById.get(id) ?? []);
   return { evaluatedAt: loaded.evaluatedAt, items, csvGate, blockedItems, alreadyExportedIds };
+}
+
+/**
+ * Re-verifies every invoice in a previously recorded batch before serving its CSV again
+ * (both `GET /api/payment-batches/:id/csv` and idempotent replay of `POST /api/export/payment-batch`).
+ * Waives ONLY the "already in a batch" rule, never cession/expiry/paid/duplicate/credit-note/RCV controls.
+ */
+async function verifyRecordedBatchStillPayableInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  batch: PaymentBatchDetailRecord,
+): Promise<BlockedPaymentItem[]> {
+  const ids = batch.items.map((item) => item.obligationId);
+  const evaluation = await evaluateBatchInTx(client, scope, ids, true);
+  const blocked: BlockedPaymentItem[] = [...evaluation.blockedItems];
+  const currentById = new Map(evaluation.items.map((item) => [item.obligationId, item]));
+  const alreadyBlockedIds = new Set(blocked.map((b) => b.obligationId));
+
+  for (const recorded of batch.items) {
+    const current = currentById.get(recorded.obligationId);
+    if (!current) {
+      if (!alreadyBlockedIds.has(recorded.obligationId)) {
+        blocked.push({
+          obligationId: recorded.obligationId,
+          folio: recorded.folio,
+          reason: 'OBLIGATION_NOT_FOUND',
+        });
+      }
+      continue;
+    }
+    if (
+      !alreadyBlockedIds.has(recorded.obligationId) &&
+      current.readiness.netPayableClp !== recorded.netAmountClp
+    ) {
+      blocked.push({
+        obligationId: recorded.obligationId,
+        folio: recorded.folio,
+        reason: 'NET_PAYABLE_CHANGED',
+      });
+    }
+  }
+  return blocked;
 }
 
 /**
@@ -338,11 +384,34 @@ export function registerBatchRoutes(app: CotejoHono, { pool }: { pool: pg.Pool }
   app.get('/api/payment-batches/:id/csv', async (c) => {
     const id = UuidParamSchema.safeParse(c.req.param('id'));
     if (!id.success) return c.json({ error: 'INVALID_PAYMENT_BATCH_ID' }, 400);
-    const batch = await getPaymentBatch(pool, c.get('session').scope, id.data);
-    if (!batch) return c.json({ error: 'PAYMENT_BATCH_NOT_FOUND' }, 404);
-    const csv = rebuildBatchCsv(batch);
-    if (csv === null) return c.json({ error: 'PAYMENT_BATCH_HASH_MISMATCH' }, 409);
-    return csvResponse(batch, csv, true);
+    const { scope } = c.get('session');
+    const outcome = await withTenantTx(
+      pool,
+      scope,
+      async (client) => {
+        const batch = await getPaymentBatchInTx(client, scope, id.data);
+        if (!batch) return { kind: 'not_found' as const };
+        const blockedItems = await verifyRecordedBatchStillPayableInTx(client, scope, batch);
+        if (blockedItems.length > 0) {
+          return { kind: 'blocked' as const, blockedItems };
+        }
+        const csv = rebuildBatchCsv(batch);
+        return csv === null
+          ? { kind: 'hash_mismatch' as const }
+          : { kind: 'ok' as const, batch, csv };
+      },
+      { isolationLevel: 'REPEATABLE READ', readOnly: true },
+    );
+    switch (outcome.kind) {
+      case 'not_found':
+        return c.json({ error: 'PAYMENT_BATCH_NOT_FOUND' }, 404);
+      case 'blocked':
+        return c.json({ error: 'PAYMENT_BATCH_BLOCKED', blockedItems: outcome.blockedItems }, 409);
+      case 'hash_mismatch':
+        return c.json({ error: 'PAYMENT_BATCH_HASH_MISMATCH' }, 409);
+      case 'ok':
+        return csvResponse(outcome.batch, outcome.csv, true);
+    }
   });
 
   app.post('/api/export/payment-batch', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
@@ -371,6 +440,10 @@ export function registerBatchRoutes(app: CotejoHono, { pool }: { pool: pg.Pool }
               [...obligationIds].sort().join();
             if (!sameIds || existing.bankFormat !== bankFormat) {
               return { kind: 'idempotency_conflict' as const, batchId: existing.id };
+            }
+            const blockedItems = await verifyRecordedBatchStillPayableInTx(client, scope, existing);
+            if (blockedItems.length > 0) {
+              return { kind: 'blocked' as const, blockedItems };
             }
             const csv = rebuildBatchCsv(existing, obligationIds);
             return csv === null

@@ -144,6 +144,8 @@ describe('PostgreSQL 17 Bitemporal Ledger & FORCE RLS Integration (Anchor Test)'
     await recordSourceSnapshot(runtimePool, scopeA1, {
       source: 'sii_rpetc',
       status: 'complete',
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(),
       validUntil: validUntilT1,
       payloadSha256: 'sha256:rpetc-t1',
@@ -168,6 +170,8 @@ describe('PostgreSQL 17 Bitemporal Ledger & FORCE RLS Integration (Anchor Test)'
     const snapT2 = await recordSourceSnapshot(runtimePool, scopeA1, {
       source: 'sii_rpetc',
       status: 'complete',
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(),
       validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
       payloadSha256: 'sha256:rpetc-t2',
@@ -480,6 +484,8 @@ describe('PostgreSQL 17 Bitemporal Ledger & FORCE RLS Integration (Anchor Test)'
     await recordSourceSnapshot(runtimePool, scopeA2, {
       source: 'sii_rpetc',
       status: 'complete',
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(),
       validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
       payloadSha256: `m8-rpetc-clean-${tenantA}`,
@@ -504,6 +510,8 @@ describe('PostgreSQL 17 Bitemporal Ledger & FORCE RLS Integration (Anchor Test)'
     //    inside the same serialized transaction, superseding dApproved before commit!
     const batch = await recordRpetcBatchAtomic(runtimePool, scopeA2, {
       status: 'complete',
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(),
       validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
       payloadSha256: `m8-rpetc-ced-${tenantA}`,

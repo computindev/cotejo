@@ -30,6 +30,8 @@ export interface RcvParseResult {
 
 export type RcvParseErrorCode =
   | 'RCV_VENTAS_NOT_SUPPORTED'
+  | 'RCV_NON_REGISTRO_SECTION'
+  | 'RCV_CLAIMED_INVOICES_NOT_PAYABLE'
   | 'RCV_MISSING_REQUIRED_COLUMNS'
   | 'RCV_EMPTY';
 
@@ -159,8 +161,8 @@ export function parseChileanDate(raw: string): Date {
       trimmed,
     );
   if (isoDateTime) {
-    const [, yyyy, mm, dd, hh, min, ss = '00'] = isoDateTime;
-    buildValidatedUtcDate(
+    const [, yyyy, mm, dd, hh, min, ss = '00', zone] = isoDateTime;
+    const naive = buildValidatedUtcDate(
       Number(yyyy),
       Number(mm),
       Number(dd),
@@ -169,6 +171,8 @@ export function parseChileanDate(raw: string): Date {
       Number(ss),
       raw,
     );
+    // Without a zone, `new Date()` would depend on the server's own time zone.
+    if (!zone) return naive;
     const iso = new Date(trimmed);
     if (Number.isNaN(iso.getTime())) {
       throw new Error(`Invalid Chilean date format: "${raw}"`);
@@ -240,12 +244,59 @@ function normalizeHeader(h: string): string {
 }
 
 /**
+ * Parses SII RCV purchases filenames like `RCV_COMPRA_REGISTRO_76111222-8_202611_33.csv`
+ * or `RCV_COMPRA_RECLAMADO_76111222-8_202611.csv` (tolerating a browser's ` (1)`).
+ * Only the `REGISTRO` section represents payable invoices.
+ */
+function parseRcvFilenameMeta(
+  filename: string | undefined,
+): { section: string; docType: string | null } | null {
+  const m =
+    /^RCV_COMPRA_([A-Z_]+)_\d{7,8}-[\dK]_\d{6}(?:_(\d{2,3}))?(?: ?\(\d+\))?\.csv$/i.exec(
+      filename?.trim() ?? '',
+    );
+  if (!m) return null;
+  return { section: m[1]!.toUpperCase(), docType: m[2] ?? null };
+}
+
+/** `RCV_COMPRA_REGISTRO_76111222-8_202611_33.csv` -> `33` (REGISTRO section only). */
+function docTypeFromFilename(filename: string | undefined): string | null {
+  const meta = parseRcvFilenameMeta(filename);
+  return meta && meta.section === 'REGISTRO' ? meta.docType : null;
+}
+
+function isNonEmptyClaimDate(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed !== '-' && !/^null$/i.test(trimmed);
+}
+
+/**
  * Deterministic parser for Chilean SII Registro de Compras y Ventas (RCV) CSV exports.
+ * Per-type exports have no "Tipo Doc" column: the type is only in the original filename.
  * Supports `;` (official SII default) and `,` delimiters, UTF-8 BOM, and standard SII headers.
  */
-export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
+export function parseSiiRcvCsv(
+  csvContent: string,
+  options: { filename?: string | undefined } = {},
+): RcvParseResult {
   const cleanContent = csvContent.replace(/^\uFEFF/, '');
   const payloadSha256 = crypto.createHash('sha256').update(cleanContent).digest('hex');
+
+  const filenameMeta = parseRcvFilenameMeta(options.filename);
+  if (filenameMeta && filenameMeta.section !== 'REGISTRO') {
+    const message = `RCV_NON_REGISTRO_SECTION: SII purchases section "${filenameMeta.section}" is not payable; only the REGISTRO section can be ingested`;
+    return {
+      rows: [],
+      warnings: [message],
+      payloadSha256,
+      error: {
+        code: 'RCV_NON_REGISTRO_SECTION',
+        message,
+        guidanceEs:
+          'Este archivo corresponde a una sección no pagable del Registro de Compras (por ejemplo Reclamado, Pendiente o No Incluir). Sube solo la pestaña "Registro" de Compras.',
+      },
+    };
+  }
 
   const lines = cleanContent
     .split(/\r?\n/)
@@ -299,6 +350,7 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
   }
 
   const colTipo = findCol(['tipo_doc', 'tipo_dte', 'tipo_documento']);
+  const fileDocType = colTipo < 0 ? docTypeFromFilename(options.filename) : null;
   // Exact normalized issuer RUT column only: never "any header containing rut".
   const colRut = findExact(RCV_ISSUER_RUT_HEADERS);
   const colRazon = (() => {
@@ -320,15 +372,17 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
     'fecha_acuse',
     'fecha_acuse_recibo',
   ]);
+  const colFechaReclamo = findCol(['fecha_reclamo', 'fecha_reclamo_sii']);
   const colFecha = findCol(
     ['fecha_docto', 'fecha_emision', 'fecha_documento', 'fecha'],
-    colFechaRecepcion >= 0 ? [colFechaRecepcion] : [],
+    [colFechaRecepcion, colFechaReclamo].filter((idx) => idx >= 0),
   );
   const colMonto = findCol(['monto_total', 'total']);
 
-  if (colTipo < 0 || colRut < 0 || colFolio < 0 || colFecha < 0 || colMonto < 0) {
+  const typeUnknown = colTipo < 0 && fileDocType === null;
+  if (typeUnknown || colRut < 0 || colFolio < 0 || colFecha < 0 || colMonto < 0) {
     const missing = [
-      colTipo < 0 ? 'tipo_doc' : null,
+      typeUnknown ? 'tipo_doc' : null,
       colRut < 0 ? 'rut_proveedor' : null,
       colFolio < 0 ? 'folio' : null,
       colFecha < 0 ? 'fecha_docto' : null,
@@ -342,21 +396,33 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
       error: {
         code: 'RCV_MISSING_REQUIRED_COLUMNS',
         message,
-        guidanceEs: `Faltan columnas del Registro de Compras del SII (${missing.join(', ')}). Descarga el detalle de Compras desde el SII sin modificar los encabezados.`,
+        guidanceEs:
+          missing.length === 1 && typeUnknown
+            ? 'Este archivo no dice qué tipo de documento contiene. Súbelo con el nombre original del SII (termina en _33.csv, por ejemplo) o usa "Descargar detalles".'
+            : `Faltan columnas del Registro de Compras del SII (${missing.join(', ')}). Descarga el detalle de Compras desde el SII sin modificar los encabezados.`,
       },
     };
   }
 
   const rows: ParsedRcvObligation[] = [];
   const warnings: string[] = [];
+  let claimedRowsSkipped = 0;
 
   for (let idx = 1; idx < lines.length; idx += 1) {
     const rawLine = lines[idx]!;
     const cells = splitCsvLine(rawLine, delimiter);
     try {
+      const rawClaimDate = colFechaReclamo >= 0 ? (cells[colFechaReclamo] ?? '') : '';
+      if (isNonEmptyClaimDate(rawClaimDate)) {
+        claimedRowsSkipped += 1;
+        warnings.push(
+          `Row ${idx + 1} skipped: RCV_INVOICE_CLAIMED (Fecha Reclamo "${rawClaimDate.trim()}")`,
+        );
+        continue;
+      }
       const issuerRut = normalizeRut(cells[colRut] ?? '');
       const folio = canonicalizeFolio(cells[colFolio] ?? '');
-      const rawTipo = (cells[colTipo] ?? '').trim();
+      const rawTipo = fileDocType ?? (cells[colTipo] ?? '').trim();
       const documentType = mapSiiDocType(rawTipo);
       if (documentType === 'other') {
         warnings.push(
@@ -391,6 +457,22 @@ export function parseSiiRcvCsv(csvContent: string): RcvParseResult {
         `Row ${idx + 1} skipped: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
+  }
+
+  if (rows.length === 0 && claimedRowsSkipped > 0) {
+    const message =
+      'RCV_CLAIMED_INVOICES_NOT_PAYABLE: all rows have a Fecha Reclamo and cannot be ingested as payable obligations';
+    return {
+      rows: [],
+      warnings,
+      payloadSha256,
+      error: {
+        code: 'RCV_CLAIMED_INVOICES_NOT_PAYABLE',
+        message,
+        guidanceEs:
+          'Todas las facturas de este archivo tienen Fecha de Reclamo en el SII y no deben pagarse. Sube solo la pestaña "Registro" del Registro de Compras.',
+      },
+    };
   }
 
   return { rows, warnings, payloadSha256 };

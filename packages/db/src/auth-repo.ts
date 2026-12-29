@@ -11,6 +11,7 @@ export const MEMBERSHIP_ROLES = [
   'cfo',
   'controller',
   'analyst',
+  'document_contributor',
   'viewer',
 ] as const;
 export type MembershipRole = (typeof MEMBERSHIP_ROLES)[number];
@@ -289,6 +290,26 @@ export async function upsertTenantMembership(
     [id, input.userId, input.tenantId, input.legalEntityId, input.role],
   );
   return res.rows[0]!;
+}
+
+/**
+ * Removes a user's membership for a single `(tenantId, legalEntityId)` in `auth_runtime`.
+ * Does NOT touch any other entity's memberships or the entity's immutable audit ledger.
+ */
+export async function deleteTenantMembership(
+  authPool: pg.Pool,
+  userId: string,
+  scope: TenantScope,
+): Promise<{ removed: boolean }> {
+  const res = await authPool.query<{ id: string }>(
+    `DELETE FROM tenant_memberships
+      WHERE user_id = $1
+        AND tenant_id = $2
+        AND legal_entity_id = $3
+      RETURNING id`,
+    [userId, scope.tenantId, scope.legalEntityId],
+  );
+  return { removed: (res.rowCount ?? 0) > 0 };
 }
 
 /**

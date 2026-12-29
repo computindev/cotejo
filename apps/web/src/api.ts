@@ -4,6 +4,7 @@ export type AppView =
   | 'pagos'
   | 'cargar'
   | 'nominas'
+  | 'multicompany'
   | 'guia'
   | 'agentes'
   | 'inbox'
@@ -346,10 +347,37 @@ export type SessionMembership = z.infer<typeof SessionMembershipSchema>;
 export const SessionResponseSchema = z.object({
   authenticated: z.literal(true),
   user: SessionUserSchema,
-  activeScope: SessionActiveScopeSchema,
+  activeScope: SessionActiveScopeSchema.nullable(),
   memberships: z.array(SessionMembershipSchema),
 });
 export type SessionResponse = z.infer<typeof SessionResponseSchema>;
+
+let activeExpectedScope: { tenantId: string; legalEntityId: string; rut: string | null } | null =
+  null;
+
+/**
+ * Binds outgoing domain requests to the active `(tenantId, legalEntityId, rut)` rendered
+ * in the UI so cross-tab company switching fails closed (`409 ACTIVE_ENTITY_MISMATCH`).
+ */
+export function setActiveEntityGuardScope(
+  scope: { tenantId: string; legalEntityId: string; rut?: string | null | undefined } | null,
+): void {
+  activeExpectedScope = scope
+    ? {
+        tenantId: scope.tenantId,
+        legalEntityId: scope.legalEntityId,
+        rut: scope.rut ?? null,
+      }
+    : null;
+}
+
+export function getActiveEntityGuardHeaders(): Record<string, string> {
+  if (!activeExpectedScope) return {};
+  return {
+    'x-cotejo-expected-entity': `${activeExpectedScope.tenantId}:${activeExpectedScope.legalEntityId}`,
+    ...(activeExpectedScope.rut ? { 'x-cotejo-expected-rut': activeExpectedScope.rut } : {}),
+  };
+}
 
 export interface MatchedPolicySuggestion {
   ruleId: string;
@@ -559,7 +587,11 @@ export function buildDecisionIdempotencyKey(input: {
 
 export async function fetchQueue(filter: 'exceptions' | 'all'): Promise<QueueItem[]> {
   const qs = filter === 'exceptions' ? '?results=exception,missing_evidence' : '';
-  const res = await fetch(`/api/queue${qs}`, { credentials: 'include' });
+  const guardHeaders = getActiveEntityGuardHeaders();
+  const res = await fetch(`/api/queue${qs}`, {
+    credentials: 'include',
+    ...(Object.keys(guardHeaders).length > 0 ? { headers: guardHeaders } : {}),
+  });
   if (!res.ok) throw await parseApiError(res, 'Queue fetch failed');
   const parsed = QueueResponseSchema.parse(await res.json());
   return parsed.items;
@@ -580,7 +612,7 @@ export async function submitHumanDecision(input: {
   const res = await fetch('/api/decisions', {
     method: 'POST',
     credentials: 'include',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...getActiveEntityGuardHeaders() },
     body: JSON.stringify({
       obligationId: input.obligationId,
       expectedAssessmentId: input.expectedAssessmentId,
@@ -674,7 +706,7 @@ export async function exportPaymentBatch(
   const res = await fetch('/api/export/payment-batch', {
     method: 'POST',
     credentials: 'include',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...getActiveEntityGuardHeaders() },
     body: JSON.stringify({ obligationIds, ...(idempotencyKey ? { idempotencyKey } : {}) }),
   });
 

@@ -12,6 +12,20 @@ export interface SessionContext {
 export type CotejoHono = Hono<{ Variables: { session: SessionContext } }>;
 
 export const FINANCIAL_MUTATION_ROLES = ['owner', 'admin', 'cfo', 'controller'] as const;
+export const DOCUMENT_CONTRIBUTION_ROLES = [
+  'owner',
+  'admin',
+  'cfo',
+  'controller',
+  'document_contributor',
+] as const;
+export const REVIEW_PROPOSAL_ROLES = [
+  'owner',
+  'admin',
+  'cfo',
+  'controller',
+  'analyst',
+] as const;
 
 export async function parseJsonBody(
   c: { req: { json: () => Promise<unknown> } },

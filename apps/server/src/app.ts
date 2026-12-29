@@ -15,6 +15,7 @@ import {
 } from '@cotejo/adapters';
 import {
   ControlResultSchema,
+  normalizeCanonicalRutForComparison,
   RuleDefinitionSchema,
   RuleModeSchema,
 } from '@cotejo/core';
@@ -25,6 +26,7 @@ import {
   createRuleVersion,
   evaluateAndPersistClaimWindows,
   evaluateAndPersistDuplicates,
+  evaluateUserEntityInvitation,
   getObligationAuditPack,
   linkCreditNoteToObligation,
   getEntityProfile,
@@ -61,6 +63,7 @@ import { registerBatchRoutes } from './batch-routes.js';
 import { jsonCsrfGuard } from './csrf.js';
 import {
   decisionFailure,
+  DOCUMENT_CONTRIBUTION_ROLES,
   FINANCIAL_MUTATION_ROLES,
   parseJsonBody,
   requireRoles,
@@ -75,6 +78,7 @@ import {
 } from './ingest-service.js';
 import { registerCopilotRoutes, type AssistantLlmConfig } from './copilot-routes.js';
 import { registerApprovalRoutes } from './approval-routes.js';
+import { registerMulticompanyRoutes } from './multicompany-routes.js';
 import { registerPermissionRoutes } from './permission-routes.js';
 import {
   registerReviewReceiptRoutes,
@@ -277,6 +281,76 @@ export function createCotejoApp(options: CreateServerOptions) {
   const secureCookies = webBaseUrl.startsWith('https://');
   const app = new Hono<{ Variables: { session: SessionContext } }>();
 
+  /**
+   * Protects API & MCP against active-company confusion across browser tabs or agents
+   * (`X-Cotejo-Expected-Entity` / `X-Cotejo-Expected-Rut`) and fails closed immediately
+   * if the caller's per-entity invitation was revoked, removed, or expired.
+   */
+  async function verifyActiveEntityGuard(
+    session: SessionContext,
+    req: Request,
+  ): Promise<
+    | { ok: true }
+    | { ok: false; status: 403 | 409; body: Record<string, unknown> }
+  > {
+    const expectedEntityHeader = req.headers.get('x-cotejo-expected-entity')?.trim();
+    if (expectedEntityHeader) {
+      const expectedActual = `${session.scope.tenantId}:${session.scope.legalEntityId}`;
+      if (expectedEntityHeader !== expectedActual) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            error: 'ACTIVE_ENTITY_MISMATCH',
+            reason: 'EXPECTED_ENTITY_HEADER_MISMATCH',
+            activeScope: session.scope,
+          },
+        };
+      }
+    }
+
+    const expectedRutHeader = req.headers.get('x-cotejo-expected-rut')?.trim();
+    if (expectedRutHeader) {
+      const entity = await getEntityProfile(pool, session.scope);
+      const authRut = entity?.rut ? normalizeCanonicalRutForComparison(entity.rut) : null;
+      const expectedRut = normalizeCanonicalRutForComparison(expectedRutHeader);
+      if (!authRut || authRut !== expectedRut) {
+        return {
+          ok: false,
+          status: 409,
+          body: {
+            error: 'ACTIVE_ENTITY_MISMATCH',
+            reason: 'EXPECTED_RUT_HEADER_MISMATCH',
+            activeScope: session.scope,
+          },
+        };
+      }
+    }
+
+    if (session.userId) {
+      const invCheck = await evaluateUserEntityInvitation(pool, session.scope, {
+        userId: session.userId,
+        requiredCapability: 'read',
+      });
+      if (invCheck && !invCheck.evaluation.allowed) {
+        const isExpired =
+          invCheck.evaluation.blockers.includes('INVITATION_EXPIRED') &&
+          !invCheck.evaluation.blockers.includes('INVITATION_REVOKED') &&
+          !invCheck.evaluation.blockers.includes('INVITATION_REMOVED');
+        return {
+          ok: false,
+          status: 403,
+          body: {
+            error: isExpired ? 'INVITATION_EXPIRED' : 'INVITATION_REVOKED',
+            blockers: invCheck.evaluation.blockers,
+          },
+        };
+      }
+    }
+
+    return { ok: true };
+  }
+
   app.use(
     '*',
     secureHeaders({
@@ -371,10 +445,15 @@ export function createCotejoApp(options: CreateServerOptions) {
       if (!session) {
         return c.json({ error: 'UNAUTHENTICATED' }, 401);
       }
-      c.set('session', {
+      const normalizedSession: SessionContext = {
         ...session,
         role: session.role ?? 'owner',
-      });
+      };
+      const guard = await verifyActiveEntityGuard(normalizedSession, c.req.raw);
+      if (!guard.ok) {
+        return c.json(guard.body, guard.status);
+      }
+      c.set('session', normalizedSession);
       await next();
       return;
     }
@@ -390,7 +469,7 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json({ error: 'NO_ACTIVE_ENTITY_MEMBERSHIP' }, 403);
     }
 
-    c.set('session', {
+    const humanSession: SessionContext = {
       actorId: resolved.user.email,
       userId: resolved.user.id,
       role: resolved.activeMembership.role,
@@ -399,7 +478,13 @@ export function createCotejoApp(options: CreateServerOptions) {
         tenantId: resolved.activeMembership.tenantId,
         legalEntityId: resolved.activeMembership.legalEntityId,
       },
-    });
+    };
+    const guard = await verifyActiveEntityGuard(humanSession, c.req.raw);
+    if (!guard.ok) {
+      return c.json(guard.body, guard.status);
+    }
+
+    c.set('session', humanSession);
     await next();
   });
 
@@ -407,12 +492,46 @@ export function createCotejoApp(options: CreateServerOptions) {
   // Better-auth local PG17 sessions, multi-RUT switching & scoped MCP API keys
   // -------------------------------------------------------------------------
   if (auth && authPool) {
+    const filterValidMemberships = async <T extends { tenantId: string; legalEntityId: string }>(
+      userId: string,
+      memberships: T[],
+    ): Promise<T[]> => {
+      const valid: T[] = [];
+      for (const m of memberships) {
+        const invCheck = await evaluateUserEntityInvitation(
+          pool,
+          { tenantId: m.tenantId, legalEntityId: m.legalEntityId },
+          { userId, requiredCapability: 'read' },
+        );
+        if (!invCheck || invCheck.evaluation.allowed) {
+          valid.push(m);
+        }
+      }
+      return valid;
+    };
+
     app.get('/api/session', async (c) => {
       const resolved = await resolveHumanSession(auth, authPool, c.req.raw);
       if (!resolved) {
         return c.json({ error: 'UNAUTHENTICATED' }, 401);
       }
-      return c.json(formatSessionApiResponse(resolved));
+      const validMemberships = await filterValidMemberships(resolved.user.id, resolved.memberships);
+      const activeValid =
+        resolved.activeMembership &&
+        validMemberships.some(
+          (m) =>
+            m.tenantId === resolved.activeMembership!.tenantId &&
+            m.legalEntityId === resolved.activeMembership!.legalEntityId,
+        )
+          ? resolved.activeMembership
+          : null;
+      return c.json(
+        formatSessionApiResponse({
+          user: resolved.user,
+          memberships: validMemberships,
+          activeMembership: activeValid,
+        }),
+      );
     });
 
     app.post('/api/session/active-entity', async (c) => {
@@ -438,6 +557,18 @@ export function createCotejoApp(options: CreateServerOptions) {
         return c.json({ error: 'FORBIDDEN_ENTITY_SCOPE' }, 403);
       }
 
+      const invCheck = await evaluateUserEntityInvitation(
+        pool,
+        { tenantId: verified.tenantId, legalEntityId: verified.legalEntityId },
+        { userId: resolved.user.id, requiredCapability: 'read' },
+      );
+      if (invCheck && !invCheck.evaluation.allowed) {
+        return c.json(
+          { error: 'INVITATION_REVOKED', blockers: invCheck.evaluation.blockers },
+          403,
+        );
+      }
+
       c.header(
         'Set-Cookie',
         serializeActiveEntityCookie(
@@ -446,10 +577,11 @@ export function createCotejoApp(options: CreateServerOptions) {
         ),
       );
 
+      const validMemberships = await filterValidMemberships(resolved.user.id, resolved.memberships);
       return c.json(
         formatSessionApiResponse({
           user: resolved.user,
-          memberships: resolved.memberships,
+          memberships: validMemberships,
           activeMembership: verified,
         }),
       );
@@ -528,7 +660,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     });
   }
 
-  app.post('/api/ingest/rcv', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
+  app.post('/api/ingest/rcv', requireRoles(DOCUMENT_CONTRIBUTION_ROLES), async (c) => {
     const session = c.get('session');
     const rawJson = await parseJsonBody(c);
     if (!rawJson.ok) {
@@ -576,7 +708,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
   });
 
-  app.post('/api/ingest/rpetc', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
+  app.post('/api/ingest/rpetc', requireRoles(DOCUMENT_CONTRIBUTION_ROLES), async (c) => {
     const session = c.get('session');
     const rawJson = await parseJsonBody(c);
     if (!rawJson.ok) {
@@ -875,7 +1007,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     });
   });
 
-  app.post('/api/ingest/bank-statement', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
+  app.post('/api/ingest/bank-statement', requireRoles(DOCUMENT_CONTRIBUTION_ROLES), async (c) => {
     const session = c.get('session');
     const rawJson = await parseJsonBody(c);
     if (!rawJson.ok) {
@@ -1169,6 +1301,11 @@ export function createCotejoApp(options: CreateServerOptions) {
   registerSemaforoRoutes(app, { pool });
   registerBatchRoutes(app, { pool });
   registerPermissionRoutes(app, { pool });
+  registerMulticompanyRoutes(app, {
+    pool,
+    ...(authPool ? { authPool } : {}),
+    webBaseUrl,
+  });
   registerReviewReceiptRoutes(app, {
     pool,
     webBaseUrl,
@@ -1328,6 +1465,11 @@ export function createCotejoApp(options: CreateServerOptions) {
 
     if (!session) {
       return c.json({ error: 'UNAUTHENTICATED' }, 401);
+    }
+
+    const mcpGuard = await verifyActiveEntityGuard(session, c.req.raw);
+    if (!mcpGuard.ok) {
+      return c.json(mcpGuard.body, mcpGuard.status);
     }
 
     const mcpScopes: McpApiKeyScope[] = session.scopes ?? ['mcp:read', 'mcp:draft'];

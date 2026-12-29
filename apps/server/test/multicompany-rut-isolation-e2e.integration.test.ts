@@ -1,0 +1,809 @@
+import crypto from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { verifyExternalNoticeZeroLeakage } from '@cotejo/core';
+import {
+  assertRuntimeRole,
+  createMcpApiKey,
+  createPool,
+  evaluateAndPersistCession,
+  ingestObligation,
+  recordCessionEvidence,
+  recordSourceSnapshot,
+  upsertTenantMembership,
+  type TenantScope,
+} from '@cotejo/db';
+import { createCotejoApp } from '../src/app.js';
+import { createCotejoAuth } from '../src/auth.js';
+
+const ADMIN_URL =
+  process.env.DATABASE_ADMIN_URL ??
+  'postgres://postgres:postgres_dev_only@127.0.0.1:5439/cotejo_dev';
+const RUNTIME_URL =
+  process.env.DATABASE_URL ??
+  'postgres://app_runtime:app_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
+const AUTH_URL =
+  process.env.DATABASE_AUTH_URL ??
+  'postgres://auth_runtime:auth_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
+
+const ORIGIN = 'http://localhost:5173';
+const AUTH_SECRET = 'mc-e2e-better-auth-secret-32bytes-minimum!!';
+const DRAFT_SECRET = 'mc-e2e-draft-signing-secret-32bytes-min!!';
+
+function computeRutDv(digits: string): string {
+  let sum = 0;
+  let mul = 2;
+  for (let i = digits.length - 1; i >= 0; i -= 1) {
+    sum += Number(digits[i]) * mul;
+    mul = mul === 7 ? 2 : mul + 1;
+  }
+  const rem = 11 - (sum % 11);
+  if (rem === 11) return '0';
+  if (rem === 10) return 'K';
+  return String(rem);
+}
+
+function makeUniqueRut(seedNum: number): string {
+  const digits = String(71_000_000 + (seedNum % 24_000_000));
+  return `${digits}-${computeRutDv(digits)}`;
+}
+
+class CookieAgent {
+  private cookies = new Map<string, string>();
+  constructor(private readonly app: ReturnType<typeof createCotejoApp>) {}
+
+  private absorbSetCookies(res: Response) {
+    const rawList =
+      typeof res.headers.getSetCookie === 'function'
+        ? res.headers.getSetCookie()
+        : res.headers.get('set-cookie')
+          ? [res.headers.get('set-cookie')!]
+          : [];
+    for (const raw of rawList) {
+      const pair = raw.split(';', 1)[0] ?? '';
+      const idx = pair.indexOf('=');
+      if (idx <= 0) continue;
+      const k = pair.slice(0, idx).trim();
+      const v = pair.slice(idx + 1).trim();
+      if (raw.includes('Max-Age=0') || v === '') {
+        this.cookies.delete(k);
+      } else {
+        this.cookies.set(k, v);
+      }
+    }
+  }
+
+  private cookieHeader(): string {
+    return Array.from(this.cookies.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+  }
+
+  async req(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: unknown,
+    extraHeaders?: Record<string, string>,
+  ): Promise<{ status: number; json: Record<string, unknown> }> {
+    const headers: Record<string, string> = {
+      origin: ORIGIN,
+      ...(extraHeaders ?? {}),
+    };
+    const cookie = this.cookieHeader();
+    if (cookie) headers.cookie = cookie;
+    if (body !== undefined) headers['content-type'] = 'application/json';
+
+    const res = await this.app.request(`http://localhost:4100${path}`, {
+      method,
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    this.absorbSetCookies(res);
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return { status: res.status, json };
+  }
+}
+
+describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templates, notices & mid-review revocation', () => {
+  const adminPool = createPool(ADMIN_URL);
+  const runtimePool = createPool(RUNTIME_URL);
+  const authPool = createPool(AUTH_URL);
+
+  const auth = createCotejoAuth({
+    authPool,
+    secret: AUTH_SECRET,
+    baseURL: 'http://localhost:4100',
+    trustedOrigins: [ORIGIN, 'http://localhost:4100'],
+  });
+
+  const app = createCotejoApp({
+    pool: runtimePool,
+    auth,
+    authPool,
+    allowedOrigins: [ORIGIN, 'http://localhost:4100'],
+    webBaseUrl: ORIGIN,
+    draftSigningSecret: DRAFT_SECRET,
+  });
+
+  const salt = Number.parseInt(crypto.randomBytes(3).toString('hex'), 16);
+  const tenantFirm1 = crypto.randomUUID();
+  const tenantFirm2 = crypto.randomUUID();
+  const entity1 = crypto.randomUUID();
+  const entity2 = crypto.randomUUID();
+  const entity3 = crypto.randomUUID();
+
+  const rut1 = makeUniqueRut(salt + 11);
+  const rut2 = makeUniqueRut(salt + 22);
+  const rut3 = makeUniqueRut(salt + 33);
+  const supplierRut = makeUniqueRut(salt + 44);
+  const factoringRut = makeUniqueRut(salt + 55);
+
+  const scope1: TenantScope = { tenantId: tenantFirm1, legalEntityId: entity1 };
+  const scope2: TenantScope = { tenantId: tenantFirm1, legalEntityId: entity2 };
+  const scope3: TenantScope = { tenantId: tenantFirm2, legalEntityId: entity3 };
+
+  const password = 'CotejoMcPassword2026!';
+  const suffix = crypto.randomBytes(4).toString('hex');
+  const owner1Email = `owner1-${suffix}@estudio-norte.test`;
+  const reviewer1Email = `rev1-${suffix}@estudio-norte.test`;
+  const contributor1Email = `contrib1-${suffix}@estudio-norte.test`;
+  const viewer2Email = `viewer2-${suffix}@estudio-sur.test`;
+
+  let owner1Id = '';
+  let reviewer1Id = '';
+  let contributor1Id = '';
+  let viewer2Id = '';
+  let obl1ReadyId = '';
+  let obl1ReadyAssessId = '';
+  let obl1CededId = '';
+  let obl3Id = '';
+  let mcpKeyEntity1 = '';
+
+  async function signUpAndSignIn(email: string, name: string): Promise<{ agent: CookieAgent; userId: string }> {
+    const agent = new CookieAgent(app);
+    const up = await agent.req('POST', '/api/auth/sign-up/email', {
+      email,
+      password,
+      name,
+    });
+    expect(up.status).toBe(200);
+    const userId = (up.json.user as { id: string }).id;
+    return { agent, userId };
+  }
+
+  beforeAll(async () => {
+    await assertRuntimeRole(runtimePool, 'app_runtime');
+    await assertRuntimeRole(authPool, 'auth_runtime');
+
+    // 2 accounting firms (tenants), 3 legal entities (RUTs)
+    await adminPool.query(
+      `INSERT INTO tenants (id, name) VALUES ($1, 'Estudio Norte E2E'), ($2, 'Estudio Sur E2E')`,
+      [tenantFirm1, tenantFirm2],
+    );
+    await adminPool.query(
+      `INSERT INTO legal_entities (tenant_id, id, legal_name, country_code)
+       VALUES
+         ($1, $2, 'Comercial Lago Uno SpA', 'CL'),
+         ($1, $3, 'Transportes Cordillera Dos Ltda', 'CL'),
+         ($4, $5, 'Pesquera Austral Tres SpA', 'CL')`,
+      [tenantFirm1, entity1, entity2, tenantFirm2, entity3],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES
+         ($1, $2, $3, 'CL_RUT', $4),
+         ($1, $5, $6, 'CL_RUT', $7),
+         ($8, $9, $10, 'CL_RUT', $11)`,
+      [
+        tenantFirm1,
+        entity1,
+        crypto.randomUUID(),
+        rut1,
+        entity2,
+        crypto.randomUUID(),
+        rut2,
+        tenantFirm2,
+        entity3,
+        crypto.randomUUID(),
+        rut3,
+      ],
+    );
+
+    // Seed synthetic obligations in Entity 1 (1 clean ready + 1 ceded), Entity 2 (1 pending), Entity 3 (1 pending)
+    const now = new Date();
+    const validUntil = new Date(now.getTime() + 18 * 60 * 60 * 1000);
+    const issuedOld = new Date(now.getTime() - 12 * 24 * 60 * 60 * 1000);
+
+    // Entity 1 complete RCV + RPETC + Bank snapshots
+    await recordSourceSnapshot(runtimePool, scope1, {
+      source: 'sii_rcv',
+      status: 'complete',
+      effectiveAt: now,
+      validUntil,
+      payloadSha256: `rcv-e1-${suffix}`,
+    });
+    const rpetcSnap1 = await recordSourceSnapshot(runtimePool, scope1, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      effectiveAt: now,
+      validUntil,
+      payloadSha256: `rpetc-e1-${suffix}`,
+      windowStart: new Date(now.getTime() - 45 * 24 * 60 * 60 * 1000),
+      windowEnd: validUntil,
+    });
+    await recordSourceSnapshot(runtimePool, scope1, {
+      source: 'bank_feed',
+      status: 'complete',
+      effectiveAt: now,
+      validUntil,
+      payloadSha256: `bank-e1-${suffix}`,
+    });
+
+    const ing1Ready = await ingestObligation(runtimePool, scope1, {
+      issuerRut: supplierRut,
+      issuerName: 'Proveedor Limpio Uno SpA',
+      folio: '9101',
+      documentType: 'dte_33',
+      amountClp: 1_450_000,
+      issuedAt: issuedOld,
+      effectiveAt: issuedOld,
+      source: 'sii_rcv_csv',
+      rawHash: `hash-9101-${suffix}`,
+    });
+    obl1ReadyId = ing1Ready.obligationId;
+    const eval1Ready = await evaluateAndPersistCession(runtimePool, scope1, obl1ReadyId);
+    obl1ReadyAssessId = eval1Ready.id;
+
+    const ing1Ceded = await ingestObligation(runtimePool, scope1, {
+      issuerRut: supplierRut,
+      issuerName: 'Proveedor Cedido Uno SpA',
+      folio: '9102',
+      documentType: 'dte_33',
+      amountClp: 2_890_000,
+      issuedAt: issuedOld,
+      effectiveAt: issuedOld,
+      source: 'sii_rcv_csv',
+      rawHash: `hash-9102-${suffix}`,
+    });
+    obl1CededId = ing1Ceded.obligationId;
+    await recordCessionEvidence(runtimePool, scope1, {
+      obligationId: obl1CededId,
+      sourceSnapshotId: rpetcSnap1.id,
+      cessionaireRut: factoringRut,
+      cessionaireName: 'Factoring Sintético Uno S.A.',
+      effectiveAt: now,
+    });
+    await evaluateAndPersistCession(runtimePool, scope1, obl1CededId);
+
+    // Entity 2 obligation
+    await ingestObligation(runtimePool, scope2, {
+      issuerRut: supplierRut,
+      issuerName: 'Proveedor Dos SpA',
+      folio: '9201',
+      documentType: 'dte_33',
+      amountClp: 775_000,
+      issuedAt: issuedOld,
+      effectiveAt: issuedOld,
+      source: 'sii_rcv_csv',
+      rawHash: `hash-9201-${suffix}`,
+    });
+
+    // Entity 3 obligation (Firm 2)
+    const ing3 = await ingestObligation(runtimePool, scope3, {
+      issuerRut: supplierRut,
+      issuerName: 'Proveedor Privado Tres SpA',
+      folio: '9301',
+      documentType: 'dte_33',
+      amountClp: 5_320_000,
+      issuedAt: issuedOld,
+      effectiveAt: issuedOld,
+      source: 'sii_rcv_csv',
+      rawHash: `hash-9301-${suffix}`,
+    });
+    obl3Id = ing3.obligationId;
+  });
+
+  afterAll(async () => {
+    await runtimePool.end();
+    await authPool.end();
+    await adminPool.end();
+  });
+
+  it('enforces role separation, active-entity confusion guards (API & MCP), zero-data template replication, zero-leakage external notices, and immediate mid-review revocation', async () => {
+    const owner1 = await signUpAndSignIn(owner1Email, 'Dueño Lago Uno');
+    owner1Id = owner1.userId;
+    const reviewer1 = await signUpAndSignIn(reviewer1Email, 'Revisora Estudio Norte');
+    reviewer1Id = reviewer1.userId;
+    const contributor1 = await signUpAndSignIn(contributor1Email, 'Aportante Estudio Norte');
+    contributor1Id = contributor1.userId;
+    const viewer2 = await signUpAndSignIn(viewer2Email, 'Lectura Estudio Sur');
+    viewer2Id = viewer2.userId;
+
+    // Assign Owner 1 to Entity 1 & Entity 2; Viewer 2 to Entity 3 (Firm 2)
+    await upsertTenantMembership(authPool, {
+      userId: owner1Id,
+      tenantId: tenantFirm1,
+      legalEntityId: entity1,
+      role: 'owner',
+    });
+    await upsertTenantMembership(authPool, {
+      userId: owner1Id,
+      tenantId: tenantFirm1,
+      legalEntityId: entity2,
+      role: 'owner',
+    });
+    await upsertTenantMembership(authPool, {
+      userId: viewer2Id,
+      tenantId: tenantFirm2,
+      legalEntityId: entity3,
+      role: 'viewer',
+    });
+
+    // Owner 1 invites Reviewer 1 (analyst) and Contributor 1 (document_contributor) separately to Entity 1,
+    // and Reviewer 1 separately to Entity 2.
+    const validFrom = new Date(Date.now() - 60_000).toISOString();
+    const validUntil = new Date(Date.now() + 86_400_000).toISOString();
+
+    expect(
+      (await owner1.agent.req('POST', '/api/session/active-entity', scope1)).status,
+    ).toBe(200);
+
+    const invRev1E1 = await owner1.agent.req('POST', '/api/multicompany/invitations', {
+      firmId: 'firm-norte',
+      firmName: 'Estudio Contable Norte',
+      inviteeUserId: reviewer1Id,
+      inviteeEmail: reviewer1Email,
+      role: 'analyst',
+      capabilities: ['read', 'review'],
+      allowedMobileFields: [
+        'status',
+        'urgency',
+        'responsible',
+        'validity',
+        'coverage',
+        'last_sync',
+        'amounts',
+        'supplier_name',
+        'folio',
+      ],
+      validFrom,
+      validUntil,
+    });
+    expect(invRev1E1.status).toBe(201);
+    const invRev1E1Id = (invRev1E1.json.invitation as { id: string }).id;
+
+    // Spoofing wrong RUT on invitation creation fails closed (403 CLIENT_RUT_UNTRUSTED_MISMATCH)
+    const spoofedInv = await owner1.agent.req('POST', '/api/multicompany/invitations', {
+      firmId: 'firm-norte',
+      firmName: 'Estudio Contable Norte',
+      inviteeUserId: contributor1Id,
+      inviteeEmail: contributor1Email,
+      role: 'document_contributor',
+      validFrom,
+      validUntil,
+      claimedEntityRut: rut3,
+    });
+    expect(spoofedInv.status).toBe(403);
+    expect(spoofedInv.json.error).toBe('CLIENT_RUT_UNTRUSTED_MISMATCH');
+
+    const invContrib1E1 = await owner1.agent.req('POST', '/api/multicompany/invitations', {
+      firmId: 'firm-norte',
+      firmName: 'Estudio Contable Norte',
+      inviteeUserId: contributor1Id,
+      inviteeEmail: contributor1Email,
+      role: 'document_contributor',
+      capabilities: ['read', 'contribute_documents'],
+      allowedMobileFields: ['status', 'urgency', 'responsible', 'validity', 'coverage', 'last_sync'],
+      validFrom,
+      validUntil,
+    });
+    expect(invContrib1E1.status).toBe(201);
+
+    // Separately invite Reviewer 1 to Entity 2
+    expect(
+      (await owner1.agent.req('POST', '/api/session/active-entity', scope2)).status,
+    ).toBe(200);
+    const invRev1E2 = await owner1.agent.req('POST', '/api/multicompany/invitations', {
+      firmId: 'firm-norte',
+      firmName: 'Estudio Contable Norte',
+      inviteeUserId: reviewer1Id,
+      inviteeEmail: reviewer1Email,
+      role: 'analyst',
+      capabilities: ['read', 'review'],
+      validFrom,
+      validUntil,
+    });
+    expect(invRev1E2.status).toBe(201);
+
+    // Switch Owner 1 back to Entity 1
+    expect(
+      (await owner1.agent.req('POST', '/api/session/active-entity', scope1)).status,
+    ).toBe(200);
+
+    // -----------------------------------------------------------------------
+    // 1. Role separation verification (viewer vs document_contributor vs analyst vs owner)
+    // -----------------------------------------------------------------------
+    // Contributor 1 can upload/preview documents, CANNOT create review drafts or approve!
+    const contribPreview = await contributor1.agent.req('POST', '/api/uploads/preview', {
+      filename: 'empty.csv',
+      contentBase64: Buffer.from('Tipo Doc;RUT Proveedor;Folio\n', 'utf8').toString('base64'),
+    });
+    expect(contribPreview.status).toBe(200);
+
+    const contribDraft = await contributor1.agent.req('POST', '/api/drafts', {
+      obligationId: obl1ReadyId,
+      expectedAssessmentId: obl1ReadyAssessId,
+      proposedAction: 'approve_for_payment',
+      rationale: 'Aportante no debe poder proponer revisión',
+    });
+    expect(contribDraft.status).toBe(403);
+    expect(contribDraft.json.error).toBe('FORBIDDEN_ROLE');
+
+    const contribApprove = await contributor1.agent.req('POST', '/api/decisions', {
+      obligationId: obl1ReadyId,
+      expectedAssessmentId: obl1ReadyAssessId,
+      action: 'approve_for_payment',
+      idempotencyKey: `contrib-forbid-${suffix}`,
+      rationale: 'Aportante no puede aprobar',
+    });
+    expect(contribApprove.status).toBe(403);
+
+    // Contributor 1's mobile summary redacts unauthorized fields (amounts, supplier, folio)
+    const contribMobile = await contributor1.agent.req('GET', '/api/multicompany/mobile-summary');
+    expect(contribMobile.status).toBe(200);
+    expect((contribMobile.json.totals as { amountsRedacted: boolean }).amountsRedacted).toBe(true);
+    const contribItems = contribMobile.json.items as Array<{
+      folio: string | null;
+      amountClp: number | null;
+      supplierName: string | null;
+      confirmationCircuit: { canConfirm: boolean; blockedReason: string };
+    }>;
+    expect(contribItems.length).toBe(2);
+    expect(contribItems.every((i) => i.folio === null && i.amountClp === null && i.supplierName === null)).toBe(
+      true,
+    );
+    expect(contribItems.every((i) => !i.confirmationCircuit.canConfirm)).toBe(true);
+
+    // Reviewer 1 (analyst) can create review drafts, CANNOT upload documents or approve!
+    expect(
+      (await reviewer1.agent.req('POST', '/api/session/active-entity', scope1)).status,
+    ).toBe(200);
+    expect(
+      (
+        await reviewer1.agent.req('POST', '/api/uploads/preview', {
+          filename: 'nope.csv',
+          contentBase64: Buffer.from('x', 'utf8').toString('base64'),
+        })
+      ).status,
+    ).toBe(403);
+
+    const revDraft = await reviewer1.agent.req('POST', '/api/drafts', {
+      obligationId: obl1ReadyId,
+      expectedAssessmentId: obl1ReadyAssessId,
+      proposedAction: 'approve_for_payment',
+      rationale: 'Revisora prepara borrador para aprobación local del dueño',
+    });
+    expect(revDraft, JSON.stringify(revDraft.json)).toMatchObject({ status: 201 });
+
+    expect(
+      (
+        await reviewer1.agent.req('POST', '/api/decisions', {
+          obligationId: obl1ReadyId,
+          expectedAssessmentId: obl1ReadyAssessId,
+          action: 'approve_for_payment',
+          idempotencyKey: `rev-forbid-${suffix}`,
+          rationale: 'Revisora no puede aprobar',
+        })
+      ).status,
+    ).toBe(403);
+
+    // Viewer 2 (Firm 2 / Entity 3) sees ONLY Entity 3 with minimal redacted fields, ZERO Entity 1/2 data!
+    const viewer2Portfolio = await viewer2.agent.req('GET', '/api/multicompany/portfolio');
+    expect(viewer2Portfolio.status).toBe(200);
+    expect(viewer2Portfolio.json.count).toBe(1);
+    const v2Entities = viewer2Portfolio.json.entities as Array<{ legalEntityId: string }>;
+    expect(v2Entities.map((e) => e.legalEntityId)).toEqual([entity3]);
+
+    const viewer2Summary = await viewer2.agent.req('GET', '/api/multicompany/mobile-summary');
+    expect(viewer2Summary.status).toBe(200);
+    expect(JSON.stringify(viewer2Summary.json)).not.toContain('9101');
+    expect(JSON.stringify(viewer2Summary.json)).not.toContain('9201');
+    expect(JSON.stringify(viewer2Summary.json)).not.toContain('5320000'); // redacted for viewer!
+    expect((viewer2Summary.json.totals as { amountsRedacted: boolean }).amountsRedacted).toBe(true);
+
+    // -----------------------------------------------------------------------
+    // 2. Active-company confusion protection (API headers + MCP tool & header)
+    // -----------------------------------------------------------------------
+    const confusedHeaderRes = await reviewer1.agent.req(
+      'GET',
+      '/api/multicompany/mobile-summary',
+      undefined,
+      { 'x-cotejo-expected-entity': `${tenantFirm1}:${entity2}` },
+    );
+    expect(confusedHeaderRes.status).toBe(409);
+    expect(confusedHeaderRes.json.error).toBe('ACTIVE_ENTITY_MISMATCH');
+
+    const confusedRutHeaderRes = await reviewer1.agent.req(
+      'GET',
+      '/api/queue',
+      undefined,
+      { 'x-cotejo-expected-rut': rut2 },
+    );
+    expect(confusedRutHeaderRes.status).toBe(409);
+    expect(confusedRutHeaderRes.json.error).toBe('ACTIVE_ENTITY_MISMATCH');
+
+    // MCP active-entity confusion protection via Bearer API key bound to Entity 1
+    const createdKey = await createMcpApiKey(authPool, {
+      tenantId: tenantFirm1,
+      legalEntityId: entity1,
+      createdByUserId: owner1Id,
+      label: `mc-e2e-key-${suffix}`,
+      scopes: ['mcp:read', 'mcp:draft'],
+    });
+    mcpKeyEntity1 = createdKey.rawKey;
+
+    // 2a. HTTP header mismatch on /mcp fails closed with 409 ACTIVE_ENTITY_MISMATCH
+    const mcpHeaderMismatch = await app.request('http://localhost:4100/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${mcpKeyEntity1}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'x-cotejo-expected-rut': rut2,
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'get_exception_queue', arguments: {} },
+      }),
+    });
+    expect(mcpHeaderMismatch.status).toBe(409);
+    expect(((await mcpHeaderMismatch.json()) as { error: string }).error).toBe(
+      'ACTIVE_ENTITY_MISMATCH',
+    );
+
+    // 2b. Tool argument `expectedEntityRut` mismatch returns isError + ACTIVE_ENTITY_RUT_MISMATCH and ZERO rows
+    const mcpToolMismatch = await app.request('http://localhost:4100/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${mcpKeyEntity1}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: {
+          name: 'get_exception_queue',
+          arguments: { expectedEntityRut: rut2 },
+        },
+      }),
+    });
+    expect(mcpToolMismatch.status).toBe(200);
+    const mcpMismatchJson = (await mcpToolMismatch.json()) as {
+      result: { isError?: boolean; content: Array<{ text: string }> };
+    };
+    expect(mcpMismatchJson.result.isError).toBe(true);
+    expect(mcpMismatchJson.result.content[0]!.text).toContain('ACTIVE_ENTITY_RUT_MISMATCH');
+    expect(mcpMismatchJson.result.content[0]!.text).not.toContain('9102');
+
+    // 2c. Matching `expectedEntityRut` returns activeEntity + Entity 1's own exception (9102), NEVER Entity 2/3
+    const mcpToolMatch = await app.request('http://localhost:4100/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${mcpKeyEntity1}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'get_exception_queue',
+          arguments: { expectedEntityRut: rut1 },
+        },
+      }),
+    });
+    expect(mcpToolMatch.status).toBe(200);
+    const mcpMatchPayload = JSON.parse(
+      ((await mcpToolMatch.json()) as { result: { content: Array<{ text: string }> } }).result
+        .content[0]!.text,
+    ) as { activeEntity: { entityRut: string }; items: Array<{ folio: string }> };
+    expect(mcpMatchPayload.activeEntity.entityRut).toBe(rut1);
+    expect(mcpMatchPayload.items.map((i) => i.folio)).toEqual(['9102']);
+
+    // -----------------------------------------------------------------------
+    // 3. Sorting, device_offline, stale status, and zero-leakage external notice
+    // -----------------------------------------------------------------------
+    const summaryUrgency = await reviewer1.agent.req(
+      'GET',
+      '/api/multicompany/mobile-summary?sort=urgency',
+    );
+    expect(summaryUrgency.status).toBe(200);
+    const urgencyFolios = (summaryUrgency.json.items as Array<{ folio: string }>).map((i) => i.folio);
+    expect(urgencyFolios).toEqual(['9102', '9101']);
+
+    const summaryResp = await reviewer1.agent.req(
+      'GET',
+      '/api/multicompany/mobile-summary?sort=responsible',
+    );
+    expect(summaryResp.status).toBe(200);
+    const respFolios = (summaryResp.json.items as Array<{ folio: string }>).map((i) => i.folio);
+    expect(respFolios).toEqual(['9101', '9102']);
+
+    // Report device_offline heartbeat -> mobile summary surfaces equipo apagado & blocks confirmation
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/device-heartbeat', {
+          deviceId: 'pc-oficina-lago',
+          deviceState: 'device_offline',
+          lastSyncAt: new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString(),
+        })
+      ).status,
+    ).toBe(201);
+
+    const offlineSummary = await owner1.agent.req('GET', '/api/multicompany/mobile-summary');
+    expect(offlineSummary.status).toBe(200);
+    expect(
+      (offlineSummary.json.syncStatus as { deviceState: string; isStale: boolean }).deviceState,
+    ).toBe('device_offline');
+    expect(
+      (offlineSummary.json.syncStatus as { deviceState: string; isStale: boolean }).isStale,
+    ).toBe(true);
+    expect((offlineSummary.json.totals as { verifiedReadyClp: number }).verifiedReadyClp).toBe(0);
+
+    // Zero-leakage external notice check against full synthetic canary set
+    const noticeRes = await reviewer1.agent.req('POST', '/api/multicompany/external-notices/preview', {
+      eventCategory: 'sync_offline',
+      urgency: 'high',
+    });
+    expect(noticeRes.status).toBe(201);
+    const notice = noticeRes.json.notice as Parameters<typeof verifyExternalNoticeZeroLeakage>[0];
+    const canaries: Record<string, string> = {
+      companyRut: rut1,
+      companyName: 'Comercial Lago Uno SpA',
+      invoiceFolio: '9102',
+      amountClp: '2890000',
+      bankAccount: '00-999-888777-00',
+      siiPassword: 'ClaveSinteticaNoFiltrar',
+      sessionToken: mcpKeyEntity1,
+      contactEmail: owner1Email,
+      rawXmlSnippet: `<RUT>${supplierRut}</RUT>`,
+    };
+    expect(verifyExternalNoticeZeroLeakage(notice, canaries)).toEqual({
+      leaked: false,
+      leakedKeys: [],
+    });
+    expect(notice.requiresAuthentication).toBe(true);
+    expect(notice.containsAuthorityToken).toBe(false);
+    expect(notice.authenticatedEntryUrl).toBe(`${ORIGIN}/?view=multicompany`);
+
+    // -----------------------------------------------------------------------
+    // 4. Template replication (definitions ONLY, 0 data) + cross-firm refusal
+    // -----------------------------------------------------------------------
+    const createdTpl = await reviewer1.agent.req('POST', '/api/multicompany/templates', {
+      templateKey: 'rutina-viernes-e2e',
+      name: 'Rutina de control de viernes',
+      description: 'Verifica RCV, RPETC y cartola sin arrastrar datos.',
+      scheduleCadence: 'weekly',
+      requiredSources: ['sii_rcv', 'sii_rpetc', 'bank_feed'],
+      ruleSpecs: [],
+    });
+    expect(createdTpl.status).toBe(201);
+
+    // Replicating into Firm 2's Entity 3 MUST fail closed (403)
+    const crossFirmReplicate = await reviewer1.agent.req(
+      'POST',
+      '/api/multicompany/templates/rutina-viernes-e2e/replicate',
+      {
+        targetTenantId: tenantFirm2,
+        targetLegalEntityId: entity3,
+      },
+    );
+    expect(crossFirmReplicate.status).toBe(403);
+    expect(crossFirmReplicate.json.error).toBe('FORBIDDEN_TARGET_ENTITY_SCOPE');
+
+    // Replicating into authorized Entity 2 copies ONLY the definition
+    const replicated = await reviewer1.agent.req(
+      'POST',
+      '/api/multicompany/templates/rutina-viernes-e2e/replicate',
+      {
+        targetTenantId: tenantFirm1,
+        targetLegalEntityId: entity2,
+      },
+    );
+    expect(replicated.status).toBe(201);
+    expect(replicated.json).toMatchObject({
+      copiedDossiers: 0,
+      copiedCredentials: 0,
+      copiedPermissions: 0,
+    });
+
+    // Verify Entity 2 has the template and STILL only its own Folio 9201 (zero dossiers from Entity 1)
+    expect(
+      (await reviewer1.agent.req('POST', '/api/session/active-entity', scope2)).status,
+    ).toBe(200);
+    const e2Templates = await reviewer1.agent.req('GET', '/api/multicompany/templates');
+    expect(e2Templates.status).toBe(200);
+    expect(
+      (e2Templates.json.templates as Array<{ templateKey: string }>).map((t) => t.templateKey),
+    ).toContain('rutina-viernes-e2e');
+    const e2Queue = await reviewer1.agent.req('GET', '/api/queue');
+    expect(e2Queue.status).toBe(200);
+    expect((e2Queue.json.items as Array<{ folio: string }>).map((i) => i.folio)).toEqual(['9201']);
+
+    // -----------------------------------------------------------------------
+    // 5. Mid-review revocation & removal: zero subsequent data for Reviewer 1,
+    //    Entity 2 & Entity 3 unaffected, audit preserved for Owner 1!
+    // -----------------------------------------------------------------------
+    // Reviewer 1 switches back to Entity 1 (actively mid-review)
+    expect(
+      (await reviewer1.agent.req('POST', '/api/session/active-entity', scope1)).status,
+    ).toBe(200);
+    expect((await reviewer1.agent.req('GET', '/api/multicompany/mobile-summary')).status).toBe(200);
+
+    // Owner 1 revokes Reviewer 1's invitation on Entity 1 mid-review
+    const revoked = await owner1.agent.req(
+      'POST',
+      `/api/multicompany/invitations/${invRev1E1Id}/revoke`,
+      { reasonCode: 'MID_REVIEW_REVOCATION_E2E', mode: 'revoked' },
+    );
+    expect(revoked.status).toBe(200);
+    expect(revoked.json.membershipRemoved).toBe(true);
+
+    // Reviewer 1's VERY NEXT requests on Entity 1 fail closed immediately with ZERO data!
+    for (const blockedPath of [
+      '/api/multicompany/mobile-summary',
+      '/api/queue',
+      '/api/semaforo',
+      `/api/obligations/${obl1CededId}/audit`,
+      '/api/digest/summary',
+    ]) {
+      const blocked = await reviewer1.agent.req('GET', blockedPath);
+      expect(blocked.status).toBe(403);
+      expect(JSON.stringify(blocked.json)).not.toContain('9101');
+      expect(JSON.stringify(blocked.json)).not.toContain('9102');
+    }
+
+    // Reviewer 1's /api/session no longer lists Entity 1 (activeScope = null, only Entity 2 remains)
+    const rev1SessionAfter = await reviewer1.agent.req('GET', '/api/session');
+    expect(rev1SessionAfter.status).toBe(200);
+    expect(rev1SessionAfter.json.activeScope).toBeNull();
+    expect(
+      (rev1SessionAfter.json.memberships as Array<{ legalEntityId: string }>).map(
+        (m) => m.legalEntityId,
+      ),
+    ).toEqual([entity2]);
+
+    // Reviewer 1 switches to Entity 2 -> Entity 2 is completely unaffected & Entity 1 is absent from portfolio!
+    expect(
+      (await reviewer1.agent.req('POST', '/api/session/active-entity', scope2)).status,
+    ).toBe(200);
+    const rev1PortfolioAfter = await reviewer1.agent.req('GET', '/api/multicompany/portfolio');
+    expect(rev1PortfolioAfter.status).toBe(200);
+    expect(
+      (rev1PortfolioAfter.json.entities as Array<{ legalEntityId: string }>).map(
+        (e) => e.legalEntityId,
+      ),
+    ).toEqual([entity2]);
+
+    // Entity 3 (Firm 2) is completely unaffected
+    expect((await viewer2.agent.req('GET', `/api/obligations/${obl3Id}/audit`)).status).toBe(200);
+
+    // Entity 1's Owner 1 STILL retains full immutable audit trail (obligations + revocation event)
+    const owner1Invitations = await owner1.agent.req('GET', '/api/multicompany/invitations');
+    expect(owner1Invitations.status).toBe(200);
+    const auditTrail = owner1Invitations.json.auditTrail as Array<{
+      invitationId: string;
+      eventType: string;
+    }>;
+    expect(
+      auditTrail.some((e) => e.invitationId === invRev1E1Id && e.eventType === 'revoked'),
+    ).toBe(true);
+    expect((await owner1.agent.req('GET', `/api/obligations/${obl1CededId}/audit`)).status).toBe(
+      200,
+    );
+  });
+});

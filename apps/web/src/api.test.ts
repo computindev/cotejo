@@ -863,7 +863,7 @@ describe('Session & Multi-RUT Helpers', () => {
       sampleSession.activeScope.tenantId,
       '22222222-2222-4222-8222-222222222222',
     );
-    expect(updated?.activeScope.legalName).toBe('Andino Inmobiliaria Ltda');
+    expect(updated?.activeScope?.legalName).toBe('Andino Inmobiliaria Ltda');
 
     await signOut();
     expect(fetchMock).toHaveBeenNthCalledWith(

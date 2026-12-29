@@ -112,6 +112,18 @@ const ERROR_COPY: Record<string, string> = {
   PAYMENT_BATCH_HASH_MISMATCH: 'No pudimos reconstruir esta nómina de forma idéntica, así que no se descargó.',
   ALREADY_EXPORTED_OBLIGATIONS: 'Una o más facturas ya salieron en otra nómina.',
   IDEMPOTENCY_CONFLICT: 'Esta nómina ya se generó con otras facturas. Actualiza e inténtalo de nuevo.',
+  ACTIVE_ENTITY_MISMATCH:
+    'La empresa activa cambió en otra pestaña o sesión. Actualiza para confirmar en qué RUT estás operando.',
+  INVITATION_REVOKED:
+    'Tu acceso a esta empresa fue revocado. Ya no se entrega información posterior de este RUT.',
+  INVITATION_EXPIRED:
+    'El plazo de tu invitación para esta empresa venció. Solicita una nueva invitación acotada.',
+  FORBIDDEN_ENTITY_SCOPE:
+    'Tu sesión ya no tiene acceso a la empresa seleccionada. Elige otra empresa vigente.',
+  FORBIDDEN_TARGET_ENTITY_SCOPE:
+    'No tienes permiso vigente en la empresa destino para replicar esta plantilla.',
+  TEMPLATE_CONTAINS_ENTITY_DATA:
+    'La plantilla contiene datos de una empresa (RUT, correos, credenciales o expedientes) y fue rechazada.',
 };
 
 export function describeError(err: unknown): string {

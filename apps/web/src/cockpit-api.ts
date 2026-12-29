@@ -2,6 +2,7 @@ import { z } from 'zod';
 import {
   BlockedPaymentItemSchema,
   DecisionActionSchema,
+  getActiveEntityGuardHeaders,
   parseApiError,
   type DecisionAction,
 } from './api';
@@ -254,7 +255,10 @@ export const CopilotReplySchema = z.object({
 export type CopilotReply = z.infer<typeof CopilotReplySchema>;
 
 async function getJson<S extends z.ZodTypeAny>(path: string, schema: S): Promise<z.infer<S>> {
-  const res = await fetch(path, { credentials: 'include' });
+  const res = await fetch(path, {
+    credentials: 'include',
+    headers: getActiveEntityGuardHeaders(),
+  });
   if (!res.ok) throw await parseApiError(res, 'Request failed');
   return schema.parse(await res.json());
 }
@@ -263,7 +267,7 @@ function postRaw(path: string, body: unknown): Promise<Response> {
   return fetch(path, {
     method: 'POST',
     credentials: 'include',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...getActiveEntityGuardHeaders() },
     body: JSON.stringify(body),
   });
 }

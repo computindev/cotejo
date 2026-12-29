@@ -81,8 +81,10 @@ textarea {
 /* Layout shell */
 .cotejo-shell {
   max-width: 1280px;
+  width: 100%;
   margin: 0 auto;
   padding: 24px 20px 64px;
+  overflow-x: clip;
 }
 
 .cotejo-header {
@@ -1001,6 +1003,8 @@ kbd {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
   padding: 5px 10px;
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
@@ -1023,9 +1027,10 @@ kbd {
 
 .select-compact {
   width: auto;
+  max-width: 100%;
   padding: 4px 8px;
   font-size: 12px;
-  min-width: 200px;
+  min-width: 0;
 }
 
 .entity-badge {
@@ -1044,6 +1049,8 @@ kbd {
   border-radius: 4px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .tab-count {
@@ -1996,10 +2003,16 @@ a:focus-visible,
 
 .app-header {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   margin-bottom: 24px;
   padding-bottom: 12px;
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.app-header > * {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .app-header-row,
@@ -2741,4 +2754,157 @@ form.share-box {
     width: 100%;
     justify-content: center;
   }
+}
+
+/* Issue #22: Multi-company RUT-isolated inbox & mobile summary */
+.mc-page {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: clip;
+}
+
+.mc-page > *,
+.mc-page .card {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.mc-page .guia-chip {
+  white-space: normal;
+  max-width: 100%;
+}
+
+.mc-banner-head,
+.mc-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.mc-entity-identity {
+  margin: 0.35rem 0 0;
+  word-break: break-word;
+}
+
+.mc-role-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.mc-cap-row,
+.mc-chip-row,
+.mc-item-actions,
+.mc-replicate-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.mc-portfolio-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+}
+
+.mc-portfolio-card {
+  border: 1px solid var(--border, #d8dee6);
+  border-radius: 10px;
+  padding: 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  background: var(--surface, #ffffff);
+}
+
+.mc-portfolio-card-active {
+  border-color: var(--accent, #0f52ba);
+  box-shadow: 0 0 0 2px rgba(15, 82, 186, 0.14);
+}
+
+.mc-portfolio-top {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.mc-active-tag {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--accent, #0f52ba);
+}
+
+.mc-status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr));
+  gap: 0.75rem;
+  margin: 0.75rem 0;
+}
+
+.mc-stat-box {
+  padding: 0.65rem 0.8rem;
+  border-radius: 8px;
+  border: 1px solid var(--border, #d8dee6);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mc-items-list,
+.mc-template-list,
+.mc-invitations-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-top: 0.75rem;
+  min-width: 0;
+}
+
+.mc-template-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.75rem 0;
+}
+
+.mc-template-form .input {
+  min-width: 0;
+  flex: 1 1 160px;
+  max-width: 100%;
+}
+
+.mc-template-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--border, #d8dee6);
+  border-radius: 8px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mc-notice-preview,
+.mc-stepup-box {
+  margin-top: 0.75rem;
+  padding: 0.75rem;
+  border-radius: 8px;
+  border: 1px dashed var(--border, #d8dee6);
+  word-break: break-word;
 }

@@ -28,7 +28,7 @@ Every pull request MUST preserve all **7 Hard Invariants** defined in [AGENTS.md
 6. **Fail-Closed Payment Export:** `buildPaymentBatchCsv` MUST reject the entire batch if any obligation is not `clean`, expired, or lacks an `active` `approve_for_payment` decision.
 7. **Strict Layer Boundaries:**
    - `packages/core`: pure TypeScript + Zod only (zero DB, HTTP, filesystem, or `Date.now()` / `new Date()`).
-   - `apps/web`: React + TanStack Router/Query/Table + Zod only (zero `effect`, zero `nuqs`, zero DB/server/MCP imports).
+   - `apps/web`: React + `@ui-sdk/react` + TanStack Router/Query (optional Table) + Zod only (zero `effect`, zero `nuqs`, zero DB/server/MCP imports).
 
 ## Database Migrations
 

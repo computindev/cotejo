@@ -5,7 +5,7 @@
     "openErpSdk": "7ec05f5edb1a8985bc1e49a9b4947bea923e121b8748c302cde6acca8171a384",
     "openSync": "4e0167c55c4c7c8ba5c055fa07af99a23b15846a14ef89254b0e367168e9fd52",
     "piRoamEvaluation": "be0de520f13acba2cce0cb7702d49901636cfa867f5f9a864d5dd016341d57ce",
-    "portableExport": "f477018ce5a045beb2bb1e748b06df89559b325c6fd888ae76a34daf25709a40",
+    "portableExport": "33bc9be4f285b3adfa8dfa027eff7a314d7e360208bd6e4dac909e1773ea8855",
     "resumableInvestigation": "b8913551b94c569d4fe3342ef5742a5980bb0ec912fbb4f5f58161ae13774187",
     "reviewReceipt": "270e6d08e0fe841ba66681455db378e6eb12b898667a5916b43e03be8637c736",
     "rpetcDebtorContract": "39ec19045e8c00ed146bd0fd0772db83feb02f13775e91c186ab030edad4a96f",
@@ -119,12 +119,13 @@
           "vault_credentials_and_secrets"
         ],
         "formatMajor": 1,
-        "formatMinor": 0,
+        "formatMinor": 1,
         "maxBytes": 8388608,
         "schemaId": "cotejo.portable_export.v1",
         "sectionKeys": [
           "assessmentEvidence",
           "assessments",
+          "bankStatementMovements",
           "decisionEvents",
           "decisions",
           "evidence",
@@ -138,6 +139,9 @@
           "paymentBatchLifecycleEvents",
           "paymentBatchReceipts",
           "paymentBatches",
+          "reconciliationAllocations",
+          "reconciliationRuns",
+          "routineTemplates",
           "ruleEvents",
           "ruleVersions",
           "sourceSnapshots",
@@ -146,7 +150,7 @@
           "unmatchedCessions"
         ]
       },
-      "digestSha256": "f477018ce5a045beb2bb1e748b06df89559b325c6fd888ae76a34daf25709a40",
+      "digestSha256": "33bc9be4f285b3adfa8dfa027eff7a314d7e360208bd6e4dac909e1773ea8855",
       "sourcePackage": "@cotejo/core"
     },
     "resumableInvestigation": {
@@ -236,7 +240,7 @@
       "sourcePackage": "@cotejo/adapters"
     }
   },
-  "manifestSha256": "5eaeda68f352507052472e482a46ac348f6d51e932880d1568c3fcda1e4a07e2",
+  "manifestSha256": "12f1f590e874f62f45363efca0eb2b1903f78d90344c1c8bed213565a312491d",
   "manifestVersion": "1.0.0",
   "schemaVersion": "cotejo.oss_contract_manifest.v1",
   "syntheticOnly": true

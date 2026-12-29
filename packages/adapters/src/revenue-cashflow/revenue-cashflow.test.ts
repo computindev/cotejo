@@ -338,9 +338,15 @@ describe('Omitted Revenue Review & 13-Week Cash-Flow Engine (Issue #29)', () => 
       expect(recovery.weeks[3]!.weeklyDeltaVsBaseCommittedClp).toBe(4_800_000); // Week 4
       expect(recovery.weeks[12]!.cumulativeDeltaVsBaseCommittedClp).toBe(8_300_000);
 
-      // Delayed collection stress shifts 6M invoice from Week 3 to Week 5 -> Week 4 dip to 3.0M
+      // Delayed collection stress moves 6M invoice from Week 3 to Week 5 -> Week 3 has 0 gross inflow & 0 gross outflow!
+      expect(stress.weeks[2]!.scenarioInflowsClp).toBe(0);
+      expect(stress.weeks[2]!.scenarioOutflowsClp).toBe(0);
       expect(stress.weeks[2]!.endingScenarioBalanceClp).toBe(5_800_000);
+      expect(stress.weeks[2]!.deferredOutAdjustments).toHaveLength(1);
+      expect(stress.weeks[2]!.deferredOutAdjustments[0]!.sourceRecordId).toBe('inv-ev-001');
       expect(stress.weeks[3]!.endingScenarioBalanceClp).toBe(3_000_000);
+      expect(stress.weeks[4]!.scenarioInflowsClp).toBe(6_000_000);
+      expect(stress.weeks[4]!.scenarioOutflowsClp).toBe(0);
       expect(stress.weeks[4]!.endingScenarioBalanceClp).toBe(9_000_000);
       expect(stress.week13EndingBalanceClp).toBe(-1_500_000);
 
@@ -767,9 +773,9 @@ describe('Omitted Revenue Review & 13-Week Cash-Flow Engine (Issue #29)', () => 
             invoiceId: 'inv-ev-002-on-dup',
             amountClp: 1_800_000,
             settlementStatus: 'confirmed',
-            settledDate: '2026-11-03',
-            recordedAt: '2026-11-03T10:00:00.000Z',
-            effectiveAt: '2026-11-03T10:00:00.000Z',
+            settledDate: '2026-11-02',
+            recordedAt: '2026-11-02T18:00:00.000Z',
+            effectiveAt: '2026-11-02T18:00:00.000Z',
             evidenceSha256: sha256HexOfCanonical('pay-ev-002-on-dup'),
           },
         ],
@@ -1190,6 +1196,42 @@ describe('Omitted Revenue Review & 13-Week Cash-Flow Engine (Issue #29)', () => 
       expect(cfFutureRecordedAt.ok).toBe(false);
       expect(cfFutureRecordedAt.errorCode).toBe('INVALID_INPUT');
       expect(cfFutureRecordedAt.confirmedObservedBalance).toBeNull();
+    });
+
+    it('suspends conclusions when confirmed bank balance predates reconciled payments in omission evaluation', () => {
+      const fixture = buildEventProductionFixture();
+      const om = evaluateOmittedRevenue({
+        dataset: fixture.dataset,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(om.ok).toBe(true);
+      expect(om.latestReconciledPaymentSettledDate).toBe('2026-11-02');
+
+      // October 31 bank balance predates the reconciled November 2 payments -> MUST suspend conclusions!
+      const cfMisalignedCutoff = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          confirmedBankBalance: {
+            ...fixture.cashflowRequest.confirmedBankBalance,
+            asOfDate: '2026-10-31',
+          },
+        },
+        omissionEvaluation: om,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(cfMisalignedCutoff.ok).toBe(true);
+      expect(cfMisalignedCutoff.conclusionsSuspended).toBe(true);
+      expect(cfMisalignedCutoff.actionable).toBe(false);
+      expect(cfMisalignedCutoff.suspendedReasons).toContain(
+        'BANK_BALANCE_PREDATES_RECONCILED_PAYMENTS:2026-10-31<2026-11-02',
+      );
+      const base = cfMisalignedCutoff.scenarios.find((s) => s.scenarioId === 'base_committed')!;
+      const rec = cfMisalignedCutoff.scenarios.find(
+        (s) => s.scenarioId === 'with_confirmed_omissions_recovered',
+      )!;
+      expect(rec.week13EndingBalanceClp).toBe(base.week13EndingBalanceClp);
     });
   });
 });

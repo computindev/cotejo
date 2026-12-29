@@ -182,6 +182,7 @@ export interface OmittedRevenueEvaluationResult {
   readonly discardedAlerts: readonly DiscardedAlert[];
   readonly reconciledOrders: readonly ReconciledOrderSummary[];
   readonly reconciledInvoiceIds: readonly string[];
+  readonly latestReconciledPaymentSettledDate: string | null;
   readonly derivedInvoiceReceivables: readonly DerivedInvoiceReceivable[];
   readonly totalConfirmedOmittedClp: number;
   readonly totalDiscardedAmountClp: number;
@@ -241,6 +242,7 @@ function buildErrorOmissionResult(params: {
     discardedAlerts: [],
     reconciledOrders: [],
     reconciledInvoiceIds: [],
+    latestReconciledPaymentSettledDate: null,
     derivedInvoiceReceivables: [],
     totalConfirmedOmittedClp: 0,
     totalDiscardedAmountClp: 0,
@@ -650,6 +652,7 @@ export function evaluateOmittedRevenue(input: {
 
   const paymentsByOrder = new Map<string, PaymentReceiptRecord[]>();
   const paymentsByInvoice = new Map<string, PaymentReceiptRecord[]>();
+  let latestReconciledPaymentSettledDate: string | null = null;
   for (const pay of visiblePayments) {
     const canonicalOrderId = resolveCanonicalOrderOrFlagOrphan(
       'payment_receipt',
@@ -692,6 +695,13 @@ export function evaluateOmittedRevenue(input: {
     const invList = paymentsByInvoice.get(pay.invoiceId) ?? [];
     invList.push(pay);
     paymentsByInvoice.set(pay.invoiceId, invList);
+
+    if (
+      latestReconciledPaymentSettledDate === null ||
+      pay.settledDate > latestReconciledPaymentSettledDate
+    ) {
+      latestReconciledPaymentSettledDate = pay.settledDate;
+    }
   }
 
   // 6. Evaluate each canonical order across the 6-stage chain
@@ -1091,6 +1101,7 @@ export function evaluateOmittedRevenue(input: {
     discardedAlerts,
     reconciledOrders,
     reconciledInvoiceIds: [...reconciledInvoiceIds].sort(),
+    latestReconciledPaymentSettledDate,
     derivedInvoiceReceivables,
     totalConfirmedOmittedClp,
     totalDiscardedAmountClp,
@@ -1158,6 +1169,7 @@ export interface ScenarioWeekBucket {
   readonly weeklyDeltaVsBaseCommittedClp: number;
   readonly cumulativeDeltaVsBaseCommittedClp: number;
   readonly adjustments: readonly CashflowAdjustmentLineage[];
+  readonly deferredOutAdjustments: readonly CashflowAdjustmentLineage[];
 }
 
 export interface CashflowScenarioProjection {
@@ -1482,6 +1494,15 @@ export function project13WeekCashflow(input: {
   if (req.confirmedBankBalance.completeness !== 'complete') {
     suspendedReasonSet.add(`BANK_BALANCE_INCOMPLETE:${req.confirmedBankBalance.snapshotId}`);
   }
+  if (
+    om.latestReconciledPaymentSettledDate !== null &&
+    parseIsoDateUtcMs(req.confirmedBankBalance.asOfDate) <
+      parseIsoDateUtcMs(om.latestReconciledPaymentSettledDate)
+  ) {
+    suspendedReasonSet.add(
+      `BANK_BALANCE_PREDATES_RECONCILED_PAYMENTS:${req.confirmedBankBalance.asOfDate}<${om.latestReconciledPaymentSettledDate}`,
+    );
+  }
 
   const visibleSnapshotById = new Map<string, EvidenceLedgerSnapshot>();
   for (const snap of req.ledgerSnapshots) {
@@ -1657,11 +1678,14 @@ export function project13WeekCashflow(input: {
   }
 
   // Helper to materialize a 13-week ScenarioProjection from extra scenario adjustments
+  // and optional base adjustment exclusions (keeping deferred-out lineage separate from gross totals)
   const buildScenarioProjection = (params: {
     readonly scenarioId: CashflowScenarioProjection['scenarioId'];
     readonly label: string;
     readonly extraByWeek: Map<number, CashflowAdjustmentLineage[]>;
     readonly extraBeyondHorizon: readonly CashflowAdjustmentLineage[];
+    readonly excludedBaseAdjustmentIds?: ReadonlySet<string>;
+    readonly deferredOutByWeek?: Map<number, CashflowAdjustmentLineage[]>;
   }): CashflowScenarioProjection => {
     const weeks: ScenarioWeekBucket[] = [];
     let runningScenarioBalance = req.confirmedBankBalance.observedBalanceClp;
@@ -1671,11 +1695,17 @@ export function project13WeekCashflow(input: {
 
     for (let w = 1; w <= PROJECTION_WEEKS; w += 1) {
       const baseWeek = commitments[w - 1]!;
+      const keptBaseAdjustments = params.excludedBaseAdjustmentIds
+        ? baseWeek.adjustments.filter((a) => !params.excludedBaseAdjustmentIds!.has(a.adjustmentId))
+        : baseWeek.adjustments;
+      if (keptBaseAdjustments.length !== baseWeek.adjustments.length) {
+        hasUnconfirmedScenarioFlow = true;
+      }
       const extras = params.extraByWeek.get(w) ?? [];
       if (extras.length > 0) {
         hasUnconfirmedScenarioFlow = true;
       }
-      const combined = [...baseWeek.adjustments, ...extras];
+      const combined = [...keptBaseAdjustments, ...extras];
       let inflows = 0;
       let outflows = 0;
       for (const a of combined) {
@@ -1716,6 +1746,7 @@ export function project13WeekCashflow(input: {
         weeklyDeltaVsBaseCommittedClp: weeklyDelta,
         cumulativeDeltaVsBaseCommittedClp: cumulativeDelta,
         adjustments: combined,
+        deferredOutAdjustments: params.deferredOutByWeek?.get(w) ?? [],
       });
     }
 
@@ -1789,19 +1820,25 @@ export function project13WeekCashflow(input: {
     extraBeyondHorizon: omissionBeyondHorizon,
   });
 
-  // Scenario C: Delayed Collection Stress (shifts committed invoice receivables by delayedCollectionShiftWeeks)
+  // Scenario C: Delayed Collection Stress (moves committed invoice receivables by delayedCollectionShiftWeeks
+  // by removing them from the original week's inflows and adding them to the shifted week, keeping
+  // deferral lineage separate from gross inflow/outflow totals)
   const delayExtraByWeek = new Map<number, CashflowAdjustmentLineage[]>();
+  const delayDeferredOutByWeek = new Map<number, CashflowAdjustmentLineage[]>();
+  const delayedSourceAdjustmentIds = new Set<string>();
   const delayBeyondHorizon: CashflowAdjustmentLineage[] = [];
   for (let w = 1; w <= PROJECTION_WEEKS; w += 1) {
     const baseWeek = commitments[w - 1]!;
     for (const adj of baseWeek.adjustments) {
       if (!receivableAdjustmentIds.has(adj.adjustmentId) || adj.direction !== 'inflow') continue;
       const shiftedWeek = w + req.delayedCollectionShiftWeeks;
-      const removeFromOriginal: CashflowAdjustmentLineage = {
+      delayedSourceAdjustmentIds.add(adj.adjustmentId);
+
+      const deferralLineage: CashflowAdjustmentLineage = {
         adjustmentId: `adj-${sha256HexOfCanonical(['delay-out', adj.sourceRecordId, w]).slice(0, 12)}`,
         weekIndex: w,
         layer: 'scenario_collection_delay',
-        direction: 'outflow',
+        direction: 'inflow',
         amountClp: adj.amountClp,
         projectId: adj.projectId,
         sourceKind: 'stress_delay_shift',
@@ -1809,11 +1846,11 @@ export function project13WeekCashflow(input: {
         evidenceSha256: adj.evidenceSha256,
         explanation:
           `Estrés por atraso de ${req.delayedCollectionShiftWeeks} semanas en cobranza de '${adj.sourceRecordId}' ` +
-          `(trasladado desde semana ${w} hacia ${shiftedWeek <= PROJECTION_WEEKS ? `semana ${shiftedWeek}` : 'fuera de horizonte >13s'}).`,
+          `(removido de ingresos de semana ${w} y trasladado hacia ${shiftedWeek <= PROJECTION_WEEKS ? `semana ${shiftedWeek}` : 'fuera de horizonte >13s'}).`,
       };
-      const origList = delayExtraByWeek.get(w) ?? [];
-      origList.push(removeFromOriginal);
-      delayExtraByWeek.set(w, origList);
+      const origList = delayDeferredOutByWeek.get(w) ?? [];
+      origList.push(deferralLineage);
+      delayDeferredOutByWeek.set(w, origList);
 
       const addToShifted: CashflowAdjustmentLineage = {
         adjustmentId: `adj-${sha256HexOfCanonical(['delay-in', adj.sourceRecordId, shiftedWeek]).slice(0, 12)}`,
@@ -1842,6 +1879,8 @@ export function project13WeekCashflow(input: {
     label: `Escenario estrés de cobranza (+${req.delayedCollectionShiftWeeks} semanas en facturas emitidas)`,
     extraByWeek: delayExtraByWeek,
     extraBeyondHorizon: delayBeyondHorizon,
+    excludedBaseAdjustmentIds: delayedSourceAdjustmentIds,
+    deferredOutByWeek: delayDeferredOutByWeek,
   });
 
   return structuredClone({

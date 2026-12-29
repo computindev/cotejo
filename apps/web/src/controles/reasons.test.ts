@@ -109,4 +109,55 @@ describe('deriveClaimWindowReason', () => {
     ).toBe('CLAIMED_WITHIN_8_DAYS');
     expect(describeReason(CLAIM_REASONS, 'CLAIM_WINDOW_EXPIRED').tone).toBe('review');
   });
+
+  it('escalates a previously recorded CLAIM_WINDOW_EXPIRING_URGENT exception when the invoice becomes accepted with a cession + credit note or expires', () => {
+    const recordedUrgent = {
+      ...baseItem,
+      latestAssessment: {
+        result: 'exception',
+        reasonCode: 'CLAIM_WINDOW_EXPIRING_URGENT',
+        cleanValidUntil: null,
+      },
+    };
+    // Now accepted + ceded + linked CN -> must surface the live Ley 19.983 conflict, not stale "Por vencer"
+    expect(
+      deriveClaimWindowReason(
+        {
+          ...recordedUrgent,
+          daysRemaining: 0,
+          irrevocablyAccepted: true,
+          isCeded: true,
+          linkedCreditNoteCount: 1,
+        },
+        2,
+        NOW,
+      ),
+    ).toBe('CREDIT_NOTE_INOPONIBLE_LEY_19983');
+
+    // Deadline passed without cession/CN conflict -> transitions from urgent to expired
+    expect(
+      deriveClaimWindowReason(
+        {
+          ...recordedUrgent,
+          daysRemaining: 0,
+          irrevocablyAccepted: true,
+        },
+        2,
+        NOW,
+      ),
+    ).toBe('CLAIM_WINDOW_EXPIRED');
+
+    // Lowering threshold below daysRemaining does not synthesize a false `ok` without a fresh scan
+    expect(
+      deriveClaimWindowReason(
+        {
+          ...recordedUrgent,
+          daysRemaining: 2,
+          irrevocablyAccepted: false,
+        },
+        1,
+        NOW,
+      ),
+    ).toBe('NO_ASSESSMENT');
+  });
 });

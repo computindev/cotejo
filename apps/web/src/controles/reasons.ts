@@ -259,12 +259,22 @@ export function deriveClaimWindowReason(
   if (item.live?.result === 'exception') return item.live.reasonCode;
   const recorded = currentReason(item.latestAssessment, now);
   if (item.documentType.toLowerCase() !== 'dte_33') return recorded;
-  if (item.latestAssessment?.result === 'exception') return recorded;
   if (item.latestAssessment?.reasonCode === 'CLAIMED_WITHIN_8_DAYS') return recorded;
 
+  // Live Ley 19.983 conflict on an accepted, ceded invoice with a linked credit note
+  // takes precedence over any earlier recorded verdict (including CLAIM_WINDOW_EXPIRING_URGENT).
   if (item.irrevocablyAccepted && item.isCeded && item.linkedCreditNoteCount > 0) {
     return 'CREDIT_NOTE_INOPONIBLE_LEY_19983';
   }
+
+  // Preserve non-time-dependent recorded exceptions.
+  if (
+    item.latestAssessment?.result === 'exception' &&
+    item.latestAssessment.reasonCode !== 'CLAIM_WINDOW_EXPIRING_URGENT'
+  ) {
+    return recorded;
+  }
+
   if (item.daysRemaining !== null) {
     if (item.daysRemaining <= 0) {
       if (
@@ -279,5 +289,14 @@ export function deriveClaimWindowReason(
       return 'CLAIM_WINDOW_EXPIRING_URGENT';
     }
   }
+
+  if (item.latestAssessment?.reasonCode === 'CLAIM_WINDOW_EXPIRING_URGENT') {
+    if (item.irrevocablyAccepted) return 'CLAIM_WINDOW_EXPIRED';
+    // Never synthesize an `ok` verdict from a prior exception without a fresh scan.
+    if (item.daysRemaining !== null && item.daysRemaining > thresholdDays) {
+      return 'NO_ASSESSMENT';
+    }
+  }
+
   return recorded;
 }

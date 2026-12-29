@@ -17,6 +17,22 @@ import { describeBlockReason, formatClp, invoiceCount } from '../copy-es';
 /** Minimum trimmed characters required by the server for proposal approval rationale. */
 export const MIN_PROPOSAL_RATIONALE_LENGTH = 3;
 
+let batchReviewMountSeq = 0;
+
+/** Monotonic per-mount identifier so reopening BatchReview always fetches fresh server state. */
+export function nextBatchReviewMountId(): number {
+  batchReviewMountSeq += 1;
+  return batchReviewMountSeq;
+}
+
+export function buildBatchReviewQueryKey(
+  scopeKey: string,
+  mountId: number,
+  refreshSeq: number,
+): readonly ['batchReview', string, number, number] {
+  return ['batchReview', scopeKey, mountId, refreshSeq] as const;
+}
+
 export interface BatchIdempotencyState {
   readonly revisionId: BatchRevisionId | null;
   readonly key: string;
@@ -223,8 +239,9 @@ function sameSortedIds(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /**
- * Matches a server-side open (`proposed`) replacement proposal against either an explicit
- * `proposalId`, the current preview revision, or the current exportable obligation set.
+ * Matches a server-side open (`proposed`) replacement proposal against an explicit
+ * `proposalId` or exact `batchRevisionId`. When `batchRevisionId` is supplied, never falls
+ * back to a set-only match for a stale revision (which would loop on `STALE_BATCH_REVISION`).
  */
 export function findMatchingPendingProposal(
   proposals: readonly BatchProposalRecord[],
@@ -240,14 +257,35 @@ export function findMatchingPendingProposal(
     if (byId) return byId;
   }
   if (criteria.batchRevisionId) {
-    const byRev = open.find((p) => p.proposedBatchRevisionId === criteria.batchRevisionId);
-    if (byRev) return byRev;
+    return open.find((p) => p.proposedBatchRevisionId === criteria.batchRevisionId) ?? null;
   }
   if (criteria.obligationIds && criteria.obligationIds.length > 0) {
     const bySet = open.find((p) => sameSortedIds(p.proposedObligationIds, criteria.obligationIds!));
     if (bySet) return bySet;
   }
   return null;
+}
+
+/**
+ * Detects an open (`proposed`) proposal whose obligation set matches the live preview
+ * but whose `proposedBatchRevisionId` is stale relative to the live revision.
+ */
+export function findStalePendingProposalForObligations(
+  proposals: readonly BatchProposalRecord[],
+  criteria: {
+    readonly liveBatchRevisionId: BatchRevisionId;
+    readonly obligationIds: readonly string[];
+  },
+): BatchProposalRecord | null {
+  if (criteria.obligationIds.length === 0) return null;
+  return (
+    proposals.find(
+      (p) =>
+        p.status === 'proposed' &&
+        p.proposedBatchRevisionId !== criteria.liveBatchRevisionId &&
+        sameSortedIds(p.proposedObligationIds, criteria.obligationIds),
+    ) ?? null
+  );
 }
 
 export type BatchInvalidationKind =
@@ -416,6 +454,7 @@ export type BatchReviewPhase =
   | {
       readonly kind: 'ready';
       readonly snapshot: BatchRevisionSnapshot;
+      readonly staleSupersededHint?: boolean;
     }
   | {
       readonly kind: 'blocked';

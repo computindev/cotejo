@@ -68,6 +68,7 @@ function BlockedChangePanel({
   change,
   confirmChecked,
   rationale,
+  transientError,
   isApprovePending,
   onConfirmCheckedChange,
   onRationaleChange,
@@ -77,6 +78,7 @@ function BlockedChangePanel({
   readonly change: BatchChangeSummary;
   readonly confirmChecked: boolean;
   readonly rationale: string;
+  readonly transientError: unknown;
   readonly isApprovePending: boolean;
   readonly onConfirmCheckedChange: (checked: boolean) => void;
   readonly onRationaleChange: (rationale: string) => void;
@@ -100,8 +102,8 @@ function BlockedChangePanel({
           </h3>
         </div>
         <p>
-          No se descargó ningún archivo. Cotejo detuvo toda la exportación al detectar un cambio
-          material en los controles.
+          No se descargó nada. Cotejo detuvo toda la exportación al detectar un cambio material en
+          los controles.
         </p>
 
         <div className="batch-diff-grid" data-testid="batch-diff-comparison">
@@ -236,6 +238,12 @@ function BlockedChangePanel({
             onCheckedChange={onConfirmCheckedChange}
             label={`Confirmo que revisé la diferencia de ${formatClp(change.amountDeltaClp)} y apruebo explícitamente la nueva versión de ${invoiceCount(change.afterCount)} por ${formatClp(change.afterTotalClp)}.`}
           />
+
+          {Boolean(transientError) && (
+            <p className="error-text" role="alert" data-testid="batch-transient-error">
+              {describeError(transientError)}
+            </p>
+          )}
 
           <div className="button-row">
             <button
@@ -413,6 +421,7 @@ export function BatchReviewView({
             change={phase.change}
             confirmChecked={phase.confirmChecked}
             rationale={phase.rationale}
+            transientError={transientError}
             isApprovePending={isApprovePending}
             onConfirmCheckedChange={onConfirmCheckedChange}
             onRationaleChange={onRationaleChange}
@@ -428,6 +437,14 @@ export function BatchReviewView({
             revisionId={activeSnapshot.batchRevisionId}
             cutoffAt={activeSnapshot.evaluatedAt}
           />
+
+          {phase?.kind === 'ready' && phase.staleSupersededHint && (
+            <p className="warning-text" role="status" data-testid="batch-stale-proposal-hint">
+              Una propuesta anterior quedó desactualizada por nueva evidencia. Al continuar, el
+              servidor generará una nueva propuesta sobre esta revisión vigente para tu
+              confirmación explícita.
+            </p>
+          )}
 
           {phase?.kind === 'proposal_approved' && (
             <div

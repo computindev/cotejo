@@ -16,6 +16,7 @@ import {
 } from './BatchReviewView';
 import {
   buildBatchChangeSummary,
+  buildBatchReviewQueryKey,
   buildCompanySwitchInvalidation,
   canSubmitProposalApproval,
   classifyBatchInvalidation,
@@ -23,6 +24,8 @@ import {
   createSingleFlightGuard,
   ensureIdempotencyKeyForRevision,
   findMatchingPendingProposal,
+  findStalePendingProposalForObligations,
+  nextBatchReviewMountId,
   proposalRecordToReplacementProposal,
   rotateIdempotencyKey,
   snapshotFromPreview,
@@ -76,16 +79,6 @@ async function loadBatchReviewState(): Promise<LoadedBatchReview> {
   const batchIds = ids.slice(0, MAX_BATCH_ITEMS);
   const remaining = Math.max(0, ids.length - batchIds.length);
 
-  const pendingBySet = findMatchingPendingProposal(proposalsRes.proposals, {
-    obligationIds: batchIds,
-  });
-  if (pendingBySet) {
-    return {
-      remaining,
-      phase: await hydratePendingProposalPhase(pendingBySet),
-    };
-  }
-
   if (batchIds.length === 0) {
     return { remaining: 0, phase: null };
   }
@@ -93,9 +86,12 @@ async function loadBatchReviewState(): Promise<LoadedBatchReview> {
   const preview = await previewBatch(batchIds);
   const snapshot = snapshotFromPreview(preview);
 
+  // Match ONLY an open proposal pinned to the exact live revision.
+  // If a prior proposal exists for the same obligations with a stale revision, never loop on it:
+  // proceeding with the live revision lets the server supersede the stale proposal and emit
+  // 409 BATCH_REVISION_REQUIRES_NEW_APPROVAL with a fresh proposal bound to the live revision.
   const pendingByRev = findMatchingPendingProposal(proposalsRes.proposals, {
     batchRevisionId: preview.batchRevisionId,
-    obligationIds: batchIds,
   });
   if (pendingByRev) {
     return {
@@ -124,9 +120,18 @@ async function loadBatchReviewState(): Promise<LoadedBatchReview> {
     };
   }
 
+  const stalePending = findStalePendingProposalForObligations(proposalsRes.proposals, {
+    liveBatchRevisionId: preview.batchRevisionId,
+    obligationIds: batchIds,
+  });
+
   return {
     remaining,
-    phase: { kind: 'ready', snapshot },
+    phase: {
+      kind: 'ready',
+      snapshot,
+      ...(stalePending ? { staleSupersededHint: true } : {}),
+    },
   };
 }
 
@@ -134,6 +139,7 @@ export function BatchReview({ onClose, onHistory, entityScopeKey }: BatchReviewP
   const queryClient = useQueryClient();
   const activeScopeKey = entityScopeKey ?? getActiveEntityGuardScopeKey() ?? 'default';
 
+  const [mountId] = useState(nextBatchReviewMountId);
   const [refreshSeq, setRefreshSeq] = useState(0);
   const [phaseOverride, setPhaseOverride] = useState<BatchReviewPhase | null>(null);
   const [invalidationNotice, setInvalidationNotice] = useState<BatchInvalidationNotice | null>(
@@ -147,9 +153,10 @@ export function BatchReview({ onClose, onHistory, entityScopeKey }: BatchReviewP
   const prevScopeKeyRef = useRef(activeScopeKey);
 
   const reviewQuery = useQuery({
-    queryKey: ['batchReview', activeScopeKey, refreshSeq],
+    queryKey: buildBatchReviewQueryKey(activeScopeKey, mountId, refreshSeq),
     queryFn: loadBatchReviewState,
     staleTime: Infinity,
+    gcTime: 0,
     retry: false,
   });
 

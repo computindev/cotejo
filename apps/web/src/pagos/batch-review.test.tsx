@@ -21,6 +21,7 @@ import {
 import { BatchReviewView } from './BatchReview';
 import {
   buildBatchChangeSummary,
+  buildBatchReviewQueryKey,
   buildCompanySwitchInvalidation,
   canSubmitProposalApproval,
   classifyBatchInvalidation,
@@ -28,6 +29,8 @@ import {
   createSingleFlightGuard,
   ensureIdempotencyKeyForRevision,
   findMatchingPendingProposal,
+  findStalePendingProposalForObligations,
+  nextBatchReviewMountId,
   proposalRecordToReplacementProposal,
   rotateIdempotencyKey,
   snapshotFromPreview,
@@ -1182,5 +1185,117 @@ describe('BatchReviewView rendered states, accessibility & Playwright E2E select
     expect(allBlockedHtml).not.toContain('data-testid="batch-export-button"');
     expect(allBlockedHtml).not.toContain('data-testid="batch-proposal-confirm-panel"');
     expect(allBlockedHtml).toContain('No existe una versión alternativa pagable');
+    expect(allBlockedHtml).toContain('No se descargó nada.');
+  });
+
+  it('PR #90 regressions: displays "No se descargó nada", shows transientError during blocked approval, avoids stale-proposal loops, and uses fresh mount query keys on reopen', () => {
+    const items31 = makeSynthetic31Invoices();
+    const ids30 = items31.slice(0, 30).map((i) => i.obligationId);
+    const snapshot31 = snapshotFromPreview(
+      BatchPreviewSchema.parse({
+        evaluatedAt: CUTOFF_C1,
+        batchRevisionId: REV_31,
+        exportable: true,
+        readyCount: 31,
+        readyTotalClp: 18_400_000,
+        items: items31,
+        blockedItems: [],
+        proposedRevision: null,
+      }),
+    );
+
+    // 1. Stale proposal loop prevention: exact batchRevisionId mismatch must NOT match old proposal by set-only
+    const staleProposal = makeProposalRecord({
+      id: PROPOSAL_ID_1,
+      status: 'proposed',
+      proposedBatchRevisionId: REV_30,
+    });
+    const refreshedLiveRev30 = `batch_${'9'.repeat(64)}` as BatchRevisionId;
+    expect(
+      findMatchingPendingProposal([staleProposal], {
+        batchRevisionId: refreshedLiveRev30,
+        obligationIds: ids30,
+      }),
+    ).toBeNull();
+    expect(
+      findStalePendingProposalForObligations([staleProposal], {
+        liveBatchRevisionId: refreshedLiveRev30,
+        obligationIds: ids30,
+      })?.id,
+    ).toBe(PROPOSAL_ID_1);
+    // Exact live revision DOES match
+    expect(
+      findMatchingPendingProposal([staleProposal], {
+        batchRevisionId: REV_30,
+        obligationIds: ids30,
+      })?.id,
+    ).toBe(PROPOSAL_ID_1);
+
+    // 2. Reopening BatchReview produces a distinct mount ID & React Query key (no stale cache reuse)
+    const firstMountKey = buildBatchReviewQueryKey('tenant:entity', nextBatchReviewMountId(), 0);
+    const secondMountKey = buildBatchReviewQueryKey('tenant:entity', nextBatchReviewMountId(), 0);
+    expect(firstMountKey).not.toEqual(secondMountKey);
+
+    // 3. Blocked approval phase visibly renders transientError (e.g. HTTP 503) AND "No se descargó nada."
+    const change = buildBatchChangeSummary({
+      beforeSnapshot: snapshot31,
+      blockedItems: staleProposal.blockingCauses,
+      proposedRevision: proposalRecordToReplacementProposal(staleProposal),
+      cutoffAt: CUTOFF_C3,
+    });
+    const blockedWithApprovalErrorHtml = renderToStaticMarkup(
+      <BatchReviewView
+        isLoading={false}
+        loadError={null}
+        remaining={0}
+        phase={{
+          kind: 'blocked',
+          snapshot: snapshot31,
+          change,
+          proposalId: PROPOSAL_ID_1,
+          confirmChecked: true,
+          rationale: 'Aprobacion de 30 facturas',
+        }}
+        invalidationNotice={null}
+        transientError={new ApiError({ status: 503, code: 'HTTP_503', message: 'timeout' })}
+        isExportPending={false}
+        isApprovePending={false}
+        onClose={noop}
+        onHistory={noop}
+        onRefresh={noop}
+        onExport={noop}
+        onConfirmCheckedChange={noop}
+        onRationaleChange={noop}
+        onApproveProposal={noop}
+        onDiscardProposal={noop}
+      />,
+    );
+    expect(blockedWithApprovalErrorHtml).toContain('No se descargó nada.');
+    expect(blockedWithApprovalErrorHtml).toContain('data-testid="batch-transient-error"');
+    expect(blockedWithApprovalErrorHtml).toContain('Algo salió mal');
+
+    // 4. Stale superseded proposal hint renders in ready state without trapping the user
+    const readyStaleHintHtml = renderToStaticMarkup(
+      <BatchReviewView
+        isLoading={false}
+        loadError={null}
+        remaining={0}
+        phase={{ kind: 'ready', snapshot: snapshot31, staleSupersededHint: true }}
+        invalidationNotice={null}
+        transientError={null}
+        isExportPending={false}
+        isApprovePending={false}
+        onClose={noop}
+        onHistory={noop}
+        onRefresh={noop}
+        onExport={noop}
+        onConfirmCheckedChange={noop}
+        onRationaleChange={noop}
+        onApproveProposal={noop}
+        onDiscardProposal={noop}
+      />,
+    );
+    expect(readyStaleHintHtml).toContain('data-testid="batch-stale-proposal-hint"');
+    expect(readyStaleHintHtml).toContain('data-testid="batch-export-button"');
   });
 });

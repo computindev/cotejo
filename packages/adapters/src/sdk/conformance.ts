@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import {
   OPEN_SDK_SCHEMA_VERSION,
   OpenDraftProposalRequestSchema,
   OpenReadControlRequestSchema,
+  OpenReadControlResponseSchema,
   assertSdkOperationAllowed,
   buildOpenDraftProposal,
   evaluateOpenReadControl,
@@ -568,15 +570,79 @@ export function runDualIntegratorConformance(
     !assertSdkOperationAllowed('execute_transfer').allowed &&
     !assertSdkOperationAllowed('change_bank_account').allowed;
 
+  const verifyControlOutputDigest = (res: OpenReadControlResponse): boolean => {
+    const parsed = OpenReadControlResponseSchema.safeParse(res);
+    if (!parsed.success) return false;
+    const { canonicalOutputSha256, ...body } = parsed.data;
+    const recomputed = crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          schemaVersion: body.schemaVersion,
+          controlKey: body.controlKey,
+          ruleVersion: body.ruleVersion,
+          obligationId: body.obligationId,
+          asOfRecordedAt: body.asOfRecordedAt,
+          evaluatedAt: body.evaluatedAt,
+          result: body.result,
+          reasonCode: body.reasonCode,
+          summary: body.summary,
+          cleanValidUntil: body.cleanValidUntil,
+          snapshotIds: body.snapshotIds,
+          evidenceIds: body.evidenceIds,
+          invalidatesPriorDecisionIds: body.invalidatesPriorDecisionIds,
+          bindingDecisionCreated: body.bindingDecisionCreated,
+          authorizesPayment: body.authorizesPayment,
+        }),
+        'utf8',
+      )
+      .digest('hex');
+    return recomputed === canonicalOutputSha256;
+  };
+
+  const verifyTemplateOutputDigest = (res: CashflowDelayEvaluationResult): boolean => {
+    if (res.observed.includesProjectedInflow !== false || res.projected.isObserved !== false) {
+      return false;
+    }
+    const recomputed = crypto
+      .createHash('sha256')
+      .update(
+        JSON.stringify({
+          templateId: res.templateId,
+          templateVersion: res.templateVersion,
+          templateDigestSha256: res.templateDigestSha256,
+          datasetKind: res.datasetKind,
+          asOfDate: res.asOfDate,
+          observed: res.observed,
+          projected: res.projected,
+          committed: res.committed,
+          scenarios: res.scenarios,
+        }),
+        'utf8',
+      )
+      .digest('hex');
+    return recomputed === res.canonicalOutputSha256;
+  };
+
   const sourceControlDigest = srcControl.ok ? srcControl.response.canonicalOutputSha256 : null;
   const destinationControlDigest = dstControl.ok ? dstControl.response.canonicalOutputSha256 : null;
   const controlCanonicalDigestMatched =
-    sourceControlDigest !== null && sourceControlDigest === destinationControlDigest;
+    srcControl.ok &&
+    dstControl.ok &&
+    verifyControlOutputDigest(srcControl.response) &&
+    verifyControlOutputDigest(dstControl.response) &&
+    sourceControlDigest === destinationControlDigest &&
+    JSON.stringify(srcControl.response) === JSON.stringify(dstControl.response);
 
   const sourceTemplateDigest = srcTpl.ok ? srcTpl.result.canonicalOutputSha256 : null;
   const destinationTemplateDigest = dstTpl.ok ? dstTpl.result.canonicalOutputSha256 : null;
   const templateCanonicalDigestMatched =
-    sourceTemplateDigest !== null && sourceTemplateDigest === destinationTemplateDigest;
+    srcTpl.ok &&
+    dstTpl.ok &&
+    verifyTemplateOutputDigest(srcTpl.result) &&
+    verifyTemplateOutputDigest(dstTpl.result) &&
+    sourceTemplateDigest === destinationTemplateDigest &&
+    JSON.stringify(srcTpl.result) === JSON.stringify(dstTpl.result);
 
   const distinctIntegratorCount = new Set([
     sourceIntegrator.integratorId,

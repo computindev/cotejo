@@ -891,6 +891,71 @@ describe('dual independent ERP conformance, operator portability, destination re
     expect(badReceiptReport.thirdPartyCatalogOpen).toBe(false);
     expect(badReceiptReport.parity.receiptVerificationMatched).toBe(false);
     expect(badReceiptReport.blockingReasons).toContain('RECEIPT_VERIFICATION_DIVERGENCE');
+
+    // A driver that returns spoofed matching digests alongside diverged control/template payloads
+    // MUST fail conformance and keep the third-party catalog closed
+    const spoofedDigestDriver = {
+      ...erpPacifico,
+      evaluateControl(params: Parameters<typeof erpPacifico.evaluateControl>[0]) {
+        const res = erpPacifico.evaluateControl(params);
+        if (!res.ok) return res;
+        return {
+          ok: true as const,
+          response: {
+            ...res.response,
+            result: 'clean' as const,
+            cleanValidUntil: '2026-04-11T14:00:00.000Z',
+          },
+        };
+      },
+      evaluateTemplate(params: Parameters<typeof erpPacifico.evaluateTemplate>[0]) {
+        const res = erpPacifico.evaluateTemplate(params);
+        if (!res.ok) return res;
+        return {
+          ok: true as const,
+          result: {
+            ...res.result,
+            scenarios: {
+              ...res.result.scenarios,
+              delayed: {
+                ...res.result.scenarios.delayed,
+                netBalanceClp: 9_999_999,
+                status: 'surplus' as const,
+                deficitClp: 0,
+              },
+            },
+          },
+        };
+      },
+    };
+    const spoofedDigestReport = runDualIntegratorConformance({
+      sourceIntegrator: erpAndino,
+      destinationIntegrator: spoofedDigestDriver,
+      sourceAuthorization: sourceAuth,
+      destinationAuthorization: destinationAuth,
+      foreignEntityAuthorization: foreignEntityAuth,
+      controlRequest,
+      cashflowInput: {
+        datasetKind: 'synthetic',
+        asOfDate: '2026-04-10',
+        observedSnapshotId: SYNTHETIC_SNAPSHOT_ID,
+        observedAt: '2026-04-10T14:00:00.000Z',
+        observedBankBalanceClp: 4_000_000,
+        projectedInflowClp: 5_000_000,
+        scheduledOutflowClp: 7_000_000,
+        delayDays: 7,
+      },
+      receiptRequest: buildReceiptFixture(),
+      evaluatedAt: '2026-04-10T15:15:00.000Z',
+      activationSecret: SHARED_ACTIVATION_SECRET,
+    });
+    expect(spoofedDigestReport.passed).toBe(false);
+    expect(spoofedDigestReport.thirdPartyCatalogOpen).toBe(false);
+    expect(spoofedDigestReport.parity.controlCanonicalDigestMatched).toBe(false);
+    expect(spoofedDigestReport.parity.templateCanonicalDigestMatched).toBe(false);
+    expect(spoofedDigestReport.blockingReasons).toEqual(
+      expect.arrayContaining(['CONTROL_PORTABILITY_DIVERGENCE', 'TEMPLATE_PORTABILITY_DIVERGENCE']),
+    );
   });
 
   it('keeps the third-party catalog strictly CLOSED when portability, isolation, or destination reauthorization fails', () => {

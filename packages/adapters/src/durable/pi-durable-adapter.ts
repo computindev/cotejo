@@ -5,6 +5,7 @@ import {
 import {
   createDirectDeterministicRunner,
   InvestigationCasConflictError,
+  InvestigationDedupConflictError,
   type InvestigationCoordinator,
   type InvestigationMemoryStore,
   type InvestigationRuntimePorts,
@@ -89,6 +90,13 @@ export function createSimulatedPiDurableRuntime(
           expectedRevision,
           actualRevision,
         );
+      }
+      if (expectedRevision === null) {
+        const existingIntentId = dedupIndex.get(validated.dedupKey);
+        if (existingIntentId && existingIntentId !== validated.intentId) {
+          const existing = states.get(existingIntentId)!;
+          throw new InvestigationDedupConflictError(validated.dedupKey, existing);
+        }
       }
 
       const cloned = structuredClone(validated);

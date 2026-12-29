@@ -17,6 +17,7 @@ import {
   createPiDurableCoordinatorAdapter,
   createSimulatedPiDurableRuntime,
   InvestigationCrashSimulatedError,
+  InvestigationDedupConflictError,
   type InvestigationCoordinator,
   type InvestigationRuntimePorts,
 } from './index.js';
@@ -760,9 +761,144 @@ describe('Resumable Investigations — Direct Deterministic Runner vs Optional P
       expect(() =>
         storeB.saveWithCas({ ...loadedB, revision: loadedB.revision + 1 }, loadedB.revision),
       ).toThrow(/CAS_CONFLICT/);
+
+      // Atomic dedupKey reservation: a second intent with the same dedupKey throws InvestigationDedupConflictError
+      expect(() =>
+        storeB.saveWithCas({ ...loadedB, intentId: 'intent-lock-racer', revision: 0 }, null),
+      ).toThrow(InvestigationDedupConflictError);
       expect(fs.existsSync(`${storePath}.lock`)).toBe(false);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // 4. Non-retryable step failures record outcome='blocked' and refuse automatic re-execution
+    for (const mode of ['direct_deterministic', 'pi_durable'] as const) {
+      let calls = 0;
+      const hNonRetry = createHarness(mode, {
+        executeReadOrDraftStep: async () => {
+          calls += 1;
+          return { ok: false, retryable: false, reasonCode: 'INVALID_PAYLOAD' };
+        },
+      });
+      const s1 = await hNonRetry.coordinator.startInvestigation({
+        intentId: `nonretry-${mode}`,
+        dedupKey: `dedup:nonretry:${mode}`,
+        caseRef: {
+          caseRefId: 'batch-viernes-2026-12-28',
+          caseRefHash: '0123456789abcdef0123456789abcdef',
+          dossierRevision: 3,
+        },
+        scopeRef: {
+          tenantId: TENANT_A,
+          legalEntityId: ENTITY_A,
+          subjectPersonId: 'person-owner-01',
+          applicationId: 'cotejo-agent',
+          deviceId: 'device-desktop-01',
+          environment: 'local',
+          purpose: 'review_obligations',
+          permissionId: PERM_DESKTOP,
+        },
+        actor: makeActor(),
+        mcpTool: 'get_semaforo',
+        maxAttempts: 5,
+        validForMs: 9 * 60 * 60 * 1000,
+      });
+      expect(calls).toBe(1);
+      expect(s1.checkpoint?.stepHistory.at(-1)?.outcome).toBe('blocked');
+      expect(s1.checkpoint?.nextStep).toBe('await_human_confirmation');
+
+      hNonRetry.setTime(T_1107);
+      const r1 = await hNonRetry.coordinator.resumeInvestigation({
+        intentId: `nonretry-${mode}`,
+        resumeActor: makeActor(),
+        mcpTool: 'get_semaforo',
+      });
+      expect(r1.stepExecuted).toBe(false);
+      expect(calls).toBe(1);
+      expect(r1.resume.allowed).toBe(false);
+      expect(r1.resume.nextStep).toBe('await_human_confirmation');
+      expect(r1.resume.nextCheckpoint?.retryBudget.attemptsUsed).toBe(1);
+
+      // 5. Scheduled check refreshes clock after async I/O and fails closed if expired mid-I/O
+      let clockTime = T_0900;
+      const hClockDrift = createHarness(mode, {
+        clock: () => clockTime,
+        readLiveFacts: async () => {
+          // Advance clock past T_VALID_UNTIL during async I/O
+          clockTime = new Date(T_VALID_UNTIL.getTime() + 1000);
+          return makeFacts1107();
+        },
+      });
+      await hClockDrift.coordinator.startInvestigation({
+        intentId: `clock-drift-${mode}`,
+        dedupKey: `dedup:clock-drift:${mode}`,
+        caseRef: {
+          caseRefId: 'batch-viernes-2026-12-28',
+          caseRefHash: '0123456789abcdef0123456789abcdef',
+          dossierRevision: 3,
+        },
+        scopeRef: {
+          tenantId: TENANT_A,
+          legalEntityId: ENTITY_A,
+          subjectPersonId: 'person-owner-01',
+          applicationId: 'cotejo-agent',
+          deviceId: 'device-desktop-01',
+          environment: 'local',
+          purpose: 'review_obligations',
+          permissionId: PERM_DESKTOP,
+        },
+        actor: makeActor(),
+        mcpTool: 'get_semaforo',
+        validForMs: 9 * 60 * 60 * 1000,
+        crashPhase: 'before_step',
+      }).catch(() => {});
+
+      clockTime = T_1107;
+      const schedDrift = await hClockDrift.coordinator.runScheduledCheck({
+        intentId: `clock-drift-${mode}`,
+        actor: makeActor(),
+      });
+      expect(schedDrift.ok).toBe(false);
+      expect(schedDrift.details).toBeNull();
+
+      // 6. Scheduled check fails closed when checkpoint is in awaiting_reconciliation (during_step crash)
+      const hSchedUncertain = createHarness(mode);
+      await expect(
+        hSchedUncertain.coordinator.startInvestigation({
+          intentId: `sched-uncertain-${mode}`,
+          dedupKey: `dedup:sched-uncertain:${mode}`,
+          caseRef: {
+            caseRefId: 'batch-viernes-2026-12-28',
+            caseRefHash: '0123456789abcdef0123456789abcdef',
+            dossierRevision: 3,
+          },
+          scopeRef: {
+            tenantId: TENANT_A,
+            legalEntityId: ENTITY_A,
+            subjectPersonId: 'person-owner-01',
+            applicationId: 'cotejo-agent',
+            deviceId: 'device-desktop-01',
+            environment: 'local',
+            purpose: 'review_obligations',
+            permissionId: PERM_DESKTOP,
+          },
+          actor: makeActor(),
+          mcpTool: 'get_semaforo',
+          validForMs: 9 * 60 * 60 * 1000,
+          crashPhase: 'during_step',
+        }),
+      ).rejects.toThrow(InvestigationCrashSimulatedError);
+
+      hSchedUncertain.setTime(T_1107);
+      const schedUncertain = await hSchedUncertain.coordinator.runScheduledCheck({
+        intentId: `sched-uncertain-${mode}`,
+        actor: makeActor(),
+      });
+      expect(schedUncertain.ok).toBe(false);
+      expect(schedUncertain.status).toBe('awaiting_reconciliation');
+      expect(schedUncertain.blocker).toBe('UNCERTAIN_STEP_OUTCOME');
+      expect(schedUncertain.requiresHumanReview).toBe(true);
+      expect(schedUncertain.details).toBeNull();
     }
   });
 

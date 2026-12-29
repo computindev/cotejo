@@ -44,6 +44,17 @@ export class InvestigationCasConflictError extends Error {
   }
 }
 
+export class InvestigationDedupConflictError extends Error {
+  readonly dedupKey: string;
+  readonly existing: InvestigationMemoryCheckpoint;
+  constructor(dedupKey: string, existing: InvestigationMemoryCheckpoint) {
+    super(`DEDUP_CONFLICT for dedupKey "${dedupKey}": already owned by intent "${existing.intentId}"`);
+    this.name = 'InvestigationDedupConflictError';
+    this.dedupKey = dedupKey;
+    this.existing = structuredClone(existing);
+  }
+}
+
 export class InvestigationCrashSimulatedError extends Error {
   readonly phase: Exclude<CrashInjectionPhase, 'none'>;
   constructor(phase: Exclude<CrashInjectionPhase, 'none'>) {
@@ -98,6 +109,13 @@ export function createInMemoryInvestigationMemoryStore(
           expectedRevision,
           actualRevision,
         );
+      }
+      if (expectedRevision === null) {
+        const existingIntentId = byDedup.get(validated.dedupKey);
+        if (existingIntentId && existingIntentId !== validated.intentId) {
+          const existing = byIntent.get(existingIntentId)!;
+          throw new InvestigationDedupConflictError(validated.dedupKey, existing);
+        }
       }
       const cloned = structuredClone(validated);
       byIntent.set(cloned.intentId, cloned);
@@ -328,6 +346,16 @@ export function createFileInvestigationMemoryStore(
             actualRevision,
           );
         }
+        if (expectedRevision === null) {
+          for (const existing of Object.values(map)) {
+            if (
+              existing.dedupKey === validated.dedupKey &&
+              existing.intentId !== validated.intentId
+            ) {
+              throw new InvestigationDedupConflictError(validated.dedupKey, existing);
+            }
+          }
+        }
         map[validated.intentId] = structuredClone(validated);
         persistMap(map);
         return structuredClone(validated);
@@ -555,9 +583,9 @@ export function createDirectDeterministicRunner(options: {
         };
       }
 
-      // 4. Deduplicate by dedupKey ONLY within the same tenant, legal entity, and person.
-      const existing = store.findByDedupKey(req.dedupKey);
-      if (existing) {
+      const resolveDedupMatch = (
+        existing: InvestigationMemoryCheckpoint,
+      ): StartInvestigationOutcome => {
         if (
           existing.scopeRef.tenantId !== req.actor.tenantId ||
           existing.scopeRef.legalEntityId !== req.actor.legalEntityId
@@ -592,25 +620,39 @@ export function createDirectDeterministicRunner(options: {
           checkpoint: existing,
           stepExecuted: false,
         };
+      };
+
+      // 4. Fast-path dedup check within same scope, followed by atomic reservation on saveWithCas(..., null).
+      const existing = store.findByDedupKey(req.dedupKey);
+      if (existing) {
+        return resolveDedupMatch(existing);
       }
 
-      // 5. Persist initial minimal checkpoint BEFORE any step runs.
+      // 5. Atomically reserve dedupKey and persist initial minimal checkpoint BEFORE any step runs.
       const validUntil = new Date(now.getTime() + req.validForMs);
-      let cp = store.saveWithCas(
-        createInitialInvestigationMemory({
-          intentId: req.intentId,
-          dedupKey: req.dedupKey,
-          caseRef: req.caseRef,
-          scopeRef: {
-            ...req.scopeRef,
-            permissionId: livePermission.id,
-          },
-          maxAttempts: req.maxAttempts,
-          recordedAt: now,
-          validUntil,
-        }),
-        null,
-      );
+      let cp: InvestigationMemoryCheckpoint;
+      try {
+        cp = store.saveWithCas(
+          createInitialInvestigationMemory({
+            intentId: req.intentId,
+            dedupKey: req.dedupKey,
+            caseRef: req.caseRef,
+            scopeRef: {
+              ...req.scopeRef,
+              permissionId: livePermission.id,
+            },
+            maxAttempts: req.maxAttempts,
+            recordedAt: now,
+            validUntil,
+          }),
+          null,
+        );
+      } catch (err) {
+        if (err instanceof InvestigationDedupConflictError) {
+          return resolveDedupMatch(err.existing);
+        }
+        throw err;
+      }
 
       // Crash BEFORE step: checkpoint is persisted as `planned`, zero step executions occurred.
       if (req.crashPhase === 'before_step') {
@@ -698,14 +740,19 @@ export function createDirectDeterministicRunner(options: {
         });
         stepExecuted = true;
         if (!execRes.ok) {
-          const exhausted = cp.retryBudget.attemptsUsed >= cp.retryBudget.maxAttempts;
+          const nonRetryable = !execRes.retryable;
+          const exhausted = !nonRetryable && cp.retryBudget.attemptsUsed >= cp.retryBudget.maxAttempts;
           cp = store.saveWithCas(
             {
               ...cp,
               revision: cp.revision + 1,
               status: exhausted ? 'halted_retry_budget' : 'paused_for_review',
               blocker: exhausted ? 'RETRY_BUDGET_EXHAUSTED' : 'LIVE_FACTS_UNAVAILABLE',
-              nextStep: exhausted ? 'none' : 'fetch_live_facts',
+              nextStep: nonRetryable
+                ? 'await_human_confirmation'
+                : exhausted
+                  ? 'none'
+                  : 'fetch_live_facts',
               inFlightStep: null,
               stepHistory: [
                 ...cp.stepHistory,
@@ -714,7 +761,7 @@ export function createDirectDeterministicRunner(options: {
                   stepKind,
                   attempt: 1,
                   idempotencyKey,
-                  outcome: 'failed_retryable',
+                  outcome: nonRetryable ? 'blocked' : 'failed_retryable',
                   recordedAt: ports.clock().toISOString(),
                 },
               ],
@@ -925,9 +972,21 @@ export function createDirectDeterministicRunner(options: {
         const alreadyCompleted = cp.stepHistory.some(
           (h) => h.idempotencyKey === idempotencyKey && h.outcome === 'completed',
         );
+        const alreadyBlockedNonRetryable = cp.stepHistory.some(
+          (h) => h.idempotencyKey === idempotencyKey && h.outcome === 'blocked',
+        );
 
         if (alreadyCompleted) {
           deduplicatedStep = true;
+        } else if (alreadyBlockedNonRetryable) {
+          resumed = {
+            ...resumed,
+            allowed: false,
+            status: 'paused_for_review',
+            blocker: 'LIVE_FACTS_UNAVAILABLE',
+            nextStep: 'await_human_confirmation',
+            nextCheckpoint: cp,
+          };
         } else if (cp.retryBudget.attemptsUsed >= cp.retryBudget.maxAttempts) {
           cp = store.saveWithCas(
             {
@@ -986,14 +1045,20 @@ export function createDirectDeterministicRunner(options: {
           stepExecuted = true;
 
           if (!execRes.ok) {
-            const exhausted = cp.retryBudget.attemptsUsed >= cp.retryBudget.maxAttempts;
+            const nonRetryable = !execRes.retryable;
+            const exhausted =
+              !nonRetryable && cp.retryBudget.attemptsUsed >= cp.retryBudget.maxAttempts;
             cp = store.saveWithCas(
               {
                 ...cp,
                 revision: cp.revision + 1,
                 status: exhausted ? 'halted_retry_budget' : 'paused_for_review',
                 blocker: exhausted ? 'RETRY_BUDGET_EXHAUSTED' : 'LIVE_FACTS_UNAVAILABLE',
-                nextStep: exhausted ? 'none' : 'fetch_live_facts',
+                nextStep: nonRetryable
+                  ? 'await_human_confirmation'
+                  : exhausted
+                    ? 'none'
+                    : 'fetch_live_facts',
                 inFlightStep: null,
                 stepHistory: [
                   ...cp.stepHistory,
@@ -1002,7 +1067,7 @@ export function createDirectDeterministicRunner(options: {
                     stepKind,
                     attempt: nextAttempt,
                     idempotencyKey,
-                    outcome: 'failed_retryable',
+                    outcome: nonRetryable ? 'blocked' : 'failed_retryable',
                     recordedAt: ports.clock().toISOString(),
                   },
                 ],
@@ -1108,7 +1173,7 @@ export function createDirectDeterministicRunner(options: {
         actor,
         livePermission,
         liveFacts,
-        evaluatedAt: now,
+        evaluatedAt: ports.clock(),
       });
       if (res.nextCheckpoint) {
         store.saveWithCas(res.nextCheckpoint, cp.revision);

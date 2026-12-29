@@ -986,13 +986,22 @@ export function runScheduledDeterministicCheck(
     evaluatedAt: input.evaluatedAt,
   });
 
-  if (!resumed.details || resumed.status === 'blocked_permission' || resumed.status === 'blocked_entity_changed' || resumed.status === 'blocked_expired') {
+  if (
+    !resumed.details ||
+    resumed.requiresReconciliation ||
+    resumed.status === 'awaiting_reconciliation' ||
+    resumed.status === 'halted_retry_budget' ||
+    resumed.status === 'blocked_permission' ||
+    resumed.status === 'blocked_entity_changed' ||
+    resumed.status === 'blocked_expired'
+  ) {
     return {
       ok: false,
       modelUsed: false,
       status: resumed.status,
       blocker: resumed.blocker,
-      requiresHumanReview: false,
+      requiresHumanReview:
+        resumed.requiresReconciliation || resumed.status === 'awaiting_reconciliation',
       details: null,
       nextCheckpoint: resumed.nextCheckpoint,
     };

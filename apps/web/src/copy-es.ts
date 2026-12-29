@@ -121,6 +121,18 @@ export const FILE_KIND_COPY: Record<string, string> = {
 };
 
 const BLOCK_REASON_COPY: readonly [prefix: string, label: string][] = [
+  ['ASSESSMENT_NOT_CLEAN:exception:LATE_CESSION_DETECTED', 'Cesión tardía detectada en el SII (RPETC). No le pagues al proveedor: el pago va al factoring.'],
+  ['ASSESSMENT_NOT_CLEAN:exception:CESSION_REGISTERED_IN_RPETC', 'Factura cedida a factoring según RPETC del SII. No le pagues al proveedor.'],
+  ['ASSESSMENT_NOT_CLEAN:exception:CESSION_DETECTED', 'Factura cedida a factoring según RPETC del SII. No le pagues al proveedor.'],
+  ['ASSESSMENT_NOT_CLEAN:missing_evidence', 'Falta una verificación vigente de cesiones del SII (RPETC).'],
+  ['ASSESSMENT_NOT_CLEAN', 'La verificación de cesiones no está limpia (excepción o evidencia incompleta).'],
+  ['CLEAN_TTL_EXPIRED', 'La vigencia de la verificación de cesiones venció. Actualiza el archivo RPETC del SII.'],
+  ['NO_ACTIVE_APPROVAL:superseded_by_recheck', 'La aprobación anterior quedó sin efecto tras una nueva verificación de evidencia.'],
+  ['NO_ACTIVE_APPROVAL:revoked', 'La aprobación anterior fue revocada.'],
+  ['NO_ACTIVE_APPROVAL', 'Falta una aprobación humana activa para pagar esta factura.'],
+  ['APPROVAL_BINDING_INVALID', 'La aprobación vinculada perdió validez por cambio de evidencia, empresa o permisos.'],
+  ['UNCERTAIN_BATCH_RECONCILIATION', 'Pertenece a una nómina previa cuya conciliación bancaria sigue pendiente.'],
+  ['NO_ASSESSMENT', 'No tiene una evaluación determinística vigente.'],
   ['ALREADY_PAID', 'Ya está pagada según la cartola.'],
   ['ALREADY_SETTLED_AT_BANK_CONFIRMED', 'Ya quedó confirmada como pagada en el banco.'],
   ['POST_EXPORT_RECONCILIATION_REQUIRED', 'La nómina anterior quedó superada y exige conciliación antes de continuar.'],
@@ -176,6 +188,20 @@ const ERROR_COPY: Record<string, string> = {
   PAYMENT_BATCH_HASH_MISMATCH: 'No pudimos reconstruir esta nómina de forma idéntica, así que no se descargó.',
   ALREADY_EXPORTED_OBLIGATIONS: 'Una o más facturas ya salieron en otra nómina.',
   IDEMPOTENCY_CONFLICT: 'Esta nómina ya se generó con otras facturas. Actualiza e inténtalo de nuevo.',
+  STALE_BATCH_REVISION:
+    'La revisión de la nómina cambió mientras operabas. Actualizamos la vista para que revises la versión vigente.',
+  BATCH_REVISION_MISMATCH:
+    'La revisión devuelta por el servidor no coincide con la revisión confirmada. Operación detenida.',
+  BATCH_REVISION_REQUIRES_NEW_APPROVAL:
+    'Esta versión corregida exige una nueva aprobación humana explícita antes de descargar.',
+  BATCH_PROPOSAL_SUPERSEDED:
+    'Esta propuesta fue reemplazada por un cambio más reciente. Revisa la versión vigente.',
+  BATCH_PROPOSAL_NOT_FOUND:
+    'La propuesta de nómina ya no está disponible en la empresa activa. Actualiza la vista.',
+  CAPABILITY_NOT_GRANTED:
+    'Tus permisos vigentes no permiten aprobar o descargar nóminas en esta empresa.',
+  MALFORMED_BATCH_RESPONSE:
+    'La respuesta del servidor llegó incompleta o inválida. Por seguridad, no se aprobó ni descargó nada.',
   ACTIVE_ENTITY_MISMATCH:
     'La empresa activa cambió en otra pestaña o sesión. Actualiza para confirmar en qué RUT estás operando.',
   INVITATION_REVOKED:

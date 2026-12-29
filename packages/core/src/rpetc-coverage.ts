@@ -1,6 +1,10 @@
+import { z } from 'zod';
 import type { SourceSnapshot } from './types.js';
 
 export const DEFAULT_MAX_SNAPSHOT_AGE_MS = 24 * 60 * 60 * 1000; // 24h
+
+/** An invoice can be paid this many days before it is issued. */
+export const DEFAULT_PREPAYMENT_WINDOW_DAYS = 7;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -12,7 +16,7 @@ const CHILE_DAY = new Intl.DateTimeFormat('en-CA', {
 });
 
 /** Calendar days are UTC midnights, the way the SII parsers store dates without a zone. */
-function chileDayMs(instant: Date): number {
+export function chileDayMs(instant: Date): number {
   return Date.parse(`${CHILE_DAY.format(instant)}T00:00:00Z`);
 }
 
@@ -20,7 +24,7 @@ function utcDayMs(date: Date): number {
   return Math.floor(date.getTime() / DAY_MS) * DAY_MS;
 }
 
-function isoDay(dayMs: number): string {
+export function isoDay(dayMs: number): string {
   return new Date(dayMs).toISOString().slice(0, 10);
 }
 
@@ -44,6 +48,8 @@ export type RpetcCoverage =
       gap: RpetcCoverageGap;
       /** First calendar day (`YYYY-MM-DD`) without usable evidence. */
       missingFrom: string;
+      /** Last day of that gap (`YYYY-MM-DD`). */
+      missingTo: string;
       snapshotIds: string[];
     };
 
@@ -53,6 +59,8 @@ export interface ResolveRpetcCoverageInput {
   /** Last day needed. Omitted = the day of the newest download, whatever its status. */
   through?: Date;
   snapshots: readonly SourceSnapshot[];
+  /** Bank statements follow the same rule, one account at a time (see `resolveBankCoverage`). */
+  source?: 'sii_rpetc' | 'bank_feed';
   asOfRecordedAt: Date;
   evaluatedAt?: Date;
   maxSnapshotAgeMs?: number;
@@ -63,14 +71,16 @@ export interface ResolveRpetcCoverageInput {
  *
  * - The SII exports at most one month per query, so several files may be needed.
  * - A file proves nothing after the day it was downloaded, even if its query asked for more.
- * - For each day the newest file wins, except expired complete ones. An incomplete file
- *   therefore voids older evidence for its own days (for all days when its period is unknown).
+ * - For each day the newest download wins (ordered by `effectiveAt`, then `recordedAt`),
+ *   except expired complete ones. An incomplete file therefore voids older evidence for its
+ *   own days (for all days when its period is unknown).
  * - A complete file with an unknown period covers nothing.
  */
 export function resolveRpetcCoverage(input: ResolveRpetcCoverageInput): RpetcCoverage {
   const {
     from,
     through,
+    source = 'sii_rpetc',
     asOfRecordedAt,
     evaluatedAt = asOfRecordedAt,
     maxSnapshotAgeMs = DEFAULT_MAX_SNAPSHOT_AGE_MS,
@@ -78,7 +88,7 @@ export function resolveRpetcCoverage(input: ResolveRpetcCoverageInput): RpetcCov
   const nowMs = evaluatedAt.getTime();
 
   const files = input.snapshots
-    .filter((s) => s.source === 'sii_rpetc' && s.recordedAt.getTime() <= asOfRecordedAt.getTime())
+    .filter((s) => s.source === source && s.recordedAt.getTime() <= asOfRecordedAt.getTime())
     // Most recent download decides for overlapping days, regardless of upload order.
     .sort(
       (a, b) =>
@@ -133,10 +143,14 @@ export function resolveRpetcCoverage(input: ResolveRpetcCoverageInput): RpetcCov
         : files.length === 0
           ? 'RPETC_SNAPSHOT_MISSING'
           : 'RPETC_PERIOD_NOT_COVERED';
+      const nextStarts = files.flatMap((f) =>
+        f.complete && !f.expired && f.startMs > cursorMs && f.startMs < f.endMs ? f.startMs - DAY_MS : [],
+      );
       return {
         covered: false,
         gap,
         missingFrom: isoDay(cursorMs),
+        missingTo: isoDay(Math.max(cursorMs, Math.min(throughMs, ...nextStarts))),
         snapshotIds: newest ? [newest.id] : [],
       };
     }
@@ -153,6 +167,108 @@ export function resolveRpetcCoverage(input: ResolveRpetcCoverageInput): RpetcCov
     }
     cursorMs = nextMs;
   }
+}
+
+export const BankCoverageSchema = z.discriminatedUnion('covered', [
+  z.object({
+    covered: z.literal(true),
+    validUntil: z.date(),
+    /** Last day checked: the day of the newest download (`YYYY-MM-DD`). */
+    through: z.string(),
+  }),
+  z.object({
+    covered: z.literal(false),
+    gap: z.enum([
+      'BANK_STATEMENT_MISSING',
+      'BANK_STATEMENT_INCOMPLETE',
+      'BANK_STATEMENT_EXPIRED',
+      'BANK_PERIOD_NOT_COVERED',
+    ]),
+    missingFrom: z.string().nullable(),
+    missingTo: z.string().nullable(),
+    /** What is missing, for the person who has to fix it. */
+    messageEs: z.string(),
+  }),
+]);
+export type BankCoverage = z.infer<typeof BankCoverageSchema>;
+export type BankCoverageGap = Extract<BankCoverage, { covered: false }>;
+
+export function bankCoverageGap(
+  gap: BankCoverageGap['gap'],
+  days: { from: string; to: string } | null = null,
+  account = '',
+): BankCoverageGap {
+  const day = (iso: string) => iso.split('-').reverse().join('-');
+  const range = days && (days.from === days.to ? day(days.from) : `${day(days.from)} al ${day(days.to)}`);
+  const messageEs = {
+    BANK_STATEMENT_MISSING: 'Falta la cartola del banco. Súbela en Cargar archivos.',
+    BANK_STATEMENT_INCOMPLETE:
+      'Una cartola quedó incompleta o sin confirmar, y desde entonces no valen las que descargaste antes. Descarga de nuevo la de cada cuenta y confírmala en Cargar archivos.',
+    BANK_STATEMENT_EXPIRED: `La cartola${account} venció: dura 24 horas desde su descarga. Sube una nueva en Cargar archivos.`,
+    BANK_PERIOD_NOT_COVERED: `Faltan en la cartola${account} los movimientos del ${range}. Súbelos en Cargar archivos.`,
+  }[gap];
+  return { covered: false, gap, missingFrom: days?.from ?? null, missingTo: days?.to ?? null, messageEs };
+}
+
+/**
+ * Do the bank statements cover every day since a week before `issuedAt`, when a payment in advance
+ * is still possible, in EVERY account the company uses?
+ * Same rule as the cessions files. All accounts must reach the day of the newest download, so a
+ * current account never hides one that is behind.
+ *
+ * An incomplete statement may hide a payment of any day, from any account. It voids every
+ * statement downloaded before it, until each account has a complete one downloaded later.
+ */
+export function resolveBankCoverage(input: {
+  issuedAt: Date;
+  snapshots: readonly SourceSnapshot[];
+  /** Every account ever uploaded, including those without a recent file. */
+  accounts: readonly string[];
+  evaluatedAt: Date;
+}): BankCoverage {
+  const { issuedAt, evaluatedAt } = input;
+  const evaluatedAtMs = evaluatedAt.getTime();
+  const from = new Date(issuedAt.getTime() - DEFAULT_PREPAYMENT_WINDOW_DAYS * DAY_MS);
+  const snapshots = input.snapshots.filter(
+    (s) =>
+      s.source === 'bank_feed' &&
+      s.recordedAt.getTime() <= evaluatedAtMs &&
+      s.effectiveAt.getTime() <= evaluatedAtMs,
+  );
+  if (snapshots.length === 0) return bankCoverageGap('BANK_STATEMENT_MISSING');
+  const accountsOf = (s: SourceSnapshot) => (s.accountKey ?? '').split(',');
+  const known = [...input.accounts, ...snapshots.flatMap((s) => (s.accountKey == null ? [] : accountsOf(s)))];
+  const accounts = known.length > 0 ? [...new Set(known)].sort() : [''];
+  // A statement downloaded before the issue day cannot vouch for that day.
+  const throughMs = Math.max(utcDayMs(issuedAt), ...snapshots.map((s) => chileDayMs(s.effectiveAt)));
+
+  const voidedMs = Math.max(-Infinity, ...snapshots.flatMap((s) => (s.status === 'complete' ? [] : [s.effectiveAt.getTime()])));
+  const usable = snapshots.filter((s) => s.effectiveAt.getTime() > voidedMs);
+
+  let validUntilMs = Infinity;
+  for (const account of accounts) {
+    const own = usable.filter((s) => accountsOf(s).includes(account));
+    const coverage = resolveRpetcCoverage({
+      from,
+      through: new Date(throughMs),
+      source: 'bank_feed',
+      snapshots: own,
+      asOfRecordedAt: evaluatedAt,
+    });
+    if (!coverage.covered) {
+      const gap =
+        own.length === 0 && voidedMs > -Infinity
+          ? 'BANK_STATEMENT_INCOMPLETE'
+          : coverage.gap === 'RPETC_SNAPSHOT_MISSING' || coverage.gap === 'RPETC_SNAPSHOT_STALE'
+            ? 'BANK_STATEMENT_EXPIRED'
+            : 'BANK_PERIOD_NOT_COVERED';
+      const label =
+        accounts.length === 1 ? '' : account ? ` de una de tus ${accounts.length} cuentas` : ' que no indica su cuenta';
+      return bankCoverageGap(gap, { from: coverage.missingFrom, to: coverage.missingTo }, label);
+    }
+    validUntilMs = Math.min(validUntilMs, coverage.validUntil.getTime());
+  }
+  return { covered: true, validUntil: new Date(validUntilMs), through: isoDay(throughMs) };
 }
 
 /** Days a file really proves (inclusive, `YYYY-MM-DD`), or null when unknown or none. */
@@ -175,13 +291,14 @@ export function computeRpetcMissingRanges(
   const {
     from,
     through,
+    source = 'sii_rpetc',
     asOfRecordedAt,
     evaluatedAt = asOfRecordedAt,
     maxSnapshotAgeMs = DEFAULT_MAX_SNAPSHOT_AGE_MS,
   } = input;
   const nowMs = evaluatedAt.getTime();
   const files = input.snapshots
-    .filter((s) => s.source === 'sii_rpetc' && s.recordedAt.getTime() <= asOfRecordedAt.getTime())
+    .filter((s) => s.source === source && s.recordedAt.getTime() <= asOfRecordedAt.getTime())
     .sort(
       (a, b) =>
         b.effectiveAt.getTime() - a.effectiveAt.getTime() ||

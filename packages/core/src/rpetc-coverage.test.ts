@@ -38,9 +38,9 @@ describe('resolveRpetcCoverage', () => {
     const dec = file('2026-12-01', '2026-12-31');
     expect(resolve('2026-11-10', [nov, dec])).toMatchObject({ covered: true, snapshotIds: [nov.id, dec.id] });
     expect(resolve('2026-11-10', [dec])).toMatchObject({
-      covered: false, gap: 'RPETC_PERIOD_NOT_COVERED', missingFrom: '2026-11-10',
+      covered: false, gap: 'RPETC_PERIOD_NOT_COVERED', missingFrom: '2026-11-10', missingTo: '2026-11-30',
     });
-    expect(resolve('2026-11-10', [nov])).toMatchObject({ covered: false, missingFrom: '2026-12-01' });
+    expect(resolve('2026-11-10', [nov])).toMatchObject({ covered: false, missingFrom: '2026-12-01', missingTo: '2026-12-27' });
     expect(resolve('2026-12-05', [dec])).toMatchObject({ covered: true });
     expect(resolve('2026-12-05', [])).toMatchObject({ gap: 'RPETC_SNAPSHOT_MISSING' });
   });

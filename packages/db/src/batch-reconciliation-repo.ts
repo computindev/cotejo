@@ -878,6 +878,19 @@ async function reevaluateAffectedControl2InTx(
     priorByObl.set(d.obligation_id, list);
   }
 
+  const companyRutRes = await client.query<{ value: string }>(
+    `SELECT value
+       FROM tax_identifiers
+      WHERE tenant_id = $1
+        AND legal_entity_id = $2
+        AND scheme = 'CL_RUT'
+        AND recorded_at <= $3
+      ORDER BY recorded_at DESC, id DESC
+      LIMIT 1`,
+    [scope.tenantId, scope.legalEntityId, now],
+  );
+  const companyRut = companyRutRes.rows[0]?.value ?? null;
+
   const reevaluated: string[] = [];
   for (const row of oblRes.rows) {
     const obligation: Obligation = {
@@ -892,6 +905,7 @@ async function reevaluateAffectedControl2InTx(
     };
 
     const assessment = evaluateReconciliationControl({
+      companyRut,
       obligation,
       asOfRecordedAt: now,
       evaluatedAt: now,

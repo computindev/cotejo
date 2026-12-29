@@ -26,6 +26,13 @@ import {
 import { loadRpetcSnapshotsInTx } from './bitemporal-repo.js';
 import { withTenantTx, type TenantScope } from './client.js';
 import { evaluateBoundDecisionsStatusInTx } from './approval-binding-repo.js';
+import {
+  computeBatchRevisionFromItems,
+  computeEntityRevisionFromItems,
+  findBankSettledBatchesForObligationsInTx,
+  findUnreconciledSupersededBatchesForObligationsInTx,
+  resolveEntityRutInTx,
+} from './batch-revalidation-repo.js';
 import { loadPendingBankOutflowsInTx } from './reconciliation-repo.js';
 
 /**
@@ -110,6 +117,14 @@ export interface SemaforoItem {
   readiness: PaymentReadinessResult;
 }
 
+export interface SemaforoReviewRevision {
+  entityRevisionId: string;
+  readyBatchRevisionId: string | null;
+  readyCount: number;
+  readyTotalClp: number;
+  evaluatedAt: Date;
+}
+
 export interface SemaforoResponse {
   evaluatedAt: Date;
   coverage: SourceCoverageSummary;
@@ -117,6 +132,8 @@ export interface SemaforoResponse {
   rpetcPeriods: RpetcPeriod[];
   /** Whole-entity summary computed BEFORE filtering/pagination. */
   summary: ReadinessSummary;
+  /** Consistent entity & exportable-batch revision shared across Semáforo, MCP, digest, preview & export. */
+  reviewRevision: SemaforoReviewRevision;
   filter: { light: ReadinessLight | null; limit: number; offset: number };
   /** Number of items matching every filter (before offset/limit). */
   totalFiltered: number;
@@ -592,6 +609,18 @@ export async function loadReadinessFactsInTx(
     evaluatedAt,
   );
   const batchById = new Map(batchRes.rows.map((r) => [r.obligation_id, r]));
+  const unreconciledBatches = await findUnreconciledSupersededBatchesForObligationsInTx(
+    client,
+    scope,
+    ids,
+  );
+  const unreconciledOblIds = new Set(unreconciledBatches.flatMap((b) => b.obligationIds));
+  const bankSettledBatches = await findBankSettledBatchesForObligationsInTx(
+    client,
+    scope,
+    ids,
+  );
+  const bankSettledOblIds = new Set(bankSettledBatches.flatMap((b) => b.obligationIds));
 
   const items: LoadedReadinessItem[] = oblRes.rows.map((row) => {
     const assessed = toControlFact(assByKey.get(`${row.id}|${READINESS_CONTROL_KEYS.cession}`));
@@ -684,6 +713,8 @@ export async function loadReadinessFactsInTx(
       unlinkedCreditNoteCount,
       ambiguousBankPaymentCount,
       rcvSnapshotPartial,
+      settledAtBankConfirmed: bankSettledOblIds.has(row.id),
+      postExportReconciliationRequired: unreconciledOblIds.has(row.id),
     };
     return {
       obligationId: row.id,
@@ -779,12 +810,22 @@ export async function loadSemaforo(
   const offset = clampInt(options.offset, 0, 0, Number.MAX_SAFE_INTEGER);
   const light = options.light ?? null;
 
-  const loaded = await withTenantTx(pool, scope, (client) => loadReadinessFactsInTx(client, scope), {
-    isolationLevel: 'REPEATABLE READ',
-    readOnly: true,
-  });
+  const { loaded, entityRut } = await withTenantTx(
+    pool,
+    scope,
+    async (client) => {
+      const facts = await loadReadinessFactsInTx(client, scope);
+      const rut = await resolveEntityRutInTx(client, scope);
+      return { loaded: facts, entityRut: rut };
+    },
+    {
+      isolationLevel: 'REPEATABLE READ',
+      readOnly: true,
+    },
+  );
 
   const all = sortSemaforoItems(evaluateLoadedReadiness(loaded));
+  const readyItems = all.filter((item) => item.readiness.exportable);
   const summary = summarizeReadiness(
     all.map((item) =>
       toReadinessSummaryItem(item.readiness, {
@@ -794,6 +835,16 @@ export async function loadSemaforo(
       }),
     ),
   );
+  const reviewRevision: SemaforoReviewRevision = {
+    entityRevisionId: computeEntityRevisionFromItems({ scope, entityRut, items: all }),
+    readyBatchRevisionId:
+      readyItems.length > 0
+        ? computeBatchRevisionFromItems({ scope, entityRut, items: readyItems })
+        : null,
+    readyCount: readyItems.length,
+    readyTotalClp: readyItems.reduce((sum, item) => sum + item.readiness.netPayableClp, 0),
+    evaluatedAt: loaded.evaluatedAt,
+  };
   const filtered = all.filter(
     (item) =>
       (!light || item.readiness.light === light) &&
@@ -807,6 +858,7 @@ export async function loadSemaforo(
     coverage: loaded.coverage,
     rpetcPeriods: planLoadedRpetcPeriods(loaded, all),
     summary,
+    reviewRevision,
     filter: { light, limit, offset },
     totalFiltered: filtered.length,
     items: filtered.slice(offset, offset + limit),

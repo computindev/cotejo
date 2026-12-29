@@ -191,6 +191,8 @@ export function evaluateVerifiedBatch(input: unknown, evaluatedAt: Date) {
 
   // C2 is a settlement check: its clean means already settled, not permission to pay again.
   if (readiness.paidClp > 0) block(payments, 'conflict', readiness.outstandingClp > 0 ? 'PARTIAL_PAYMENT' : 'ALREADY_PAID');
+  if (f.settledAtBankConfirmed) block(payments, 'conflict', 'ALREADY_SETTLED_AT_BANK_CONFIRMED');
+  if (f.postExportReconciliationRequired) block(payments, 'conflict', 'POST_EXPORT_RECONCILIATION_REQUIRED');
   if (readiness.netPayableClp <= 0) block(payments, 'conflict', 'NO_BALANCE');
   if (!reconciliation) block(payments, 'missing', 'RECONCILIATION_MISSING');
   else {

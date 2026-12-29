@@ -15,4 +15,5 @@ export * from './scoped-permissions.js';
 export * from './privacy-outputs.js';
 export * from './approval-binding.js';
 export * from './resumable-investigation.js';
+export * from './batch-revalidation.js';
 export * from './review-receipt.js';

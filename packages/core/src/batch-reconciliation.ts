@@ -278,20 +278,31 @@ export function classifyBankMovementKind(input: {
   return 'payment_outflow';
 }
 
+interface SubsetSearchResult {
+  subsets: Array<Array<{ obligationId: string; remainingClp: number }>>;
+  searchTruncated: boolean;
+}
+
 /**
- * Finds all subsets of `items` (capped at maxSubsetSize=6 to remain O(n^k) bounded & fast)
- * whose `netPayableClp` sums exactly to `targetAmountClp` (within `toleranceClp`).
+ * Finds subsets of `items` (capped at `maxItems` and `maxSubsetSize=6`) whose
+ * `remainingClp` sums to `targetAmountClp` (within `toleranceClp`).
  * Stops early as soon as 2 distinct subsets are found (proving ambiguity!).
+ * Reports `searchTruncated = true` whenever the candidate list or subset size
+ * cap could hide additional matching subsets so the caller NEVER asserts
+ * uniqueness from an incomplete search.
  */
 function findMatchingSubsets(
   items: ReadonlyArray<{ obligationId: string; remainingClp: number }>,
   targetAmountClp: number,
   toleranceClp: number,
   maxItems = 12,
-): Array<Array<{ obligationId: string; remainingClp: number }>> {
-  const candidates = items
-    .filter((i) => i.remainingClp > 0 && i.remainingClp <= targetAmountClp + toleranceClp)
-    .slice(0, maxItems);
+  maxSubsetSize = 6,
+): SubsetSearchResult {
+  const eligible = items.filter(
+    (i) => i.remainingClp > 0 && i.remainingClp <= targetAmountClp + toleranceClp,
+  );
+  let searchTruncated = eligible.length > maxItems;
+  const candidates = eligible.slice(0, maxItems);
   const found: Array<Array<{ obligationId: string; remainingClp: number }>> = [];
 
   function dfs(
@@ -304,7 +315,12 @@ function findMatchingSubsets(
       found.push([...chosen]);
       return;
     }
-    if (sum > targetAmountClp + toleranceClp || idx >= candidates.length || chosen.length >= 6) {
+    if (sum > targetAmountClp + toleranceClp || idx >= candidates.length) {
+      return;
+    }
+    if (chosen.length >= maxSubsetSize) {
+      // Another item could still complete a larger subset summing to targetAmountClp
+      searchTruncated = true;
       return;
     }
     const item = candidates[idx]!;
@@ -315,7 +331,7 @@ function findMatchingSubsets(
   }
 
   dfs(0, 0, []);
-  return found;
+  return { subsets: found, searchTruncated };
 }
 
 export interface MatchBatchMovementsInput {
@@ -537,41 +553,80 @@ export function matchStatementMovementsToBatchesAndObligations(
       }
     }
 
-    // Rule 2: Grouped batch payment (single bank outflow matching totalAmountClp of a multi-item exported batch)
-    const batchCandidates = sortedBatches.filter(
-      (b) =>
-        b.currency === mov.currency &&
-        b.items.length >= 2 &&
-        !allocatedBatchIds.has(b.batchId) &&
-        Math.abs(b.totalAmountClp - mov.amountClp) <= toleranceClp &&
-        mov.postedAt.getTime() >= b.recordedAt.getTime() - 2 * 24 * 60 * 60 * 1000,
-    );
-    if (batchCandidates.length === 1 && !txFolio) {
-      const batch = batchCandidates[0]!;
-      allocatedBatchIds.add(batch.batchId);
-      for (const item of batch.items) {
-        proposals.push({
-          movementId: mov.id,
-          obligationId: item.obligationId,
-          batchId: batch.batchId,
-          allocationKind: 'grouped_payment_split',
-          matchRule: 'unique_batch_grouped_payment',
-          allocatedAmountClp: item.netAmountClp,
-          candidateObligationIds: batch.items.map((i) => i.obligationId),
-          ambiguityReason: null,
-          causeCode: 'MATCHED_BY_UNIQUE_GROUPED_BATCH_TOTAL',
-        });
-        const target = oblById.get(item.obligationId);
-        if (target) {
-          target.netPaidClp += item.netAmountClp;
-          target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
-        }
+    // Rule 2: Grouped batch payment (single bank outflow matching totalAmountClp of a multi-item exported batch).
+    // Counterparty identity MUST be respected before matching a batch by total:
+    //  - If the movement names a counterparty RUT (`txRut`), only a batch whose items ALL belong
+    //    to `txRut` is compatible (and if a single invoice from `txRut` also matches by exact amount,
+    //    route to `ambiguous_hold` rather than guessing).
+    //  - If the movement has NO counterparty RUT (`txRut === null`), require explicit grouped-batch
+    //    evidence (`movementKind === 'grouped_payment_outflow'`) to auto-split; plain unattributed
+    //    amount-only outflows matching a batch total are routed to `ambiguous_hold`.
+    const batchCandidates = sortedBatches.filter((b) => {
+      if (
+        b.currency !== mov.currency ||
+        b.items.length < 2 ||
+        allocatedBatchIds.has(b.batchId) ||
+        Math.abs(b.totalAmountClp - mov.amountClp) > toleranceClp ||
+        mov.postedAt.getTime() < b.recordedAt.getTime() - 2 * 24 * 60 * 60 * 1000
+      ) {
+        return false;
       }
-      continue;
-    }
-    if (batchCandidates.length > 1 && !txFolio) {
+      if (txRut) {
+        const batchRuts = new Set(
+          b.items
+            .map((i) => oblById.get(i.obligationId)?.rut)
+            .filter((r): r is string => Boolean(r)),
+        );
+        return batchRuts.size === 1 && batchRuts.has(txRut);
+      }
+      return true;
+    });
+
+    if (batchCandidates.length >= 1 && !txFolio) {
+      const sameRutSingleMatches = txRut
+        ? oblIndex.filter(
+            (o) =>
+              o.rut === txRut &&
+              (Math.abs(o.netPayableClp - mov.amountClp) <= toleranceClp ||
+                (o.remainingClp > 0 && Math.abs(o.remainingClp - mov.amountClp) <= toleranceClp)),
+          )
+        : [];
+      const hasExplicitGroupedEvidence =
+        mov.movementKind === 'grouped_payment_outflow' || Boolean(txRut);
+
+      if (
+        batchCandidates.length === 1 &&
+        hasExplicitGroupedEvidence &&
+        sameRutSingleMatches.length === 0
+      ) {
+        const batch = batchCandidates[0]!;
+        allocatedBatchIds.add(batch.batchId);
+        for (const item of batch.items) {
+          proposals.push({
+            movementId: mov.id,
+            obligationId: item.obligationId,
+            batchId: batch.batchId,
+            allocationKind: 'grouped_payment_split',
+            matchRule: 'unique_batch_grouped_payment',
+            allocatedAmountClp: item.netAmountClp,
+            candidateObligationIds: batch.items.map((i) => i.obligationId),
+            ambiguityReason: null,
+            causeCode: 'MATCHED_BY_UNIQUE_GROUPED_BATCH_TOTAL',
+          });
+          const target = oblById.get(item.obligationId);
+          if (target) {
+            target.netPaidClp += item.netAmountClp;
+            target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
+          }
+        }
+        continue;
+      }
+
       const allBatchOblIds = Array.from(
-        new Set(batchCandidates.flatMap((b) => b.items.map((i) => i.obligationId))),
+        new Set([
+          ...batchCandidates.flatMap((b) => b.items.map((i) => i.obligationId)),
+          ...sameRutSingleMatches.map((o) => o.obligation.id),
+        ]),
       ).sort();
       proposals.push({
         movementId: mov.id,
@@ -581,8 +636,12 @@ export function matchStatementMovementsToBatchesAndObligations(
         matchRule: 'ambiguous_hold',
         allocatedAmountClp: mov.amountClp,
         candidateObligationIds: allBatchOblIds,
-        ambiguityReason: 'MULTIPLE_BATCHES_MATCH_GROUPED_AMOUNT',
-        causeCode: 'AMBIGUOUS_GROUPED_BATCH_REQUIRES_HUMAN_REVIEW',
+        ambiguityReason: hasExplicitGroupedEvidence
+          ? 'MULTIPLE_BATCHES_MATCH_GROUPED_AMOUNT'
+          : 'UNATTRIBUTED_OUTFLOW_CANDIDATE_BATCH',
+        causeCode: hasExplicitGroupedEvidence
+          ? 'AMBIGUOUS_GROUPED_BATCH_REQUIRES_HUMAN_REVIEW'
+          : 'UNATTRIBUTED_OUTFLOW_MATCHES_BATCH_TOTAL_WITHOUT_BATCH_EVIDENCE',
       });
       continue;
     }
@@ -633,9 +692,9 @@ export function matchStatementMovementsToBatchesAndObligations(
         .map((o) => ({ obligationId: o.obligation.id, remainingClp: o.remainingClp }));
 
       if (openSupplierObls.length >= 2) {
-        const subsets = findMatchingSubsets(openSupplierObls, mov.amountClp, toleranceClp);
-        if (subsets.length === 1) {
-          const subset = subsets[0]!;
+        const subsetResult = findMatchingSubsets(openSupplierObls, mov.amountClp, toleranceClp);
+        if (!subsetResult.searchTruncated && subsetResult.subsets.length === 1) {
+          const subset = subsetResult.subsets[0]!;
           for (const item of subset) {
             proposals.push({
               movementId: mov.id,
@@ -656,10 +715,18 @@ export function matchStatementMovementsToBatchesAndObligations(
           }
           continue;
         }
-        if (subsets.length > 1) {
-          const candIds = Array.from(
-            new Set(subsets.flatMap((s) => s.map((i) => i.obligationId))),
-          ).sort();
+        const totalOpenSupplierClp = openSupplierObls.reduce((s, o) => s + o.remainingClp, 0);
+        if (
+          subsetResult.subsets.length > 1 ||
+          (subsetResult.searchTruncated &&
+            (subsetResult.subsets.length > 0 ||
+              totalOpenSupplierClp >= mov.amountClp - toleranceClp))
+        ) {
+          const candIds = subsetResult.searchTruncated
+            ? openSupplierObls.map((o) => o.obligationId).sort()
+            : Array.from(
+                new Set(subsetResult.subsets.flatMap((s) => s.map((i) => i.obligationId))),
+              ).sort();
           proposals.push({
             movementId: mov.id,
             obligationId: null,
@@ -669,7 +736,9 @@ export function matchStatementMovementsToBatchesAndObligations(
             allocatedAmountClp: mov.amountClp,
             candidateObligationIds: candIds,
             ambiguityReason: 'MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT',
-            causeCode: 'AMBIGUOUS_SUPPLIER_GROUPED_SUM_REQUIRES_HUMAN_REVIEW',
+            causeCode: subsetResult.searchTruncated
+              ? 'SUPPLIER_SUBSET_SEARCH_TRUNCATED_REQUIRES_HUMAN_REVIEW'
+              : 'AMBIGUOUS_SUPPLIER_GROUPED_SUM_REQUIRES_HUMAN_REVIEW',
           });
           continue;
         }
@@ -806,15 +875,19 @@ export function evaluateBatchReconciliationDossiers(
   }
 
   const batchIdsByObl = new Map<string, string[]>();
-  const latestBatchTimeByObl = new Map<string, Date>();
+  const latestBatchByObl = new Map<string, { batchId: string; recordedAt: Date }>();
   for (const b of input.exportedBatches) {
     for (const item of b.items) {
       const list = batchIdsByObl.get(item.obligationId) ?? [];
       if (!list.includes(b.batchId)) list.push(b.batchId);
       batchIdsByObl.set(item.obligationId, list);
-      const prev = latestBatchTimeByObl.get(item.obligationId);
-      if (!prev || b.recordedAt.getTime() > prev.getTime()) {
-        latestBatchTimeByObl.set(item.obligationId, b.recordedAt);
+      const prev = latestBatchByObl.get(item.obligationId);
+      if (
+        !prev ||
+        b.recordedAt.getTime() > prev.recordedAt.getTime() ||
+        (b.recordedAt.getTime() === prev.recordedAt.getTime() && b.batchId > prev.batchId)
+      ) {
+        latestBatchByObl.set(item.obligationId, { batchId: b.batchId, recordedAt: b.recordedAt });
       }
     }
   }
@@ -895,6 +968,7 @@ export function evaluateBatchReconciliationDossiers(
     );
     const unresolvedAmbIds = ambiguityIdsByObl.get(obl.id) ?? [];
     const exportedBatchIds = batchIdsByObl.get(obl.id) ?? [];
+    const latestBatch = latestBatchByObl.get(obl.id) ?? null;
 
     let grossPaidClp = 0;
     let explicitRefundedClp = 0;
@@ -902,7 +976,14 @@ export function evaluateBatchReconciliationDossiers(
     const paymentMovIds = new Set<string>();
     const refundMovIds = new Set<string>();
     const rejectionMovIds = new Set<string>();
-    let hasConfirmedRejection = false;
+    let hasConfirmedRejectionForLatestAttempt = false;
+    let hasFullRefundForLatestAttempt = false;
+
+    const appliesToLatestAttempt = (alloc: PersistedAllocationRecord): boolean => {
+      if (!latestBatch) return true;
+      if (alloc.batchId === latestBatch.batchId) return true;
+      return alloc.recordedAt.getTime() >= latestBatch.recordedAt.getTime();
+    };
 
     for (const alloc of oblAllocs) {
       if (
@@ -918,11 +999,12 @@ export function evaluateBatchReconciliationDossiers(
       ) {
         explicitRefundedClp += alloc.allocatedAmountClp;
         if (alloc.movementId) refundMovIds.add(alloc.movementId);
+        if (appliesToLatestAttempt(alloc)) hasFullRefundForLatestAttempt = true;
       } else if (
         alloc.allocationKind === 'confirmed_rejection' ||
         (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'confirm_rejection')
       ) {
-        hasConfirmedRejection = true;
+        if (appliesToLatestAttempt(alloc)) hasConfirmedRejectionForLatestAttempt = true;
         confirmedRejectionClp += alloc.allocatedAmountClp;
         if (alloc.movementId) rejectionMovIds.add(alloc.movementId);
       }
@@ -957,9 +1039,12 @@ export function evaluateBatchReconciliationDossiers(
       status = 'partially_paid';
       reasonCode =
         refundedClp > 0 ? 'PARTIALLY_PAID_AFTER_REFUND' : 'PARTIALLY_PAID_IN_STATEMENT';
-    } else if (hasConfirmedRejection || (grossPaidClp > 0 && refundedClp >= grossPaidClp)) {
+    } else if (
+      hasConfirmedRejectionForLatestAttempt ||
+      (hasFullRefundForLatestAttempt && grossPaidClp > 0 && refundedClp >= grossPaidClp)
+    ) {
       status = 'confirmed_rejected';
-      reasonCode = hasConfirmedRejection
+      reasonCode = hasConfirmedRejectionForLatestAttempt
         ? 'BANK_REJECTION_CONFIRMED'
         : 'FULL_REFUND_OR_RETURN_CONFIRMED';
     } else if (!curCoverage.hasCompleteFresh) {
@@ -968,7 +1053,7 @@ export function evaluateBatchReconciliationDossiers(
       reasonCode = curCoverage.reasonIfIncomplete ?? 'BANK_STATEMENT_MISSING';
     } else if (exportedBatchIds.length > 0) {
       // Exported in a batch, complete statement exists, yet no outflow and no rejection notice observed -> unknown!
-      const batchRecordedAt = latestBatchTimeByObl.get(obl.id);
+      const batchRecordedAt = latestBatch?.recordedAt;
       const statementCoversBatchDate =
         curCoverage.maxCompleteWindowEndMs === null ||
         !batchRecordedAt ||

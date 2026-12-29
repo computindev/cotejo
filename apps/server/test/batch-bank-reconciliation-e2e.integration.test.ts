@@ -589,6 +589,25 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     });
     expect(reexportConfirmedRejected.status).toBe(200);
 
+    // Regression (Codex P1): right after re-exporting obl4 in a NEW batch, the prior rejection
+    // belongs to the previous attempt — so a second repeat export WITHOUT new bank outcome MUST be BLOCKED (409)!
+    const secondRepeatWithoutNewEvidence = await app.request('/api/export/payment-batch', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({ obligationIds: [obl4], allowReexport: true }),
+    });
+    expect(secondRepeatWithoutNewEvidence.status).toBe(409);
+    const secondRepeatJson = (await secondRepeatWithoutNewEvidence.json()) as {
+      error: string;
+      blockedItems: Array<{ obligationId: string; reason: string }>;
+    };
+    expect(secondRepeatJson.error).toBe('PAYMENT_BATCH_BLOCKED');
+    expect(
+      secondRepeatJson.blockedItems.some((b) =>
+        b.reason.startsWith('UNCERTAIN_BATCH_RECONCILIATION:'),
+      ),
+    ).toBe(true);
+
     // 10. Multi-account / multi-currency control totals (USD account stays isolated from CLP)
     const usdCsv = [
       'Fecha;Descripcion;Cargo;Abono;Nro Operacion',

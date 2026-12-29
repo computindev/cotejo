@@ -467,4 +467,186 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(usdTotals.pendingBalanceClp).toBe(0);
     expect(usdTotals.paymentInstructionsEmitted).toBe(0);
   });
+
+  it('scopes rejection evidence to the latest exported attempt so a re-exported retry cannot repeat again without new bank outcome', () => {
+    const obl = makeObligation({ id: 'obl-retry', folio: '6001', amountClp: 450_000 });
+    const batch1: ExportedBatchForReconciliation = {
+      batchId: 'batch-attempt-1',
+      totalAmountClp: 450_000,
+      recordedAt: T1,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-retry', netAmountClp: 450_000 }],
+    };
+    const batch2: ExportedBatchForReconciliation = {
+      batchId: 'batch-attempt-2',
+      totalAmountClp: 450_000,
+      recordedAt: T3, // re-exported AFTER rejection of batch 1 at T2
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-retry', netAmountClp: 450_000 }],
+    };
+
+    const movPay1 = makeMovement({
+      id: 'mov-pay-1',
+      amountClp: 450_000,
+      referenceFolio: '6001',
+      description: 'TEF Factura 6001',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+    const movRej1 = makeMovement({
+      id: 'mov-rej-1',
+      direction: 'inflow',
+      amountClp: 450_000,
+      referenceFolio: '6001',
+      description: 'Devolucion por rechazo Factura 6001',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props1 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch1],
+      existingAllocations: [],
+      newMovements: [movPay1, movRej1],
+    });
+    const allocs1 = toPersisted(props1, T2);
+
+    // Before retry batch 2: confirmed_rejected, mayRepeatPayment === true
+    const beforeRetry = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch1],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [movPay1, movRej1],
+      allocations: allocs1,
+      evaluatedAt: T2,
+    });
+    expect(beforeRetry.dossiers[0]!.status).toBe('confirmed_rejected');
+    expect(beforeRetry.dossiers[0]!.mayRepeatPayment).toBe(true);
+
+    // After retry batch 2 exported at T3 (statement only covers through T2):
+    // old rejection from T2 MUST NOT keep confirmed_rejected / mayRepeatPayment = true!
+    const afterRetryBeforeNewStatement = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch1, batch2],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [movPay1, movRej1],
+      allocations: allocs1,
+      evaluatedAt: T3,
+    });
+    expect(afterRetryBeforeNewStatement.dossiers[0]!.status).toBe('missing_evidence');
+    expect(afterRetryBeforeNewStatement.dossiers[0]!.reasonCode).toBe(
+      'BANK_STATEMENT_DOES_NOT_COVER_BATCH_DATE',
+    );
+    expect(afterRetryBeforeNewStatement.dossiers[0]!.mayRepeatPayment).toBe(false);
+
+    // Even with a fresh complete statement covering T3 with no new movement -> unknown (blocks repeat!)
+    const afterRetryCompleteNoMovement = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [batch1, batch2],
+      snapshots: [makeSnapshot({ id: 'snap-2', windowStart: T0, windowEnd: T3, recordedAt: T3 })],
+      movements: [movPay1, movRej1],
+      allocations: allocs1,
+      evaluatedAt: T3,
+    });
+    expect(afterRetryCompleteNoMovement.dossiers[0]!.status).toBe('unknown');
+    expect(afterRetryCompleteNoMovement.dossiers[0]!.reasonCode).toBe(
+      'EXPORTED_BATCH_OUTCOME_UNCONFIRMED',
+    );
+    expect(afterRetryCompleteNoMovement.dossiers[0]!.mayRepeatPayment).toBe(false);
+  });
+
+  it('honors counterparty RUT before grouped-batch total matching and requires batch evidence for unattributed outflows', () => {
+    const oblA = makeObligation({ id: 'obl-a', folio: '7001', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-b', folio: '7002', issuerRut: '77111222-6', amountClp: 60_000 });
+    const oblC = makeObligation({ id: 'obl-c', folio: '7003', issuerRut: '55555555-5', amountClp: 100_000 });
+    const batchAB: ExportedBatchForReconciliation = {
+      batchId: 'batch-ab',
+      totalAmountClp: 100_000,
+      recordedAt: T1,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-b', netAmountClp: 60_000 },
+      ],
+    };
+
+    // Outflow explicitly names supplier C (55555555-5) for 100,000 CLP -> MUST match oblC, NEVER batchAB!
+    const movC = makeMovement({
+      id: 'mov-c',
+      amountClp: 100_000,
+      counterpartyRut: '55555555-5',
+      description: 'Transferencia proveedor Gamma',
+    });
+    const propsC = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      existingAllocations: [],
+      newMovements: [movC],
+    });
+    expect(propsC).toHaveLength(1);
+    expect(propsC[0]!.allocationKind).toBe('payment_match');
+    expect(propsC[0]!.obligationId).toBe('obl-c');
+    expect(propsC[0]!.matchRule).toBe('unique_exact_net_amount_and_rut');
+
+    // Plain unattributed outflow (no RUT, no grouped/nomina wording) matching batch total -> ambiguous_hold!
+    const movPlain = makeMovement({
+      id: 'mov-plain',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Cargo transferencia electronica',
+    });
+    const propsPlain = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      existingAllocations: [],
+      newMovements: [movPlain],
+    });
+    expect(propsPlain).toHaveLength(1);
+    expect(propsPlain[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(propsPlain[0]!.ambiguityReason).toBe('UNATTRIBUTED_OUTFLOW_CANDIDATE_BATCH');
+  });
+
+  it('routes truncated supplier subset searches (>12 eligible open invoices) to ambiguous_hold instead of asserting uniqueness', () => {
+    // 14 open invoices for the same supplier:
+    // First 12 include 40,000 + 60,000 = 100,000; items 13 & 14 are 30,000 + 70,000 = 100,000!
+    const amounts = [
+      40_000, 60_000, 11_000, 12_000, 13_000, 14_000, 15_000, 16_000, 17_000, 18_000, 19_000,
+      21_000, 30_000, 70_000,
+    ];
+    const obligations = amounts.map((amountClp, i) =>
+      makeObligation({
+        id: `obl-sup-${String(i + 1).padStart(2, '0')}`,
+        folio: String(8001 + i),
+        issuerRut: '76111222-8',
+        amountClp,
+      }),
+    );
+
+    const movGrouped = makeMovement({
+      id: 'mov-sup-trunc',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Pago facturas varias proveedor',
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations,
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movGrouped],
+    });
+
+    expect(props).toHaveLength(1);
+    expect(props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[0]!.ambiguityReason).toBe('MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT');
+    expect(props[0]!.causeCode).toBe('SUPPLIER_SUBSET_SEARCH_TRUNCATED_REQUIRES_HUMAN_REVIEW');
+    expect(props[0]!.candidateObligationIds).toHaveLength(14);
+  });
 });

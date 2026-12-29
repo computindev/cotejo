@@ -1,0 +1,8 @@
+# Require explicit owner review for publishing, provenance, signing and packaging paths.
+/.github/workflows/ @antonioc-cl
+/.github/CODEOWNERS @antonioc-cl
+/scripts/oss-provenance-lib.mjs @antonioc-cl
+/scripts/verify-oss-package.mjs @antonioc-cl
+/scripts/build-server.mjs @antonioc-cl
+/Dockerfile @antonioc-cl
+/docs/OSS-PROVENANCE.md @antonioc-cl

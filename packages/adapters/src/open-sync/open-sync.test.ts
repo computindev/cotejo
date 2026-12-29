@@ -1434,6 +1434,98 @@ describe('temporary authorized support access & emergency pause mechanism', () =
     expect(receiver.getPauseState(TENANT_ALPHA, ENTITY_ALPHA).paused).toBe(false);
     expect(receiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(envA)).ok).toBe(true);
   });
+
+  it('returns detached pause states from pauseProtocol, getPauseState, and resumeProtocol so callers cannot bypass emergency pause', () => {
+    const now = new Date('2026-04-01T12:00:00.000Z');
+    const receiver = createOpenSyncSimulatedReceiver({ clock: () => now });
+
+    const devA1 = makeDeviceFixture({
+      bindingId: 'aaaa0001-0000-4000-8000-000000000001',
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      deviceId: 'dev-alpha-01',
+      deviceLabel: 'Alpha Phone',
+      actorId: 'owner-alpha@synthetic.example',
+    });
+    expect(receiver.bindDevice(devA1.binding).ok).toBe(true);
+
+    const globalPaused = receiver.pauseProtocol({
+      scope: 'global',
+      actorId: 'owner-alpha@synthetic.example',
+      reason: 'detached_global_pause_test',
+    });
+    // Mutate returned objects from pauseProtocol, getPauseState, and failed resumeProtocol
+    Object.assign(globalPaused as { paused: boolean }, { paused: false });
+    Object.assign(receiver.getPauseState() as { paused: boolean }, { paused: false });
+
+    const failedGlobalResume = receiver.resumeProtocol({
+      scope: 'global',
+      actorId: 'owner-alpha@synthetic.example',
+      strongConfirmation: createStrongConfirmationProof({
+        action: 'resume_protocol',
+        tenantId: '00000000-0000-4000-8000-000000000000',
+        legalEntityId: '00000000-0000-4000-8000-000000000000',
+        targetId: 'wrong-id',
+        keyOrScopeRef: 'global',
+        method: 'local_step_up_challenge',
+        challengeHash: sha256('detached-global-bad'),
+        confirmedByActorId: 'owner-alpha@synthetic.example',
+        confirmedAt: '2026-04-01T11:59:00.000Z',
+      }),
+    });
+    expect(failedGlobalResume.ok).toBe(false);
+    Object.assign(failedGlobalResume.pauseState as { paused: boolean }, { paused: false });
+
+    // Global pause MUST still hold
+    expect(receiver.getPauseState().paused).toBe(true);
+    const envBlocked = makeSignedEnvelope(devA1, {
+      messageId: 'a5000001-0000-4000-8000-000000000001',
+      sequence: 1,
+      caseId: '99990001-0000-4000-8000-000000000001',
+      state: 'held',
+      revision: 1,
+    });
+    expect(receiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(envBlocked))).toMatchObject({
+      ok: false,
+      code: 'PROTOCOL_PAUSED',
+    });
+
+    // Repeat for entity-scoped pause after resuming global pause
+    expect(
+      receiver.resumeProtocol({
+        scope: 'global',
+        actorId: 'owner-alpha@synthetic.example',
+        strongConfirmation: createStrongConfirmationProof({
+          action: 'resume_protocol',
+          tenantId: '00000000-0000-4000-8000-000000000000',
+          legalEntityId: '00000000-0000-4000-8000-000000000000',
+          targetId: globalPaused.pauseId!,
+          keyOrScopeRef: 'global',
+          method: 'local_step_up_challenge',
+          challengeHash: sha256('detached-global-ok'),
+          confirmedByActorId: 'owner-alpha@synthetic.example',
+          confirmedAt: '2026-04-01T11:59:30.000Z',
+        }),
+      }).ok,
+    ).toBe(true);
+
+    const entityPaused = receiver.pauseProtocol({
+      scope: 'entity',
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      actorId: 'owner-alpha@synthetic.example',
+      reason: 'detached_entity_pause_test',
+    });
+    Object.assign(entityPaused as { paused: boolean }, { paused: false });
+    Object.assign(receiver.getPauseState(TENANT_ALPHA, ENTITY_ALPHA) as { paused: boolean }, {
+      paused: false,
+    });
+    expect(receiver.getPauseState(TENANT_ALPHA, ENTITY_ALPHA).paused).toBe(true);
+    expect(receiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(envBlocked))).toMatchObject({
+      ok: false,
+      code: 'PROTOCOL_PAUSED',
+    });
+  });
 });
 
 describe('closing rehearsal: 2 devices x 2 companies with out-of-order retries and concurrent revocation', () => {

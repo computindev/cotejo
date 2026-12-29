@@ -1132,10 +1132,10 @@ export function createOpenSyncSimulatedReceiver(
   };
 
   const getEffectivePause = (tenantId?: string, legalEntityId?: string): PauseState => {
-    if (globalPause.paused) return globalPause;
+    if (globalPause.paused) return structuredClone(globalPause);
     if (tenantId && legalEntityId) {
       const ep = entityPauses.get(entityKey(tenantId, legalEntityId));
-      if (ep?.paused) return ep;
+      if (ep?.paused) return structuredClone(ep);
     }
     return {
       paused: false,
@@ -1219,7 +1219,7 @@ export function createOpenSyncSimulatedReceiver(
       legalEntityId: existing.legalEntityId,
       deviceId: existing.deviceId,
     });
-    return { ok: true, tombstone, deletedProjectionCount };
+    return { ok: true, tombstone: structuredClone(tombstone), deletedProjectionCount };
   };
 
   const sanitizeAuditId = (val: unknown, schema: z.ZodType<string>): string | null => {
@@ -1429,7 +1429,7 @@ export function createOpenSyncSimulatedReceiver(
     };
     projectionsByCase.set(ck, projection);
     recordAudit('sync_accepted', 'SYNC_STATUS_ACCEPTED', ctx);
-    return { ok: true, projection };
+    return { ok: true, projection: structuredClone(projection) };
   };
 
   return {
@@ -1745,7 +1745,7 @@ export function createOpenSyncSimulatedReceiver(
           legalEntityId: input.legalEntityId,
         });
       }
-      return state;
+      return structuredClone(state);
     },
 
     resumeProtocol(input) {
@@ -1781,7 +1781,7 @@ export function createOpenSyncSimulatedReceiver(
         return {
           ok: false,
           code: check.code,
-          pauseState: targetPause,
+          pauseState: structuredClone(targetPause),
         };
       }
 
@@ -1802,7 +1802,7 @@ export function createOpenSyncSimulatedReceiver(
           legalEntityId: input.legalEntityId,
         });
       }
-      return { ok: true, code: 'PROTOCOL_RESUMED', pauseState: cleared };
+      return { ok: true, code: 'PROTOCOL_RESUMED', pauseState: structuredClone(cleared) };
     },
 
     grantSupportAccess(rawGrant: unknown) {
@@ -2227,9 +2227,9 @@ export function createOpenSyncSimulatedReceiver(
 
     listProjections(tenantId: string, legalEntityId: string) {
       purgeExpiredRetention();
-      return [...projectionsByCase.values()].filter(
-        (p) => p.tenantId === tenantId && p.legalEntityId === legalEntityId,
-      );
+      return [...projectionsByCase.values()]
+        .filter((p) => p.tenantId === tenantId && p.legalEntityId === legalEntityId)
+        .map((p) => structuredClone(p));
     },
 
     getDeviceBinding(tenantId: string, legalEntityId: string, deviceId: string) {
@@ -2243,7 +2243,7 @@ export function createOpenSyncSimulatedReceiver(
 
     getAuditEvents() {
       purgeExpiredRetention();
-      return [...auditEvents];
+      return auditEvents.map((ev) => structuredClone(ev));
     },
 
     getPauseState(tenantId?: string, legalEntityId?: string) {
@@ -2288,7 +2288,7 @@ export function createDeviceSyncOutbox(deviceId: string): DeviceSyncOutbox {
       target.status = 'rejected';
       target.rejectCode = res.code;
     }
-    return target;
+    return structuredClone(target);
   };
 
   return {
@@ -2296,13 +2296,13 @@ export function createDeviceSyncOutbox(deviceId: string): DeviceSyncOutbox {
 
     enqueue(envelope: OpenSyncEnvelope): QueuedSyncItem {
       const item: QueuedSyncItem = {
-        envelope,
+        envelope: structuredClone(envelope),
         rawCanonical: serializeCanonicalOpenSyncEnvelope(envelope),
         status: revoked ? 'cancelled_on_revocation' : 'queued',
         rejectCode: revoked ? 'DEVICE_REVOKED' : null,
       };
       items.push(item);
-      return item;
+      return structuredClone(item);
     },
 
     cancelAllOnRevocation(): number {

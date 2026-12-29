@@ -5,6 +5,7 @@ export * from './reconcile-payments.js';
 export * from './evaluate-duplicate.js';
 export * from './evaluate-claim-window.js';
 export * from './derive-coverage.js';
+export * from './sync-status.js';
 export * from './m7-contracts.js';
 export * from './payment-readiness.js';
 export * from './copilot-intents.js';

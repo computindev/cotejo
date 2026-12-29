@@ -1154,4 +1154,66 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(evaluated.dossiers[0]!.status).toBe('unknown');
     expect(evaluated.dossiers[0]!.mayRepeatPayment).toBe(false);
   });
+
+  it('holds a second distinct bank outflow matching an already-paid grouped batch for duplicate-payment review', () => {
+    const oblA = makeObligation({ id: 'obl-dg-a', folio: '9941', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-dg-b', folio: '9942', issuerRut: '77111222-6', amountClp: 60_000 });
+    const batch: ExportedBatchForReconciliation = {
+      batchId: 'batch-dg-1',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-dg-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-dg-b', netAmountClp: 60_000 },
+      ],
+    };
+
+    const mov1 = makeMovement({
+      id: 'mov-dg-1',
+      fitId: 'OP-DG-1',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Pago nomina lote 1',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const mov2 = makeMovement({
+      id: 'mov-dg-2',
+      fitId: 'OP-DG-2',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Pago nomina lote 1 duplicado',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batch],
+      existingAllocations: [],
+      newMovements: [mov1, mov2],
+    });
+    expect(props).toHaveLength(3); // 2 grouped_payment_split for mov1 + 1 ambiguous_hold for mov2
+    const holdProp = props.find((p) => p.movementId === 'mov-dg-2')!;
+    expect(holdProp.allocationKind).toBe('ambiguous_hold');
+    expect(holdProp.causeCode).toBe('POSSIBLE_DUPLICATE_GROUPED_BATCH_PAYMENT_REQUIRES_HUMAN_REVIEW');
+    expect(holdProp.candidateObligationIds).toEqual(['obl-dg-a', 'obl-dg-b']);
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batch],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [mov1, mov2],
+      allocations: toPersisted(props, T2),
+      evaluatedAt: T2,
+    });
+    expect(evaluated.unresolvedAmbiguities).toHaveLength(1);
+    for (const d of evaluated.dossiers) {
+      expect(d.status).toBe('unknown');
+      expect(d.mayRepeatPayment).toBe(false);
+    }
+  });
 });

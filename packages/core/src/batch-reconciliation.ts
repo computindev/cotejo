@@ -706,11 +706,10 @@ export function matchStatementMovementsToBatchesAndObligations(
     //  - If the movement has NO counterparty RUT (`txRut === null`), require explicit grouped-batch
     //    evidence (`movementKind === 'grouped_payment_outflow'`) to auto-split; plain unattributed
     //    amount-only outflows matching a batch total are routed to `ambiguous_hold`.
-    const batchCandidates = sortedBatches.filter((b) => {
+    const matchingBatches = sortedBatches.filter((b) => {
       if (
         b.currency !== mov.currency ||
         b.items.length < 2 ||
-        allocatedBatchIds.has(b.batchId) ||
         Math.abs(b.totalAmountClp - mov.amountClp) > toleranceClp ||
         mov.postedAt.getTime() < b.recordedAt.getTime() - 2 * 24 * 60 * 60 * 1000
       ) {
@@ -726,6 +725,28 @@ export function matchStatementMovementsToBatchesAndObligations(
       }
       return true;
     });
+    const batchCandidates = matchingBatches.filter((b) => !allocatedBatchIds.has(b.batchId));
+    const alreadyAllocatedBatches = matchingBatches.filter((b) => allocatedBatchIds.has(b.batchId));
+
+    // If a distinct outflow matches ONLY an already-allocated grouped batch total, do NOT drop it:
+    // hold all obligations of the batch(es) for human duplicate-payment review!
+    if (batchCandidates.length === 0 && alreadyAllocatedBatches.length >= 1 && !txFolio) {
+      const dupBatchOblIds = Array.from(
+        new Set(alreadyAllocatedBatches.flatMap((b) => b.items.map((i) => i.obligationId))),
+      ).sort();
+      proposals.push({
+        movementId: mov.id,
+        obligationId: null,
+        batchId: null,
+        allocationKind: 'ambiguous_hold',
+        matchRule: 'ambiguous_hold',
+        allocatedAmountClp: mov.amountClp,
+        candidateObligationIds: dupBatchOblIds,
+        ambiguityReason: 'MULTIPLE_BATCHES_MATCH_GROUPED_AMOUNT',
+        causeCode: 'POSSIBLE_DUPLICATE_GROUPED_BATCH_PAYMENT_REQUIRES_HUMAN_REVIEW',
+      });
+      continue;
+    }
 
     if (batchCandidates.length >= 1 && !txFolio) {
       const sameRutSingleMatches = txRut

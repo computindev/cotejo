@@ -1197,12 +1197,17 @@ async function main() {
       independentReviews: REQUIRED_REVIEW_BOUNDARIES.map((boundary) => ({
         boundary,
         reviewerRoleRef: 'pending-independent-reviewer',
+        reviewerKind: 'independent_human',
         independentOfAuthor: true,
         status: 'pending',
         openCriticalFindings: 0,
         resolvedCriticalFindings: 0,
         criticalFindingsChannel: 'private_security_channel',
         reviewedAt: null,
+        validUntil: null,
+        reviewedReleaseVersion: null,
+        reviewedCommitSha: null,
+        reviewedBundleSha256: null,
       })),
       evaluatedAt: new Date().toISOString(),
     });

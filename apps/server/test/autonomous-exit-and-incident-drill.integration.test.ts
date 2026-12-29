@@ -104,8 +104,40 @@ describe('Autonomous Exit Cycle, Expiration, Revocation, Crash Recovery & Pilot 
     adminPool = createPool(ADMIN_URL);
     runtimePool = createPool(RUNTIME_URL);
     authPool = createPool(AUTH_URL);
-    await assertRuntimeRole(runtimePool, 'app_runtime');
+    const verifiedApp = await assertRuntimeRole(runtimePool, 'app_runtime');
+    expect(verifiedApp.currentUser).toBe('app_runtime');
+    expect(verifiedApp.sessionUser).toBe('app_runtime');
     await assertRuntimeRole(authPool, 'auth_runtime');
+
+    // Hard Invariant #3: verify PostgreSQL 17+, non-superuser/non-bypassrls app_runtime,
+    // and effective FORCE ROW LEVEL SECURITY on core ledger tables.
+    const pgCheck = await adminPool.query<{ version_num: number }>(
+      `SELECT current_setting('server_version_num')::int AS version_num`,
+    );
+    expect(pgCheck.rows[0]?.version_num).toBeGreaterThanOrEqual(170000);
+
+    const roleCheck = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
+      `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'app_runtime'`,
+    );
+    expect(roleCheck.rows[0]).toEqual({ rolsuper: false, rolbypassrls: false });
+
+    const rlsCheck = await adminPool.query<{
+      relname: string;
+      relrowsecurity: boolean;
+      relforcerowsecurity: boolean;
+    }>(
+      `SELECT relname, relrowsecurity, relforcerowsecurity
+         FROM pg_class
+        WHERE relnamespace = 'public'::regnamespace
+          AND relname = ANY($1::text[])
+        ORDER BY relname ASC`,
+      [['assessments', 'decisions', 'obligations', 'source_snapshots']],
+    );
+    expect(rlsCheck.rows).toHaveLength(4);
+    for (const row of rlsCheck.rows) {
+      expect(row.relrowsecurity).toBe(true);
+      expect(row.relforcerowsecurity).toBe(true);
+    }
   });
 
   afterAll(async () => {
@@ -149,6 +181,29 @@ describe('Autonomous Exit Cycle, Expiration, Revocation, Crash Recovery & Pilot 
        VALUES ($1, $2, $3, 'CL_RUT', $4)`,
       [tenantId, entityId, crypto.randomUUID(), BUYER_RUT],
     );
+
+    // Hard Invariant #3: verify tenant/entity GUCs are bound inside withTenantTx as app_runtime
+    const gucCheck = await withTenantTx(
+      runtimePool,
+      { tenantId, legalEntityId: entityId },
+      async (client) => {
+        const res = await client.query<{
+          current_user: string;
+          tenant_guc: string;
+          entity_guc: string;
+        }>(
+          `SELECT current_user,
+                  current_setting('app.tenant_id', true) AS tenant_guc,
+                  current_setting('app.legal_entity_id', true) AS entity_guc`,
+        );
+        return res.rows[0];
+      },
+    );
+    expect(gucCheck).toEqual({
+      current_user: 'app_runtime',
+      tenant_guc: tenantId,
+      entity_guc: entityId,
+    });
 
     let app = buildAutonomousApp(runtimePool, authPool);
     const jar = new Map<string, string>();
@@ -466,12 +521,17 @@ describe('Autonomous Exit Cycle, Expiration, Revocation, Crash Recovery & Pilot 
       independentReviews: REQUIRED_REVIEW_BOUNDARIES.map((boundary) => ({
         boundary,
         reviewerRoleRef: 'pending-reviewer',
+        reviewerKind: 'independent_human',
         independentOfAuthor: true,
         status: 'pending',
         openCriticalFindings: 0,
         resolvedCriticalFindings: 0,
         criticalFindingsChannel: 'private_security_channel',
         reviewedAt: null,
+        validUntil: null,
+        reviewedReleaseVersion: null,
+        reviewedCommitSha: null,
+        reviewedBundleSha256: null,
       })),
       evaluatedAt: new Date().toISOString(),
     });

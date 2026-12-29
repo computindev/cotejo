@@ -35,12 +35,17 @@ function buildAllGreenInput(): PilotReadinessInput {
     independentReviews: REQUIRED_REVIEW_BOUNDARIES.map((boundary) => ({
       boundary,
       reviewerRoleRef: 'independent-security-reviewer',
+      reviewerKind: 'independent_human',
       independentOfAuthor: true,
       status: 'approved',
       openCriticalFindings: 0,
       resolvedCriticalFindings: 1,
       criticalFindingsChannel: 'private_security_channel',
       reviewedAt: '2026-12-28T23:00:00.000Z',
+      validUntil: '2027-01-28T23:00:00.000Z',
+      reviewedReleaseVersion: '0.1.0-pilot-rc1',
+      reviewedCommitSha: 'c51677b1234567890abcdef1234567890abcdef1',
+      reviewedBundleSha256: 'a'.repeat(64),
     })),
     evaluatedAt: '2026-12-28T23:30:00.000Z',
   };
@@ -122,6 +127,90 @@ describe('Pilot Readiness & Incident-Drill Gate (Issue #16)', () => {
     );
   });
 
+  it('keeps exit gate HOLD_CLOSED when a review is expired, belongs to a different version/SHA/artifact, or is signed by an agent/automation (Issue #80)', () => {
+    // 1. Expired review (validUntil <= evaluatedAt)
+    const expired = buildAllGreenInput();
+    expired.independentReviews[0] = {
+      ...expired.independentReviews[0]!,
+      validUntil: expired.evaluatedAt,
+    };
+    const expiredRes = evaluatePilotReadinessGate(expired);
+    expect(expiredRes.decision).toBe('HOLD_CLOSED');
+    expect(expiredRes.blockingReasons).toContain('INDEPENDENT_REVIEW_EXPIRED');
+    expect(expiredRes.publicAct.aggregateResult.boundariesApprovedIndependently).toBe(5);
+
+    // 2. Missing validUntil on an approved review
+    const missingExpiry = buildAllGreenInput();
+    missingExpiry.independentReviews[0] = {
+      ...missingExpiry.independentReviews[0]!,
+      validUntil: null,
+    };
+    expect(evaluatePilotReadinessGate(missingExpiry).blockingReasons).toContain(
+      'INDEPENDENT_REVIEW_EXPIRED',
+    );
+
+    // 3. Review bound to a different release version
+    const wrongVersion = buildAllGreenInput();
+    wrongVersion.independentReviews[1] = {
+      ...wrongVersion.independentReviews[1]!,
+      reviewedReleaseVersion: '0.1.0-pilot-rc0',
+    };
+    const wrongVersionRes = evaluatePilotReadinessGate(wrongVersion);
+    expect(wrongVersionRes.decision).toBe('HOLD_CLOSED');
+    expect(wrongVersionRes.blockingReasons).toContain('INDEPENDENT_REVIEW_VERSION_MISMATCH');
+
+    // 4. Review bound to a different commit SHA
+    const wrongSha = buildAllGreenInput();
+    wrongSha.independentReviews[2] = {
+      ...wrongSha.independentReviews[2]!,
+      reviewedCommitSha: 'deadbeef1234567890abcdef1234567890abcdef',
+    };
+    const wrongShaRes = evaluatePilotReadinessGate(wrongSha);
+    expect(wrongShaRes.decision).toBe('HOLD_CLOSED');
+    expect(wrongShaRes.blockingReasons).toContain('INDEPENDENT_REVIEW_SHA_MISMATCH');
+
+    // 5. Review bound to a different artifact bundle SHA-256
+    const wrongBundle = buildAllGreenInput();
+    wrongBundle.independentReviews[3] = {
+      ...wrongBundle.independentReviews[3]!,
+      reviewedBundleSha256: 'f'.repeat(64),
+    };
+    const wrongBundleRes = evaluatePilotReadinessGate(wrongBundle);
+    expect(wrongBundleRes.decision).toBe('HOLD_CLOSED');
+    expect(wrongBundleRes.blockingReasons).toContain('INDEPENDENT_REVIEW_ARTIFACT_MISMATCH');
+
+    // 6. Agent or automated CI attempting to substitute independent human review
+    for (const badKind of ['agent', 'automated_ci'] as const) {
+      const agentSigned = buildAllGreenInput();
+      agentSigned.independentReviews[4] = {
+        ...agentSigned.independentReviews[4]!,
+        reviewerKind: badKind,
+      };
+      const agentRes = evaluatePilotReadinessGate(agentSigned);
+      expect(agentRes.decision).toBe('HOLD_CLOSED');
+      expect(agentRes.blockingReasons).toContain('AGENT_OR_AUTOMATED_REVIEW_FORBIDDEN');
+    }
+
+    // 7. Missing reviewerKind on an approved review fails closed
+    const omittedKind = buildAllGreenInput();
+    const { reviewerKind: _omit, ...withoutKind } = omittedKind.independentReviews[4]!;
+    omittedKind.independentReviews[4] = withoutKind;
+    expect(evaluatePilotReadinessGate(omittedKind).blockingReasons).toContain(
+      'AGENT_OR_AUTOMATED_REVIEW_FORBIDDEN',
+    );
+
+    // 8. Agent-named roleRef spoofing reviewerKind='independent_human' is still blocked
+    const spoofedAgent = buildAllGreenInput();
+    spoofedAgent.independentReviews[5] = {
+      ...spoofedAgent.independentReviews[5]!,
+      reviewerKind: 'independent_human',
+      reviewerRoleRef: 'codex-agent',
+    };
+    const spoofedRes = evaluatePilotReadinessGate(spoofedAgent);
+    expect(spoofedRes.decision).toBe('HOLD_CLOSED');
+    expect(spoofedRes.blockingReasons).toContain('AGENT_OR_AUTOMATED_REVIEW_FORBIDDEN');
+  });
+
   it('keeps exit gate HOLD_CLOSED whenever missing-evidence batches > 0 or obsolete authorizations revive', () => {
     const missingEvidence = buildAllGreenInput();
     missingEvidence.batchesEnabledWithMissingEvidence = 1;
@@ -185,6 +274,10 @@ describe('Pilot Readiness & Incident-Drill Gate (Issue #16)', () => {
           'drill_fail',
           'history_lost',
           'review_missing',
+          'review_expired',
+          'review_wrong_sha',
+          'review_wrong_version',
+          'review_agent_signed',
         ),
         (suiteIdx, phaseIdx, boundaryIdx, fault) => {
           const input = buildAllGreenInput();
@@ -218,6 +311,30 @@ describe('Pilot Readiness & Incident-Drill Gate (Issue #16)', () => {
               break;
             case 'review_missing':
               input.independentReviews.splice(boundaryIdx, 1);
+              break;
+            case 'review_expired':
+              input.independentReviews[boundaryIdx] = {
+                ...input.independentReviews[boundaryIdx]!,
+                validUntil: input.evaluatedAt,
+              };
+              break;
+            case 'review_wrong_sha':
+              input.independentReviews[boundaryIdx] = {
+                ...input.independentReviews[boundaryIdx]!,
+                reviewedCommitSha: '0123456789abcdef0123456789abcdef01234567',
+              };
+              break;
+            case 'review_wrong_version':
+              input.independentReviews[boundaryIdx] = {
+                ...input.independentReviews[boundaryIdx]!,
+                reviewedReleaseVersion: '0.0.1-stale',
+              };
+              break;
+            case 'review_agent_signed':
+              input.independentReviews[boundaryIdx] = {
+                ...input.independentReviews[boundaryIdx]!,
+                reviewerKind: 'agent',
+              };
               break;
           }
           const out = evaluatePilotReadinessGate(input);

@@ -1,8 +1,12 @@
 import type { MiddlewareHandler } from 'hono';
 import { routePath } from 'hono/route';
 import {
+  buildChannelOutputEvent,
   CotejoTelemetryEventSchema,
+  parameterizeRoutePath,
   TelemetryHttpMethodSchema,
+  type ChannelOutputBuildResult,
+  type ChannelOutputEvent,
   type CotejoTelemetryEvent,
 } from '@cotejo/core';
 
@@ -17,20 +21,47 @@ import {
  */
 export type TelemetrySink = (event: CotejoTelemetryEvent) => void | Promise<void>;
 
+export type ChannelOutputSink = (event: ChannelOutputEvent) => void | Promise<void>;
+
 /**
- * Normalizes a route template so it NEVER carries query strings, fragments,
- * tokens, or unbounded strings.
+ * Normalizes a route template so it NEVER carries origins, query strings, fragments,
+ * UUIDs, RUTs, emails, numeric IDs, tokens, or unbounded strings.
  */
 export function sanitizeRouteTemplate(rawRoute: string | undefined | null): string {
   if (typeof rawRoute !== 'string') {
     return '/unmatched';
   }
-  const stripped = (rawRoute.split(/[?#]/, 1)[0] ?? '').trim();
-  if (stripped.length === 0) {
-    return '/unmatched';
-  }
-  const normalized = stripped.startsWith('/') ? stripped : `/${stripped}`;
+  const normalized = parameterizeRoutePath(rawRoute);
   return normalized.length > 200 ? normalized.slice(0, 200) : normalized;
+}
+
+/**
+ * Emits a governed technical channel event ONLY after strictly verifying its positive
+ * field allowlist. Rejects unknown fields BEFORE creating or forwarding the event.
+ */
+export function emitChannelOutputEvent(
+  onChannelEvent: ChannelOutputSink | undefined,
+  rawEvent: unknown,
+): ChannelOutputBuildResult {
+  const built = buildChannelOutputEvent(rawEvent);
+  if (!built.ok || !onChannelEvent) {
+    return built;
+  }
+  try {
+    const result = onChannelEvent(built.event);
+    if (
+      result !== null &&
+      result !== undefined &&
+      typeof (result as PromiseLike<unknown>).then === 'function'
+    ) {
+      void Promise.resolve(result).catch(() => {
+        // Swallow async sink rejections so control flows never crash.
+      });
+    }
+  } catch {
+    // Swallow synchronous sink throws so control flows never crash.
+  }
+  return built;
 }
 
 /**

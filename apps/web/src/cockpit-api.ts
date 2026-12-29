@@ -341,6 +341,7 @@ export const fetchBatch = (id: string) =>
 export async function downloadBatchCsv(id: string): Promise<string> {
   const res = await fetch(`/api/payment-batches/${encodeURIComponent(id)}/csv`, {
     credentials: 'include',
+    headers: getActiveEntityGuardHeaders(),
   });
   if (!res.ok) throw await parseApiError(res, 'Download failed');
   return res.text();

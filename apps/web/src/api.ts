@@ -585,13 +585,25 @@ export function buildDecisionIdempotencyKey(input: {
   return `ui-${input.obligationId}-${input.expectedAssessmentId}-${input.action}`.slice(0, 200);
 }
 
+function domainGetInit(): RequestInit {
+  const guardHeaders = getActiveEntityGuardHeaders();
+  return Object.keys(guardHeaders).length > 0
+    ? { credentials: 'include', headers: guardHeaders }
+    : { credentials: 'include' };
+}
+
+function domainPostInit(body: unknown): RequestInit {
+  return {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'content-type': 'application/json', ...getActiveEntityGuardHeaders() },
+    body: JSON.stringify(body),
+  };
+}
+
 export async function fetchQueue(filter: 'exceptions' | 'all'): Promise<QueueItem[]> {
   const qs = filter === 'exceptions' ? '?results=exception,missing_evidence' : '';
-  const guardHeaders = getActiveEntityGuardHeaders();
-  const res = await fetch(`/api/queue${qs}`, {
-    credentials: 'include',
-    ...(Object.keys(guardHeaders).length > 0 ? { headers: guardHeaders } : {}),
-  });
+  const res = await fetch(`/api/queue${qs}`, domainGetInit());
   if (!res.ok) throw await parseApiError(res, 'Queue fetch failed');
   const parsed = QueueResponseSchema.parse(await res.json());
   return parsed.items;
@@ -609,18 +621,16 @@ export async function submitHumanDecision(input: {
     explicitKey && explicitKey.length > 0
       ? explicitKey
       : buildDecisionIdempotencyKey(input);
-  const res = await fetch('/api/decisions', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json', ...getActiveEntityGuardHeaders() },
-    body: JSON.stringify({
+  const res = await fetch(
+    '/api/decisions',
+    domainPostInit({
       obligationId: input.obligationId,
       expectedAssessmentId: input.expectedAssessmentId,
       action: input.action,
       rationale: input.rationale,
       idempotencyKey,
     }),
-  });
+  );
   if (!res.ok) {
     throw await parseApiError(res, 'Decision failed');
   }
@@ -631,15 +641,13 @@ export async function ingestRcv(input: {
   csv: string;
   source?: string;
 }): Promise<IngestRcvResponse> {
-  const res = await fetch('/api/ingest/rcv', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
+  const res = await fetch(
+    '/api/ingest/rcv',
+    domainPostInit({
       csv: input.csv,
       source: input.source?.trim() || 'sii_rcv_csv',
     }),
-  });
+  );
   if (!res.ok) {
     throw await parseApiError(res, 'RCV ingest failed');
   }
@@ -653,12 +661,7 @@ export async function ingestRpetc(input: {
   validForHours: number;
   downloadedAt: string;
 }): Promise<IngestRpetcResponse> {
-  const res = await fetch('/api/ingest/rpetc', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(input),
-  });
+  const res = await fetch('/api/ingest/rpetc', domainPostInit(input));
   if (!res.ok) {
     throw await parseApiError(res, 'RPETC ingest failed');
   }
@@ -675,7 +678,7 @@ export async function fetchObligationAudit(
   }
   const qs = params.toString();
   const url = `/api/obligations/${encodeURIComponent(obligationId)}/audit${qs ? `?${qs}` : ''}`;
-  const res = await fetch(url, { credentials: 'include' });
+  const res = await fetch(url, domainGetInit());
   if (!res.ok) {
     throw await parseApiError(res, 'Audit pack fetch failed');
   }
@@ -692,7 +695,7 @@ export async function fetchSignedAuditBundle(
   }
   const qs = params.toString();
   const url = `/api/obligations/${encodeURIComponent(obligationId)}/audit-bundle${qs ? `?${qs}` : ''}`;
-  const res = await fetch(url, { credentials: 'include' });
+  const res = await fetch(url, domainGetInit());
   if (!res.ok) {
     throw await parseApiError(res, 'Signed audit bundle fetch failed');
   }
@@ -703,12 +706,10 @@ export async function exportPaymentBatch(
   obligationIds: string[],
   idempotencyKey?: string,
 ): Promise<PaymentBatchExportOutcome> {
-  const res = await fetch('/api/export/payment-batch', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json', ...getActiveEntityGuardHeaders() },
-    body: JSON.stringify({ obligationIds, ...(idempotencyKey ? { idempotencyKey } : {}) }),
-  });
+  const res = await fetch(
+    '/api/export/payment-batch',
+    domainPostInit({ obligationIds, ...(idempotencyKey ? { idempotencyKey } : {}) }),
+  );
 
   if (res.status === 409) {
     // Other 409s (already exported, idempotency conflict) fall through to the error below.
@@ -737,7 +738,7 @@ export async function exportPaymentBatch(
 
 export async function fetchPolicies(includeArchived = true): Promise<PolicyRule[]> {
   const qs = `?includeArchived=${includeArchived ? 'true' : 'false'}`;
-  const res = await fetch(`/api/policies${qs}`, { credentials: 'include' });
+  const res = await fetch(`/api/policies${qs}`, domainGetInit());
   if (!res.ok) {
     throw await parseApiError(res, 'Policies fetch failed');
   }
@@ -749,12 +750,7 @@ export async function createPolicy(input: {
   ruleKey: string;
   definition: PolicyRuleDefinition;
 }): Promise<PolicyRule> {
-  const res = await fetch('/api/policies', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(input),
-  });
+  const res = await fetch('/api/policies', domainPostInit(input));
   if (!res.ok) {
     throw await parseApiError(res, 'Policy creation failed');
   }
@@ -765,12 +761,10 @@ export async function recordPolicyShadowOutcome(
   ruleKey: string,
   matched: boolean,
 ): Promise<PolicyRule> {
-  const res = await fetch(`/api/policies/${encodeURIComponent(ruleKey)}/shadow-outcome`, {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ matched }),
-  });
+  const res = await fetch(
+    `/api/policies/${encodeURIComponent(ruleKey)}/shadow-outcome`,
+    domainPostInit({ matched }),
+  );
   if (!res.ok) {
     throw await parseApiError(res, 'Policy shadow outcome failed');
   }
@@ -781,12 +775,10 @@ export async function transitionPolicyMode(
   ruleKey: string,
   targetMode: PolicyRuleMode,
 ): Promise<PolicyTransitionResponse> {
-  const res = await fetch(`/api/policies/${encodeURIComponent(ruleKey)}/transition`, {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ targetMode }),
-  });
+  const res = await fetch(
+    `/api/policies/${encodeURIComponent(ruleKey)}/transition`,
+    domainPostInit({ targetMode }),
+  );
   if (!res.ok) {
     throw await parseApiError(res, 'Policy transition failed');
   }
@@ -1176,7 +1168,7 @@ export async function fetchReconciliation(
   filter: 'exceptions' | 'all',
 ): Promise<ReconciliationResponse> {
   const qs = filter === 'exceptions' ? '?results=exception,missing_evidence' : '';
-  const res = await fetch(`/api/reconciliation${qs}`, { credentials: 'include' });
+  const res = await fetch(`/api/reconciliation${qs}`, domainGetInit());
   if (!res.ok) {
     throw await parseApiError(res, 'Reconciliation fetch failed');
   }
@@ -1189,12 +1181,7 @@ export async function ingestBankStatement(input: {
   status: SnapshotStatus;
   validForHours: number;
 }): Promise<IngestBankStatementResponse> {
-  const res = await fetch('/api/ingest/bank-statement', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(input),
-  });
+  const res = await fetch('/api/ingest/bank-statement', domainPostInit(input));
   if (!res.ok) {
     throw await parseApiError(res, 'Bank statement ingest failed');
   }
@@ -1207,14 +1194,9 @@ export async function linkCreditNote(input: {
 }): Promise<LinkCreditNoteResponse> {
   const res = await fetch(
     `/api/obligations/${encodeURIComponent(input.targetObligationId)}/credit-notes`,
-    {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        creditNoteObligationId: input.creditNoteObligationId,
-      }),
-    },
+    domainPostInit({
+      creditNoteObligationId: input.creditNoteObligationId,
+    }),
   );
   if (!res.ok) {
     throw await parseApiError(res, 'Credit note link failed');
@@ -1243,7 +1225,7 @@ export const PendingBankOutflowsResponseSchema = z.object({
 export type PendingBankOutflowsResponse = z.infer<typeof PendingBankOutflowsResponseSchema>;
 
 export async function fetchPendingBankOutflows(): Promise<PendingBankOutflowsResponse> {
-  const res = await fetch('/api/reconciliation/pending-outflows', { credentials: 'include' });
+  const res = await fetch('/api/reconciliation/pending-outflows', domainGetInit());
   if (!res.ok) {
     throw await parseApiError(res, 'Pending outflows fetch failed');
   }
@@ -1256,12 +1238,7 @@ export async function assignPendingBankOutflow(input: {
 }): Promise<{ evidenceId: string; unmatchedOutflowId: string; obligationId: string }> {
   const res = await fetch(
     `/api/reconciliation/pending-outflows/${encodeURIComponent(input.unmatchedOutflowId)}/assign`,
-    {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ obligationId: input.obligationId }),
-    },
+    domainPostInit({ obligationId: input.obligationId }),
   );
   if (!res.ok) {
     throw await parseApiError(res, 'Pending outflow assignment failed');
@@ -1357,7 +1334,7 @@ export function buildMcpClientSnippet(input: {
 }
 
 export async function fetchMcpApiKeys(): Promise<McpApiKeySummary[]> {
-  const res = await fetch('/api/auth/api-keys', { credentials: 'include' });
+  const res = await fetch('/api/auth/api-keys', domainGetInit());
   if (!res.ok) {
     throw await parseApiError(res, 'API keys fetch failed');
   }
@@ -1384,12 +1361,7 @@ export async function createMcpApiKey(input: {
     payload.expiresInDays = input.expiresInDays;
   }
 
-  const res = await fetch('/api/auth/api-keys', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  const res = await fetch('/api/auth/api-keys', domainPostInit(payload));
   if (!res.ok) {
     throw await parseApiError(res, 'API key creation failed');
   }
@@ -1397,12 +1369,10 @@ export async function createMcpApiKey(input: {
 }
 
 export async function revokeMcpApiKey(keyId: string): Promise<McpApiKeySummary> {
-  const res = await fetch(`/api/auth/api-keys/${encodeURIComponent(keyId)}/revoke`, {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({}),
-  });
+  const res = await fetch(
+    `/api/auth/api-keys/${encodeURIComponent(keyId)}/revoke`,
+    domainPostInit({}),
+  );
   if (!res.ok) {
     throw await parseApiError(res, 'API key revoke failed');
   }
@@ -1674,7 +1644,7 @@ export async function fetchDuplicates(
     parts.push(`windowDays=${encodeURIComponent(String(Math.floor(windowDays)))}`);
   }
   const qs = parts.length > 0 ? `?${parts.join('&')}` : '';
-  const res = await fetch(`/api/duplicates${qs}`, { credentials: 'include' });
+  const res = await fetch(`/api/duplicates${qs}`, domainGetInit());
   if (!res.ok) {
     throw await parseApiError(res, 'Duplicates fetch failed');
   }
@@ -1686,12 +1656,7 @@ export async function scanDuplicates(windowDays?: number): Promise<ScanDuplicate
     windowDays !== undefined && Number.isFinite(windowDays) && windowDays >= 0
       ? { windowDays: Math.floor(windowDays) }
       : {};
-  const res = await fetch('/api/duplicates/scan', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  const res = await fetch('/api/duplicates/scan', domainPostInit(payload));
   if (!res.ok) {
     throw await parseApiError(res, 'Duplicate scan failed');
   }
@@ -1928,7 +1893,7 @@ export async function fetchClaimWindow(
   filter: 'exceptions' | 'all',
 ): Promise<ClaimWindowResponse> {
   const qs = filter === 'exceptions' ? '?results=exception,missing_evidence' : '';
-  const res = await fetch(`/api/claim-window${qs}`, { credentials: 'include' });
+  const res = await fetch(`/api/claim-window${qs}`, domainGetInit());
   if (!res.ok) {
     throw await parseApiError(res, 'Claim window fetch failed');
   }
@@ -1944,12 +1909,7 @@ export async function scanClaimWindow(
     urgentThresholdDays >= 0
       ? { urgentThresholdDays: Math.floor(urgentThresholdDays) }
       : {};
-  const res = await fetch('/api/claim-window/scan', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  const res = await fetch('/api/claim-window/scan', domainPostInit(payload));
   if (!res.ok) {
     throw await parseApiError(res, 'Claim window scan failed');
   }
@@ -2099,7 +2059,7 @@ export async function fetchServerHealth(): Promise<ServerHealthResponse | null> 
 }
 
 export async function fetchVaultCredentials(): Promise<VaultCredentialsFetchResult> {
-  const res = await fetch('/api/vault/credentials', { credentials: 'include' });
+  const res = await fetch('/api/vault/credentials', domainGetInit());
   if (res.status === 503) {
     const payload = (await res.json().catch(() => null)) as { error?: string } | null;
     if (!payload?.error || payload.error === 'VAULT_NOT_CONFIGURED') {
@@ -2119,12 +2079,7 @@ export async function createVaultCredential(input: {
   secretPayload: string | Record<string, string>;
   policy: VaultLockPolicy;
 }): Promise<VaultCredentialMetadata> {
-  const res = await fetch('/api/vault/credentials', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(input),
-  });
+  const res = await fetch('/api/vault/credentials', domainPostInit(input));
   if (!res.ok) {
     throw await parseApiError(res, 'Vault credential creation failed');
   }
@@ -2137,12 +2092,7 @@ export async function narrowVaultCredential(
 ): Promise<VaultCredentialMetadata> {
   const res = await fetch(
     `/api/vault/credentials/${encodeURIComponent(credentialId)}/narrow`,
-    {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(input),
-    },
+    domainPostInit(input),
   );
   if (!res.ok) {
     throw await parseApiError(res, 'Vault credential narrow failed');
@@ -2156,12 +2106,7 @@ export async function requestVaultWiden(
 ): Promise<VaultCredentialMetadata> {
   const res = await fetch(
     `/api/vault/credentials/${encodeURIComponent(credentialId)}/widen-request`,
-    {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(input),
-    },
+    domainPostInit(input),
   );
   if (!res.ok) {
     throw await parseApiError(res, 'Vault widen request failed');
@@ -2175,12 +2120,7 @@ export async function confirmVaultWiden(
 ): Promise<VaultCredentialMetadata> {
   const res = await fetch(
     `/api/vault/credentials/${encodeURIComponent(credentialId)}/widen-confirm`,
-    {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(input),
-    },
+    domainPostInit(input),
   );
   if (!res.ok) {
     throw await parseApiError(res, 'Vault widen confirmation failed');
@@ -2194,12 +2134,7 @@ export async function revokeVaultCredential(
 ): Promise<VaultCredentialMetadata> {
   const res = await fetch(
     `/api/vault/credentials/${encodeURIComponent(credentialId)}/revoke`,
-    {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ reason }),
-    },
+    domainPostInit({ reason }),
   );
   if (!res.ok) {
     throw await parseApiError(res, 'Vault credential revocation failed');

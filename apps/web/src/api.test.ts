@@ -48,6 +48,8 @@ import {
   fetchSession,
   fetchSignedAuditBundle,
   fetchVaultCredentials,
+  ingestRcv,
+  setActiveEntityGuardScope,
   getMcpApiKeyStatus,
   ingestBankStatement,
   isBankSnapshotFresh,
@@ -2688,5 +2690,148 @@ describe('Idempotent Human Decision Retries & Derived Exception-First Filter', (
       'miss',
       'none',
     ]);
+  });
+
+  it('attaches X-Cotejo-Expected-Entity and X-Cotejo-Expected-Rut headers to all domain helpers (including policies, ingest, keys, scans, and vault)', async () => {
+    setActiveEntityGuardScope({
+      tenantId: '11111111-1111-4111-8111-111111111111',
+      legalEntityId: '22222222-2222-4222-8222-222222222222',
+      rut: '76.111.111-1',
+    });
+
+    const sampleRule = {
+      id: '33333333-3333-4333-8333-333333333333',
+      ruleKey: 'rule-guard-test',
+      version: 1,
+      mode: 'shadow',
+      shadowMatches: 0,
+      shadowConflicts: 0,
+      definition: {
+        recommendedAction: 'hold_payment',
+        rationaleTemplate: 'Retener para revisión manual',
+      },
+      lastEventType: 'created',
+      lastActorId: 'owner@test.cl',
+      recordedAt: '2026-04-15T12:00:00.000Z',
+    };
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/transition')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ...sampleRule,
+              mode: 'enforce',
+              reason: 'promoted_after_shadow',
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        );
+      }
+      if (url.includes('/shadow-outcome') || url === '/api/policies') {
+        return Promise.resolve(
+          new Response(JSON.stringify(sampleRule), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }
+      if (url.startsWith('/api/policies?')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ count: 1, policies: [sampleRule] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }
+      if (url === '/api/ingest/rcv') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ingestedCount: 0,
+              snapshotStatus: 'complete',
+              warnings: [],
+              payloadSha256: 'abc',
+              results: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        );
+      }
+      if (url === '/api/duplicates/scan') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              windowDays: 30,
+              scannedCount: 0,
+              exceptionCount: 0,
+              cleanCount: 0,
+              missingEvidenceCount: 0,
+              notApplicableCount: 0,
+              results: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        );
+      }
+      if (url === '/api/claim-window/scan') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              scannedCount: 0,
+              exceptionCount: 0,
+              cleanCount: 0,
+              missingEvidenceCount: 0,
+              notApplicableCount: 0,
+              results: [],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+        );
+      }
+      if (url === '/api/vault/credentials') {
+        return Promise.resolve(
+          new Response(JSON.stringify({ count: 0, credentials: [] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(JSON.stringify({ count: 0, apiKeys: [] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    try {
+      await fetchPolicies(true);
+      await createPolicy({
+        ruleKey: 'rule-guard-test',
+        definition: {
+          recommendedAction: 'hold_payment',
+          rationaleTemplate: 'Retener para revisión manual',
+        },
+      });
+      await recordPolicyShadowOutcome('rule-guard-test', true);
+      await transitionPolicyMode('rule-guard-test', 'enforce');
+      await ingestRcv({ csv: 'Tipo Doc;RUT Proveedor;Folio\n' });
+      await fetchMcpApiKeys();
+      await scanDuplicates();
+      await scanClaimWindow();
+      await fetchVaultCredentials();
+
+      expect(fetchMock).toHaveBeenCalledTimes(9);
+      for (const call of fetchMock.mock.calls) {
+        const init = call[1] as { headers?: Record<string, string> } | undefined;
+        expect(init?.headers?.['x-cotejo-expected-entity']).toBe(
+          '11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222',
+        );
+        expect(init?.headers?.['x-cotejo-expected-rut']).toBe('76.111.111-1');
+      }
+    } finally {
+      setActiveEntityGuardScope(null);
+    }
   });
 });

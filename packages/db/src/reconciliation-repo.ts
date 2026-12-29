@@ -59,6 +59,98 @@ function normalizeRecordedBy(raw: string | null | undefined): string | null {
   return normalizeOptionalText(raw, RECORDED_BY_MAX_LENGTH);
 }
 
+/**
+ * Mirrors an automatic or explicit legacy bank-outflow match onto `019`'s canonical
+ * `reconciliation_allocations` table whenever a matching `bank_statement_movements` row exists,
+ * keeping `016`, `019`, and `ui-v1` bank-payment review state strictly unified without
+ * leaving already-matched movements looking unallocated to read-side ambiguity guards.
+ */
+async function mirrorMovementAllocationInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  params: {
+    movementId?: string | null;
+    fitId?: string | null;
+    rawHash?: string | null;
+    occurrenceIndex?: number | null;
+    obligationId: string;
+    amountClp: number;
+    allocationKind: 'payment_match' | 'human_resolution';
+    matchRule: string;
+    resolutionType: 'assign_obligations' | null;
+    causeCode: string;
+    actorId: string;
+    recordedAt: Date;
+  },
+): Promise<void> {
+  let movementId = params.movementId ?? null;
+  if (!movementId) {
+    const fitId = params.fitId?.trim() ?? '';
+    if (isSyntheticFitId(fitId) && params.rawHash && params.occurrenceIndex != null) {
+      const res = await client.query<{ id: string }>(
+        `SELECT id FROM bank_statement_movements
+          WHERE currency = 'CLP' AND raw_hash = $1 AND occurrence_index = $2
+          ORDER BY recorded_at ASC, id ASC LIMIT 1`,
+        [params.rawHash.trim(), params.occurrenceIndex],
+      );
+      movementId = res.rows[0]?.id ?? null;
+    } else if (fitId) {
+      const res = await client.query<{ id: string }>(
+        `SELECT id FROM bank_statement_movements
+          WHERE currency = 'CLP' AND fit_id = $1
+          ORDER BY recorded_at ASC, id ASC LIMIT 1`,
+        [fitId],
+      );
+      movementId = res.rows[0]?.id ?? null;
+    }
+  }
+  if (!movementId) return;
+
+  const existing = await client.query<{ id: string; allocation_kind: string }>(
+    `SELECT a.id, a.allocation_kind
+       FROM reconciliation_allocations a
+      WHERE a.movement_id = $1
+        AND NOT EXISTS (
+          SELECT 1
+            FROM reconciliation_allocations s
+           WHERE s.tenant_id = a.tenant_id
+             AND s.legal_entity_id = a.legal_entity_id
+             AND s.supersedes_allocation_id = a.id
+        )
+      ORDER BY a.recorded_at DESC, a.id DESC
+      LIMIT 1`,
+    [movementId],
+  );
+  const active = existing.rows[0];
+  if (active && active.allocation_kind !== 'ambiguous_hold') {
+    return;
+  }
+
+  await client.query(
+    `INSERT INTO reconciliation_allocations
+      (tenant_id, legal_entity_id, id, movement_id, obligation_id, batch_id,
+       allocation_kind, match_rule, allocated_amount_clp, candidate_obligation_ids,
+       ambiguity_reason, resolution_type, cause_code, rationale, actor_id,
+       supersedes_allocation_id, recorded_at)
+     VALUES ($1, $2, $3, $4, $5, NULL, $6, $7, $8, ARRAY[$5]::uuid[], NULL, $9, $10, NULL, $11, $12, $13)`,
+    [
+      scope.tenantId,
+      scope.legalEntityId,
+      crypto.randomUUID(),
+      movementId,
+      params.obligationId,
+      params.allocationKind,
+      params.matchRule,
+      params.amountClp,
+      params.resolutionType,
+      params.causeCode,
+      params.actorId,
+      active ? active.id : null,
+      params.recordedAt,
+    ],
+  );
+}
+
 export interface IngestBankStatementInput {
   transactions: readonly IngestBankTransactionRecord[];
   status: SourceCoverageStatus;
@@ -852,6 +944,19 @@ export async function rematchPendingBankOutflowsInTx(
         now,
       ],
     );
+    await mirrorMovementAllocationInTx(client, scope, {
+      fitId: row.fitId,
+      rawHash: row.rawHash,
+      occurrenceIndex: row.occurrenceIndex,
+      obligationId: match.obligationId,
+      amountClp: row.amountClp,
+      allocationKind: 'payment_match',
+      matchRule: match.matchStrategy,
+      resolutionType: null,
+      causeCode: 'PENDING_OUTFLOW_REMATCHED',
+      actorId: 'system:pending-outflow-rematch',
+      recordedAt: now,
+    });
 
     keySet.add(dKey);
     existingDedupByObligation.set(match.obligationId, keySet);
@@ -972,6 +1077,19 @@ export async function assignUnmatchedBankOutflow(
           now,
         ],
       );
+      await mirrorMovementAllocationInTx(client, scope, {
+        fitId: outflow.fitId,
+        rawHash: outflow.rawHash,
+        occurrenceIndex: outflow.occurrenceIndex,
+        obligationId: targetObligation.id,
+        amountClp: outflow.amountClp,
+        allocationKind: 'human_resolution',
+        matchRule: 'explicit_link',
+        resolutionType: 'assign_obligations',
+        causeCode: 'PENDING_OUTFLOW_ASSIGNED',
+        actorId: 'system:pending-outflow-assign',
+        recordedAt: now,
+      });
 
       ctx.validEvidenceIds.add(evidenceId);
       ctx.validSnapshotIds.add(outflow.sourceSnapshotId);
@@ -1157,6 +1275,9 @@ export async function ingestBankStatementAndReconcile(
       // Ensure every incoming movement is persisted into the unified `019` `bank_statement_movements`
       // store (idempotent on (tenant_id, legal_entity_id, account_key, currency, dedup_key)) so
       // human bank-payment reviews and dismissals can reference the canonical movement UUID.
+      // When `accountKey` is omitted on the legacy endpoint, reuse any existing CLP movement with
+      // the same real FITID or dedup_key across CLP accounts so cross-path imports never duplicate
+      // a movement under `'default'`.
       const movementIdByTxId = new Map<string, string>();
       for (const tx of normalizedIncoming) {
         const record = incomingById.get(tx.id);
@@ -1167,6 +1288,21 @@ export async function ingestBankStatementAndReconcile(
           ...(record?.rawHash ? { rawHash: record.rawHash } : {}),
           id: tx.id,
         });
+        if (snapshotAccountKey === null) {
+          const isRealFitId = txFitId.length > 0 && !isSyntheticFitId(txFitId);
+          const existingAcrossClp = await client.query<{ id: string }>(
+            `SELECT id FROM bank_statement_movements
+              WHERE currency = 'CLP'
+                AND (dedup_key = $1 OR ($2::boolean AND fit_id = $3))
+              ORDER BY recorded_at ASC, id ASC
+              LIMIT 1`,
+            [movDedupKey, isRealFitId, txFitId],
+          );
+          if (existingAcrossClp.rows[0]) {
+            movementIdByTxId.set(tx.id, existingAcrossClp.rows[0].id);
+            continue;
+          }
+        }
         const candidateMovId = crypto.randomUUID();
         const movKind =
           tx.direction === 'outflow' ? 'payment_outflow' : 'credit_inflow';
@@ -1281,6 +1417,20 @@ export async function ingestBankStatementAndReconcile(
             now,
           ],
         );
+        await mirrorMovementAllocationInTx(client, scope, {
+          movementId: canonicalMovId ?? null,
+          fitId: txFitId,
+          rawHash: record.rawHash ?? null,
+          occurrenceIndex: record.occurrenceIndex ?? null,
+          obligationId: match.obligationId,
+          amountClp: tx.amountClp,
+          allocationKind: 'payment_match',
+          matchRule: match.matchStrategy,
+          resolutionType: null,
+          causeCode: 'LEGACY_STATEMENT_AUTO_MATCH',
+          actorId: 'system:statement-reconcile',
+          recordedAt: now,
+        });
 
         keySet.add(dKey);
         existingDedupByObligation.set(match.obligationId, keySet);

@@ -61,7 +61,7 @@ describe('Track C E2E: Unified Bank Payment Reviews, Empty-Month Purchases, Uplo
       draftSigningSecret: SECRET,
       resolveSession: async (req) => ({
         actorId: 'cfo@trackc.test',
-        userId: req.headers.get('x-no-userid') === '1' ? undefined : 'user-trackc',
+        ...(req.headers.get('x-no-userid') === '1' ? {} : { userId: 'user-trackc' }),
         role: req.headers.get('x-test-role') ?? 'cfo',
         scope: { tenantId, legalEntityId },
       }),

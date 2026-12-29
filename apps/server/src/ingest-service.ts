@@ -279,12 +279,15 @@ export async function commitRcv(
     }
     effectiveAt = resolved.downloadedAt;
   }
-  const rcvReading = rcvReadingOf(
-    parsed,
-    input.filename ?? null,
-    answer !== undefined,
-    input.downloadedAt ? effectiveAt : undefined,
-  );
+  const hasPurchasesReadingContract = input.downloadedAt !== undefined || answer !== undefined;
+  const rcvReading = hasPurchasesReadingContract
+    ? rcvReadingOf(
+        parsed,
+        input.filename ?? null,
+        answer !== undefined,
+        input.downloadedAt ? effectiveAt : undefined,
+      )
+    : null;
   const snapshotStatus: 'complete' | 'partial' =
     input.forcePartial || (parsed.notRead.length > 0 && !answer) || parsed.warnings.length > 0
       ? 'partial'
@@ -322,8 +325,8 @@ export async function commitRcv(
 
   return {
     snapshotStatus,
-    validUntil: untilOf(rcvReading),
-    purchasesHold: holdOf(rcvReading),
+    validUntil: rcvReading ? untilOf(rcvReading) : null,
+    purchasesHold: rcvReading ? holdOf(rcvReading) : null,
     results: batch.results.map((item) => ({
       obligationId: item.obligationId,
       folio: item.folio,

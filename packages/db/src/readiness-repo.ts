@@ -753,6 +753,9 @@ export async function loadReadinessFactsInTx(
   );
   const bankSettledOblIds = new Set(bankSettledBatches.flatMap((b) => b.obligationIds));
 
+  const reviewedMovementIds = new Set(
+    holds.paymentReviews.filter((p) => p.review !== null).map((p) => p.id),
+  );
   const items: LoadedReadinessItem[] = oblRes.rows.map((row) => {
     const assessed = toControlFact(assByKey.get(`${row.id}|${READINESS_CONTROL_KEYS.cession}`));
     const cessionSources = assessed ? (sourcesByAssessment.get(assessed.assessmentId) ?? []) : [];
@@ -820,7 +823,10 @@ export async function loadReadinessFactsInTx(
     const bankSnapshotPartial = row.document_type === 'dte_61' ? false : latestBankPartial;
     const refundedFromBank = confirmedRefundsByObl.get(row.id) ?? 0;
     const matchedBankOutflowClp = Math.max(0, (holds.paid.get(row.id) ?? 0) - refundedFromBank);
-    const ambiguousBankPayments = row.document_type === 'dte_61' ? [] : (holds.held.get(row.id) ?? []);
+    const allHeldPayments = row.document_type === 'dte_61' ? [] : (holds.held.get(row.id) ?? []);
+    const ambiguousBankPayments = options.enforceCoverageGates
+      ? allHeldPayments
+      : allHeldPayments.filter((p) => reviewedMovementIds.has(p.id));
     const hasUnlinkedCreditNote =
       row.document_type === 'dte_61'
         ? false

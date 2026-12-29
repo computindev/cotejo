@@ -53,6 +53,7 @@ interface LegacyEvidenceRow {
     ruts?: Array<{ rut: string; source: string }>;
     folios?: string[];
     invoiceFolios?: string[];
+    matchStrategy?: string;
     reversed?: boolean;
   };
   effective_at: Date;
@@ -123,7 +124,7 @@ async function loadMatchTargetsInTx(client: pg.PoolClient, now: Date) {
   }));
 
   const creditNotes: CreditNoteAdjustment[] = cnRes.rows.map((r) => ({
-    id: r.link_id,
+    id: r.from_obligation_id,
     obligationId: r.to_obligation_id,
     creditNoteObligationId: r.from_obligation_id,
     issuerRut: r.cn_issuer_rut,
@@ -287,11 +288,17 @@ export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date
 
   const evidenceOblById = new Map<string, string>();
   const evidenceOblByFitId = new Map<string, string>();
+  const explicitEvidenceIds = new Set<string>();
+  const explicitEvidenceFitIds = new Set<string>();
   for (const ev of evRes.rows) {
     if (ev.payload.direction === 'inflow' || ev.payload.reversed) continue;
     evidenceOblById.set(ev.id, ev.obligation_id);
     const fitId = (ev.payload.fitId ?? ev.payload.txId ?? '').trim();
     if (fitId) evidenceOblByFitId.set(fitId, ev.obligation_id);
+    if (ev.payload.matchStrategy === 'explicit_link') {
+      explicitEvidenceIds.add(ev.id);
+      if (fitId) explicitEvidenceFitIds.add(fitId);
+    }
   }
   const autoAllocsByMovId = new Map<
     string,
@@ -353,11 +360,15 @@ export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date
       evidenceOblById.get(m.id) ??
       singleAlloc?.obligationId ??
       (fitId ? (evidenceOblByFitId.get(fitId) ?? null) : null);
+    const confirmedAllocation =
+      Boolean(singleAlloc?.confirmed) ||
+      explicitEvidenceIds.has(m.id) ||
+      (fitId.length > 0 && explicitEvidenceFitIds.has(fitId));
 
     bankTransactions.push({
       ...baseTx,
       matchedObligationId,
-      ...(singleAlloc?.confirmed ? { confirmedAllocation: true } : {}),
+      ...(confirmedAllocation ? { confirmedAllocation: true } : {}),
     });
   }
 
@@ -388,6 +399,7 @@ export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date
         ? { invoiceFolios: ev.payload.invoiceFolios }
         : {}),
       matchedObligationId: ev.obligation_id,
+      ...(ev.payload.matchStrategy === 'explicit_link' ? { confirmedAllocation: true } : {}),
       reversed: Boolean(ev.payload.reversed),
     });
   }
@@ -934,7 +946,10 @@ export async function dismissBankPayment(
           : null;
       }
 
-      const loaded = await loadReadinessFactsInTx(client, scope, { obligationIds: [obligationId] });
+      const loaded = await loadReadinessFactsInTx(client, scope, {
+        obligationIds: [obligationId],
+        enforceCoverageGates: true,
+      });
       const [item] = evaluateLoadedReadiness(loaded);
       if (
         !item?.readiness.blockers.includes('AMBIGUOUS_BANK_PAYMENT') ||

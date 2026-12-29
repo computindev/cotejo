@@ -21,7 +21,7 @@ import {
   parseJsonBody,
   requireRoles,
   REVIEW_PROPOSAL_ROLES,
-  sessionHasCapability,
+  sessionSatisfiesRoleAndCapability,
   type CotejoHono,
   type SessionContext,
 } from './http.js';
@@ -150,9 +150,7 @@ export function registerReviewRoutes(app: CotejoHono, options: ReviewRoutesOptio
       stale: subject.item.cessionAssessmentId !== draft.expectedAssessmentId,
       answered,
       preparedByYou: draft.requestedByUser === session.actorId,
-      canDecide:
-        (FINANCIAL_MUTATION_ROLES as readonly string[]).includes(session.role ?? '') &&
-        sessionHasCapability(session, 'approve'),
+      canDecide: sessionSatisfiesRoleAndCapability(session, FINANCIAL_MUTATION_ROLES, 'approve'),
     });
   });
 

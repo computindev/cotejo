@@ -546,6 +546,12 @@ export async function revokeEntityInvitation(
  * and authoritative `tax_identifiers` RUT.
  * Returns `null` if the user has NO invitation record for this entity (e.g. direct internal owner).
  */
+export interface EffectiveInvitationGrant {
+  invitationId: string;
+  role: EntityInvitationRole;
+  capabilities: EntityAccessCapability[];
+}
+
 export async function evaluateUserEntityInvitation(
   pool: pg.Pool,
   scope: TenantScope,
@@ -561,6 +567,8 @@ export async function evaluateUserEntityInvitation(
   effectiveRole: EntityInvitationRole | null;
   /** Full set of currently valid roles across active invitations (preserves incomparable roles like document_contributor + analyst). */
   effectiveRoles: EntityInvitationRole[];
+  /** Individual currently valid invitation grants preserving each grant's exact role-to-capabilities binding. */
+  effectiveGrants: EffectiveInvitationGrant[];
   evaluatedAt: Date;
 } | null> {
   return withTenantTx(
@@ -667,6 +675,11 @@ export async function evaluateUserEntityInvitation(
         const effectiveRoles = Array.from(
           new Set(sortedByRank.map((m) => m.invitation.role)),
         );
+        const effectiveGrants: EffectiveInvitationGrant[] = sortedByRank.map((m) => ({
+          invitationId: m.invitation.id,
+          role: m.invitation.role,
+          capabilities: [...m.evaluation.effectiveCapabilities],
+        }));
         return {
           invitation: primary.invitation,
           evaluation: {
@@ -677,6 +690,7 @@ export async function evaluateUserEntityInvitation(
           },
           effectiveRole: primary.invitation.role,
           effectiveRoles,
+          effectiveGrants,
           evaluatedAt,
         };
       }
@@ -686,6 +700,7 @@ export async function evaluateUserEntityInvitation(
         ...fallback,
         effectiveRole: null,
         effectiveRoles: [],
+        effectiveGrants: [],
       };
     },
     { readOnly: true },

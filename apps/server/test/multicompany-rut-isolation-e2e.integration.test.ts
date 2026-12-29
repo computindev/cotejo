@@ -1299,5 +1299,239 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     const raceSummary = await raceUser.agent.req('GET', '/api/multicompany/mobile-summary');
     expect(raceSummary.status).toBe(200);
     expect((raceSummary.json.entityScope as { activeRole: string }).activeRole).toBe('analyst');
+
+    // (E) Role and capability checks stay bound to the SAME invitation grant (Codex P1):
+    // A user holding a read-only `admin` invitation + a separate `controller` invitation with `approve`
+    // MUST NOT administer invitations or create API keys (since the `admin` grant lacks `approve`),
+    // while still being able to exercise `controller` financial decisions.
+    const splitGrantUser = await signUpAndSignIn(
+      `split-grant-${suffix}@norte.test`,
+      'Usuario Grants Separados',
+    );
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-ro-admin',
+          firmName: 'Estudio Admin Lectura',
+          inviteeUserId: splitGrantUser.userId,
+          inviteeEmail: `split-grant-${suffix}@norte.test`,
+          role: 'admin',
+          capabilities: ['read'],
+          validFrom,
+          validUntil,
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-ctrl-approve',
+          firmName: 'Estudio Controller Aprobador',
+          inviteeUserId: splitGrantUser.userId,
+          inviteeEmail: `split-grant-${suffix}@norte.test`,
+          role: 'controller',
+          capabilities: ['read', 'approve'],
+          validFrom,
+          validUntil,
+        })
+      ).status,
+    ).toBe(201);
+
+    // Owner/admin-only operations MUST fail with 403 CAPABILITY_NOT_GRANTED (never combine admin role + controller approve)
+    const splitListInv = await splitGrantUser.agent.req('GET', '/api/multicompany/invitations');
+    expect(splitListInv.status).toBe(403);
+    expect(splitListInv.json.error).toBe('CAPABILITY_NOT_GRANTED');
+
+    const splitCreateKey = await splitGrantUser.agent.req('POST', '/api/auth/api-keys', {
+      label: `split-blocked-${suffix}`,
+      scopes: ['mcp:read'],
+    });
+    expect(splitCreateKey.status).toBe(403);
+    expect(splitCreateKey.json.error).toBe('CAPABILITY_NOT_GRANTED');
+
+    // Controller financial operation is authorized by the controller grant itself
+    const splitHold = await splitGrantUser.agent.req('POST', '/api/decisions', {
+      obligationId: obl1ReadyId,
+      expectedAssessmentId: obl1ReadyAssessId,
+      action: 'hold_payment',
+      idempotencyKey: `split-grant-hold-${suffix}`,
+      rationale: 'Hold autorizado por grant controller',
+    });
+    expect(splitHold.status).toBe(201);
+
+    // Read-only owner + full admin cannot combine owner role with admin approve to invite an owner
+    const ownerRoPlusAdmin = await signUpAndSignIn(
+      `owner-ro-admin-${suffix}@norte.test`,
+      'Owner Lectura + Admin',
+    );
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-ro-owner',
+          firmName: 'Estudio Owner Lectura',
+          inviteeUserId: ownerRoPlusAdmin.userId,
+          inviteeEmail: `owner-ro-admin-${suffix}@norte.test`,
+          role: 'owner',
+          capabilities: ['read'],
+          validFrom,
+          validUntil,
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-full-admin',
+          firmName: 'Estudio Admin Pleno',
+          inviteeUserId: ownerRoPlusAdmin.userId,
+          inviteeEmail: `owner-ro-admin-${suffix}@norte.test`,
+          role: 'admin',
+          capabilities: ['read', 'approve'],
+          validFrom,
+          validUntil,
+        })
+      ).status,
+    ).toBe(201);
+    const crossGrantEscalation = await ownerRoPlusAdmin.agent.req(
+      'POST',
+      '/api/multicompany/invitations',
+      {
+        firmId: 'firm-escalated',
+        firmName: 'Estudio Escalado',
+        inviteeUserId: raceUser.userId,
+        inviteeEmail: `race-${suffix}@norte.test`,
+        role: 'owner',
+        capabilities: ['read', 'approve'],
+        validFrom,
+        validUntil,
+      },
+    );
+    expect(crossGrantEscalation.status).toBe(403);
+    expect(crossGrantEscalation.json.error).toBe('ROLE_ESCALATION_FORBIDDEN');
+
+    // (F) Template replication authorizes target entity against LIVE invitation grants (Codex P2):
+    // When target entity's stored tenant_memberships role is still `document_contributor` (e.g.
+    // because a future-dated `analyst` invitation activated once `validFrom` passed), replicating
+    // a template from Entity 1 -> Entity 2 MUST succeed via live invitation evaluation!
+    const liveReplUser = await signUpAndSignIn(
+      `live-repl-${suffix}@norte.test`,
+      'Analista Activado Target',
+    );
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-repl-src',
+          firmName: 'Estudio Repl Origen',
+          inviteeUserId: liveReplUser.userId,
+          inviteeEmail: `live-repl-${suffix}@norte.test`,
+          role: 'analyst',
+          capabilities: ['read', 'review'],
+          validFrom,
+          validUntil,
+        })
+      ).status,
+    ).toBe(201);
+    // Switch owner1 to Entity 2 to issue contributor + now-valid analyst invitations on Entity 2
+    expect((await owner1.agent.req('POST', '/api/session/active-entity', scope2)).status).toBe(200);
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-repl-dst-contrib',
+          firmName: 'Estudio Repl Destino Contrib',
+          inviteeUserId: liveReplUser.userId,
+          inviteeEmail: `live-repl-${suffix}@norte.test`,
+          role: 'document_contributor',
+          capabilities: ['read', 'contribute_documents'],
+          validFrom,
+          validUntil,
+        })
+      ).status,
+    ).toBe(201);
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-repl-dst-analyst',
+          firmName: 'Estudio Repl Destino Analista',
+          inviteeUserId: liveReplUser.userId,
+          inviteeEmail: `live-repl-${suffix}@norte.test`,
+          role: 'analyst',
+          capabilities: ['read', 'review'],
+          validFrom,
+          validUntil,
+        })
+      ).status,
+    ).toBe(201);
+    // Simulate stored membership still holding `document_contributor` from before the analyst grant's validFrom
+    await upsertTenantMembership(authPool, {
+      userId: liveReplUser.userId,
+      tenantId: tenantFirm1,
+      legalEntityId: entity2,
+      role: 'document_contributor',
+    });
+
+    // Switch liveReplUser to Entity 1 and replicate template to Entity 2 -> succeeds via live analyst grant!
+    expect((await liveReplUser.agent.req('POST', '/api/session/active-entity', scope1)).status).toBe(
+      200,
+    );
+    const liveReplicate = await liveReplUser.agent.req(
+      'POST',
+      '/api/multicompany/templates/rutina-viernes-e2e/replicate',
+      {
+        targetTenantId: tenantFirm1,
+        targetLegalEntityId: entity2,
+        targetTemplateKey: `rutina-live-target-${suffix}`,
+      },
+    );
+    expect(liveReplicate.status).toBe(201);
+
+    // Conversely, a read-only analyst grant on Entity 2 MUST be rejected (403) on replication!
+    const roTargetUser = await signUpAndSignIn(
+      `ro-target-${suffix}@norte.test`,
+      'Analista Lectura Destino',
+    );
+    expect((await owner1.agent.req('POST', '/api/session/active-entity', scope1)).status).toBe(200);
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-ro-src',
+          firmName: 'Estudio RO Origen',
+          inviteeUserId: roTargetUser.userId,
+          inviteeEmail: `ro-target-${suffix}@norte.test`,
+          role: 'analyst',
+          capabilities: ['read', 'review'],
+          validFrom,
+          validUntil,
+        })
+      ).status,
+    ).toBe(201);
+    expect((await owner1.agent.req('POST', '/api/session/active-entity', scope2)).status).toBe(200);
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-ro-dst',
+          firmName: 'Estudio RO Destino',
+          inviteeUserId: roTargetUser.userId,
+          inviteeEmail: `ro-target-${suffix}@norte.test`,
+          role: 'analyst',
+          capabilities: ['read'],
+          validFrom,
+          validUntil,
+        })
+      ).status,
+    ).toBe(201);
+    expect((await roTargetUser.agent.req('POST', '/api/session/active-entity', scope1)).status).toBe(
+      200,
+    );
+    const roReplicate = await roTargetUser.agent.req(
+      'POST',
+      '/api/multicompany/templates/rutina-viernes-e2e/replicate',
+      {
+        targetTenantId: tenantFirm1,
+        targetLegalEntityId: entity2,
+        targetTemplateKey: `rutina-ro-blocked-${suffix}`,
+      },
+    );
+    expect(roReplicate.status).toBe(403);
+    expect(roReplicate.json.error).toBe('FORBIDDEN_TARGET_ENTITY_SCOPE');
   });
 });

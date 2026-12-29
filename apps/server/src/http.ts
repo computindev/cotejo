@@ -13,6 +13,17 @@ export interface SessionContext {
    */
   effectiveRoles?: readonly EntityInvitationRole[];
   /**
+   * When present (caller is operating under one or more currently valid entity invitations),
+   * preserves each valid invitation's exact role-to-capabilities binding computed live
+   * against DB `clock_timestamp()` so a role from a read-only grant can NEVER combine with
+   * a capability from a separate grant.
+   */
+  effectiveGrants?: readonly {
+    invitationId?: string;
+    role: EntityInvitationRole;
+    capabilities: readonly EntityAccessCapability[];
+  }[];
+  /**
    * When present (caller is operating under an entity invitation), restricts
    * operations to the invitation's effective capabilities even if the underlying
    * membership role has broader permissions.
@@ -26,8 +37,35 @@ export function sessionHasCapability(
   session: SessionContext | undefined,
   capability: EntityAccessCapability,
 ): boolean {
+  if (session?.effectiveGrants) {
+    return session.effectiveGrants.some((g) => g.capabilities.includes(capability));
+  }
   if (!session?.capabilities) return true;
   return session.capabilities.includes(capability);
+}
+
+/**
+ * Checks that the session is authorized for an operation requiring both one of `allowedRoles`
+ * AND `requiredCapability`. When invitation grants are active, requires a SINGLE valid grant
+ * to satisfy both constraints together (never mixing a role from one grant with a capability
+ * from another).
+ */
+export function sessionSatisfiesRoleAndCapability(
+  session: SessionContext | undefined,
+  allowedRoles: readonly string[],
+  requiredCapability: EntityAccessCapability,
+): boolean {
+  const allowed = new Set(allowedRoles);
+  if (session?.effectiveGrants) {
+    return session.effectiveGrants.some(
+      (g) => allowed.has(g.role) && g.capabilities.includes(requiredCapability),
+    );
+  }
+  const roleOk = session?.effectiveRoles
+    ? session.effectiveRoles.some((r) => allowed.has(r))
+    : allowed.has(session?.role ?? '');
+  if (!roleOk) return false;
+  return sessionHasCapability(session, requiredCapability);
 }
 
 export type CotejoHono = Hono<{ Variables: { session: SessionContext } }>;
@@ -93,6 +131,35 @@ export function requireRoles(
   return async (c, next) => {
     const session = c.get('session');
     const currentRole = session?.role ?? 'unknown';
+    if (session?.effectiveGrants) {
+      // Require at least ONE currently valid invitation grant to satisfy BOTH the required
+      // role AND the required capability together (never combine a role from a read-only
+      // grant with a capability from a separate lower-privilege grant).
+      const matchingRoleGrants = session.effectiveGrants.filter((g) => allowed.has(g.role));
+      if (matchingRoleGrants.length === 0) {
+        return c.json(
+          { error: 'FORBIDDEN_ROLE', requiredRoles: [...allowedRoles], currentRole },
+          403,
+        );
+      }
+      const authorized = matchingRoleGrants.some((g) =>
+        g.capabilities.includes(requiredCapability),
+      );
+      if (!authorized) {
+        return c.json(
+          {
+            error: 'CAPABILITY_NOT_GRANTED',
+            requiredCapability,
+            grantedCapabilities: Array.from(
+              new Set(matchingRoleGrants.flatMap((g) => g.capabilities)),
+            ),
+          },
+          403,
+        );
+      }
+      await next();
+      return;
+    }
     const roleAuthorized = session?.effectiveRoles
       ? session.effectiveRoles.some((r) => allowed.has(r))
       : allowed.has(currentRole);

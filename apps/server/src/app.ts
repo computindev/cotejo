@@ -69,6 +69,7 @@ import {
   FINANCIAL_MUTATION_ROLES,
   parseJsonBody,
   requireRoles,
+  REVIEW_PROPOSAL_ROLES,
   type SessionContext,
 } from './http.js';
 import {
@@ -297,6 +298,11 @@ export function createCotejoApp(options: CreateServerOptions) {
         effectiveCapabilities?: readonly EntityAccessCapability[];
         effectiveRole?: EntityInvitationRole;
         effectiveRoles?: readonly EntityInvitationRole[];
+        effectiveGrants?: readonly {
+          invitationId: string;
+          role: EntityInvitationRole;
+          capabilities: readonly EntityAccessCapability[];
+        }[];
       }
     | { ok: false; status: 403 | 409; body: Record<string, unknown> }
   > {
@@ -367,6 +373,7 @@ export function createCotejoApp(options: CreateServerOptions) {
           effectiveCapabilities: invCheck.evaluation.effectiveCapabilities,
           ...(invCheck.effectiveRole ? { effectiveRole: invCheck.effectiveRole } : {}),
           effectiveRoles: invCheck.effectiveRoles,
+          effectiveGrants: invCheck.effectiveGrants,
         };
       }
     }
@@ -467,6 +474,7 @@ export function createCotejoApp(options: CreateServerOptions) {
         ...normalizedBearerSession,
         ...(bearerGuard.effectiveRole ? { role: bearerGuard.effectiveRole } : {}),
         ...(bearerGuard.effectiveRoles ? { effectiveRoles: bearerGuard.effectiveRoles } : {}),
+        ...(bearerGuard.effectiveGrants ? { effectiveGrants: bearerGuard.effectiveGrants } : {}),
         ...(bearerGuard.effectiveCapabilities
           ? { capabilities: bearerGuard.effectiveCapabilities }
           : {}),
@@ -492,6 +500,7 @@ export function createCotejoApp(options: CreateServerOptions) {
         ...normalizedSession,
         ...(guard.effectiveRole ? { role: guard.effectiveRole } : {}),
         ...(guard.effectiveRoles ? { effectiveRoles: guard.effectiveRoles } : {}),
+        ...(guard.effectiveGrants ? { effectiveGrants: guard.effectiveGrants } : {}),
         ...(guard.effectiveCapabilities ? { capabilities: guard.effectiveCapabilities } : {}),
       });
       await next();
@@ -528,6 +537,7 @@ export function createCotejoApp(options: CreateServerOptions) {
       ...humanSession,
       ...(guard.effectiveRole ? { role: guard.effectiveRole } : {}),
       ...(guard.effectiveRoles ? { effectiveRoles: guard.effectiveRoles } : {}),
+      ...(guard.effectiveGrants ? { effectiveGrants: guard.effectiveGrants } : {}),
       ...(guard.effectiveCapabilities ? { capabilities: guard.effectiveCapabilities } : {}),
     });
     await next();
@@ -1525,11 +1535,18 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
 
     const baseMcpScopes: McpApiKeyScope[] = session.scopes ?? ['mcp:read', 'mcp:draft'];
-    // Enforce invitation capability ceiling on MCP: without `review` capability, strip `mcp:draft`.
-    const mcpScopes: McpApiKeyScope[] =
-      mcpGuard.effectiveCapabilities && !mcpGuard.effectiveCapabilities.includes('review')
-        ? baseMcpScopes.filter((s) => s !== 'mcp:draft')
-        : baseMcpScopes;
+    // Enforce invitation capability ceiling on MCP: require a single valid grant with BOTH
+    // a review-capable role and the `review` capability to keep `mcp:draft`.
+    const hasReviewGrant = mcpGuard.effectiveGrants
+      ? mcpGuard.effectiveGrants.some(
+          (g) =>
+            (REVIEW_PROPOSAL_ROLES as readonly string[]).includes(g.role) &&
+            g.capabilities.includes('review'),
+        )
+      : !mcpGuard.effectiveCapabilities || mcpGuard.effectiveCapabilities.includes('review');
+    const mcpScopes: McpApiKeyScope[] = hasReviewGrant
+      ? baseMcpScopes
+      : baseMcpScopes.filter((s) => s !== 'mcp:draft');
 
     const mcpServer = createCotejoMcpServer({
       pool,

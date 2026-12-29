@@ -754,33 +754,74 @@ export function registerMulticompanyRoutes(
         403,
       );
     }
-    const callerRole = toEntityInvitationRole(session.role);
-    if (ROLE_AUTHORITY_RANK[body.data.role] > ROLE_AUTHORITY_RANK[callerRole]) {
-      return c.json(
-        {
-          error: 'ROLE_ESCALATION_FORBIDDEN',
-          callerRole,
-          requestedRole: body.data.role,
-        },
-        403,
-      );
-    }
-    const callerCapabilities = new Set(
-      session.capabilities ?? capabilitiesForRole(callerRole),
-    );
     const requestedCaps =
       body.data.capabilities && body.data.capabilities.length > 0
         ? body.data.capabilities
         : capabilitiesForRole(body.data.role);
-    const escalatedCaps = requestedCaps.filter((cap) => !callerCapabilities.has(cap));
-    if (escalatedCaps.length > 0) {
-      return c.json(
-        {
-          error: 'CAPABILITY_ESCALATION_FORBIDDEN',
-          escalatedCapabilities: escalatedCaps,
-        },
-        403,
+    if (session.effectiveGrants) {
+      // Keep role and capability authority ceilings bound to the SAME administering grant
+      // (a read-only `owner` grant + an `admin` grant with `approve` cannot combine to invite an `owner`).
+      const adminGrants = session.effectiveGrants.filter(
+        (g) =>
+          (INVITATION_ADMIN_ROLES as readonly string[]).includes(g.role) &&
+          g.capabilities.includes('approve'),
       );
+      const roleEligibleGrants = adminGrants.filter(
+        (g) => ROLE_AUTHORITY_RANK[body.data.role] <= ROLE_AUTHORITY_RANK[g.role],
+      );
+      if (roleEligibleGrants.length === 0) {
+        const highestAdminRole =
+          [...adminGrants].sort(
+            (a, b) => ROLE_AUTHORITY_RANK[b.role] - ROLE_AUTHORITY_RANK[a.role],
+          )[0]?.role ?? toEntityInvitationRole(session.role);
+        return c.json(
+          {
+            error: 'ROLE_ESCALATION_FORBIDDEN',
+            callerRole: highestAdminRole,
+            requestedRole: body.data.role,
+          },
+          403,
+        );
+      }
+      const grantSupportsAllCaps = roleEligibleGrants.some((g) =>
+        requestedCaps.every((cap) => g.capabilities.includes(cap)),
+      );
+      if (!grantSupportsAllCaps) {
+        const unionAdminCaps = new Set(roleEligibleGrants.flatMap((g) => g.capabilities));
+        const escalatedCaps = requestedCaps.filter((cap) => !unionAdminCaps.has(cap));
+        return c.json(
+          {
+            error: 'CAPABILITY_ESCALATION_FORBIDDEN',
+            escalatedCapabilities: escalatedCaps.length > 0 ? escalatedCaps : requestedCaps,
+          },
+          403,
+        );
+      }
+    } else {
+      const callerRole = toEntityInvitationRole(session.role);
+      if (ROLE_AUTHORITY_RANK[body.data.role] > ROLE_AUTHORITY_RANK[callerRole]) {
+        return c.json(
+          {
+            error: 'ROLE_ESCALATION_FORBIDDEN',
+            callerRole,
+            requestedRole: body.data.role,
+          },
+          403,
+        );
+      }
+      const callerCapabilities = new Set(
+        session.capabilities ?? capabilitiesForRole(callerRole),
+      );
+      const escalatedCaps = requestedCaps.filter((cap) => !callerCapabilities.has(cap));
+      if (escalatedCaps.length > 0) {
+        return c.json(
+          {
+            error: 'CAPABILITY_ESCALATION_FORBIDDEN',
+            escalatedCapabilities: escalatedCaps,
+          },
+          403,
+        );
+      }
     }
 
     try {
@@ -1043,28 +1084,49 @@ export function registerMulticompanyRoutes(
       };
 
       // Verify caller holds authorized non-revoked access in the target RUT before replicating!
+      let targetMembershipRole: EntityInvitationRole | null = null;
       if (authPool) {
         if (!session.userId) {
           return c.json({ error: 'FORBIDDEN_TARGET_ENTITY_SCOPE' }, 403);
         }
         const targetMembership = await verifyUserMembership(authPool, session.userId, targetScope);
-        if (!targetMembership || !roleHasCapability(targetMembership.role, 'review')) {
+        if (!targetMembership) {
           return c.json({ error: 'FORBIDDEN_TARGET_ENTITY_SCOPE' }, 403);
         }
+        targetMembershipRole = targetMembership.role;
       }
       if (session.userId) {
         const targetInv = await evaluateUserEntityInvitation(pool, targetScope, {
           userId: session.userId,
           requiredCapability: 'review',
         });
-        if (targetInv && !targetInv.evaluation.allowed) {
-          return c.json(
-            {
-              error: 'FORBIDDEN_TARGET_ENTITY_SCOPE',
-              blockers: targetInv.evaluation.blockers,
-            },
-            403,
-          );
+        if (targetInv) {
+          // Authorize strictly against live invitation grants on the target entity (requiring
+          // at least one currently valid grant with BOTH a review-capable role AND 'review'
+          // capability), so a previously future-dated analyst invitation activates automatically
+          // once validFrom arrives even if tenant_memberships still stores document_contributor.
+          const reviewAllowed =
+            targetInv.evaluation.allowed &&
+            targetInv.effectiveGrants.some(
+              (g) =>
+                (REVIEW_PROPOSAL_ROLES as readonly string[]).includes(g.role) &&
+                g.capabilities.includes('review'),
+            );
+          if (!reviewAllowed) {
+            return c.json(
+              {
+                error: 'FORBIDDEN_TARGET_ENTITY_SCOPE',
+                blockers: targetInv.evaluation.blockers,
+              },
+              403,
+            );
+          }
+        } else if (
+          targetMembershipRole !== null &&
+          !roleHasCapability(targetMembershipRole, 'review')
+        ) {
+          // Direct membership without invitations: fall back to stored membership role.
+          return c.json({ error: 'FORBIDDEN_TARGET_ENTITY_SCOPE' }, 403);
         }
       }
 

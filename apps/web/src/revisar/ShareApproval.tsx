@@ -3,6 +3,7 @@ import { useMutation } from '@tanstack/react-query';
 import { mailtoUrl, useCopy, whatsappUrl } from '../browser';
 import { createDraft, type DraftCreated, type SemaforoItem } from '../cockpit-api';
 import { describeError, formatClp, formatWhen } from '../copy-es';
+import { Icon } from '../Icon';
 
 export function ShareLinks({ subject, text }: { subject: string; text: string }) {
   const [copyState, copy] = useCopy();
@@ -10,13 +11,13 @@ export function ShareLinks({ subject, text }: { subject: string; text: string })
     <>
       <div className="button-row">
         <a className="btn btn-success" href={whatsappUrl(text)} target="_blank" rel="noreferrer">
-          WhatsApp
+          <Icon name="compartir" />WhatsApp
         </a>
         <a className="btn" href={mailtoUrl(subject, text)}>
-          Correo
+          <Icon name="correo" />Correo
         </a>
         <button type="button" className="btn" onClick={() => void copy(text)}>
-          {copyState === 'copied' ? 'Copiado' : 'Copiar para Slack'}
+          <Icon name={copyState === 'copied' ? 'check' : 'duplicates'} />{copyState === 'copied' ? 'Copiado' : 'Copiar'}
         </button>
       </div>
       {copyState === 'failed' && (

@@ -19,6 +19,8 @@
  * - Cleanly baselines migrations already applied by Docker `/docker-entrypoint-initdb.d`
  *   before `schema_migrations` existed (e.g. `001_init_bitemporal_rls.sql` and
  *   `002_auth_sessions.sql`), refusing partial/corrupt states.
+ * - Never baselines `008` or later: their idempotent SQL runs again, and every run checks that
+ *   their tables keep forced RLS, the tenant policy and append-only grants.
  * - Optionally rotates least-privilege role passwords (`app_runtime`, `auth_runtime`,
  *   `dispatcher_role`) when `APP_RUNTIME_PASSWORD`, `AUTH_RUNTIME_PASSWORD`, or
  *   `DISPATCHER_PASSWORD` are provided (used by `docker-compose.prod.yml`).
@@ -104,6 +106,112 @@ function listSqlMigrations() {
   }
 
   return files;
+}
+
+/** Ledger tables from 008 on. A migration missing here still runs in full; it is just not checked. */
+const LEDGER_TABLES = {
+  '014_scoped_permissions.sql': [
+    'public.scoped_permissions',
+    'public.scoped_permission_events',
+    'public.permission_deliveries',
+    'public.permission_delivery_events',
+  ],
+  '015_scoped_permission_event_seq.sql': [
+    'public.scoped_permission_events',
+    'public.permission_delivery_events',
+  ],
+  '016_unmatched_bank_outflows.sql': ['public.unmatched_bank_outflows'],
+  '017_approval_version_binding.sql': [
+    'public.payees',
+    'public.payee_accounts',
+    'public.payee_account_events',
+    'public.approval_step_up_challenges',
+    'public.approval_bindings',
+    'public.approval_binding_events',
+  ],
+  '018_batch_revalidation_and_receipts.sql': [
+    'public.payment_batch_receipts',
+    'public.payment_batch_lifecycle_events',
+    'public.payment_batch_alerts',
+    'public.payment_batch_proposals',
+    'public.payment_batch_proposal_events',
+  ],
+  '019_batch_bank_reconciliation.sql': [
+    'public.source_snapshots',
+    'public.bank_statement_movements',
+    'public.reconciliation_allocations',
+    'public.reconciliation_runs',
+  ],
+  '020_multicompany_firm_isolation.sql': [
+    'public.entity_invitations',
+    'public.entity_invitation_events',
+    'public.routine_templates',
+    'public.entity_sync_heartbeats',
+    'public.external_notice_dispatches',
+  ],
+};
+
+const TENANT_CHECK =
+  '((tenant_id = app_current_tenant_id()) AND (legal_entity_id = app_current_legal_entity_id())';
+
+const SOURCE_SNAPSHOTS_CURRENCY_CHECK = "CHECK ((currency ~ '^[A-Z]{2,5}$'::text))";
+
+/** Fails closed: `IF NOT EXISTS` keeps whatever was already there, even a policy open to everyone. */
+async function assertLedgerSafeguards(client, filename) {
+  const tables = LEDGER_TABLES[filename];
+  if (!tables) return;
+
+  if (filename === '019_batch_bank_reconciliation.sql') {
+    const { rows: checks } = await client.query(
+      `SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'public.source_snapshots'::regclass
+          AND conname = 'source_snapshots_currency_check'
+          AND contype = 'c'
+          AND convalidated
+          AND pg_get_constraintdef(oid) = $1`,
+      [SOURCE_SNAPSHOTS_CURRENCY_CHECK],
+    );
+    if (checks.length === 0) {
+      throw new Error(
+        `[db:migrate] UNSAFE TABLE public.source_snapshots: check its currency constraint.\n` +
+          `  Refusing to continue (fail-closed). Compare it with packages/db/sql/${filename}, whose SQL can be run again.`,
+      );
+    }
+  }
+
+  for (const table of tables) {
+    const { rows } = await client.query(
+      `SELECT c.relrowsecurity AS enabled, c.relforcerowsecurity AS forced,
+              has_table_privilege('app_runtime', c.oid, 'SELECT')
+                AND has_table_privilege('app_runtime', c.oid, 'INSERT')
+                AND NOT has_table_privilege('app_runtime', c.oid, 'DELETE, TRUNCATE, TRIGGER')
+                AND NOT has_any_column_privilege('app_runtime', c.oid, 'UPDATE, REFERENCES') AS append_only,
+              (SELECT count(*) = 1 AND bool_and(
+                        p.permissive = 'PERMISSIVE' AND p.roles = '{app_runtime}' AND p.cmd = 'ALL'
+                        AND p.qual = $2 || ')'
+                        AND (p.with_check = $2 || ')' OR starts_with(p.with_check, $2 || ' AND ')))
+                 FROM pg_policies p
+                WHERE p.schemaname = n.nspname AND p.tablename = c.relname
+                  -- From 001. This role can only read a few columns, never financial payloads.
+                  AND NOT (c.relname = 'source_snapshots' AND p.policyname = 'source_snapshots_dispatcher_read' AND p.roles = '{dispatcher_role}' AND p.cmd = 'SELECT')) AS tenant_policy
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE c.oid = to_regclass($1)`,
+      [table, TENANT_CHECK],
+    );
+    const found = rows[0] ?? {};
+    const missing = [
+      found.enabled ? null : 'row security',
+      found.forced ? null : 'forced row security',
+      found.tenant_policy ? null : 'tenant policy',
+      found.append_only ? null : 'append-only grants',
+    ].filter((name) => name !== null);
+    if (missing.length > 0) {
+      throw new Error(
+        `[db:migrate] UNSAFE TABLE ${table}: check its ${missing.join(', ')}.\n` +
+          `  Refusing to continue (fail-closed). Compare it with packages/db/sql/${filename}, whose SQL can be run again.`,
+      );
+    }
+  }
 }
 
 /**
@@ -373,6 +481,7 @@ async function main() {
               '  Refusing to continue (fail-closed). Never edit an already-applied migration; create a new migration SQL file (e.g. YYYYMMDDHHMMSS_slug.sql) instead.',
           );
         }
+        await assertLedgerSafeguards(client, filename);
         skippedCount += 1;
         console.log(`[db:migrate] skip     ${filename} (${digest.slice(0, 12)})`);
         continue;
@@ -403,6 +512,7 @@ async function main() {
       await client.query('BEGIN');
       try {
         await client.query(sql);
+        await assertLedgerSafeguards(client, filename);
         await client.query(
           'INSERT INTO schema_migrations (filename, sha256) VALUES ($1, $2)',
           [filename, digest],

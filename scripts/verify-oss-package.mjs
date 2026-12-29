@@ -31,6 +31,15 @@ assert.equal(
   true,
   `Distribution content allowlist failed: ${JSON.stringify(inspection.violations)}`,
 );
+// Ensure checksums.sha256 contains only real disk paths compatible with `sha256sum -c`.
+assert.ok(
+  inspection.files.every((f) => !f.path.startsWith('runtime-dep:')),
+  'checksums.sha256 must not include synthetic runtime-dep: prefixes',
+);
+assert.ok(
+  inspection.runtimeDeps.length > 0,
+  'Expected hashed runtime dependencies in runtime-deps.sha256',
+);
 
 const { sbom, lockfileSha256 } = generateCycloneDxSbom({
   repoRoot,

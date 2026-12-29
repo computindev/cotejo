@@ -119,6 +119,7 @@ export const SemaforoResponseSchema = z.object({
   }),
   totalFiltered: z.number(),
   items: z.array(SemaforoItemSchema),
+  suppliers: z.array(z.object({ rut: z.string(), name: z.string() })).optional(),
 });
 export type SemaforoResponse = z.infer<typeof SemaforoResponseSchema>;
 

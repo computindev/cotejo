@@ -300,34 +300,160 @@ export function revokeEntityInvitationApi(input: {
   );
 }
 
-export function previewLocalApprovalApi(input: { obligationId: string }) {
+export const ApprovalSnapshotCompanySchema = z.object({
+  tenantId: z.string(),
+  legalEntityId: z.string(),
+  legalName: z.string(),
+  entityRut: z.string(),
+});
+
+export const ApprovalSnapshotDocumentSchema = z.object({
+  obligationId: z.string(),
+  issuerRut: z.string(),
+  folio: z.string(),
+  documentType: z.string(),
+  grossAmountClp: z.number(),
+  creditNoteDeductionClp: z.number(),
+  netPayableClp: z.number(),
+  expectedAssessmentId: z.string().nullable(),
+});
+
+export const ApprovalSnapshotPayeeSchema = z.object({
+  payeeId: z.string(),
+  issuerRut: z.string(),
+  legalName: z.string(),
+  provenanceSource: z.string(),
+  provenanceRef: z.string(),
+});
+
+export const ApprovalSnapshotAccountSchema = z.object({
+  accountId: z.string(),
+  accountSeq: z.number(),
+  bankCode: z.string(),
+  accountType: z.enum(['checking', 'sight', 'savings']),
+  accountLast4: z.string().regex(/^[0-9]{4}$/),
+  accountFingerprintSha256: z.string(),
+  currency: z.literal('CLP'),
+  status: z.enum(['pending_verification', 'verified', 'revoked', 'superseded']),
+  provenanceSource: z.string(),
+  provenanceRef: z.string(),
+  proposedByActorId: z.string(),
+  verificationChannel: z.string().nullable(),
+  verificationRef: z.string().nullable(),
+  verifiedByActorId: z.string().nullable(),
+  verifiedValidUntil: z.string().nullable(),
+});
+export type ApprovalSnapshotAccount = z.infer<typeof ApprovalSnapshotAccountSchema>;
+
+export const ApprovalSnapshotEvidenceSchema = z.object({
+  cessionAssessmentId: z.string().nullable(),
+  cessionResult: z.string().nullable(),
+  cessionReasonCode: z.string().nullable(),
+  cessionCleanValidUntil: z.string().nullable(),
+  evidenceDigestSha256: z.string(),
+});
+
+export const ApprovalRevisionSnapshotSchema = z.object({
+  company: ApprovalSnapshotCompanySchema,
+  documents: z.array(ApprovalSnapshotDocumentSchema).min(1),
+  currency: z.literal('CLP'),
+  totalNetAmountClp: z.number(),
+  payee: ApprovalSnapshotPayeeSchema.nullable(),
+  destinationAccount: ApprovalSnapshotAccountSchema.nullable(),
+  evidence: ApprovalSnapshotEvidenceSchema,
+  validUntil: z.string().nullable(),
+});
+export type ApprovalRevisionSnapshot = z.infer<typeof ApprovalRevisionSnapshotSchema>;
+
+export const ApprovalPreviewResponseSchema = z.object({
+  binding: z.literal(false),
+  canConfirm: z.boolean(),
+  approvable: z.boolean(),
+  revisionId: z.string(),
+  evaluatedAt: z.string(),
+  blockers: z.array(z.string()),
+  snapshot: ApprovalRevisionSnapshotSchema,
+});
+export type ApprovalPreviewResponse = z.infer<typeof ApprovalPreviewResponseSchema>;
+
+export const StepUpChallengeResponseSchema = z.object({
+  challengeId: z.string(),
+  actorId: z.string(),
+  revisionId: z.string(),
+  authMethod: z.string(),
+  authenticatedAt: z.string(),
+  expiresAt: z.string(),
+});
+export type StepUpChallengeResponse = z.infer<typeof StepUpChallengeResponseSchema>;
+
+export const ApprovalConfirmResponseSchema = z.object({
+  id: z.string(),
+  decisionId: z.string(),
+  obligationId: z.string(),
+  expectedAssessmentId: z.string(),
+  revisionId: z.string(),
+  currency: z.literal('CLP'),
+  netAmountClp: z.number(),
+  payeeId: z.string(),
+  accountId: z.string(),
+  stepUpChallengeId: z.string(),
+  stepUpAuthMethod: z.string(),
+  actorId: z.string(),
+  actorRole: z.string(),
+  status: z.string(),
+  validUntil: z.string(),
+  recordedAt: z.string(),
+  snapshot: ApprovalRevisionSnapshotSchema,
+});
+export type ApprovalConfirmResponse = z.infer<typeof ApprovalConfirmResponseSchema>;
+
+export function previewLocalApprovalApi(input: {
+  obligationId: string;
+}): Promise<ApprovalPreviewResponse> {
   return postJson(
     '/api/approvals/preview',
     { obligationId: input.obligationId },
-    z.object({
-      canConfirm: z.boolean(),
-      approvable: z.boolean(),
-      revisionId: z.string(),
-      blockers: z.array(z.string()),
-    }),
+    ApprovalPreviewResponseSchema,
   );
 }
 
 export function issueLocalStepUpApi(input: {
   revisionId: string;
   reauthProof: string;
-}) {
+  ttlSeconds?: number;
+}): Promise<StepUpChallengeResponse> {
   return postJson(
     '/api/approvals/step-up',
     {
       revisionId: input.revisionId,
       authMethod: 'reauth_password',
       reauthProof: input.reauthProof,
+      ...(input.ttlSeconds !== undefined ? { ttlSeconds: input.ttlSeconds } : {}),
     },
-    z.object({
-      challengeId: z.string(),
-      revisionId: z.string(),
-      expiresAt: z.string(),
-    }),
+    StepUpChallengeResponseSchema,
+  );
+}
+
+export function confirmLocalApprovalApi(input: {
+  obligationId: string;
+  expectedAssessmentId: string;
+  expectedRevisionId: string;
+  accountId?: string;
+  stepUpChallengeId: string;
+  idempotencyKey: string;
+  rationale: string;
+}): Promise<ApprovalConfirmResponse> {
+  return postJson(
+    '/api/approvals/confirm',
+    {
+      obligationId: input.obligationId,
+      expectedAssessmentId: input.expectedAssessmentId,
+      expectedRevisionId: input.expectedRevisionId,
+      ...(input.accountId ? { accountId: input.accountId } : {}),
+      stepUpChallengeId: input.stepUpChallengeId,
+      idempotencyKey: input.idempotencyKey,
+      rationale: input.rationale,
+    },
+    ApprovalConfirmResponseSchema,
   );
 }

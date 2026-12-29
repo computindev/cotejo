@@ -152,6 +152,7 @@ const IngestRpetcBodySchema = z.object({
   status: z.enum(['complete', 'partial', 'failed']).default('complete'),
   validForHours: z.number().positive().max(168).default(24),
   downloadedAt: z.string().datetime({ offset: true }).optional(),
+  attestFreshDownload: z.boolean().default(false),
 });
 
 const IngestBankStatementBodySchema = z.object({
@@ -570,6 +571,7 @@ export function createCotejoApp(options: CreateServerOptions) {
       effectiveAt: downloadTime.downloadedAt,
       validUntil,
       recordedBy: session.actorId,
+      attestFreshDownload: body.data.attestFreshDownload,
     });
 
     return c.json({

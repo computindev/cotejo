@@ -711,6 +711,10 @@ export function parseBankStatementCsv(
     }
   }
 
+  if (transactions.length === 0 && warnings.length === 0) {
+    warnings.push('Bank statement CSV has no transaction rows');
+  }
+
   return {
     format: 'csv',
     transactions,

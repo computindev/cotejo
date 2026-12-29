@@ -79,11 +79,19 @@ export interface RecordRpetcBatchAtomicInput {
    * transaction so no invoice keeps a stale green verdict while new RPETC evidence is applied.
    */
   reevaluateAll?: boolean;
+  /**
+   * When false (default for programmatic API calls), re-importing identical `payloadSha256`
+   * bytes that were already recorded with an earlier `effectiveAt` downgrades `complete` -> `partial`
+   * so re-uploading an old file can never renew validity.
+   */
+  attestFreshDownload?: boolean;
 }
 
 export interface RecordRpetcBatchAtomicResult {
   snapshotId: string;
   recordedAt: Date;
+  effectiveStatus: SourceCoverageStatus;
+  reimportedFromEffectiveAt?: Date;
   matchedCount: number;
   unmatchedCount: number;
   matchedObligationIds: string[];
@@ -374,6 +382,25 @@ export async function recordRpetcBatchAtomic(
       const snapshotId = input.snapshotId ?? crypto.randomUUID();
       const recordedAt = await dbNow(client);
 
+      let effectiveStatus: SourceCoverageStatus = input.status;
+      let reimportedFromEffectiveAt: Date | undefined;
+      if (effectiveStatus === 'complete' && !input.attestFreshDownload) {
+        const priorRes = await client.query<{ effective_at: Date }>(
+          `SELECT effective_at
+             FROM source_snapshots
+            WHERE source = 'sii_rpetc'
+              AND payload_sha256 = $1
+              AND effective_at < $2
+            ORDER BY effective_at ASC
+            LIMIT 1`,
+          [input.payloadSha256, input.effectiveAt],
+        );
+        if (priorRes.rows[0]) {
+          effectiveStatus = 'partial';
+          reimportedFromEffectiveAt = priorRes.rows[0].effective_at;
+        }
+      }
+
       await client.query(
         `INSERT INTO source_snapshots
           (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key, recorded_by)
@@ -382,7 +409,7 @@ export async function recordRpetcBatchAtomic(
           scope.tenantId,
           scope.legalEntityId,
           snapshotId,
-          input.status,
+          effectiveStatus,
           input.effectiveAt,
           recordedAt,
           input.validUntil,
@@ -745,6 +772,8 @@ export async function recordRpetcBatchAtomic(
       return {
         snapshotId,
         recordedAt,
+        effectiveStatus,
+        ...(reimportedFromEffectiveAt ? { reimportedFromEffectiveAt } : {}),
         matchedCount: matchedObligationIds.length,
         unmatchedCount: unmatchedCessionIds.length,
         matchedObligationIds,

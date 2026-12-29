@@ -3989,6 +3989,91 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     });
     expect(props2).toHaveLength(0);
   });
+
+  it('preserves proposed no-debit grouped batch return markers across allocation rebuilds so a second rejection notice is held for review (PR #70 Codex P1)', () => {
+    const oblA = makeObligation({ id: 'obl-c70-a', folio: '9961', issuerRut: '76111222-8', amountClp: 40_000, issuedAt: T0 });
+    const oblB = makeObligation({ id: 'obl-c70-b', folio: '9962', issuerRut: '76111222-8', amountClp: 60_000, issuedAt: T0 });
+    const oblOther = makeObligation({ id: 'obl-c70-other', folio: '9963', issuerRut: '77111222-6', amountClp: 50_000, issuedAt: T0 });
+    const batchAB: ExportedBatchForReconciliation = {
+      batchId: 'batch-c70-ab',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-c70-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-c70-b', netAmountClp: 60_000 },
+      ],
+    };
+
+    const movOther = makeMovement({
+      id: 'mov-c70-other',
+      amountClp: 50_000,
+      counterpartyRut: '77111222-6',
+      referenceFolio: '9963',
+      description: 'TEF Factura 9963',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movRej1 = makeMovement({
+      id: 'mov-c70-rej-1',
+      direction: 'inflow',
+      movementKind: 'bank_rejection_notice',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Rechazo nomina bancaria 1',
+      postedAt: T1,
+      recordedAt: T3,
+    });
+    const movRej2 = makeMovement({
+      id: 'mov-c70-rej-2',
+      direction: 'inflow',
+      movementKind: 'bank_rejection_notice',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Rechazo nomina bancaria 2',
+      postedAt: T2,
+      recordedAt: T3,
+    });
+
+    const otherAlloc = toPersisted(
+      matchStatementMovementsToBatchesAndObligations({
+        obligations: [oblA, oblB, oblOther],
+        creditNotes: [],
+        exportedBatches: [batchAB],
+        existingAllocations: [],
+        newMovements: [movOther],
+      }),
+      T1,
+    );
+
+    // Pass 1 with an unrelated re-imported payment present (triggers allocation rebuilds):
+    // movRej1 confirms against batchAB, and movRej2 MUST be held (NOT auto-confirmed!).
+    const props1 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblOther],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      existingAllocations: otherAlloc,
+      newMovements: [movOther, movRej1, movRej2],
+    });
+    const rej1Props = props1.filter((p) => p.movementId === 'mov-c70-rej-1');
+    const rej2Props = props1.filter((p) => p.movementId === 'mov-c70-rej-2');
+    expect(rej1Props).toHaveLength(2);
+    expect(rej1Props.every((p) => p.allocationKind === 'confirmed_rejection')).toBe(true);
+    expect(rej2Props).toHaveLength(1);
+    expect(rej2Props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(rej2Props[0]!.candidateObligationIds).toEqual(['obl-c70-a', 'obl-c70-b']);
+
+    // Pass 2 re-import stays at strict fixed point (0 new proposals).
+    const allAllocs = [...otherAlloc, ...toPersisted(props1, T3).map((a, i) => ({ ...a, id: `c70-${i}` }))];
+    const props2 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblOther],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      existingAllocations: allAllocs,
+      newMovements: [movOther, movRej1, movRej2],
+    });
+    expect(props2).toHaveLength(0);
+  });
 });
 
 describe('Property-based invariants for batch-reconciliation (fast-check)', () => {

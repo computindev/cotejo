@@ -542,6 +542,46 @@ export function createMatcherContext(input: MatchBatchMovementsInput): MatcherCo
       registerGroupedPaymentMovement(movId, g.postedAtMs, g.items);
     }
     refreshGroupedReturnStates();
+
+    // Preserve returned-batch markers for exported multi-item batches whose debit splits have
+    // not arrived yet (e.g. a no-debit grouped batch rejection proposed earlier in the same run
+    // before an allocation-state rebuild). Once payment splits exist for the batch,
+    // `refreshGroupedReturnStates` owns the batch's return status so retries clear it accurately.
+    const reversedByBatchAndObl = new Map<string, Map<string, number>>();
+    const accumulateBatchReversal = (alloc: RunningAlloc, obligationId: string): void => {
+      if (!alloc.batchId) return;
+      const isReversal =
+        alloc.allocationKind === 'refund_return' ||
+        alloc.allocationKind === 'confirmed_rejection' ||
+        (alloc.allocationKind === 'human_resolution' &&
+          (alloc.resolutionType === 'assign_refund' ||
+            alloc.resolutionType === 'confirm_rejection'));
+      if (!isReversal) return;
+      let perObl = reversedByBatchAndObl.get(alloc.batchId);
+      if (!perObl) {
+        perObl = new Map<string, number>();
+        reversedByBatchAndObl.set(alloc.batchId, perObl);
+      }
+      perObl.set(obligationId, (perObl.get(obligationId) ?? 0) + alloc.allocatedAmountClp);
+    };
+    for (const { alloc, rawAlloc } of entries) {
+      if (rawAlloc.obligationId) accumulateBatchReversal(alloc, rawAlloc.obligationId);
+    }
+    for (const p of extraProposed) {
+      const oblId = proposedOblIdByAllocId.get(p.alloc.id);
+      if (oblId) accumulateBatchReversal(p.alloc, oblId);
+    }
+    for (const batch of sortedBatches) {
+      if (batch.items.length < 2 || splitAllocsByBatch.has(batch.batchId)) continue;
+      const perObl = reversedByBatchAndObl.get(batch.batchId);
+      if (!perObl) continue;
+      const allItemsReturned = batch.items.every(
+        (item) => (perObl.get(item.obligationId) ?? 0) >= item.netAmountClp - toleranceClp,
+      );
+      if (allItemsReturned) {
+        returnedBatchIds.add(batch.batchId);
+      }
+    }
   };
 
   // Initialize upfront state for the fast path (Pass 1 / no re-imported allocations).

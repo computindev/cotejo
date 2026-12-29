@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import fc from 'fast-check';
-import {
-  DEFAULT_MAX_SNAPSHOT_AGE_MS,
-  evaluateCessionControl,
-} from './evaluate-cession.js';
+import { evaluateCessionControl } from './evaluate-cession.js';
+import { DEFAULT_MAX_SNAPSHOT_AGE_MS } from './rpetc-coverage.js';
 import type {
   CessionEvidence,
   Obligation,
@@ -15,6 +13,12 @@ const T0 = new Date('2026-11-01T10:00:00Z');
 const T1 = new Date('2026-11-02T10:00:00Z');
 const T1_VALID_UNTIL = new Date('2026-11-03T10:00:00Z');
 const T2 = new Date('2026-11-02T14:00:00Z');
+
+/** Dates covered by the test files: wide enough for every invoice here. */
+const WINDOW = {
+  windowStart: new Date('2020-01-01T00:00:00Z'),
+  windowEnd: new Date('2100-01-01T00:00:00Z'),
+};
 
 const baseObligation: Obligation = {
   id: 'obl-1',
@@ -68,6 +72,7 @@ describe('Feature 1: Bitemporal Cession Control & Coverage Truth (BDD)', () => {
       id: 'snap-stale',
       source: 'sii_rpetc',
       status: 'complete',
+      ...WINDOW,
       effectiveAt: T0,
       recordedAt: T0,
       validUntil: new Date('2026-11-01T18:00:00Z'),
@@ -90,6 +95,7 @@ describe('Feature 1: Bitemporal Cession Control & Coverage Truth (BDD)', () => {
       id: 'snap-t1',
       source: 'sii_rpetc',
       status: 'complete',
+      ...WINDOW,
       effectiveAt: T1,
       recordedAt: T1,
       validUntil: T1_VALID_UNTIL,
@@ -119,6 +125,7 @@ describe('Feature 1: Bitemporal Cession Control & Coverage Truth (BDD)', () => {
       id: 'snap-t2',
       source: 'sii_rpetc',
       status: 'complete',
+      ...WINDOW,
       effectiveAt: T2,
       recordedAt: T2,
       validUntil: new Date('2026-11-03T14:00:00Z'),
@@ -229,6 +236,7 @@ describe('Property-based Formal Invariants (fast-check)', () => {
               id: s.id,
               source: 'sii_rpetc',
               status: s.status,
+              ...WINDOW,
               effectiveAt: rec,
               recordedAt: rec,
               validUntil: new Date(rec.getTime() + s.validDurationMs),
@@ -269,7 +277,10 @@ describe('Property-based Formal Invariants (fast-check)', () => {
           if (res.result === 'clean') {
             expect(visibleCessions.length).toBe(0);
             expect(res.cleanValidUntil).not.toBeNull();
-            const latest = visibleSnapshots[0]!;
+            // Expired complete files are skipped; an incomplete one never is.
+            const latest = visibleSnapshots.find((s) => res.snapshotIds.includes(s.id))!;
+            const newer = visibleSnapshots.slice(0, visibleSnapshots.indexOf(latest));
+            expect(newer.every((s) => s.status === 'complete')).toBe(true);
             expect(latest.status).toBe('complete');
             expect(latest.validUntil.getTime()).toBeGreaterThanOrEqual(evalMs);
             expect(evalMs - latest.recordedAt.getTime()).toBeLessThanOrEqual(

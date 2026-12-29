@@ -108,7 +108,7 @@ const RUT_PROV_CORDILLERA = makeValidRut('77234567');
 const RUT_PROV_PACIFICO = makeValidRut('77890123');
 const RUT_FACTORING_AUSTRAL = makeValidRut('96888777');
 
-const SNAPSHOT_HASH_LOGISTICA_COMPLETE = 'seed:sii_rpetc:andino_logistica:complete:v1';
+const SNAPSHOT_HASH_LOGISTICA_COMPLETE = 'seed:sii_rpetc:andino_logistica:complete:v3';
 const SNAPSHOT_HASH_LOGISTICA_RCV_COMPLETE = 'seed:sii_rcv:andino_logistica:complete:v1';
 const SNAPSHOT_HASH_LOGISTICA_BANK_COMPLETE = 'seed:bank_feed:andino_logistica:complete:v1';
 const SNAPSHOT_HASH_INMOBILIARIA_PARTIAL = 'seed:sii_rpetc:andino_inmobiliaria:partial:v1';
@@ -298,6 +298,8 @@ async function main() {
       },
     );
 
+    // Greens must rest on the snapshot of this run, not on one that is gone or undated.
+    const snapshotIsNew = !completeSnapshotId;
     if (!completeSnapshotId) {
       const now = new Date();
       const validUntil = new Date(now.getTime() + 24 * 60 * 60 * 1000);
@@ -307,6 +309,8 @@ async function main() {
         effectiveAt: now,
         validUntil,
         payloadSha256: SNAPSHOT_HASH_LOGISTICA_COMPLETE,
+        windowStart: new Date('2026-11-01T00:00:00Z'),
+        windowEnd: validUntil,
       });
       completeSnapshotId = snap.id;
       stats.created += 1;
@@ -714,7 +718,7 @@ async function main() {
       const cleanUntil = pack?.assessments
         .filter((a) => a.controlKey === 'cl.sii.rpetc_cession')
         .at(-1)?.cleanValidUntil;
-      if (!cleanUntil || new Date(cleanUntil).getTime() < Date.now() + 60 * 60 * 1000) {
+      if (snapshotIsNew || !cleanUntil || new Date(cleanUntil).getTime() < Date.now() + 60 * 60 * 1000) {
         await evaluateAndPersistCession(runtimePool, scopeLogistica, obligationId);
         stats.created += 1;
       } else {

@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { createPool } from '@cotejo/db';
 import { createCotejoApp } from '../src/app.js';
+import { BUYER_RUT, siiCessionsTxt } from './sii-fixtures.js';
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -43,6 +44,11 @@ describe('Cotejo Control #4 Ley 19.983 Claim Window E2E + MCP Integration (PG17 
       `INSERT INTO legal_entities (tenant_id, id, legal_name, country_code)
        VALUES ($1, $2, 'Cotejo ClaimWin E2E SpA', 'CL')`,
       [tenantId, legalEntityId],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+      [tenantId, legalEntityId, crypto.randomUUID(), BUYER_RUT],
     );
 
     app = createCotejoApp({
@@ -207,14 +213,18 @@ describe('Cotejo Control #4 Ley 19.983 Claim Window E2E + MCP Integration (PG17 
     });
 
     // 3. Ingest RPETC cession on Folio 7103 AND link DTE 61 Folio 67103 -> Folio 7103
-    const rpetcCsv = [
-      'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion',
-      '76.555.444-3;33;7103;96.888.777-K;Factoring Austral S.A.;2026-11-05',
-    ].join('\n');
+    const rpetcCsv = siiCessionsTxt([
+      { issuerRut: '76555444-3', folio: '7103', cessionaire: 'Factoring Austral S.A.', cededOn: '2026-11-05' },
+    ]);
     const rpetcRes = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ format: 'csv', content: rpetcCsv, status: 'complete' }),
+      body: JSON.stringify({
+        format: 'csv',
+        content: rpetcCsv,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      }),
     });
     expect(rpetcRes.status).toBe(200);
 

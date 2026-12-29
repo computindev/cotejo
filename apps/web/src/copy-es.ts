@@ -1,5 +1,5 @@
 import { ApiError, type DecisionAction } from './api';
-import type { ReadinessLight, ReadinessState } from './cockpit-api';
+import type { Coverage, ReadinessLight, ReadinessState, RpetcPeriod } from './cockpit-api';
 
 /** Single es-CL dictionary: raw enums and error codes never reach the main screens. */
 
@@ -19,7 +19,7 @@ export const STATE_COPY: Record<ReadinessState, { label: string; explain: string
     label: 'Nota de crédito en conflicto',
     explain: 'La nota de crédito es posterior a la cesión y no se puede descontar al factoring.',
   },
-  sin_verificar: { label: 'Falta verificar', explain: 'Sube un archivo de cesiones del SII al día.' },
+  sin_verificar: { label: 'Falta verificar', explain: 'Faltan archivos de cesiones del SII. En Cargar archivos verás qué meses pedir.' },
   vence_pronto: { label: 'Verificación por vencer', explain: 'La revisión de cesiones vence en menos de 2 horas.' },
   pago_parcial: { label: 'Pago parcial', explain: 'La cartola muestra un pago por menos del total.' },
   retenida: { label: 'Retenida', explain: 'La retuvo una persona o el plazo de reclamo del SII.' },
@@ -71,6 +71,10 @@ const BLOCK_REASON_COPY: readonly [prefix: string, label: string][] = [
   ['DUPLICATE_OBLIGATION_BLOCKED', 'Parece duplicada.'],
   ['CLAIM_WINDOW_BLOCKED', 'Tiene un conflicto con el plazo de reclamo o una nota de crédito.'],
   ['RECONCILIATION_BLOCKED', 'La cartola muestra un posible pago doble.'],
+  ['UNLINKED_CREDIT_NOTE', 'Hay una nota de crédito sin vincular de este proveedor.'],
+  ['AMBIGUOUS_BANK_PAYMENT', 'Hay un pago en la cartola que podría corresponder a esta factura.'],
+  ['RCV_SNAPSHOT_PARTIAL', 'El archivo de compras tiene filas que no se pudieron leer.'],
+  ['NET_PAYABLE_CHANGED', 'El monto neto por pagar cambió después de generar la nómina.'],
 ];
 
 export function describeBlockReason(reason: string): string {
@@ -86,6 +90,7 @@ const ERROR_COPY: Record<string, string> = {
   FORBIDDEN_ROLE: 'Tu rol no permite hacer esto. Pídeselo a alguien de finanzas.',
   STALE_ASSESSMENT_CAS: 'La información de esta factura cambió. Actualiza y revísala de nuevo.',
   APPROVAL_REQUIRES_FRESH_CLEAN: 'No se puede aprobar: falta una verificación de cesiones vigente.',
+  APPROVAL_BLOCKED: 'No se puede aprobar esta factura porque tiene una retención pendiente.',
   DRAFT_NOT_APPROVABLE: 'Esta factura ya no se puede aprobar. Revisa su estado.',
   DRAFT_ALREADY_USED: 'Este enlace ya fue respondido.',
   DRAFT_TOKEN_EXPIRED: 'Este enlace venció. Pide uno nuevo.',
@@ -96,6 +101,7 @@ const ERROR_COPY: Record<string, string> = {
   OBLIGATION_NOT_FOUND: 'No encontramos esta factura en la empresa activa.',
   PAYLOAD_TOO_LARGE: 'El archivo es muy grande. El máximo es 5 MB.',
   UPLOAD_PREVIEW_MISMATCH: 'El archivo cambió después de revisarlo. Selecciónalo de nuevo.',
+  UPLOAD_ENTITY_MISMATCH: 'Cambiaste de empresa después de revisar el archivo. Selecciónalo de nuevo en la empresa correcta.',
   UPLOAD_WRONG_ENTITY: 'Este archivo es de otra empresa. No se cargó nada.',
   UPLOAD_NOT_SUPPORTED: 'No podemos cargar este archivo.',
   RPETC_DOWNLOAD_TIME_REQUIRED: 'Indica cuándo descargaste el archivo del SII.',
@@ -123,6 +129,37 @@ export function formatWhen(iso: string): string {
     minute: '2-digit',
     hour12: false,
   });
+}
+
+/** `2026-11-30` -> `30-11-2026` */
+export function formatDay(day: string): string {
+  return day.split('-').reverse().join('-');
+}
+
+export interface SourceStatus {
+  ok: boolean;
+  text: string;
+}
+
+/** Cessions need one file per month, so their status depends on every needed month. */
+export function describeSource(
+  source: keyof Coverage,
+  coverage: Coverage,
+  rpetcPeriods: readonly RpetcPeriod[],
+): SourceStatus {
+  if (source === 'sii_rpetc' && rpetcPeriods.length > 0) {
+    const missing = rpetcPeriods.filter((p) => !p.covered).length;
+    if (missing > 0) {
+      return { ok: false, text: missing === 1 ? 'falta 1 mes' : `faltan ${missing} meses` };
+    }
+    const firstToExpire = rpetcPeriods.flatMap((p) => p.validUntil ?? []).sort()[0];
+    return { ok: true, text: firstToExpire ? `al día hasta ${formatWhen(firstToExpire)}` : 'al día' };
+  }
+  const snapshot = coverage[source];
+  if (!snapshot) return { ok: false, text: 'falta subir' };
+  if (snapshot.status !== 'complete') return { ok: false, text: 'incompleto' };
+  if (!snapshot.fresh) return { ok: false, text: 'vencido' };
+  return { ok: true, text: `al día hasta ${formatWhen(snapshot.validUntil)}` };
 }
 
 export function invoiceCount(n: number): string {

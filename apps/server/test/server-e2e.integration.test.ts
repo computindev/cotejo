@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { createPool } from '@cotejo/db';
 import { createCotejoApp } from '../src/app.js';
+import { BUYER_RUT, siiCessionsTxt } from './sii-fixtures.js';
 
 const ADMIN_URL =
   process.env.DATABASE_ADMIN_URL ??
@@ -33,6 +34,11 @@ describe('Cotejo Server + MCP Streamable HTTP End-to-End Integration (Postgres 1
       `INSERT INTO legal_entities (tenant_id, id, legal_name, country_code)
        VALUES ($1, $2, 'Cotejo E2E SpA', 'CL')`,
       [tenantId, legalEntityId],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+      [tenantId, legalEntityId, crypto.randomUUID(), BUYER_RUT],
     );
 
     app = createCotejoApp({
@@ -98,11 +104,16 @@ describe('Cotejo Server + MCP Streamable HTTP End-to-End Integration (Postgres 1
     const obligationId = rcvJson.results[0]!.obligationId;
 
     // 2. Upload empty complete RPETC snapshot -> obligation becomes clean
-    const cleanRpetc = 'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion\n';
+    const cleanRpetc = siiCessionsTxt();
     const rpetc1 = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ format: 'csv', content: cleanRpetc, status: 'complete' }),
+      body: JSON.stringify({
+        format: 'csv',
+        content: cleanRpetc,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      }),
     });
     expect(rpetc1.status).toBe(200);
 
@@ -155,7 +166,12 @@ describe('Cotejo Server + MCP Streamable HTTP End-to-End Integration (Postgres 1
     const rpetc2 = await app.request('/api/ingest/rpetc', {
       method: 'POST',
       headers: authHeaders,
-      body: JSON.stringify({ format: 'xml', content: lateXml, status: 'complete' }),
+      body: JSON.stringify({
+        format: 'xml',
+        content: lateXml,
+        status: 'complete',
+        downloadedAt: new Date().toISOString(),
+      }),
     });
     expect(rpetc2.status).toBe(200);
     const rpetc2Json = (await rpetc2.json()) as {

@@ -108,6 +108,8 @@ describe('PostgreSQL 17 Payment Batches Ledger (006) & O(1) Bulk Ingest (FORCE R
       await recordSourceSnapshot(runtimePool, sc, {
         source: 'sii_rpetc',
         status: 'complete',
+        windowStart: new Date('2026-01-01T00:00:00Z'),
+        windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
         effectiveAt: new Date(),
         validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
         payloadSha256: `sha256:rpetc-${sc.legalEntityId}`,
@@ -379,7 +381,7 @@ describe('PostgreSQL 17 Payment Batches Ledger (006) & O(1) Bulk Ingest (FORCE R
     await recordSourceSnapshot(runtimePool, scopeA2, {
       source: 'sii_rpetc',
       status: 'partial',
-      effectiveAt: new Date(),
+      effectiveAt: new Date(Date.now() - 72 * 60 * 60 * 1000),
       validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
       payloadSha256: 'sha256:rpetc-partial-a2',
     });
@@ -406,6 +408,8 @@ describe('PostgreSQL 17 Payment Batches Ledger (006) & O(1) Bulk Ingest (FORCE R
     await recordSourceSnapshot(runtimePool, scopeA2, {
       source: 'sii_rpetc',
       status: 'complete',
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
       effectiveAt: new Date(Date.now() - 48 * 60 * 60 * 1000),
       validUntil: new Date(Date.now() - 60 * 1000),
       payloadSha256: 'sha256:rpetc-expired-a2',
@@ -436,7 +440,9 @@ describe('PostgreSQL 17 Payment Batches Ledger (006) & O(1) Bulk Ingest (FORCE R
     // Record complete fresh RPETC snapshot with 1 pre-existing unmatched cession for folio 000050
     const rpetc = await recordRpetcBatchAtomic(runtimePool, scopeA3, {
       status: 'complete',
-      effectiveAt: new Date('2026-11-05T12:00:00Z'),
+      windowStart: new Date('2026-01-01T00:00:00Z'),
+      windowEnd: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      effectiveAt: new Date(),
       validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
       payloadSha256: 'sha256:rpetc-a3-fresh',
       cessions: [

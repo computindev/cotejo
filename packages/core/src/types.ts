@@ -28,6 +28,9 @@ export const SourceSnapshotSchema = z.object({
   effectiveAt: z.date(),
   recordedAt: z.date(),
   validUntil: z.date(),
+  /** Days the file covers, half-open [start, end), as UTC midnights. Null = unknown. */
+  windowStart: z.date().nullable().optional(),
+  windowEnd: z.date().nullable().optional(),
 });
 export type SourceSnapshot = z.infer<typeof SourceSnapshotSchema>;
 
@@ -77,6 +80,7 @@ export const CessionReasonCodeSchema = z.enum([
   'RPETC_SNAPSHOT_MISSING',
   'RPETC_SNAPSHOT_INCOMPLETE',
   'RPETC_SNAPSHOT_STALE',
+  'RPETC_PERIOD_NOT_COVERED',
   'NO_CESSION_WITH_COMPLETE_SNAPSHOT',
 ]);
 export type CessionReasonCode = z.infer<typeof CessionReasonCodeSchema>;

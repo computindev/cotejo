@@ -19,7 +19,7 @@
 - **And** no existe ningún vínculo `obligation_links(link_type='ceded_to')` con `recorded_at <= t1`
 - **When** el control `cl.rpetc_cession` evalúa la obligación en `t1`
 - **Then** el resultado DEBE ser `clean`
-- **And** `clean_valid_until` DEBE quedar fijado en `t1 + 24h`
+- **And** `clean_valid_until` DEBE ser el vencimiento del primer archivo usado que caduque, a lo más 24 h después de su descarga
 
 ### Scenario 1.3: Regla no aplicable devuelve `not_applicable`
 - **Given** una Nota de Crédito (DTE 61) o Factura Exenta sin plazo de reclamo afecto
@@ -193,9 +193,20 @@
 
 ### Scenario 8.1: Sin cesiones vigentes y atestiguadas, nada pasa a verde
 - **Given** una factura cargada desde el Registro de Compras
-- **When** se carga un archivo RPETC sin marcar la confirmación de que está completo
+- **When** se carga un archivo de cesiones sin marcar la confirmación de descarga
 - **Then** el snapshot DEBE guardarse como `partial` y la factura DEBE quedar en amarillo (`sin_verificar`)
 - **And** `validUntil` DEBE ser la hora de descarga + 24 h, nunca la hora de carga
+
+### Scenario 8.1.1: El verde exige cesiones desde la emisión hasta hoy
+- **Given** una factura emitida en noviembre y pagada a fines de diciembre
+- **When** solo se cargan las cesiones de diciembre
+- **Then** la factura DEBE quedar en amarillo con `RPETC_PERIOD_NOT_COVERED` y la pantalla DEBE nombrar el mes que falta
+- **And** al cargar noviembre DEBE pasar a verde y mostrar qué archivos la respaldan, sus fechas y quién los subió
+
+### Scenario 8.1.2: Un archivo de cesiones debe decir qué cubre
+- **Given** un archivo sin la línea `DATOS_CONSULTA`, o consultado como `CEDENTE` o `CESIONARIO`
+- **When** se intenta usar como evidencia
+- **Then** la pantalla DEBE rechazarlo y la API DEBE guardarlo a lo más como `partial`
 
 ### Scenario 8.2: Un archivo de otra empresa no escribe nada
 - **Given** un archivo cuyo RUT no es el de la empresa activa

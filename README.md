@@ -6,6 +6,8 @@ Cotejo inverts back-office financial verification: deterministic controls evalua
 
 Built **AX-First** ([docs/AX-FIRST-PRINCIPLES.md](docs/AX-FIRST-PRINCIPLES.md)): external AI agents (Claude, Gemini, Copilot, Codex) consume a strictly read-only + draft-proposal **Streamable HTTP MCP** surface (**12 tools**), while every binding decision requires authenticated human confirmation, compare-and-swap (`expectedAssessmentId`), and an immutable append-only audit trail.
 
+[Distribution profiles](docs/DISTRIBUTION-PROFILES.md): `self-hosted` keeps the offline file workflow. `limited-sync` shows local service status only; it sends nothing.
+
 ## 30-Second Local Demo (100% Local PostgreSQL 17 — Zero Cloud Dependencies)
 
 ```bash

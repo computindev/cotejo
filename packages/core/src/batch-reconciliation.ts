@@ -1101,6 +1101,32 @@ export function matchStatementMovementsToBatchesAndObligations(
         }
       }
 
+      // Compute any previously allocated (non-returned) supplier-grouped payments matching
+      // `(txRut, mov.amountClp)` within date window so BOTH Rule 2 (exported batch) and
+      // Rule 3/4 (single invoice / supplier subset) treat them as competing duplicate candidates.
+      const matchingPriorGroupsForRule2 = txRut
+        ? groupedPaymentMovements.filter(
+            (g) =>
+              !g.alreadyReturned &&
+              g.supplierRuts.size === 1 &&
+              g.supplierRuts.has(txRut) &&
+              Math.abs(g.totalAmountClp - mov.amountClp) <= toleranceClp &&
+              g.items.every((i) => {
+                const obl = oblById.get(i.obligationId);
+                return Boolean(obl && isWithinDateWindow(mov.postedAt, obl.obligation.issuedAt));
+              }),
+          )
+        : [];
+      if (matchingPriorGroupsForRule2.length > 0) {
+        hasCompetingSupplierSubset = true;
+        competingSupplierSubsetIds = Array.from(
+          new Set([
+            ...competingSupplierSubsetIds,
+            ...matchingPriorGroupsForRule2.flatMap((g) => g.items.map((i) => i.obligationId)),
+          ]),
+        );
+      }
+
       if (
         batchCandidates.length === 1 &&
         hasExplicitGroupedEvidence &&
@@ -1165,8 +1191,20 @@ export function matchStatementMovementsToBatchesAndObligations(
       continue;
     }
 
-    // Rule 3: Exact net-payable (or exact remaining installment) amount + normalized RUT within date window
+    // Rule 3 & Rule 4: Exact net-payable / supplier-grouped matching within date window
     if (txRut) {
+      const matchingPriorSupplierGroups = groupedPaymentMovements.filter(
+        (g) =>
+          !g.alreadyReturned &&
+          g.supplierRuts.size === 1 &&
+          g.supplierRuts.has(txRut) &&
+          Math.abs(g.totalAmountClp - mov.amountClp) <= toleranceClp &&
+          g.items.every((i) => {
+            const obl = oblById.get(i.obligationId);
+            return Boolean(obl && isWithinDateWindow(mov.postedAt, obl.obligation.issuedAt));
+          }),
+      );
+
       const exactAmountCandidates = oblIndex.filter(
         (o) =>
           o.rut === txRut &&
@@ -1177,10 +1215,11 @@ export function matchStatementMovementsToBatchesAndObligations(
       if (exactAmountCandidates.length === 1) {
         const target = exactAmountCandidates[0]!;
         // Before asserting uniqueness on a single-invoice amount match (with NO folio),
-        // check whether ANY grouped subset (>= 2 open obligations for the same supplier,
-        // INCLUDING `target`'s own remaining balance if partially paid, e.g. A remaining 40 + B 60 = 100)
-        // also sums to `mov.amountClp`. If a competing grouped subset exists (or search
-        // truncation could hide one), route to `ambiguous_hold` rather than guessing!
+        // check BOTH:
+        //  (a) any previously allocated (non-returned) supplier-grouped payment of the same amount
+        //      (e.g. A=40 + B=60 already paid, C=100 open -> new 100 outflow could duplicate A+B!), AND
+        //  (b) any open grouped subset (>= 2 open obligations for the same supplier, INCLUDING
+        //      `target`'s own remaining balance if partially paid) summing to `mov.amountClp`.
         const allOpenSupplierObls = oblIndex
           .filter(
             (o) =>
@@ -1189,36 +1228,42 @@ export function matchStatementMovementsToBatchesAndObligations(
               isWithinDateWindow(mov.postedAt, o.obligation.issuedAt),
           )
           .map((o) => ({ obligationId: o.obligation.id, remainingClp: o.remainingClp }));
-        if (allOpenSupplierObls.length >= 2) {
-          const competingSubsets = findMatchingSubsets(
-            allOpenSupplierObls,
-            mov.amountClp,
-            toleranceClp,
+        const competingSubsets =
+          allOpenSupplierObls.length >= 2
+            ? findMatchingSubsets(allOpenSupplierObls, mov.amountClp, toleranceClp)
+            : { subsets: [], searchTruncated: false };
+        const allOpenTotal = allOpenSupplierObls.reduce((s, o) => s + o.remainingClp, 0);
+        const hasOpenSubsetConflict =
+          competingSubsets.subsets.length > 0 ||
+          (competingSubsets.searchTruncated && allOpenTotal >= mov.amountClp - toleranceClp);
+
+        if (matchingPriorSupplierGroups.length > 0 || hasOpenSubsetConflict) {
+          const openCompetingIds = competingSubsets.searchTruncated
+            ? allOpenSupplierObls.map((o) => o.obligationId)
+            : competingSubsets.subsets.flatMap((s) => s.map((i) => i.obligationId));
+          const priorGroupIds = matchingPriorSupplierGroups.flatMap((g) =>
+            g.items.map((i) => i.obligationId),
           );
-          const allOpenTotal = allOpenSupplierObls.reduce((s, o) => s + o.remainingClp, 0);
-          if (
-            competingSubsets.subsets.length > 0 ||
-            (competingSubsets.searchTruncated && allOpenTotal >= mov.amountClp - toleranceClp)
-          ) {
-            const competingIds = competingSubsets.searchTruncated
-              ? allOpenSupplierObls.map((o) => o.obligationId)
-              : competingSubsets.subsets.flatMap((s) => s.map((i) => i.obligationId));
-            const candIds = Array.from(new Set([target.obligation.id, ...competingIds])).sort();
-            proposals.push({
-              movementId: mov.id,
-              obligationId: null,
-              batchId: null,
-              allocationKind: 'ambiguous_hold',
-              matchRule: 'ambiguous_hold',
-              allocatedAmountClp: mov.amountClp,
-              candidateObligationIds: candIds,
-              ambiguityReason: 'MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT',
-              causeCode: competingSubsets.searchTruncated
-                ? 'SINGLE_OR_GROUPED_SUBSET_SEARCH_TRUNCATED_REQUIRES_HUMAN_REVIEW'
-                : 'SINGLE_AND_GROUPED_SUBSET_BOTH_MATCH_REQUIRES_HUMAN_REVIEW',
-            });
-            continue;
-          }
+          const candIds = Array.from(
+            new Set([target.obligation.id, ...priorGroupIds, ...openCompetingIds]),
+          ).sort();
+          proposals.push({
+            movementId: mov.id,
+            obligationId: null,
+            batchId: null,
+            allocationKind: 'ambiguous_hold',
+            matchRule: 'ambiguous_hold',
+            allocatedAmountClp: mov.amountClp,
+            candidateObligationIds: candIds,
+            ambiguityReason: 'MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT',
+            causeCode:
+              matchingPriorSupplierGroups.length > 0
+                ? 'POSSIBLE_DUPLICATE_SUPPLIER_GROUPED_PAYMENT_REQUIRES_HUMAN_REVIEW'
+                : competingSubsets.searchTruncated
+                  ? 'SINGLE_OR_GROUPED_SUBSET_SEARCH_TRUNCATED_REQUIRES_HUMAN_REVIEW'
+                  : 'SINGLE_AND_GROUPED_SUBSET_BOTH_MATCH_REQUIRES_HUMAN_REVIEW',
+          });
+          continue;
         }
         const prop: ProposedStatementAllocation = {
           movementId: mov.id,
@@ -1236,6 +1281,12 @@ export function matchStatementMovementsToBatchesAndObligations(
         continue;
       }
       if (exactAmountCandidates.length > 1) {
+        const candIds = Array.from(
+          new Set([
+            ...exactAmountCandidates.map((c) => c.obligation.id),
+            ...matchingPriorSupplierGroups.flatMap((g) => g.items.map((i) => i.obligationId)),
+          ]),
+        ).sort();
         proposals.push({
           movementId: mov.id,
           obligationId: null,
@@ -1243,7 +1294,7 @@ export function matchStatementMovementsToBatchesAndObligations(
           allocationKind: 'ambiguous_hold',
           matchRule: 'ambiguous_hold',
           allocatedAmountClp: mov.amountClp,
-          candidateObligationIds: exactAmountCandidates.map((c) => c.obligation.id),
+          candidateObligationIds: candIds,
           ambiguityReason: 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
           causeCode: 'AMBIGUOUS_AMOUNT_AND_RUT_REQUIRES_HUMAN_REVIEW',
         });
@@ -1251,18 +1302,6 @@ export function matchStatementMovementsToBatchesAndObligations(
       }
 
       // Rule 4: Supplier grouped payment (multiple open obligations for same RUT within date window summing to exact outflow amount)
-      const matchingPriorSupplierGroups = groupedPaymentMovements.filter(
-        (g) =>
-          !g.alreadyReturned &&
-          g.supplierRuts.size === 1 &&
-          g.supplierRuts.has(txRut) &&
-          Math.abs(g.totalAmountClp - mov.amountClp) <= toleranceClp &&
-          g.items.every((i) => {
-            const obl = oblById.get(i.obligationId);
-            return Boolean(obl && isWithinDateWindow(mov.postedAt, obl.obligation.issuedAt));
-          }),
-      );
-
       const openSupplierObls = oblIndex
         .filter(
           (o) =>

@@ -2053,4 +2053,56 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(retryProps.every((p) => p.allocationKind === 'grouped_payment_split')).toBe(true);
     expect(retryProps.every((p) => p.matchRule === 'unique_supplier_grouped_payment')).toBe(true);
   });
+
+  it('holds a 100-CLP outflow without folio when A=40+B=60 were already paid as a supplier-grouped payment and C=100 is open', () => {
+    // Regression for Codex P1: Rule 3 MUST check prior non-returned supplier-grouped payments
+    // before accepting a single-invoice match to C!
+    const oblA = makeObligation({ id: 'obl-pg-a', folio: '9801', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-pg-b', folio: '9802', issuerRut: '76111222-8', amountClp: 60_000 });
+    const oblC = makeObligation({ id: 'obl-pg-c', folio: '9803', issuerRut: '76111222-8', amountClp: 100_000 });
+
+    const movPayAB = makeMovement({
+      id: 'mov-pg-ab',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia consolidada inicial',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movSecond100 = makeMovement({
+      id: 'mov-pg-second',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin referencia',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    // Step 1: A + B paid via supplier-grouped outflow (before C arrived)
+    const payABProps = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movPayAB],
+    });
+    expect(payABProps).toHaveLength(2);
+    const persistedAB = toPersisted(payABProps, T1);
+
+    // Step 2: C=100 arrives, followed by another 100-CLP outflow without folio -> MUST hold [A, B, C]!
+    const secondProps = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: persistedAB,
+      newMovements: [movSecond100],
+      movementPostedAtById: new Map([['mov-pg-ab', T1]]),
+    });
+    expect(secondProps).toHaveLength(1);
+    expect(secondProps[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(secondProps[0]!.causeCode).toBe(
+      'POSSIBLE_DUPLICATE_SUPPLIER_GROUPED_PAYMENT_REQUIRES_HUMAN_REVIEW',
+    );
+    expect(secondProps[0]!.candidateObligationIds).toEqual(['obl-pg-a', 'obl-pg-b', 'obl-pg-c']);
+  });
 });

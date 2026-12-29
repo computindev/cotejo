@@ -9,6 +9,8 @@ export * from './evaluate-claim-window.js';
 export * from './derive-coverage.js';
 export * from './sync-status.js';
 export * from './m7-contracts.js';
+export * from './purchases-hold.js';
+export * from './purchases-coverage.js';
 export * from './payment-readiness.js';
 export * from './copilot-intents.js';
 export * from './scoped-permissions.js';

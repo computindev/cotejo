@@ -27,9 +27,14 @@ let originalT1Captured = false;
 let originalT1Result = 'none';
 let originalT1DecisionStatus = 'none';
 
+// Earliest deadline of the statements covering every day and account and of the purchases of every
+// month: both expire, can be voided, and gate an approval alike. 0 = one of them is not in place.
+let bankValidUntil = 0;
+
 let decisionStatus = 'none'; // 'none' | 'active' | 'superseded_by_recheck'
 let decisionAssessmentAt = 0;
 let decisionApprovedOnComplete = false;
+let decisionApprovedOnStatement = false;
 
 export const tick = () => {
   if (clock < 3) {
@@ -67,6 +72,19 @@ export const ingestCompleteSnapshotWithGap = () => {
     snapshotStatus = 'complete';
     snapshotValidUntil = clock + 1;
     snapshotCoversIssueDate = false;
+  }
+};
+
+export const ingestCoveringBankStatement = () => {
+  if (clock >= 1 && clock < 3) {
+    bankValidUntil = clock + 1;
+  }
+};
+
+/** Unconfirmed, incomplete, or one account behind: it voids the evidence for those days. */
+export const ingestPartialBankStatement = () => {
+  if (clock >= 1) {
+    bankValidUntil = 0;
   }
 };
 
@@ -126,11 +144,13 @@ export const approvePayment = () => {
     evaluatedSnapshotSeq === snapshotSeq &&
     decisionStatus === 'none' &&
     cleanValidUntil >= clock &&
+    bankValidUntil >= clock &&
     cessionRecordedAt === 0
   ) {
     decisionStatus = 'active';
     decisionAssessmentAt = assessmentRecordedAt;
     decisionApprovedOnComplete = lastAssessmentBackedByComplete;
+    decisionApprovedOnStatement = bankValidUntil > 0;
     if (clock === 1) {
       t1DecisionStatus = 'active';
     }
@@ -170,4 +190,4 @@ export const asOfT1MatchesOriginal = () =>
 
 export const activeDecisionRequiresCompleteFreshAssessment = () =>
   decisionStatus !== 'active' ||
-  (decisionAssessmentAt > 0 && decisionApprovedOnComplete);
+  (decisionAssessmentAt > 0 && decisionApprovedOnComplete && decisionApprovedOnStatement);

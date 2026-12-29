@@ -3,6 +3,7 @@ import fc from 'fast-check';
 import {
   DEFAULT_BANK_SNAPSHOT_MAX_AGE_MS,
   evaluateReconciliationControl,
+  findBankPaymentHolds,
   matchBankTransactionsToObligations,
   type BankTransactionInput,
   type CreditNoteAdjustment,
@@ -73,6 +74,250 @@ function makeCreditNote(
 }
 
 describe('Feature 6: Control #2 — Bank Reconciliation, Duplicate Payments & Partial Credit Notes (BDD)', () => {
+  it('only a sole exact allocation with one folio and supplier avoids review', () => {
+    const other = { ...baseObligation, id: 'other', folio: '1043', amountClp: 500_000 };
+    const exact = makeOutflow({ id: 'first', amountClp: 4_500_000 });
+    const check = (...bankTransactions: BankTransactionInput[]) => findBankPaymentHolds({
+      obligations: [baseObligation, other], asOfRecordedAt: T1, bankTransactions, companyRut: '76111222-8',
+    });
+    expect(check(exact).paymentReviews).toHaveLength(0);
+    expect(check({ ...exact, description: 'Pago factura 1042 RUT 76086428-5' }).paymentReviews).toHaveLength(0);
+    expect(check({ ...exact, ruts: [{ rut: '76111222-8', source: 'Rut origen' }, { rut: '76086428-5', source: 'texto' }] }).paymentReviews).toHaveLength(0);
+    for (const tx of [{ ...exact, description: 'Pago factura 1042 y 1043' }, { ...exact, referenceFolio: '1042 y 9999' },
+      { ...exact, amountClp: 4_499_999 }, { ...exact, counterpartyRut: '76111222-8' },
+      { ...exact, description: 'Factura 1042 76.543.210-3' }]) {
+      expect(check(tx).paymentReviews).toHaveLength(1);
+      expect(check(tx).held.has('other')).toBe(true);
+    }
+    expect(check(exact, { ...exact, id: 'second' }).paymentReviews).toHaveLength(2);
+  });
+
+  it('never promotes an old unproven bank number or a sender into an invoice reference or payee', () => {
+    const foreign = { ...baseObligation, id: 'foreign', issuerRut: '76543210-3', folio: '103' };
+    const tx = makeOutflow({ id: 'legacy', amountClp: 500000, description: 'TEF', folios: ['1042'] });
+    const input = { obligations: [baseObligation, foreign], asOfRecordedAt: T1, bankTransactions: [tx] };
+    expect(findBankPaymentHolds(input).held.has('foreign')).toBe(true);
+    expect(findBankPaymentHolds({ ...input, bankTransactions: [{ ...tx, amountClp: baseObligation.amountClp }] }).automaticPayments).toHaveLength(0);
+    const generic = { ...tx, matchedObligationId: null, invoiceFolios: [] };
+    expect(matchBankTransactionsToObligations({ ...input, bankTransactions: [generic] }).matches).toHaveLength(0);
+  });
+
+  it('the matcher withdraws a prior automatic link when a second DTE has the same folio', () => {
+    const second = { ...baseObligation, id: 'exempt', documentType: 'dte_34' as const };
+    const tx = makeOutflow({ id: 'prior', amountClp: baseObligation.amountClp });
+    const batch = matchBankTransactionsToObligations({ obligations: [baseObligation, second], asOfRecordedAt: T1, bankTransactions: [tx] });
+    expect(batch.matches).toEqual([]);
+    expect(batch.ambiguous).toMatchObject([{ candidateObligationIds: ['exempt', 'obl-1042'] }]);
+  });
+
+  it('emits an ambiguity entry when a single exact-amount candidate is blocked by a folio collision (different amounts)', () => {
+    const exempt = {
+      ...baseObligation,
+      id: 'exempt-diff-amount',
+      documentType: 'dte_34' as const,
+      amountClp: 2_000_000,
+    };
+    const tx = makeOutflow({
+      id: 'tx-amount-only',
+      amountClp: baseObligation.amountClp,
+      matchedObligationId: null,
+      referenceFolio: null,
+      description: 'TEF pago proveedor sin folio',
+    });
+    const batch = matchBankTransactionsToObligations({
+      obligations: [baseObligation, exempt],
+      asOfRecordedAt: T1,
+      bankTransactions: [tx],
+    });
+    expect(batch.matches).toEqual([]);
+    expect(batch.unmatchedTransactionIds).toEqual([]);
+    expect(batch.ambiguous).toEqual([
+      {
+        transactionId: 'tx-amount-only',
+        candidateObligationIds: ['exempt-diff-amount', baseObligation.id],
+        reason: 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
+      },
+    ]);
+  });
+
+  it('matches a bank row with supplier counterpartyRut and company sender RUT in description when companyRut is provided', () => {
+    const companyRut = '76.111.222-8';
+    const tx = makeOutflow({
+      id: 'tx-with-sender-rut',
+      amountClp: baseObligation.amountClp,
+      counterpartyRut: '76086428-5',
+      description: `TEF origen ${companyRut} Pago Factura 1042`,
+      referenceFolio: null,
+      matchedObligationId: null,
+    });
+    const withCompany = matchBankTransactionsToObligations({
+      companyRut,
+      obligations: [baseObligation],
+      asOfRecordedAt: T1,
+      bankTransactions: [tx],
+    });
+    expect(withCompany.matches).toMatchObject([
+      { transactionId: 'tx-with-sender-rut', obligationId: baseObligation.id, matchStrategy: 'folio_and_rut' },
+    ]);
+  });
+
+  it('emits conservative ambiguity candidates when a bank row carries supplier counterpartyRut plus another non-company RUT in description', () => {
+    const companyRut = '76.111.222-8';
+    const otherNonCompanyRut = '77.999.888-6';
+    const txWithFolio = makeOutflow({
+      id: 'tx-multi-rut-folio',
+      amountClp: baseObligation.amountClp,
+      counterpartyRut: '76086428-5',
+      description: `TEF ref ${otherNonCompanyRut} Pago Factura 1042`,
+      referenceFolio: null,
+      matchedObligationId: null,
+    });
+    const txAmountOnly = makeOutflow({
+      id: 'tx-multi-rut-amount',
+      amountClp: baseObligation.amountClp,
+      counterpartyRut: '76086428-5',
+      description: `TEF ref ${otherNonCompanyRut} abono`,
+      referenceFolio: null,
+      matchedObligationId: null,
+    });
+
+    const batch = matchBankTransactionsToObligations({
+      companyRut,
+      obligations: [baseObligation],
+      asOfRecordedAt: T1,
+      bankTransactions: [txWithFolio, txAmountOnly],
+    });
+    expect(batch.matches).toEqual([]);
+    expect(batch.unmatchedTransactionIds).toEqual([]);
+    expect(batch.ambiguous).toEqual([
+      {
+        transactionId: 'tx-multi-rut-amount',
+        candidateObligationIds: [baseObligation.id],
+        reason: 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
+      },
+      {
+        transactionId: 'tx-multi-rut-folio',
+        candidateObligationIds: [baseObligation.id],
+        reason: 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
+      },
+    ]);
+  });
+
+  it('preserves a confirmedAllocation in findBankPaymentHolds even when another DTE shares the same supplier/folio without a review entry', () => {
+    const second = { ...baseObligation, id: 'exempt', documentType: 'dte_34' as const };
+    const confirmedTx = makeOutflow({
+      id: 'confirmed-prior',
+      amountClp: baseObligation.amountClp,
+      confirmedAllocation: true,
+    });
+    const result = findBankPaymentHolds({
+      obligations: [baseObligation, second],
+      asOfRecordedAt: T1,
+      bankTransactions: [confirmedTx],
+    });
+    expect(result.paid.get(baseObligation.id)).toBe(baseObligation.amountClp);
+    expect(result.transactions).toMatchObject([
+      { id: 'confirmed-prior', matchedObligationId: baseObligation.id, confirmedAllocation: true },
+    ]);
+    expect(result.held.has(baseObligation.id)).toBe(false);
+    expect(result.held.has('exempt')).toBe(false);
+
+    // By contrast, an unconfirmed provisional link on a colliding folio is still cleared and holds both.
+    const provisionalTx = makeOutflow({
+      id: 'provisional-prior',
+      amountClp: baseObligation.amountClp,
+    });
+    const provisional = findBankPaymentHolds({
+      obligations: [baseObligation, second],
+      asOfRecordedAt: T1,
+      bankTransactions: [provisionalTx],
+    });
+    expect(provisional.paid.get(baseObligation.id)).toBeUndefined();
+    expect(provisional.transactions).toMatchObject([
+      { id: 'provisional-prior', matchedObligationId: null },
+    ]);
+    expect([...provisional.held.keys()].sort()).toEqual(['exempt', baseObligation.id]);
+  });
+
+  it('keeps an unexplained partial-allocation remainder holding pre-existing invoices unless explicitly disposed', () => {
+    const invA = { ...baseObligation, id: 'inv-a', folio: '101', amountClp: 50 };
+    const invB = { ...baseObligation, id: 'inv-b', folio: '102', amountClp: 50 };
+    const tx = makeOutflow({
+      id: 'tx-100',
+      amountClp: 100,
+      matchedObligationId: null,
+      referenceFolio: null,
+      description: 'TEF',
+    });
+
+    // Allocating $50 of $100 to invA without remainderReason leaves $50 unexplained -> must still hold invB.
+    const unexplained = findBankPaymentHolds({
+      obligations: [invA, invB],
+      asOfRecordedAt: T1,
+      bankTransactions: [tx],
+      reviews: new Map([
+        ['tx-100', { supplierRut: null, recordedAt: T1, allocations: [{ obligationId: 'inv-a', amountClp: 50 }] }],
+      ]),
+    });
+    expect(unexplained.paid.get('inv-a')).toBe(50);
+    expect(unexplained.held.get('inv-b')).toMatchObject([{ id: 'tx-100', amountClp: 50 }]);
+
+    // Once the review explicitly explains the remainder via remainderReason, pre-existing invB is released.
+    const disposed = findBankPaymentHolds({
+      obligations: [invA, invB],
+      asOfRecordedAt: T1,
+      bankTransactions: [tx],
+      reviews: new Map([
+        [
+          'tx-100',
+          {
+            supplierRut: null,
+            recordedAt: T1,
+            allocations: [{ obligationId: 'inv-a', amountClp: 50 }],
+            remainderReason: 'bank_fee',
+          },
+        ],
+      ]),
+    });
+    expect(disposed.held.has('inv-b')).toBe(false);
+  });
+
+  it('holds only open balances, including a partial provisional allocation itself', () => {
+    const other = { ...baseObligation, id: 'other', folio: '1043', amountClp: 500_000 };
+    const tx = makeOutflow({ id: 'payment', amountClp: 4_000_000 });
+    const input = {
+      obligations: [baseObligation, other], asOfRecordedAt: T1,
+      bankTransactions: [{ ...tx, matchStrategy: 'explicit_link' as const }],
+    };
+    expect([...findBankPaymentHolds(input).held.keys()]).toEqual([baseObligation.id, 'other']);
+    const { held: holds } = findBankPaymentHolds({ ...input, creditNotes: [makeCreditNote({ id: 'cn', amountClp: 600_000 })] });
+    expect([...holds.keys()]).toEqual(['other']);
+    expect(holds.get('other')).toMatchObject([{ id: 'payment', amountClp: 4_000_000 }]);
+    const unassigned = { ...tx, counterpartyRut: null, matchedObligationId: null, amountClp: 500_000 };
+    const { held: partial } = findBankPaymentHolds({ ...input, bankTransactions: [...input.bankTransactions,
+      { ...unassigned, id: 'unlinked', description: '', referenceFolio: null },
+      { ...unassigned, id: 'reversed', reversed: true }, { ...unassigned, id: 'future', recordedAt: T2 },
+      { ...unassigned, id: 'deposit', direction: 'inflow' }],
+    });
+    for (const id of ['other', baseObligation.id]) expect(partial.get(id)).toMatchObject([{ id: 'payment' }, { id: 'unlinked' }]);
+  });
+
+  it('dismisses only the named movement on one invoice, without changing allocations or suppressing later transfers', () => {
+    const other = { ...baseObligation, id: 'other', folio: '1043' };
+    const payment = makeOutflow({ id: 'first', amountClp: 4_500_000, matchedObligationId: null });
+    const input = {
+      obligations: [baseObligation, other], asOfRecordedAt: T1,
+      bankTransactions: [payment, { ...payment, id: 'later', recordedAt: T2 }],
+      dismissedMovements: new Map([[other.id, new Set([payment.id])]]),
+    };
+    const { held: initial } = findBankPaymentHolds(input);
+    expect(initial.has(other.id)).toBe(false);
+    expect(initial.get(baseObligation.id)).toMatchObject([{ id: 'first' }]);
+    const { held: later } = findBankPaymentHolds({ ...input, asOfRecordedAt: T2 });
+    expect(later.get(other.id)).toMatchObject([{ id: 'later' }]);
+    expect(later.get(baseObligation.id)).toMatchObject([{ id: 'first' }, { id: 'later' }]);
+  });
+
   it('Scenario 6.1: Missing, partial, failed, or expired bank_feed snapshot NEVER returns clean', () => {
     const exactTx = makeOutflow({ id: 'tx-exact', amountClp: 4_500_000 });
 
@@ -214,6 +459,39 @@ describe('Feature 6: Control #2 — Bank Reconciliation, Duplicate Payments & Pa
       duplicateWindowDays: 2,
     });
     expect(outsideWindow.result).toBe('clean');
+  });
+
+  it('Scenario 6.3b-companyRut: detects DUPLICATE_PAYMENT_DETECTED across an allocated partial transfer and an equal unallocated transfer when company sender RUT appears in description', () => {
+    const companyRut = '76.111.222-8';
+    const inv100: Obligation = { ...baseObligation, id: 'obl-100', amountClp: 100 };
+    const txAllocated = makeOutflow({
+      id: 'tx-alloc-50',
+      amountClp: 50,
+      counterpartyRut: '76086428-5',
+      description: `TEF origen ${companyRut} Pago Factura 1042`,
+      postedAt: new Date('2026-11-02T10:00:00Z'),
+      matchedObligationId: inv100.id,
+    });
+    const txUnallocated = makeOutflow({
+      id: 'tx-unalloc-50',
+      amountClp: 50,
+      counterpartyRut: '76086428-5',
+      description: `TEF origen ${companyRut} abono`,
+      postedAt: new Date('2026-11-04T10:00:00Z'),
+      matchedObligationId: null,
+    });
+
+    const res = evaluateReconciliationControl({
+      companyRut,
+      obligation: inv100,
+      asOfRecordedAt: T1,
+      snapshots: [completeBankSnapshot],
+      bankTransactions: [txAllocated, txUnallocated],
+    });
+    expect(res.result).toBe('exception');
+    expect(res.reasonCode).toBe('DUPLICATE_PAYMENT_DETECTED');
+    expect(res.duplicateTransactionIds).toEqual(['tx-alloc-50', 'tx-unalloc-50']);
+    expect(res.cleanValidUntil).toBeNull();
   });
 
   it('Scenario 6.3c: Reversed bank outflow is excluded and does NOT trigger false duplicate', () => {
@@ -486,6 +764,32 @@ describe('Feature 6: Control #2 — Bank Reconciliation, Duplicate Payments & Pa
     ]);
 
     expect(batch.unmatchedTransactionIds).toEqual(['tx-unmatched']);
+  });
+});
+
+describe('a payment that names several RUTs', () => {
+  const own = '76111222-8';
+  const obligations = [
+    { ...baseObligation, id: 'a', folio: '101', amountClp: 800_000 },
+    { ...baseObligation, id: 'b', folio: '202', amountClp: 500_000 },
+  ];
+  const payment = (extra: Partial<BankTransactionInput>) => makeOutflow({
+    id: 'tx', amountClp: 1_300_000, matchedObligationId: null, referenceFolio: null, counterpartyRut: null,
+    description: `TEF origen ${own} destino 76086428-5`, ...extra,
+  });
+  const ruts = [{ rut: own, source: 'texto' }, { rut: '76086428-5', source: 'texto' }];
+
+  it('is matched to nobody and holds every invoice it could have paid', () => {
+    const input = { obligations, bankTransactions: [payment({ ruts })], asOfRecordedAt: T2 };
+    expect(matchBankTransactionsToObligations(input).matches).toEqual([]);
+    expect([...findBankPaymentHolds(input).held.keys()]).toEqual(['a', 'b']);
+  });
+
+  it('never takes the first RUT of the text, even when folio and amount fit', () => {
+    const bankTransactions = [payment({ ruts: [...ruts].reverse(), amountClp: 500_000, referenceFolio: '202',
+      description: `Factura 202 ${own} 76086428-5` })];
+    expect(matchBankTransactionsToObligations({ obligations, bankTransactions, asOfRecordedAt: T2 }).matches).toEqual([]);
+    expect(findBankPaymentHolds({ obligations, bankTransactions, asOfRecordedAt: T2 }).held.has('b')).toBe(true);
   });
 });
 

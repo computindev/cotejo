@@ -12,7 +12,9 @@ import {
   ingestBankStatementAndReconcile,
   ingestObligation,
   linkCreditNoteToObligation,
+  listPendingBankOutflows,
   listReconciliationStatus,
+  loadSemaforo,
   queryObligationAsOf,
   recordCessionEvidence,
   recordDecision,
@@ -765,5 +767,243 @@ describe('PostgreSQL 17 Control #2 Bank Reconciliation & FORCE RLS Integration',
     expect(dupAssessment.result).toBe('exception');
     expect(dupAssessment.reasonCode).toBe('DUPLICATE_PAYMENT_DETECTED');
     expect(dupAssessment.invalidatesPriorDecisionIds).toEqual([priorDecisionId]);
+  });
+
+  it('wires company CL_RUT from tax_identifiers into bank statement matching, pending outflows, and Semaforo holds under PG17 FORCE RLS isolation', async () => {
+    const scopeA2 = { tenantId: tenantA, legalEntityId: entityA2 };
+    const scopeB1 = { tenantId: tenantB, legalEntityId: entityB1 };
+    const companyRut = '76111222-8';
+    const otherEntityRut = '77999888-6';
+    const supplierRut = '76086428-5';
+
+    // Seed entityA2's CL_RUT, and seed entityB1 with a NEWER recorded_at so any RLS leak
+    // in `ORDER BY recorded_at DESC LIMIT 1` would immediately bleed entityB1's RUT into scopeA2.
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value, recorded_at)
+       VALUES
+         ($1, $2, $3, 'CL_RUT', $4, now() - interval '1 minute'),
+         ($5, $6, $7, 'CL_RUT', $8, now())`,
+      [
+        tenantA,
+        entityA2,
+        crypto.randomUUID(),
+        companyRut,
+        tenantB,
+        entityB1,
+        crypto.randomUUID(),
+        otherEntityRut,
+      ],
+    );
+
+    // Verify PostgreSQL 17+, non-superuser/non-bypassrls runtime role, effective FORCE RLS on all
+    // touched ledger tables, and strict cross-entity isolation on tax_identifiers inside withTenantTx.
+    await withTenantTx(
+      runtimePool,
+      scopeA2,
+      async (client) => {
+        const verRes = await client.query<{ version_num: number; rolsuper: boolean; rolbypassrls: boolean }>(
+          `SELECT current_setting('server_version_num')::int AS version_num,
+                  rolsuper,
+                  rolbypassrls
+             FROM pg_roles
+            WHERE rolname = current_user`,
+        );
+        expect(verRes.rows[0]!.version_num).toBeGreaterThanOrEqual(170000);
+        expect(verRes.rows[0]!.rolsuper).toBe(false);
+        expect(verRes.rows[0]!.rolbypassrls).toBe(false);
+
+        const rlsTables = [
+          'tax_identifiers',
+          'obligations',
+          'evidence',
+          'unmatched_bank_outflows',
+          'assessments',
+        ];
+        const rlsRes = await client.query<{
+          relname: string;
+          relrowsecurity: boolean;
+          relforcerowsecurity: boolean;
+        }>(
+          `SELECT relname, relrowsecurity, relforcerowsecurity
+             FROM pg_class
+            WHERE relname = ANY($1::text[])
+              AND relnamespace = 'public'::regnamespace
+            ORDER BY relname ASC`,
+          [rlsTables],
+        );
+        expect(rlsRes.rows).toHaveLength(rlsTables.length);
+        for (const row of rlsRes.rows) {
+          expect(row.relrowsecurity, `${row.relname} relrowsecurity`).toBe(true);
+          expect(row.relforcerowsecurity, `${row.relname} relforcerowsecurity`).toBe(true);
+        }
+
+        const visibleA2 = await client.query<{ legal_entity_id: string; value: string }>(
+          `SELECT legal_entity_id, value FROM tax_identifiers WHERE scheme = 'CL_RUT'`,
+        );
+        expect(visibleA2.rows).toEqual([{ legal_entity_id: entityA2, value: companyRut }]);
+      },
+      { readOnly: true },
+    );
+
+    await withTenantTx(
+      runtimePool,
+      scopeB1,
+      async (client) => {
+        const visibleB1 = await client.query<{ legal_entity_id: string; value: string }>(
+          `SELECT legal_entity_id, value FROM tax_identifiers WHERE scheme = 'CL_RUT'`,
+        );
+        expect(visibleB1.rows).toEqual([{ legal_entity_id: entityB1, value: otherEntityRut }]);
+      },
+      { readOnly: true },
+    );
+
+    const oblUnique = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: supplierRut,
+      folio: '2001',
+      documentType: 'dte_33',
+      amountClp: 850_000,
+      issuedAt: new Date('2026-11-01T12:00:00Z'),
+      effectiveAt: new Date('2026-11-01T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-company-rut-2001-${tenantA}`,
+    });
+    const oblAmb1 = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: supplierRut,
+      folio: '2002',
+      documentType: 'dte_33',
+      amountClp: 400_000,
+      issuedAt: new Date('2026-11-02T12:00:00Z'),
+      effectiveAt: new Date('2026-11-02T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-company-rut-2002-${tenantA}`,
+    });
+    const oblAmb2 = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: supplierRut,
+      folio: '2003',
+      documentType: 'dte_33',
+      amountClp: 400_000,
+      issuedAt: new Date('2026-11-03T12:00:00Z'),
+      effectiveAt: new Date('2026-11-03T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-company-rut-2003-${tenantA}`,
+    });
+    const oblDupPartial = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: supplierRut,
+      folio: '2004',
+      documentType: 'dte_33',
+      amountClp: 100_000,
+      issuedAt: new Date('2026-11-01T12:00:00Z'),
+      effectiveAt: new Date('2026-11-01T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-company-rut-2004-${tenantA}`,
+    });
+    const oblForeignRut = await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: supplierRut,
+      folio: '2005',
+      documentType: 'dte_33',
+      amountClp: 320_000,
+      issuedAt: new Date('2026-11-01T12:00:00Z'),
+      effectiveAt: new Date('2026-11-01T12:00:00Z'),
+      source: 'sii_rcv',
+      rawHash: `recon-company-rut-2005-${tenantA}`,
+    });
+
+    const now = new Date();
+    const ingestRes = await ingestBankStatementAndReconcile(runtimePool, scopeA2, {
+      status: 'complete',
+      payloadSha256: `bank-company-rut-${tenantA}`,
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      transactions: [
+        {
+          id: 'tx-sender-in-desc-exact',
+          fitId: `FIT-SENDER-EXACT-${tenantA}`,
+          direction: 'outflow',
+          amountClp: 850_000,
+          postedAt: new Date('2026-11-04T15:00:00Z'),
+          counterpartyRut: supplierRut,
+          description: 'TEF origen 76.111.222-8 Pago Factura 2001',
+        },
+        {
+          id: 'tx-sender-in-desc-ambig',
+          fitId: `FIT-SENDER-AMBIG-${tenantA}`,
+          direction: 'outflow',
+          amountClp: 400_000,
+          postedAt: new Date('2026-11-04T16:00:00Z'),
+          counterpartyRut: supplierRut,
+          description: 'TEF origen 76.111.222-8 pago sin referencia',
+        },
+        {
+          id: 'tx-sender-dup-alloc-50',
+          fitId: `FIT-SENDER-DUP-A-${tenantA}`,
+          direction: 'outflow',
+          amountClp: 50_000,
+          postedAt: new Date('2026-11-03T15:00:00Z'),
+          counterpartyRut: supplierRut,
+          description: 'TEF origen 76.111.222-8 Pago Factura 2004',
+        },
+        {
+          id: 'tx-sender-dup-unalloc-50',
+          fitId: `FIT-SENDER-DUP-B-${tenantA}`,
+          direction: 'outflow',
+          amountClp: 50_000,
+          postedAt: new Date('2026-11-04T15:00:00Z'),
+          counterpartyRut: supplierRut,
+          description: 'TEF origen 76.111.222-8 abono sin folio',
+        },
+        {
+          // Mentions entityB1's RUT (77.999.888-6), which MUST NOT be stripped as entityA2's companyRut.
+          id: 'tx-other-entity-rut-in-desc',
+          fitId: `FIT-OTHER-ENTITY-RUT-${tenantA}`,
+          direction: 'outflow',
+          amountClp: 320_000,
+          postedAt: new Date('2026-11-04T17:00:00Z'),
+          counterpartyRut: supplierRut,
+          description: 'TEF origen 77.999.888-6 Pago Factura 2005',
+        },
+      ],
+    });
+
+    expect(ingestRes.matchedCount).toBe(2);
+    expect(ingestRes.ambiguousTransactions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          transactionId: 'tx-sender-in-desc-ambig',
+          candidateObligationIds: [oblAmb1.obligationId, oblAmb2.obligationId].sort(),
+          reason: 'MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT',
+        }),
+        expect.objectContaining({
+          transactionId: 'tx-other-entity-rut-in-desc',
+          candidateObligationIds: [oblForeignRut.obligationId],
+          reason: 'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
+        }),
+      ]),
+    );
+    const exactAss = ingestRes.assessments.find((a) => a.obligationId === oblUnique.obligationId);
+    expect(exactAss?.assessment.result).toBe('clean');
+    expect(exactAss?.assessment.reasonCode).toBe('RECONCILED_EXACT');
+
+    const dupPartialAss = ingestRes.assessments.find(
+      (a) => a.obligationId === oblDupPartial.obligationId,
+    );
+    expect(dupPartialAss?.assessment.result).toBe('exception');
+    expect(dupPartialAss?.assessment.reasonCode).toBe('DUPLICATE_PAYMENT_DETECTED');
+
+    const pending = await listPendingBankOutflows(runtimePool, scopeA2);
+    const pendingAmbig = pending.find((p) => p.fitId === `FIT-SENDER-AMBIG-${tenantA}`);
+    expect(pendingAmbig?.candidateObligationIds).toEqual(
+      [oblAmb1.obligationId, oblAmb2.obligationId].sort(),
+    );
+    const pendingForeignRut = pending.find((p) => p.fitId === `FIT-OTHER-ENTITY-RUT-${tenantA}`);
+    expect(pendingForeignRut?.candidateObligationIds).toEqual([oblForeignRut.obligationId]);
+
+    const semaforo = await loadSemaforo(runtimePool, scopeA2, { limit: 10 });
+    const byId = new Map(semaforo.items.map((item) => [item.obligationId, item]));
+    expect(byId.get(oblUnique.obligationId)?.readiness.state).toBe('pagada');
+    expect(byId.get(oblDupPartial.obligationId)?.readiness.state).toBe('duplicada');
+    expect(byId.get(oblAmb1.obligationId)?.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
+    expect(byId.get(oblAmb2.obligationId)?.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
+    expect(byId.get(oblForeignRut.obligationId)?.readiness.state).toBe('retenida');
+    expect(byId.get(oblForeignRut.obligationId)?.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
   });
 });

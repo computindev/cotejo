@@ -8,6 +8,7 @@ import {
   formatClpPlain,
   normalizeSpanishText,
 } from './copilot-intents.js';
+import { purchasesCoverageGap } from './purchases-coverage.js';
 import { emptyReadinessSummary } from './payment-readiness.js';
 
 describe('classifyCopilotIntent', () => {
@@ -31,6 +32,7 @@ describe('classifyCopilotIntent', () => {
     ['¿Pagamos algo dos veces? pago doble', 'duplicates_summary'],
     ['¿Qué ya está pagado según la cartola?', 'reconciliation_summary'],
     ['Facturas con pago parcial', 'reconciliation_summary'],
+    ['¿Qué pagos tengo por revisar?', 'reconciliation_summary'],
     ['Resumen del día para WhatsApp', 'daily_digest'],
     ['Mándame el resumen diario', 'daily_digest'],
     ['ayuda', 'help_capabilities'],
@@ -108,6 +110,26 @@ describe('extractors', () => {
 });
 
 describe('formatApprovalDigest', () => {
+  const COVERED = { covered: true as const, validUntil: new Date('2026-12-28T15:00:00Z') };
+
+  it('works with plain ReadinessSummary without optional fields (backwards compatibility)', () => {
+    const summary = emptyReadinessSummary();
+    summary.approvedReadyCount = 1;
+    summary.approvedReadyClp = 500_000;
+    summary.byLight.verde = { count: 1, netClp: 500_000, outstandingClp: 500_000 };
+    const digest = formatApprovalDigest(summary, { legalName: 'Alfa SpA' }, new Date('2026-12-27T15:05:00Z'));
+    expect(digest.plainText).toContain('Listas para pagar: 1 factura por $500.000');
+    expect(digest.plainText).not.toContain('Pagos por revisar');
+  });
+
+  it('names the months of purchases that are missing, only while an invoice needs them', () => {
+    const summary = { ...emptyReadinessSummary(), blockingPaymentCount: 0, purchasesHold: null, purchasesCoverage: purchasesCoverageGap(['202612'], []) };
+    const digest = () => formatApprovalDigest(summary, { legalName: 'Alfa SpA' }, new Date('2026-12-27T15:05:00Z')).plainText;
+    expect(digest()).not.toContain('12-2026.');
+    summary.byLight.amarillo = { count: 1, netClp: 1, outstandingClp: 1 };
+    expect(digest()).toContain('Faltan las compras del SII de 12-2026.');
+  });
+
   it('produces aggregate-only digest variants in Chilean Spanish', () => {
     const summary = emptyReadinessSummary();
     summary.totalCount = 7;
@@ -122,7 +144,7 @@ describe('formatApprovalDigest', () => {
     summary.earliestGreenValidUntil = new Date('2026-12-27T20:30:00Z');
 
     const digest = formatApprovalDigest(
-      summary,
+      { ...summary, blockingPaymentCount: 0, purchasesHold: null, purchasesCoverage: COVERED },
       { legalName: 'Alfa SpA\n*bold*', rut: '76.111.222-3', appUrl: 'https://cotejo.example.cl/' },
       new Date('2026-12-27T15:05:00Z'),
     );
@@ -138,6 +160,27 @@ describe('formatApprovalDigest', () => {
     expect(digest.emailBody).toContain('solo incluye totales');
     expect(digest.markdown).toContain('| 🟢 Listas para pagar | 2 | $1.250.000 |');
     expect(digest.markdown).toContain('preparar la nómina con 2 facturas aprobadas');
+    expect(digest.plainText).not.toContain('Pagos por revisar');
+  });
+
+  it('sends possible payments to Pagos in every variant, before asking for more files', () => {
+    const summary = { ...emptyReadinessSummary(), possiblyPaidCount: 3, blockingPaymentCount: 2, purchasesHold: null, purchasesCoverage: COVERED };
+    summary.byLight.amarillo = { count: 3, netClp: 900_000, outstandingClp: 900_000 };
+    summary.byLight.rojo = { count: 1, netClp: 1, outstandingClp: 1 };
+    const { emailSubject: _subject, ...texts } = formatApprovalDigest(summary, { legalName: 'Alfa SpA' }, new Date('2026-12-27T15:05:00Z'));
+    for (const text of Object.values(texts)) {
+      expect(text).toContain('3 facturas están retenidas porque podrían estar pagadas (2 pagos por revisar). Revisa los comprobantes en Pagos → Pagos por revisar');
+      expect(text).toContain('Siguiente paso: revisar en Pagos los pagos que retienen facturas.');
+    }
+  });
+
+  it('says that purchases are incomplete in every variant, without naming the supplier', () => {
+    const summary = { ...emptyReadinessSummary(), blockingPaymentCount: 0, purchasesHold: 'Falta la nota de Proveedor Secreto', purchasesCoverage: COVERED };
+    const { emailSubject: _subject, ...texts } = formatApprovalDigest(summary, { legalName: 'Alfa SpA' }, new Date('2026-12-27T15:05:00Z'));
+    for (const text of Object.values(texts)) {
+      expect(text).toContain('puede faltar una nota de crédito en las compras del SII');
+      expect(text).not.toContain('Secreto');
+    }
   });
 
   it('formats CLP deterministically', () => {

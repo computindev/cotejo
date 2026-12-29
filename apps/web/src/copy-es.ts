@@ -10,6 +10,14 @@ export const LIGHT_COPY: Record<ReadinessLight, { icon: string; label: string; h
   gris: { icon: '⚪', label: 'Sin pago pendiente', hint: 'Pagadas, en nómina o sin saldo' },
 };
 
+export const CONTROL_COPY = {
+  cession: 'Cesión',
+  creditNotes: 'N. crédito',
+  bank: 'Banco',
+  duplicate: 'Duplicado',
+  approval: 'Aprobación',
+} as const;
+
 export const STATE_COPY: Record<ReadinessState, { label: string; explain: string }> = {
   lista: { label: 'Lista para pagar', explain: 'Sin cesiones informadas y aprobada.' },
   por_aprobar: { label: 'Lista para aprobar', explain: 'No tiene problemas. Falta que alguien la apruebe.' },
@@ -154,6 +162,8 @@ export function formatDay(day: string): string {
 export interface SourceStatus {
   ok: boolean;
   text: string;
+  /** When the first of these files expires; only while `ok`. */
+  validUntil?: string;
 }
 
 /** Cessions need one file per month, so their status depends on every needed month. */
@@ -168,13 +178,19 @@ export function describeSource(
       return { ok: false, text: missing === 1 ? 'falta 1 mes' : `faltan ${missing} meses` };
     }
     const firstToExpire = rpetcPeriods.flatMap((p) => p.validUntil ?? []).sort()[0];
-    return { ok: true, text: firstToExpire ? `al día hasta ${formatWhen(firstToExpire)}` : 'al día' };
+    return firstToExpire
+      ? { ok: true, text: `al día hasta ${formatWhen(firstToExpire)}`, validUntil: firstToExpire }
+      : { ok: true, text: 'al día' };
   }
   const snapshot = coverage[source];
   if (!snapshot) return { ok: false, text: 'falta subir' };
   if (snapshot.status !== 'complete') return { ok: false, text: 'incompleto' };
   if (!snapshot.fresh) return { ok: false, text: 'vencido' };
-  return { ok: true, text: `al día hasta ${formatWhen(snapshot.validUntil)}` };
+  return {
+    ok: true,
+    text: `al día hasta ${formatWhen(snapshot.validUntil)}`,
+    validUntil: snapshot.validUntil,
+  };
 }
 
 export function invoiceCount(n: number): string {

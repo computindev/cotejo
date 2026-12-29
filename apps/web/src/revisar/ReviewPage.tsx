@@ -11,6 +11,7 @@ import {
   formatClp,
   formatWhen,
 } from '../copy-es';
+import { Loading } from '../Loading';
 import { SignInPanel } from '../SignInPanel';
 
 function readTokenFromHash(): string | null {
@@ -238,7 +239,7 @@ export function ReviewPage() {
       </section>
     );
   } else if (!result) {
-    content = <p className="muted-text">Abriendo la solicitud…</p>;
+    content = <Loading label="Abriendo la solicitud…" />;
   } else if (result.kind === 'ready') {
     content = <ReviewCard key={token} token={token} review={result.review} />;
   } else {

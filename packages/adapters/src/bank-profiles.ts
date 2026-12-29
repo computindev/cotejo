@@ -37,8 +37,6 @@ export interface ChileanBankProfile {
     operationId: readonly string[];
     balance: readonly string[];
   };
-  /** Patterns matched against the normalized leading text of footer / summary rows. */
-  footerPatterns: readonly RegExp[];
   /** Preamble labels that typically precede the account holder RUT / account number. */
   accountHints: readonly string[];
 }
@@ -81,18 +79,6 @@ const GENERIC_HEADER_ALIASES: ChileanBankProfile['headerAliases'] = {
   balance: ['saldo', 'saldo_clp', 'saldo_diario', 'saldo_contable', 'saldo_disponible'],
 };
 
-/** Footer / summary rows that appear at the bottom (or top) of Chilean cartolas. */
-const GENERIC_FOOTER_PATTERNS: readonly RegExp[] = [
-  /^totales?\b/,
-  /^sub\s?totales?\b/,
-  /^total (de )?(cargos|abonos|debitos|creditos|giros|depositos|movimientos)\b/,
-  /^saldo (inicial|final|anterior|disponible|contable|actual|al cierre|de cierre)\b/,
-  /^resumen\b/,
-  /^(cantidad|numero|n) de (movimientos|transacciones|cargos|abonos)\b/,
-  /^fin (de|del) (cartola|informe|reporte)\b/,
-  /^(retenciones|linea de credito|cupo)\b/,
-];
-
 const ACCOUNT_HINTS = ['rut', 'rut titular', 'rut empresa', 'cliente', 'titular', 'cuenta', 'cuenta corriente', 'n de cuenta'];
 
 export const CHILEAN_BANK_PROFILES: Readonly<Record<ChileanBankProfileId, ChileanBankProfile>> = {
@@ -102,7 +88,6 @@ export const CHILEAN_BANK_PROFILES: Readonly<Record<ChileanBankProfileId, Chilea
     nameHints: [/\bbanco de chile\b/, /\bbancochile\b/, /\bbanco edwards\b/, /\bbanchile\b/],
     distinctiveHeaders: ['canal_o_sucursal', 'cargos_clp', 'abonos_clp', 'saldo_clp'],
     headerAliases: GENERIC_HEADER_ALIASES,
-    footerPatterns: [...GENERIC_FOOTER_PATTERNS, /^movimientos (no )?facturados\b/],
     accountHints: ACCOUNT_HINTS,
   },
   santander: {
@@ -111,7 +96,6 @@ export const CHILEAN_BANK_PROFILES: Readonly<Record<ChileanBankProfileId, Chilea
     nameHints: [/\bsantander\b/],
     distinctiveHeaders: ['monto_cargo', 'monto_abono', 'sucursal'],
     headerAliases: GENERIC_HEADER_ALIASES,
-    footerPatterns: [...GENERIC_FOOTER_PATTERNS],
     accountHints: ACCOUNT_HINTS,
   },
   bci: {
@@ -120,7 +104,6 @@ export const CHILEAN_BANK_PROFILES: Readonly<Record<ChileanBankProfileId, Chilea
     nameHints: [/\bbci\b/, /\bbanco de credito e inversiones\b/, /\bbci empresas\b/],
     distinctiveHeaders: ['fecha_contable', 'n_operacion', 'oficina'],
     headerAliases: GENERIC_HEADER_ALIASES,
-    footerPatterns: [...GENERIC_FOOTER_PATTERNS],
     accountHints: ACCOUNT_HINTS,
   },
   bancoestado: {
@@ -129,7 +112,6 @@ export const CHILEAN_BANK_PROFILES: Readonly<Record<ChileanBankProfileId, Chilea
     nameHints: [/\bbanco ?estado\b/, /\bcuenta ?rut\b/, /\bchequera electronica\b/],
     distinctiveHeaders: ['cheques_y_otros_cargos', 'depositos_y_abonos'],
     headerAliases: GENERIC_HEADER_ALIASES,
-    footerPatterns: [...GENERIC_FOOTER_PATTERNS],
     accountHints: ACCOUNT_HINTS,
   },
   itau: {
@@ -138,7 +120,6 @@ export const CHILEAN_BANK_PROFILES: Readonly<Record<ChileanBankProfileId, Chilea
     nameHints: [/\bitau\b/, /\bcorpbanca\b/],
     distinctiveHeaders: ['cargo_clp', 'abono_clp'],
     headerAliases: GENERIC_HEADER_ALIASES,
-    footerPatterns: [...GENERIC_FOOTER_PATTERNS],
     accountHints: ACCOUNT_HINTS,
   },
   scotiabank: {
@@ -147,7 +128,6 @@ export const CHILEAN_BANK_PROFILES: Readonly<Record<ChileanBankProfileId, Chilea
     nameHints: [/\bscotiabank\b/, /\bscotia\b/, /\bbbva\b/],
     distinctiveHeaders: ['nro_doc', 'giros', 'depositos'],
     headerAliases: GENERIC_HEADER_ALIASES,
-    footerPatterns: [...GENERIC_FOOTER_PATTERNS],
     accountHints: ACCOUNT_HINTS,
   },
   generic_csv: {
@@ -156,7 +136,6 @@ export const CHILEAN_BANK_PROFILES: Readonly<Record<ChileanBankProfileId, Chilea
     nameHints: [],
     distinctiveHeaders: [],
     headerAliases: GENERIC_HEADER_ALIASES,
-    footerPatterns: GENERIC_FOOTER_PATTERNS,
     accountHints: ACCOUNT_HINTS,
   },
 };
@@ -225,21 +204,4 @@ export function detectChileanBankProfile(
     displayName: CHILEAN_BANK_PROFILES.generic_csv.displayName,
     matchedSignals: [],
   };
-}
-
-/**
- * True when a CSV row is a known cartola footer / summary row (e.g. `Total cargos`,
- * `Saldo final`, `Resumen`) for the given profile. Only the first non-empty text cells are
- * examined; callers must still verify the row has no parseable posting date.
- */
-export function isKnownBankFooterRow(
-  cells: readonly string[],
-  profileId: ChileanBankProfileId = 'generic_csv',
-): boolean {
-  const patterns = CHILEAN_BANK_PROFILES[profileId].footerPatterns;
-  const leading = cells
-    .map((c) => normalizeFreeText(c.replace(/[:.]+$/g, '')))
-    .filter((c) => c.length > 0 && !/^[-$()\d.,\s]+$/.test(c))
-    .slice(0, 2);
-  return leading.some((text) => patterns.some((p) => p.test(text)));
 }

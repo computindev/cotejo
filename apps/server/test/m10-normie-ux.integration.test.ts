@@ -694,7 +694,7 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
     // P1 #8: partial purchases file (unreadable credit note row) holds its invoices in semaforo, approval and export
     {
       const co = await company();
-      const partialRcv = await co.upload('compras.csv', [
+      const partialRcv = await co.upload('RCV_COMPRA_REGISTRO_76111222-8_202611.csv', [
         RCV_HEADER,
         '33;66.666.666-6;Proveedor Parcial SpA;904;01/11/2026;01/11/2026;1000000',
         '61;66.666.666-6;Proveedor Parcial SpA;6904;02/11/2026;02/11/2026;1.000,50',
@@ -721,7 +721,7 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
       // Concurrent partial + complete RCV uploads serialize atomically (ingestion + sii_rcv snapshot
       // in ONE transaction), so an unrelated complete upload never clears 904's partial hold.
       const [concurrentPartial, unrelatedComplete] = await Promise.all([
-        co.upload('compras-parcial-2.csv', [
+        co.upload('RCV_COMPRA_REGISTRO_76111222-8_202610.csv', [
           RCV_HEADER,
           '33;33.333.333-3;Proveedor Parcial Dos SpA;9048;01/11/2026;01/11/2026;600000',
           '61;33.333.333-3;Proveedor Parcial Dos SpA;69048;02/11/2026;02/11/2026;2.000,50',

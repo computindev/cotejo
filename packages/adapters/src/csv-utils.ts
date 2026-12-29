@@ -59,3 +59,24 @@ export function splitNonEmptyLines(content: string): string[] {
     .map((l) => l.trim())
     .filter((l) => l.length > 0);
 }
+
+/** Something in the file that did not become a movement or a document. Nothing is left out without one of these. */
+export interface BankRowNotRead {
+  place: 'fila' | 'movimiento' | 'hoja';
+  /** Line of the file, row of the sheet, or position of the OFX movement. */
+  row: number;
+  text: string;
+  /** Plain Spanish, to follow "Fila 12: ". */
+  reason: string;
+  /** False only for obvious totals, balances and notes. A person has to say that the others are not payments. */
+  needsAnswer: boolean;
+}
+
+export function describeNotRead({ place, row, reason }: BankRowNotRead): string {
+  return `${place[0]!.toUpperCase()}${place.slice(1)} ${row}: ${reason}`;
+}
+
+export function notReadText(raw: string): string {
+  const text = raw.replace(/[\u0000-\u001f\u007f\s]+/g, ' ').trim();
+  return text.length > 300 ? `${text.slice(0, 300)}…` : text;
+}

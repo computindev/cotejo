@@ -10,7 +10,7 @@ Strictly honors Cotejo's AX-First invariant: the CLI **never** bypasses authenti
 | --- | --- |
 | `0` | Clean / OK (no exceptions or missing evidence) |
 | `1` | Usage, network, authentication, HTTP, MCP, or parse error (JSON error envelope on `stderr`) |
-| `2` | Exceptions or `missing_evidence` found (`queue`, `reconciliation`, `duplicates`) |
+| `2` | Exceptions or `missing_evidence` found (`queue`, `reconciliation`, `duplicates`), or `check-file` found a file the upload would refuse |
 
 ## Global Options & Environment Variables
 

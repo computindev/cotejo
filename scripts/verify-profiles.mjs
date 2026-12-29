@@ -47,7 +47,7 @@ const routes = [...new Set(app.routes.map(({ method, path }) => `${method} ${pat
 for (const route of ['GET /api/health', 'POST /api/vault/credentials', 'POST /api/ingest/rcv', 'POST /api/auth/api-keys', 'ALL /mcp']) {
   assert.ok(routes.includes(route), `missing self-hosted control route: ${route}`);
 }
-for (const marker of ['Bóveda de Credenciales', '/api/vault/credentials', '/api/ingest/rcv', '/api/auth/sign-in/email']) {
+for (const marker of ['Bóveda de Credenciales', '/api/vault/credentials', '/api/uploads/commit', '/api/auth/sign-in/email']) {
   assert.ok(web.includes(marker), `missing self-hosted web marker: ${marker}`);
 }
 for (const name of ['vault-routes', 'pg-vault-port', 'vault-repo', 'egress-broker', 'ingest-service', 'auth']) {

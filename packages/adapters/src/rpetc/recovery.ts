@@ -395,12 +395,93 @@ export function createInMemoryRpetcRecoveryStore(): RpetcRecoveryStore {
   };
 }
 
+export interface FileRecoveryStoreLockOptions {
+  readonly maxLockRetries?: number;
+  readonly lockRetryDelayMs?: number;
+}
+
+const SLEEP_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  Atomics.wait(SLEEP_ARRAY, 0, 0, ms);
+}
+
+function isPidDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+}
+
 /**
- * Local durable JSON file store using atomic write+rename so process restarts
- * recover the exact persisted checkpoints from disk without partial writes.
+ * Local durable JSON file store using an exclusive interprocess lockfile plus
+ * atomic write+rename so concurrent worker processes serialize every
+ * read-modify-write cycle without losing updates or granting duplicate leases.
  */
-export function createFileRpetcRecoveryStore(filePath: string): RpetcRecoveryStore {
+export function createFileRpetcRecoveryStore(
+  filePath: string,
+  lockOptions: FileRecoveryStoreLockOptions = {},
+): RpetcRecoveryStore {
   const resolvedPath = path.resolve(filePath);
+  const lockPath = `${resolvedPath}.lock`;
+  const maxLockRetries = lockOptions.maxLockRetries ?? 500;
+  const lockRetryDelayMs = lockOptions.lockRetryDelayMs ?? 10;
+
+  function withFileLock<T>(fn: () => T): T {
+    const dir = path.dirname(resolvedPath);
+    fs.mkdirSync(dir, { recursive: true });
+
+    let acquired = false;
+    for (let attempt = 0; attempt <= maxLockRetries; attempt += 1) {
+      try {
+        const fd = fs.openSync(lockPath, 'wx', 0o600);
+        try {
+          fs.writeFileSync(fd, `${process.pid}\n`, 'utf8');
+          fs.fsyncSync(fd);
+        } finally {
+          fs.closeSync(fd);
+        }
+        acquired = true;
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          throw err;
+        }
+        // Recover stale lockfiles left behind by a dead OS process.
+        try {
+          const rawOwner = fs.readFileSync(lockPath, 'utf8').trim();
+          const ownerPid = Number.parseInt(rawOwner, 10);
+          if (rawOwner.length > 0 && isPidDead(ownerPid)) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
+        } catch {
+          // Lock was released or unreadable concurrently; retry cleanly.
+        }
+        if (attempt < maxLockRetries) {
+          sleepSyncMs(lockRetryDelayMs);
+        }
+      }
+    }
+
+    if (!acquired) {
+      throw new Error(`RECOVERY_STORE_LOCK_TIMEOUT: could not acquire lock ${lockPath}`);
+    }
+
+    try {
+      return fn();
+    } finally {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // Ignore ENOENT if cleaned up externally.
+      }
+    }
+  }
 
   function loadMap(): Record<string, RpetcRecoveryCheckpoint> {
     if (!fs.existsSync(resolvedPath)) {
@@ -450,77 +531,85 @@ export function createFileRpetcRecoveryStore(filePath: string): RpetcRecoverySto
     },
 
     reserve(checkpoint) {
-      const map = loadMap();
-      const existing = map[checkpoint.intentKey];
-      if (existing) {
-        return { ok: false, reason: 'ALREADY_EXISTS', existing };
-      }
-      const validated = cloneAndValidateCheckpoint(checkpoint);
-      map[validated.intentKey] = validated;
-      persistMap(map);
-      return { ok: true, checkpoint: validated };
+      return withFileLock(() => {
+        const map = loadMap();
+        const existing = map[checkpoint.intentKey];
+        if (existing) {
+          return { ok: false, reason: 'ALREADY_EXISTS', existing };
+        }
+        const validated = cloneAndValidateCheckpoint(checkpoint);
+        map[validated.intentKey] = validated;
+        persistMap(map);
+        return { ok: true, checkpoint: validated };
+      });
     },
 
     acquireLease(intentKey, workerId, now, leaseTtlMs) {
-      const map = loadMap();
-      const existing = map[intentKey];
-      if (!existing) {
-        return { ok: false, reason: 'NOT_FOUND', existing: null };
-      }
-      if (
-        existing.lease &&
-        existing.lease.workerId !== workerId &&
-        isLeaseActive(existing.lease, now)
-      ) {
-        return { ok: false, reason: 'LEASE_HELD', existing };
-      }
-      const nowIso = now.toISOString();
-      const expiresAt = new Date(now.getTime() + leaseTtlMs).toISOString();
-      const next: RpetcRecoveryCheckpoint = cloneAndValidateCheckpoint({
-        ...existing,
-        revision: existing.revision + 1,
-        updatedAt: nowIso,
-        lease: { workerId, acquiredAt: nowIso, expiresAt },
+      return withFileLock(() => {
+        const map = loadMap();
+        const existing = map[intentKey];
+        if (!existing) {
+          return { ok: false, reason: 'NOT_FOUND', existing: null };
+        }
+        if (
+          existing.lease &&
+          existing.lease.workerId !== workerId &&
+          isLeaseActive(existing.lease, now)
+        ) {
+          return { ok: false, reason: 'LEASE_HELD', existing };
+        }
+        const nowIso = now.toISOString();
+        const expiresAt = new Date(now.getTime() + leaseTtlMs).toISOString();
+        const next: RpetcRecoveryCheckpoint = cloneAndValidateCheckpoint({
+          ...existing,
+          revision: existing.revision + 1,
+          updatedAt: nowIso,
+          lease: { workerId, acquiredAt: nowIso, expiresAt },
+        });
+        map[intentKey] = next;
+        persistMap(map);
+        return { ok: true, checkpoint: next };
       });
-      map[intentKey] = next;
-      persistMap(map);
-      return { ok: true, checkpoint: next };
     },
 
     compareAndSwap(intentKey, expectedRevision, workerId, nextCheckpoint) {
-      const map = loadMap();
-      const existing = map[intentKey];
-      if (!existing) {
-        return { ok: false, reason: 'NOT_FOUND', existing: null };
-      }
-      if (existing.revision !== expectedRevision) {
-        return { ok: false, reason: 'REVISION_CONFLICT', existing };
-      }
-      if (!existing.lease || existing.lease.workerId !== workerId) {
-        return { ok: false, reason: 'LEASE_LOST', existing };
-      }
-      const next = cloneAndValidateCheckpoint({
-        ...nextCheckpoint,
-        revision: expectedRevision + 1,
+      return withFileLock(() => {
+        const map = loadMap();
+        const existing = map[intentKey];
+        if (!existing) {
+          return { ok: false, reason: 'NOT_FOUND', existing: null };
+        }
+        if (existing.revision !== expectedRevision) {
+          return { ok: false, reason: 'REVISION_CONFLICT', existing };
+        }
+        if (!existing.lease || existing.lease.workerId !== workerId) {
+          return { ok: false, reason: 'LEASE_LOST', existing };
+        }
+        const next = cloneAndValidateCheckpoint({
+          ...nextCheckpoint,
+          revision: expectedRevision + 1,
+        });
+        map[intentKey] = next;
+        persistMap(map);
+        return { ok: true, checkpoint: next };
       });
-      map[intentKey] = next;
-      persistMap(map);
-      return { ok: true, checkpoint: next };
     },
 
     releaseLease(intentKey, workerId, now) {
-      const map = loadMap();
-      const existing = map[intentKey];
-      if (!existing || !existing.lease || existing.lease.workerId !== workerId) {
-        return;
-      }
-      map[intentKey] = cloneAndValidateCheckpoint({
-        ...existing,
-        revision: existing.revision + 1,
-        updatedAt: now.toISOString(),
-        lease: null,
+      withFileLock(() => {
+        const map = loadMap();
+        const existing = map[intentKey];
+        if (!existing || !existing.lease || existing.lease.workerId !== workerId) {
+          return;
+        }
+        map[intentKey] = cloneAndValidateCheckpoint({
+          ...existing,
+          revision: existing.revision + 1,
+          updatedAt: now.toISOString(),
+          lease: null,
+        });
+        persistMap(map);
       });
-      persistMap(map);
     },
 
     dumpSerializedSnapshot() {
@@ -1330,12 +1419,22 @@ function computeBoundedBackoffMs(
   const expDelay = Math.round(
     policy.initialDelayMs * Math.pow(policy.multiplier, Math.max(0, attemptIndex)),
   );
+  // Cap ONLY the local exponential backoff component; never shorten an explicit server Retry-After hint.
+  const cappedExp = Math.min(policy.maxDelayMs, Math.max(policy.initialDelayMs, expDelay));
   const serverHintMs =
     retryAfterSeconds !== undefined && retryAfterSeconds > 0
       ? retryAfterSeconds * 1000
       : 0;
-  const candidate = Math.max(expDelay, serverHintMs);
-  return Math.min(policy.maxDelayMs, Math.max(policy.initialDelayMs, candidate));
+  return Math.max(cappedExp, serverHintMs);
+}
+
+function exceedsMaxTotalWait(
+  checkpoint: Pick<RpetcRecoveryCheckpoint, 'reservedAt'>,
+  afterTime: Date,
+  delayMs: number,
+  policy: RpetcBackoffPolicy,
+): boolean {
+  return afterTime.getTime() + delayMs - Date.parse(checkpoint.reservedAt) > policy.maxTotalWaitMs;
 }
 
 function normalizeAccessForCheck(rawAccess: RpetcAccessContext): RpetcAccessContext | null {
@@ -1819,6 +1918,25 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
           };
         }
         const delayMs = computeBoundedBackoffMs(policy, hits - 1, transportRes.retryAfterSeconds);
+        if (exceedsMaxTotalWait(inFlight, afterTime, delayMs, policy)) {
+          const timedOut = commitUpdate(
+            inFlight,
+            {
+              state: 'halted_timeout',
+              taskMayExist: false,
+              rateLimitHits: hits,
+              lastFailureCode: 'RETRY_AFTER_EXCEEDS_MAX_WAIT',
+              lastFailureMessage: `Server Retry-After (${delayMs}ms) exceeds maxTotalWaitMs budget`,
+            },
+            afterTime,
+          );
+          return {
+            ok: false,
+            code: 'RETRY_AFTER_EXCEEDS_MAX_WAIT',
+            checkpoint: timedOut,
+            explanation: explainIntentState(timedOut, afterTime),
+          };
+        }
         const retryAt = new Date(afterTime.getTime() + delayMs).toISOString();
         const rateLimited = commitUpdate(
           inFlight,
@@ -2331,6 +2449,26 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
             };
           }
           const delayMs = computeBoundedBackoffMs(policy, hits - 1, statusRes.retryAfterSeconds);
+          if (exceedsMaxTotalWait(current, afterTime, delayMs, policy)) {
+            const timedOut = commitUpdate(
+              current,
+              {
+                state: 'halted_timeout',
+                pollCount: nextPollCount,
+                rateLimitHits: hits,
+                lastFailureCode: 'RETRY_AFTER_EXCEEDS_MAX_WAIT',
+                lastFailureMessage: `Server Retry-After (${delayMs}ms) exceeds maxTotalWaitMs budget`,
+              },
+              afterTime,
+            );
+            hook('after_status_persisted', timedOut);
+            return {
+              ok: false,
+              code: 'RETRY_AFTER_EXCEEDS_MAX_WAIT',
+              checkpoint: timedOut,
+              explanation: explainIntentState(timedOut, afterTime),
+            };
+          }
           const nextAt = new Date(afterTime.getTime() + delayMs).toISOString();
           const waited = commitUpdate(
             current,
@@ -2486,6 +2624,26 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
           };
         }
         const delayMs = computeBoundedBackoffMs(policy, nextPollCount - 1, st.retryAfterSeconds);
+        if (exceedsMaxTotalWait(current, afterTime, delayMs, policy)) {
+          const timedOut = commitUpdate(
+            current,
+            {
+              state: 'halted_timeout',
+              pollCount: nextPollCount,
+              lastUpstreamStatus: statusRes.upstreamLabel ?? st.status,
+              lastFailureCode: 'RETRY_AFTER_EXCEEDS_MAX_WAIT',
+              lastFailureMessage: `Next poll delay (${delayMs}ms) exceeds maxTotalWaitMs budget`,
+            },
+            afterTime,
+          );
+          hook('after_status_persisted', timedOut);
+          return {
+            ok: false,
+            code: 'RETRY_AFTER_EXCEEDS_MAX_WAIT',
+            checkpoint: timedOut,
+            explanation: explainIntentState(timedOut, afterTime),
+          };
+        }
         const nextAt = new Date(afterTime.getTime() + delayMs).toISOString();
         const stillPending = commitUpdate(
           current,
@@ -2628,6 +2786,31 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
       }
 
       if (st.status === 'empty') {
+        if (
+          current.state === 'downloaded_pending_acceptance' ||
+          current.downloadedPayloadSha256 !== null ||
+          (current.expectedRecordCount !== null && current.expectedRecordCount !== 0) ||
+          (current.reportCutoffAt !== null && st.reportCutoffAt !== current.reportCutoffAt)
+        ) {
+          const drift = commitUpdate(
+            current,
+            {
+              state: 'halted_contract_drift',
+              pollCount: nextPollCount,
+              lastFailureCode: 'STATUS_REPOLL_METADATA_DRIFT',
+              lastFailureMessage:
+                'Re-polled empty status contradicted previously confirmed records, digest, or reportCutoffAt',
+            },
+            afterTime,
+          );
+          hook('after_status_persisted', drift);
+          return {
+            ok: false,
+            code: 'STATUS_REPOLL_METADATA_DRIFT',
+            checkpoint: drift,
+            explanation: explainIntentState(drift, afterTime),
+          };
+        }
         const readyEmpty = commitUpdate(
           current,
           {
@@ -2930,6 +3113,25 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
             };
           }
           const delayMs = computeBoundedBackoffMs(policy, hits - 1, downloadRes.retryAfterSeconds);
+          if (exceedsMaxTotalWait(current, afterTime, delayMs, policy)) {
+            const timedOut = commitUpdate(
+              current,
+              {
+                state: 'halted_timeout',
+                rateLimitHits: hits,
+                lastFailureCode: 'RETRY_AFTER_EXCEEDS_MAX_WAIT',
+                lastFailureMessage: `Server Retry-After (${delayMs}ms) exceeds maxTotalWaitMs budget`,
+              },
+              afterTime,
+            );
+            hook('after_download_persisted', timedOut);
+            return {
+              ok: false,
+              code: 'RETRY_AFTER_EXCEEDS_MAX_WAIT',
+              checkpoint: timedOut,
+              explanation: explainIntentState(timedOut, afterTime),
+            };
+          }
           const nextAt = new Date(afterTime.getTime() + delayMs).toISOString();
           const waited = commitUpdate(
             current,

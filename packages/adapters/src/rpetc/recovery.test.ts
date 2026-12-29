@@ -1,4 +1,6 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -940,9 +942,9 @@ describe('RPETC async recovery 429, 404, expiry, revocation, actor isolation, li
     expect(runner.reserveNewRefresh(access, intentC).ok).toBe(true);
     expect(runner.dispatchCreateTask(access, keyC, 'new_refresh').ok).toBe(true);
     expect(runner.pollTaskStatus(access, keyC).code).toBe('STILL_PENDING_QUEUED');
-    clock.advanceSeconds(3);
+    clock.advanceSeconds(6);
     expect(runner.pollTaskStatus(access, keyC).code).toBe('STILL_PENDING_QUEUED');
-    clock.advanceSeconds(3);
+    clock.advanceSeconds(6);
     const hitLimit = runner.pollTaskStatus(access, keyC);
     expect(hitLimit.ok).toBe(false);
     expect(hitLimit.code).toBe('MAX_POLLS_EXCEEDED');
@@ -1002,5 +1004,300 @@ describe('RPETC async recovery 429, 404, expiry, revocation, actor isolation, li
     expect(statusRes.code).toBe('TERMINAL_WITHOUT_OK');
     expect(statusRes.checkpoint?.state).toBe('rejected_evidence');
     expect(statusRes.explanation?.coverageStatus).toBe('missing');
+  });
+
+  it('rejects contradictory empty status on re-poll after ready_to_download or downloaded_pending_acceptance confirmed records', () => {
+    const clock = createFakeClock();
+    const store = createInMemoryRpetcRecoveryStore();
+    const cession = makeSyntheticCession();
+    const simulator = createRpetcDebtorSimulator({
+      environment: 'certification',
+      clock: clock.now,
+      defaultScript: {
+        queuedPolls: 0,
+        processingPolls: 0,
+        terminalState: 'ready',
+        records: [cession],
+      },
+    });
+    const basePort = createSimulatedRpetcAsyncPort(simulator, { clock: clock.now });
+    let flipToEmpty = false;
+
+    const driftingPort: RpetcAsyncTransportPort = {
+      environment: basePort.environment,
+      createDebtorReport: (a, r) => basePort.createDebtorReport(a, r),
+      getReportStatus: (a, r) => {
+        const res = basePort.getReportStatus(a, r);
+        if (flipToEmpty && res.ok && res.data.status === 'ready') {
+          return {
+            ok: true,
+            upstreamLabel: 'TERMINADO',
+            upstreamOk: true,
+            data: {
+              contractVersion: res.data.contractVersion,
+              environment: res.data.environment,
+              taskId: res.data.taskId,
+              debtorRut: res.data.debtorRut,
+              taskCreatedAt: res.data.taskCreatedAt,
+              checkedAt: res.data.checkedAt,
+              status: 'empty',
+              reportCutoffAt: res.data.reportCutoffAt,
+              expiresAt: res.data.expiresAt,
+              recordCount: 0,
+            },
+          };
+        }
+        return res;
+      },
+      downloadReport: (a, r) => basePort.downloadReport(a, r),
+    };
+
+    const runner = createRpetcAsyncRecoveryRunner({
+      store,
+      port: driftingPort,
+      clock: clock.now,
+      workerId: 'worker-drift-empty',
+    });
+    const access = makeAccess();
+    const intent = makeIntent({ cycleId: 'drift-ready-to-empty' });
+    const { intentKey } = computeIntentKey(intent);
+
+    expect(runner.reserveNewRefresh(access, intent).ok).toBe(true);
+    expect(runner.dispatchCreateTask(access, intentKey, 'new_refresh').ok).toBe(true);
+    const readyPoll = runner.pollTaskStatus(access, intentKey);
+    expect(readyPoll.ok).toBe(true);
+    expect(readyPoll.checkpoint?.expectedRecordCount).toBe(1);
+
+    // Download succeeds, moving to downloaded_pending_acceptance with digest & 1 record.
+    const dl = runner.downloadTaskReport(access, intentKey, readyPoll.data?.ephemeralDownloadToken);
+    expect(dl.ok).toBe(true);
+    expect(dl.checkpoint?.state).toBe('downloaded_pending_acceptance');
+
+    // Now upstream contradicts itself on re-poll by claiming `empty` -> MUST fail closed!
+    flipToEmpty = true;
+    const contradicted = runner.pollTaskStatus(access, intentKey);
+    expect(contradicted.ok).toBe(false);
+    expect(contradicted.code).toBe('STATUS_REPOLL_METADATA_DRIFT');
+    expect(contradicted.checkpoint?.state).toBe('halted_contract_drift');
+    expect(contradicted.checkpoint?.expectedRecordCount).toBe(1);
+    expect(contradicted.explanation?.coverageStatus).toBe('missing');
+
+    const { acceptor, acceptedCalls } = makeRecordingAcceptor();
+    expect(runner.acceptTaskEvidence(access, intentKey, { report: null, acceptor }).ok).toBe(false);
+    expect(acceptedCalls).toHaveLength(0);
+  });
+
+  it('preserves Retry-After longer than maxDelayMs and halts cleanly when Retry-After exceeds maxTotalWaitMs', () => {
+    const clock = createFakeClock();
+    const store = createInMemoryRpetcRecoveryStore();
+    const simulator = createRpetcDebtorSimulator({
+      environment: 'certification',
+      clock: clock.now,
+      defaultScript: { queuedPolls: 0, processingPolls: 0, terminalState: 'empty' },
+    });
+    const port = createSimulatedRpetcAsyncPort(simulator, {
+      clock: clock.now,
+      faults: { rateLimitStatusRemaining: 1, rateLimitRetryAfterSeconds: 120 },
+    });
+    const access = makeAccess();
+
+    // Case 1: Retry-After (120s) > maxDelayMs (60s) but <= maxTotalWaitMs (900s) -> preserve full 120s!
+    const runnerPreserve = createRpetcAsyncRecoveryRunner({
+      store,
+      port,
+      clock: clock.now,
+      workerId: 'worker-retry-after',
+      policy: { initialDelayMs: 5_000, maxDelayMs: 60_000, maxTotalWaitMs: 900_000 },
+    });
+    const intent1 = makeIntent({ cycleId: 'retry-after-120s' });
+    const { intentKey: k1 } = computeIntentKey(intent1);
+    expect(runnerPreserve.reserveNewRefresh(access, intent1).ok).toBe(true);
+    expect(runnerPreserve.dispatchCreateTask(access, k1, 'new_refresh').ok).toBe(true);
+
+    const rl = runnerPreserve.pollTaskStatus(access, k1);
+    expect(rl.ok).toBe(false);
+    expect(rl.code).toBe('RATE_LIMITED_BACKOFF');
+    expect(rl.data?.waitRemainingMs).toBe(120_000);
+
+    // At +65s (past 60s maxDelayMs, before 120s Retry-After), must STILL wait without hitting upstream!
+    clock.advanceSeconds(65);
+    const stillWaiting = runnerPreserve.pollTaskStatus(access, k1);
+    expect(stillWaiting.ok).toBe(false);
+    expect(stillWaiting.code).toBe('WAITING_BACKOFF');
+    expect(port.metrics.statusCalls).toBe(1);
+
+    // At +121s total, retry proceeds cleanly.
+    clock.advanceSeconds(56);
+    const okAfter120 = runnerPreserve.pollTaskStatus(access, k1);
+    expect(okAfter120.ok).toBe(true);
+    expect(okAfter120.code).toBe('READY_TO_ACCEPT_EMPTY');
+
+    // Case 2: Retry-After (120s) exceeds maxTotalWaitMs (90s) -> halt immediately in halted_timeout!
+    const portExceed = createSimulatedRpetcAsyncPort(simulator, {
+      clock: clock.now,
+      faults: { rateLimitCreateRemaining: 1, rateLimitRetryAfterSeconds: 120 },
+    });
+    const runnerTightBudget = createRpetcAsyncRecoveryRunner({
+      store,
+      port: portExceed,
+      clock: clock.now,
+      workerId: 'worker-tight-budget',
+      policy: { initialDelayMs: 5_000, maxDelayMs: 60_000, maxTotalWaitMs: 90_000 },
+    });
+    const intent2 = makeIntent({ cycleId: 'retry-after-exceeds-budget' });
+    const { intentKey: k2 } = computeIntentKey(intent2);
+    expect(runnerTightBudget.reserveNewRefresh(access, intent2).ok).toBe(true);
+    const haltedBudget = runnerTightBudget.dispatchCreateTask(access, k2, 'new_refresh');
+    expect(haltedBudget.ok).toBe(false);
+    expect(haltedBudget.code).toBe('RETRY_AFTER_EXCEEDS_MAX_WAIT');
+    expect(haltedBudget.checkpoint?.state).toBe('halted_timeout');
+  });
+
+  it('serializes concurrent file-store mutations across separate OS processes and recovers stale locks', async () => {
+    const storePath = makeTempStorePath();
+    const lockPath = `${storePath}.lock`;
+
+    // Verify stale lock from a dead PID is recovered cleanly, while active PID lock times out.
+    writeFileSync(lockPath, '99999999\n', 'utf8');
+    const storeStale = createFileRpetcRecoveryStore(storePath, {
+      maxLockRetries: 2,
+      lockRetryDelayMs: 5,
+    });
+    const clock = createFakeClock();
+    const access = makeAccess();
+    const sim = createRpetcDebtorSimulator({ environment: 'certification', clock: clock.now });
+    const port = createSimulatedRpetcAsyncPort(sim, { clock: clock.now });
+    const runner = createRpetcAsyncRecoveryRunner({
+      store: storeStale,
+      port,
+      clock: clock.now,
+      workerId: 'worker-stale',
+    });
+    expect(runner.reserveNewRefresh(access, makeIntent({ cycleId: 'stale-lock-recovery' })).ok).toBe(
+      true,
+    );
+
+    // Active lock held by current live PID must block concurrent acquirer cleanly.
+    writeFileSync(lockPath, `${process.pid}\n`, 'utf8');
+    expect(() =>
+      runner.reserveNewRefresh(access, makeIntent({ cycleId: 'blocked-by-live-lock' })),
+    ).toThrow(/RECOVERY_STORE_LOCK_TIMEOUT/);
+    rmSync(lockPath, { force: true });
+
+    // Real cross-process concurrency test: two child processes race against the SAME checkpoint
+    // file — both attempting to reserve the SAME shared intent AND 10 disjoint intents each!
+    const recoveryModuleUrl = new URL('./recovery.ts', import.meta.url).href;
+    const childScript = `
+      import {
+        createFileRpetcRecoveryStore,
+        computeIntentKey,
+        RPETC_RECOVERY_SCHEMA_VERSION,
+        RPETC_DEFAULT_FORMAT_VERSION,
+      } from ${JSON.stringify(recoveryModuleUrl)};
+
+      const storePath = process.env.COTEJO_TEST_STORE_PATH;
+      const workerId = process.env.COTEJO_TEST_WORKER_ID;
+      const store = createFileRpetcRecoveryStore(storePath, { maxLockRetries: 500, lockRetryDelayMs: 5 });
+      const nowIso = '2026-12-01T12:00:00.000Z';
+
+      function makeCp(cycleId) {
+        const { intent, intentKey, idempotencyKey } = computeIntentKey({
+          actorRut: '11111111-1',
+          debtorRut: '76000001-9',
+          authorizationGrantId: 'grant-rpetc-001',
+          environment: 'certification',
+          periodFrom: '2026-11-01',
+          periodTo: '2026-11-30',
+          formatVersion: RPETC_DEFAULT_FORMAT_VERSION,
+          cycleId,
+        });
+        return {
+          schemaVersion: RPETC_RECOVERY_SCHEMA_VERSION,
+          revision: 0,
+          intentKey,
+          idempotencyKey,
+          actorRut: intent.actorRut,
+          debtorRut: intent.debtorRut,
+          authorizationGrantId: intent.authorizationGrantId,
+          environment: intent.environment,
+          periodFrom: intent.periodFrom,
+          periodTo: intent.periodTo,
+          formatVersion: intent.formatVersion,
+          cycleId: intent.cycleId,
+          state: 'reserved',
+          reservedAt: nowIso,
+          updatedAt: nowIso,
+          createAttempts: 0,
+          createDispatchedAt: null,
+          taskMayExist: false,
+          taskId: null,
+          taskCreatedAt: null,
+          taskExpiresAt: null,
+          pollCount: 0,
+          rateLimitHits: 0,
+          nextActionNotBeforeAt: null,
+          lastUpstreamStatus: null,
+          reportCutoffAt: null,
+          expectedRecordCount: null,
+          downloadedAt: null,
+          downloadedPayloadSha256: null,
+          downloadedRecordCount: null,
+          acceptedAt: null,
+          acceptanceReceiptId: null,
+          cancelledAt: null,
+          cancelReason: null,
+          lastFailureCode: null,
+          lastFailureMessage: null,
+          lease: null,
+        };
+      }
+
+      const sharedCp = makeCp('shared-cross-proc-intent');
+      const sharedRes = store.reserve(sharedCp);
+      const leaseRes = store.acquireLease(sharedCp.intentKey, workerId, new Date(nowIso), 30000);
+      let ownReserved = 0;
+      for (let i = 0; i < 10; i += 1) {
+        const r = store.reserve(makeCp(workerId + '-item-' + i));
+        if (r.ok) ownReserved += 1;
+      }
+      process.stdout.write(JSON.stringify({
+        workerId,
+        sharedReserved: sharedRes.ok,
+        leaseWon: leaseRes.ok,
+        ownReserved,
+      }));
+    `;
+
+    const execFileAsync = promisify(execFile);
+    const tsxBin = fileURLToPath(
+      new URL('../../../../apps/server/node_modules/.bin/tsx', import.meta.url),
+    );
+    const adaptersRoot = fileURLToPath(new URL('../..', import.meta.url));
+    const runChild = async (workerId: string) => {
+      const { stdout } = await execFileAsync(tsxBin, ['-e', childScript], {
+        cwd: adaptersRoot,
+        env: {
+          ...process.env,
+          COTEJO_TEST_STORE_PATH: storePath,
+          COTEJO_TEST_WORKER_ID: workerId,
+        },
+      });
+      return JSON.parse(stdout) as {
+        workerId: string;
+        sharedReserved: boolean;
+        leaseWon: boolean;
+        ownReserved: number;
+      };
+    };
+
+    const [resA, resB] = await Promise.all([runChild('proc-A'), runChild('proc-B')]);
+
+    // Strictly ONE process won the shared reservation, strictly ONE won the active lease,
+    // and ZERO disjoint checkpoints were lost (1 stale + 1 shared + 10 A + 10 B = 22 total)!
+    expect([resA.sharedReserved, resB.sharedReserved].filter(Boolean)).toHaveLength(1);
+    expect([resA.leaseWon, resB.leaseWon].filter(Boolean)).toHaveLength(1);
+    expect(resA.ownReserved).toBe(10);
+    expect(resB.ownReserved).toBe(10);
+    expect(storeStale.listAll()).toHaveLength(22);
   });
 });

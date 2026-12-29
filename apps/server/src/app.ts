@@ -15,6 +15,7 @@ import {
 } from '@cotejo/adapters';
 import {
   ControlResultSchema,
+  PORTABLE_EXPORT_MAX_BYTES,
   RuleDefinitionSchema,
   RuleModeSchema,
 } from '@cotejo/core';
@@ -77,6 +78,7 @@ import {
 import { registerCopilotRoutes, type AssistantLlmConfig } from './copilot-routes.js';
 import { registerApprovalRoutes } from './approval-routes.js';
 import { registerPermissionRoutes } from './permission-routes.js';
+import { registerPortabilityRoutes } from './portability-routes.js';
 import {
   registerReviewReceiptRoutes,
   type ReceiptKeyringResolver,
@@ -314,11 +316,11 @@ export function createCotejoApp(options: CreateServerOptions) {
   // Explicit CSRF protection on all mutating /api/* routes (including JSON & Better-auth mutations)
   app.use('/api/*', jsonCsrfGuard(allowedOrigins));
 
-  // 5 MiB files travel as base64 JSON (~7 MB), plus room for the envelope.
+  // 5 MiB files travel as base64 JSON (~7 MB), aligned with PORTABLE_EXPORT_MAX_BYTES (8 MiB).
   app.use(
     '/api/*',
     bodyLimit({
-      maxSize: 8 * 1024 * 1024,
+      maxSize: PORTABLE_EXPORT_MAX_BYTES,
       onError: (c) => c.json({ error: 'PAYLOAD_TOO_LARGE' }, 413),
     }),
   );
@@ -1310,6 +1312,9 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json({ error: 'POLICY_TRANSITION_FAILED', detail: msg }, 400);
     }
   });
+
+  // Portable single-entity export & atomic restore routes (data & rules only; zero credentials/permissions)
+  registerPortabilityRoutes(app, { pool });
 
   // Credential Vault metadata & lock policy routes (fail-closed 503 if vault unconfigured)
   registerVaultRoutes(app, {

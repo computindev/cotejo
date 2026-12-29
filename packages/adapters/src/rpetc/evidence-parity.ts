@@ -1705,11 +1705,18 @@ function finalizeValidatedSegment(
 // Section 2: Local Dossier Segment Ledger (Cross-Entity & Overlap Guards)
 // ---------------------------------------------------------------------------
 
+export interface DossierPriorDecision extends PriorDecision {
+  /** Obligation this prior decision applies to (prevents cross-obligation invalidation). */
+  readonly obligationId: string;
+}
+
 export interface RpetcOverlapContradiction {
   readonly existingSegmentId: string;
   readonly incomingSegmentId: string;
   readonly overlapFrom: string;
   readonly overlapTo: string;
+  /** Bitemporal visibility timestamp (`incoming.ingestedAt`) so historical T1 queries stay immutable. */
+  readonly detectedAt: string;
   readonly code:
     | 'SAME_CUTOFF_CESSION_SET_MISMATCH'
     | 'SAME_CUTOFF_CESSION_FIELD_MISMATCH'
@@ -1723,7 +1730,7 @@ export interface RpetcLocalDossier {
   readonly legalEntityId: string;
   readonly debtorRut: string;
   readonly segments: readonly NormalizedRpetcSegment[];
-  readonly priorDecisions: readonly PriorDecision[];
+  readonly priorDecisions: readonly DossierPriorDecision[];
   readonly contradictions: readonly RpetcOverlapContradiction[];
   readonly automationState: 'manual_only' | 'observation';
 }
@@ -1746,7 +1753,7 @@ export function createLocalRpetcDossier(input: {
   readonly dossierId: string;
   readonly legalEntityId: string;
   readonly debtorRut: string;
-  readonly priorDecisions?: readonly PriorDecision[] | undefined;
+  readonly priorDecisions?: readonly DossierPriorDecision[] | undefined;
 }): RpetcLocalDossier {
   return {
     dossierId: OpaqueIdSchema.parse(input.dossierId),
@@ -1839,6 +1846,7 @@ function detectSegmentOverlapContradictions(
           incomingSegmentId: incoming.segmentId,
           overlapFrom,
           overlapTo,
+          detectedAt: incoming.ingestedAt,
           code: 'SAME_CUTOFF_CESSION_SET_MISMATCH',
           detail: `Cession ${key} present in ${existing.segmentId} is missing in ${incoming.segmentId} at identical cutoff ${existing.reportCutoffAt}`,
         });
@@ -1848,6 +1856,7 @@ function detectSegmentOverlapContradictions(
           incomingSegmentId: incoming.segmentId,
           overlapFrom,
           overlapTo,
+          detectedAt: incoming.ingestedAt,
           code: 'SAME_CUTOFF_CESSION_FIELD_MISMATCH',
           detail: `Cession ${key} differs in material fields between ${existing.segmentId} and ${incoming.segmentId} at identical cutoff ${existing.reportCutoffAt}`,
         });
@@ -1860,6 +1869,7 @@ function detectSegmentOverlapContradictions(
           incomingSegmentId: incoming.segmentId,
           overlapFrom,
           overlapTo,
+          detectedAt: incoming.ingestedAt,
           code: 'SAME_CUTOFF_CESSION_SET_MISMATCH',
           detail: `Cession ${key} present in ${incoming.segmentId} is missing in ${existing.segmentId} at identical cutoff ${existing.reportCutoffAt}`,
         });
@@ -1880,6 +1890,7 @@ function detectSegmentOverlapContradictions(
           incomingSegmentId: incoming.segmentId,
           overlapFrom,
           overlapTo,
+          detectedAt: incoming.ingestedAt,
           code: 'NEWER_COMPLETE_DROPPED_CESSION',
           detail: `Newer complete segment ${incoming.segmentId} silently dropped previously confirmed cession ${key} from ${existing.segmentId}`,
         });
@@ -1892,6 +1903,7 @@ function detectSegmentOverlapContradictions(
           incomingSegmentId: incoming.segmentId,
           overlapFrom,
           overlapTo,
+          detectedAt: incoming.ingestedAt,
           code: 'SAME_CUTOFF_CESSION_FIELD_MISMATCH',
           detail: `Newer segment ${incoming.segmentId} mutated material fields of existing cession ${key}`,
         });
@@ -1926,6 +1938,7 @@ function detectSegmentOverlapContradictions(
         incomingSegmentId: incoming.segmentId,
         overlapFrom,
         overlapTo,
+        detectedAt: incoming.ingestedAt,
         code: 'OLDER_SEGMENT_CONFLICTS_WITH_NEWER_COMPLETE',
         detail: `Older segment ${incoming.segmentId} contains cession ${key} absent from newer complete segment ${existing.segmentId}`,
       });
@@ -1938,6 +1951,7 @@ function detectSegmentOverlapContradictions(
         incomingSegmentId: incoming.segmentId,
         overlapFrom,
         overlapTo,
+        detectedAt: incoming.ingestedAt,
         code: 'SAME_CUTOFF_CESSION_FIELD_MISMATCH',
         detail: `Older segment ${incoming.segmentId} conflicts with material fields of ${key} in ${existing.segmentId}`,
       });
@@ -1982,6 +1996,7 @@ export function appendSegmentToDossier(
       incomingSegmentId: segment.segmentId,
       overlapFrom: sameIdExisting.periodFrom ?? segment.periodFrom ?? 'unknown',
       overlapTo: sameIdExisting.periodTo ?? segment.periodTo ?? 'unknown',
+      detectedAt: segment.ingestedAt,
       code: 'SAME_CUTOFF_CESSION_FIELD_MISMATCH',
       detail: `Duplicate segmentId ${segment.segmentId} received with different payloadSha256`,
     };
@@ -2065,8 +2080,8 @@ export interface UnifiedObligationDecision {
   readonly requiresHumanReview: boolean;
   readonly distinctInscriptionAndCessionDates: boolean;
   readonly matchingCessions: readonly UnifiedRpetcCessionRecord[];
-  /** Prior decisions are ALWAYS preserved intact; invalidated IDs are surfaced separately. */
-  readonly preservedPriorDecisions: readonly PriorDecision[];
+  /** Prior decisions for this obligation are ALWAYS preserved intact; invalidated IDs are surfaced separately. */
+  readonly preservedPriorDecisions: readonly DossierPriorDecision[];
   readonly invalidatedPriorDecisionIds: readonly string[];
 }
 
@@ -2146,7 +2161,10 @@ export function evaluateDossierWithSingleEngine(input: {
     maxSnapshotAgeMs = DEFAULT_MAX_SNAPSHOT_AGE_MS,
   } = input;
 
-  const disputedSegmentIds = new Set(dossier.contradictions.map((c) => c.existingSegmentId));
+  const visibleContradictions = dossier.contradictions.filter(
+    (c) => Date.parse(c.detectedAt) <= asOfRecordedAt.getTime(),
+  );
+  const disputedSegmentIds = new Set(visibleContradictions.map((c) => c.existingSegmentId));
   const snapshots: SourceSnapshot[] = dossier.segments.map((seg) => {
     const snap = segmentToCoreSnapshot(seg);
     return disputedSegmentIds.has(seg.segmentId) ? { ...snap, status: 'partial' } : snap;
@@ -2231,14 +2249,22 @@ export function evaluateDossierWithSingleEngine(input: {
   const coveredDayRanges = mergeInclusiveDayRanges(usableRanges);
   const coveredRoles: RpetcQueryRole[] = usableRanges.length > 0 ? ['DEUDOR'] : [];
 
+  const priorDecisionsByObligation = new Map<string, DossierPriorDecision[]>();
+  for (const dec of dossier.priorDecisions) {
+    const list = priorDecisionsByObligation.get(dec.obligationId) ?? [];
+    list.push(dec);
+    priorDecisionsByObligation.set(dec.obligationId, list);
+  }
+
   const documents: UnifiedObligationDecision[] = obligations.map((obligation) => {
+    const obligationPriorDecisions = priorDecisionsByObligation.get(obligation.id) ?? [];
     const assessment = evaluateCessionControl({
       obligation,
       asOfRecordedAt,
       evaluatedAt,
       snapshots,
       cessions: coreCessions,
-      priorDecisions: dossier.priorDecisions,
+      priorDecisions: obligationPriorDecisions,
       maxSnapshotAgeMs,
     });
     const matchingCessions = recordsByObligationId.get(obligation.id) ?? [];
@@ -2248,7 +2274,7 @@ export function evaluateDossierWithSingleEngine(input: {
     const requiresHumanReview =
       assessment.result !== 'clean' ||
       assessment.invalidatesPriorDecisionIds.length > 0 ||
-      dossier.contradictions.length > 0;
+      visibleContradictions.length > 0;
 
     return {
       obligationId: obligation.id,
@@ -2258,7 +2284,7 @@ export function evaluateDossierWithSingleEngine(input: {
       requiresHumanReview,
       distinctInscriptionAndCessionDates,
       matchingCessions,
-      preservedPriorDecisions: dossier.priorDecisions,
+      preservedPriorDecisions: obligationPriorDecisions,
       invalidatedPriorDecisionIds: assessment.invalidatesPriorDecisionIds,
     };
   });
@@ -2268,12 +2294,12 @@ export function evaluateDossierWithSingleEngine(input: {
     legalEntityId: dossier.legalEntityId,
     debtorRut: dossier.debtorRut,
     evaluatedAt: evaluatedAt.toISOString(),
-    automationState: dossier.automationState,
+    automationState: visibleContradictions.length > 0 ? 'observation' : 'manual_only',
     coveredRoles,
     coveredDayRanges,
     segments: segmentExplanations,
     documents,
-    contradictions: dossier.contradictions,
+    contradictions: visibleContradictions,
   };
 }
 
@@ -2309,7 +2335,7 @@ export interface SyntheticParityScenario {
   readonly legalEntityId: string;
   readonly debtorRut: string;
   readonly obligations: readonly Obligation[];
-  readonly priorDecisions?: readonly PriorDecision[];
+  readonly priorDecisions?: readonly DossierPriorDecision[];
   readonly segments: readonly SyntheticRpetcSegmentFacts[];
   readonly asOfRecordedAt: Date;
   readonly evaluatedAt?: Date;
@@ -3024,8 +3050,9 @@ export function buildClosingEvidenceParityScenarios(): readonly SyntheticParityS
     recordedAt: new Date('2026-11-02T09:00:00.000Z'),
   };
 
-  const priorApproval: PriorDecision = {
+  const priorApproval: DossierPriorDecision = {
     id: 'dec-prior-approval-1005',
+    obligationId: lateArrivalObligation.id,
     assessmentId: 'asm-t1-clean-1005',
     assessmentResult: 'clean',
     action: 'approve_for_payment',

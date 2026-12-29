@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import type { Obligation, PriorDecision } from '@cotejo/core';
+import type { Obligation } from '@cotejo/core';
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_RPETC_FORMAT_POLICY,
@@ -14,6 +14,7 @@ import {
   renderSyntheticRpetcPayload,
   runRpetcParityMatrix,
   validateAndNormalizeRpetcDownload,
+  type DossierPriorDecision,
   type RpetcAccessContext,
   type SyntheticParityScenario,
   type SyntheticRpetcSegmentFacts,
@@ -570,9 +571,22 @@ describe('Criterion 2 & 3: Local dossier provenance, cross-entity & contradictor
     if (!step2.ok) {
       expect(step2.rejectionCode).toBe('CONTRADICTORY_OVERLAP_REJECTED');
       expect(step2.contradictions[0]?.code).toBe('SAME_CUTOFF_CESSION_SET_MISMATCH');
+      expect(step2.contradictions[0]?.detectedAt).toBe('2026-11-25T15:03:00.000Z');
       expect(step2.dossier.automationState).toBe('observation');
 
-      // A contradicted segment can NEVER yield a clean verdict on an unceded invoice!
+      // HistoricalT1Immutable: at T1 (before the contradictory segment was seen at 15:03Z),
+      // the earlier complete segment remains clean for an unceded invoice!
+      const historicalT1 = evaluateDossierWithSingleEngine({
+        dossier: step2.dossier,
+        obligations: [makeObligation({ id: 'obl-other', folio: '2999' })],
+        asOfRecordedAt: new Date('2026-11-25T15:02:30.000Z'),
+      });
+      expect(historicalT1.documents[0]?.assessment.result).toBe('clean');
+      expect(historicalT1.contradictions).toEqual([]);
+      expect(historicalT1.automationState).toBe('manual_only');
+      expect(historicalT1.segments[0]?.usableForCoverage).toBe(true);
+
+      // At T2 (>= 15:03Z, once the contradiction is visible), the disputed segment can NEVER yield clean!
       const disputedEval = evaluateDossierWithSingleEngine({
         dossier: step2.dossier,
         obligations: [makeObligation({ id: 'obl-other', folio: '2999' })],
@@ -580,6 +594,8 @@ describe('Criterion 2 & 3: Local dossier provenance, cross-entity & contradictor
       });
       expect(disputedEval.documents[0]?.assessment.result).toBe('missing_evidence');
       expect(disputedEval.documents[0]?.assessment.reasonCode).toBe('RPETC_SNAPSHOT_INCOMPLETE');
+      expect(disputedEval.contradictions).toHaveLength(1);
+      expect(disputedEval.automationState).toBe('observation');
       expect(disputedEval.segments[0]?.usableForCoverage).toBe(false);
     }
 
@@ -698,10 +714,22 @@ describe('Criterion 2 & 3: Local dossier provenance, cross-entity & contradictor
     expect(ncDoc.assessment.reasonCode).toBe('DOCUMENT_TYPE_NOT_CEDIBLE');
   });
 
-  it('accepts a legitimate late arrival at T2, invalidates prior approval via single engine, and preserves the prior decision', () => {
-    const priorDecision: PriorDecision = {
-      id: 'dec-t1-approve',
-      assessmentId: 'asm-t1',
+  it('accepts a legitimate late arrival at T2, invalidates only the affected obligation approval, and preserves prior decisions', () => {
+    const cededObligation = makeObligation({ id: 'obl-2001', folio: '2001' });
+    const unrelatedObligation = makeObligation({ id: 'obl-2002', folio: '2002' });
+    const priorDecisionCeded: DossierPriorDecision = {
+      id: 'dec-t1-approve-2001',
+      obligationId: cededObligation.id,
+      assessmentId: 'asm-t1-2001',
+      assessmentResult: 'clean',
+      action: 'approve_for_payment',
+      status: 'active',
+      recordedAt: new Date('2026-11-25T15:10:00.000Z'),
+    };
+    const priorDecisionUnrelated: DossierPriorDecision = {
+      id: 'dec-t1-approve-2002',
+      obligationId: unrelatedObligation.id,
+      assessmentId: 'asm-t1-2002',
       assessmentResult: 'clean',
       action: 'approve_for_payment',
       status: 'active',
@@ -732,7 +760,7 @@ describe('Criterion 2 & 3: Local dossier provenance, cross-entity & contradictor
       dossierId: 'dos-late',
       legalEntityId: 'entity-01',
       debtorRut: DEBTOR_RUT,
-      priorDecisions: [priorDecision],
+      priorDecisions: [priorDecisionCeded, priorDecisionUnrelated],
     });
 
     const t1Txt = renderSyntheticRpetcPayload(DEBTOR_RUT, t1Facts, 'portal_txt');
@@ -778,27 +806,34 @@ describe('Criterion 2 & 3: Local dossier provenance, cross-entity & contradictor
     expect(a2.lateArrivalDetected).toBe(true);
     dossier = a2.dossier;
 
-    // Historical AS OF T1 remains clean!
+    // Historical AS OF T1 remains clean for both obligations!
     const atT1 = evaluateDossierWithSingleEngine({
       dossier,
-      obligations: [makeObligation()],
+      obligations: [cededObligation, unrelatedObligation],
       asOfRecordedAt: new Date('2026-11-25T15:30:00.000Z'),
     });
-    expect(atT1.documents[0]?.assessment.result).toBe('clean');
+    expect(atT1.documents.find((d) => d.obligationId === 'obl-2001')?.assessment.result).toBe('clean');
+    expect(atT1.documents.find((d) => d.obligationId === 'obl-2002')?.assessment.result).toBe('clean');
 
-    // At T2: late cession forces exception, invalidates dec-t1-approve, and preserves it intact
+    // At T2: late cession on 2001 invalidates ONLY dec-t1-approve-2001, never dec-t1-approve-2002!
     const atT2 = evaluateDossierWithSingleEngine({
       dossier,
-      obligations: [makeObligation()],
+      obligations: [cededObligation, unrelatedObligation],
       asOfRecordedAt: new Date('2026-11-26T15:30:00.000Z'),
     });
-    const docT2 = atT2.documents[0]!;
-    expect(docT2.assessment.result).toBe('exception');
-    expect(docT2.assessment.reasonCode).toBe('LATE_CESSION_DETECTED');
-    expect(docT2.invalidatedPriorDecisionIds).toEqual(['dec-t1-approve']);
-    expect(docT2.preservedPriorDecisions).toEqual([priorDecision]);
-    expect(docT2.requiresHumanReview).toBe(true);
-    expect(docT2.distinctInscriptionAndCessionDates).toBe(true);
+    const docCeded = atT2.documents.find((d) => d.obligationId === 'obl-2001')!;
+    expect(docCeded.assessment.result).toBe('exception');
+    expect(docCeded.assessment.reasonCode).toBe('LATE_CESSION_DETECTED');
+    expect(docCeded.invalidatedPriorDecisionIds).toEqual(['dec-t1-approve-2001']);
+    expect(docCeded.preservedPriorDecisions).toEqual([priorDecisionCeded]);
+    expect(docCeded.requiresHumanReview).toBe(true);
+    expect(docCeded.distinctInscriptionAndCessionDates).toBe(true);
+
+    const docUnrelated = atT2.documents.find((d) => d.obligationId === 'obl-2002')!;
+    expect(docUnrelated.assessment.result).toBe('clean');
+    expect(docUnrelated.invalidatedPriorDecisionIds).toEqual([]);
+    expect(docUnrelated.preservedPriorDecisions).toEqual([priorDecisionUnrelated]);
+    expect(docUnrelated.requiresHumanReview).toBe(false);
   });
 });
 

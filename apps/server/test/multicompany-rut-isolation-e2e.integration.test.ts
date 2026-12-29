@@ -1262,5 +1262,42 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     expect(futureSession.status).toBe(200);
     expect(futureSession.json.activeScope).toBeNull();
     expect((futureSession.json.memberships as unknown[]).length).toBe(0);
+
+    // (D) Concurrent revocation of old invitation + creation of new invitation for the same user
+    // is serialized under PostgreSQL advisory lock so the new invitation NEVER loses membership!
+    const raceUser = await signUpAndSignIn(`race-${suffix}@norte.test`, 'Usuario Concurrencia');
+    const raceOld = await owner1.agent.req('POST', '/api/multicompany/invitations', {
+      firmId: 'firm-race-old',
+      firmName: 'Estudio Race Viejo',
+      inviteeUserId: raceUser.userId,
+      inviteeEmail: `race-${suffix}@norte.test`,
+      role: 'viewer',
+      validFrom,
+      validUntil,
+    });
+    expect(raceOld.status).toBe(201);
+    const raceOldId = (raceOld.json.invitation as { id: string }).id;
+
+    const [revokeRaceRes, createRaceRes] = await Promise.all([
+      owner1.agent.req('POST', `/api/multicompany/invitations/${raceOldId}/revoke`, {
+        reasonCode: 'CONCURRENT_REVOKE',
+        mode: 'revoked',
+      }),
+      owner1.agent.req('POST', '/api/multicompany/invitations', {
+        firmId: 'firm-race-new',
+        firmName: 'Estudio Race Nuevo',
+        inviteeUserId: raceUser.userId,
+        inviteeEmail: `race-${suffix}@norte.test`,
+        role: 'analyst',
+        validFrom,
+        validUntil,
+      }),
+    ]);
+    expect(revokeRaceRes.status).toBe(200);
+    expect(createRaceRes.status).toBe(201);
+    // Regardless of which transaction won the lock first, the user MUST retain valid 'analyst' access for the new invitation!
+    const raceSummary = await raceUser.agent.req('GET', '/api/multicompany/mobile-summary');
+    expect(raceSummary.status).toBe(200);
+    expect((raceSummary.json.entityScope as { activeRole: string }).activeRole).toBe('analyst');
   });
 });

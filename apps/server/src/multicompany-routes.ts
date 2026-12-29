@@ -23,7 +23,6 @@ import {
   computeEntityRevisionFromItems,
   createEntityInvitation,
   createRoutineTemplate,
-  deleteTenantMembership,
   evaluateLoadedReadiness,
   evaluateUserEntityInvitation,
   getEntityProfile,
@@ -39,8 +38,6 @@ import {
   recordExternalNoticeDispatch,
   replicateRoutineTemplateToEntity,
   revokeEntityInvitation,
-  revokeUserMcpApiKeysForScope,
-  upsertTenantMembership,
   verifyUserMembership,
   withTenantTx,
   type SemaforoItem,
@@ -147,16 +144,51 @@ function toEntityInvitationRole(raw: string | undefined): EntityInvitationRole {
 }
 
 /**
- * Reconciles `tenant_memberships` and entity-scoped MCP keys with the user's remaining
- * active (non-revoked, non-removed) invitations for `scope`.
- * - If zero active invitations remain: deletes the membership and revokes entity MCP keys.
- * - Otherwise: sets `tenant_memberships.role` to the highest-ranked role among the
- *   remaining active invitations so neither adding a lower-privilege second firm nor
- *   revoking one firm leaves `tenant_memberships.role` out of sync.
+ * Runs an invitation mutation (`app_runtime`) together with its reconciliation read and
+ * `tenant_memberships` / `mcp_api_keys` update (`auth_runtime`) inside a single PostgreSQL
+ * transaction-scoped advisory lock (`pg_advisory_xact_lock`) per entity on `authPool`.
+ *
+ * Lock ordering is strictly `auth_tx_lock('cotejo:inv_reconcile:' || legalEntityId)` ->
+ * `runtime_tx_lock(legalEntityId)` (never reversed), preventing deadlocks while completely
+ * serializing concurrent invite/revoke/remove mutations across connections and processes.
  */
-async function reconcileMembershipWithActiveInvitations(
+async function withSerializedInvitationReconciliation<T>(
+  authPool: pg.Pool | undefined,
+  scope: TenantScope,
+  fn: (authClient: pg.PoolClient | null) => Promise<T>,
+): Promise<T> {
+  if (!authPool) {
+    return fn(null);
+  }
+  const client = await authPool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+      `cotejo:inv_reconcile:${scope.legalEntityId}`,
+    ]);
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch {
+      // Never mask the root error
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * Reconciles `tenant_memberships` and entity-scoped MCP keys with the user's remaining
+ * active (non-revoked, non-removed) invitations for `scope` using the caller's already
+ * advisory-locked `authClient` transaction and PostgreSQL `clock_timestamp()`.
+ */
+async function reconcileMembershipWithActiveInvitationsInTx(
   pool: pg.Pool,
-  authPool: pg.Pool,
+  authClient: pg.PoolClient,
   scope: TenantScope,
   userId: string,
 ): Promise<{
@@ -164,8 +196,11 @@ async function reconcileMembershipWithActiveInvitations(
   mcpKeysRevoked: number;
   reconciledRole: EntityInvitationRole | null;
 }> {
-  const remaining = await listEntityInvitations(pool, scope, { inviteeUserId: userId });
-  const nowMs = Date.now();
+  const [remaining, nowRes] = await Promise.all([
+    listEntityInvitations(pool, scope, { inviteeUserId: userId }),
+    authClient.query<{ ts: Date }>('SELECT clock_timestamp() AS ts'),
+  ]);
+  const nowMs = nowRes.rows[0]!.ts.getTime();
   // Retain membership for BOTH currently active AND future-dated non-expired invitations
   // (future-dated invitations remain fail-closed blocked by `evaluateUserEntityInvitation`
   // until `clock_timestamp() >= valid_from`, then become usable automatically without another mutation).
@@ -174,11 +209,27 @@ async function reconcileMembershipWithActiveInvitations(
   );
 
   if (nonExpiredActive.length === 0) {
-    const removed = await deleteTenantMembership(authPool, userId, scope);
-    const revokedKeys = await revokeUserMcpApiKeysForScope(authPool, scope, userId);
+    const removedRes = await authClient.query<{ id: string }>(
+      `DELETE FROM tenant_memberships
+        WHERE user_id = $1
+          AND tenant_id = $2
+          AND legal_entity_id = $3
+        RETURNING id`,
+      [userId, scope.tenantId, scope.legalEntityId],
+    );
+    const revokedKeysRes = await authClient.query<{ id: string }>(
+      `UPDATE mcp_api_keys
+          SET revoked_at = COALESCE(revoked_at, clock_timestamp())
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND created_by_user_id = $3
+          AND revoked_at IS NULL
+        RETURNING id`,
+      [scope.tenantId, scope.legalEntityId, userId],
+    );
     return {
-      membershipRemoved: removed.removed,
-      mcpKeysRevoked: revokedKeys.revokedCount,
+      membershipRemoved: (removedRes.rowCount ?? 0) > 0,
+      mcpKeysRevoked: revokedKeysRes.rowCount ?? 0,
       reconciledRole: null,
     };
   }
@@ -187,17 +238,18 @@ async function reconcileMembershipWithActiveInvitations(
   const roleSource = currentlyValid.length > 0 ? currentlyValid : nonExpiredActive;
   roleSource.sort((a, b) => ROLE_AUTHORITY_RANK[b.role] - ROLE_AUTHORITY_RANK[a.role]);
   const reconciledRole = roleSource[0]!.role;
-  const userExists = await authPool.query<{ id: string }>(
+  const userExists = await authClient.query<{ id: string }>(
     `SELECT id FROM "user" WHERE id = $1 LIMIT 1`,
     [userId],
   );
   if (userExists.rows[0]) {
-    await upsertTenantMembership(authPool, {
-      userId,
-      tenantId: scope.tenantId,
-      legalEntityId: scope.legalEntityId,
-      role: reconciledRole,
-    });
+    await authClient.query(
+      `INSERT INTO tenant_memberships (id, user_id, tenant_id, legal_entity_id, role)
+       VALUES (gen_random_uuid(), $1, $2, $3, $4)
+       ON CONFLICT (user_id, tenant_id, legal_entity_id)
+       DO UPDATE SET role = EXCLUDED.role`,
+      [userId, scope.tenantId, scope.legalEntityId, reconciledRole],
+    );
   }
   return {
     membershipRemoved: false,
@@ -732,36 +784,52 @@ export function registerMulticompanyRoutes(
     }
 
     try {
-      const invitation = await createEntityInvitation(pool, session.scope, {
-        firmId: body.data.firmId,
-        firmName: body.data.firmName,
-        inviteeUserId: body.data.inviteeUserId,
-        inviteeEmail: body.data.inviteeEmail,
-        role: body.data.role,
-        ...(body.data.capabilities ? { capabilities: body.data.capabilities } : {}),
-        ...(body.data.allowedMobileFields
-          ? { allowedMobileFields: body.data.allowedMobileFields }
-          : {}),
-        validFrom: body.data.validFrom,
-        validUntil: body.data.validUntil,
-        ...(body.data.claimedEntityRut ? { claimedEntityRut: body.data.claimedEntityRut } : {}),
-        invitedByActorId: session.actorId,
-      });
+      let createdInvitationId: string | null = null;
+      let invitation;
+      try {
+        invitation = await withSerializedInvitationReconciliation(
+          authPool,
+          session.scope,
+          async (authClient) => {
+            const created = await createEntityInvitation(pool, session.scope, {
+              firmId: body.data.firmId,
+              firmName: body.data.firmName,
+              inviteeUserId: body.data.inviteeUserId,
+              inviteeEmail: body.data.inviteeEmail,
+              role: body.data.role,
+              ...(body.data.capabilities ? { capabilities: body.data.capabilities } : {}),
+              ...(body.data.allowedMobileFields
+                ? { allowedMobileFields: body.data.allowedMobileFields }
+                : {}),
+              validFrom: body.data.validFrom,
+              validUntil: body.data.validUntil,
+              ...(body.data.claimedEntityRut
+                ? { claimedEntityRut: body.data.claimedEntityRut }
+                : {}),
+              invitedByActorId: session.actorId,
+            });
+            createdInvitationId = created.id;
 
-      if (authPool) {
-        try {
-          await reconcileMembershipWithActiveInvitations(
-            pool,
-            authPool,
-            session.scope,
-            body.data.inviteeUserId,
-          );
-        } catch (authErr) {
+            if (authClient) {
+              await reconcileMembershipWithActiveInvitationsInTx(
+                pool,
+                authClient,
+                session.scope,
+                body.data.inviteeUserId,
+              );
+            }
+
+            return created;
+          },
+        );
+      } catch (authErr) {
+        if (createdInvitationId && authPool) {
           // Compensate in append-only ledger so no orphaned active invitation survives
-          // if the least-privilege auth_runtime pool fails after app_runtime committed.
+          // if the least-privilege auth_runtime pool fails (including on COMMIT) after
+          // app_runtime committed.
           try {
             await revokeEntityInvitation(pool, session.scope, {
-              invitationId: invitation.id,
+              invitationId: createdInvitationId,
               actorId: session.actorId,
               reasonCode: 'MEMBERSHIP_SYNC_FAILED_COMPENSATION',
               mode: 'revoked',
@@ -769,8 +837,8 @@ export function registerMulticompanyRoutes(
           } catch {
             // Never mask the root auth_runtime failure
           }
-          throw authErr;
         }
+        throw authErr;
       }
 
       return c.json({ invitation }, 201);
@@ -795,27 +863,40 @@ export function registerMulticompanyRoutes(
       }
 
       try {
-        const result = await revokeEntityInvitation(pool, session.scope, {
-          invitationId: parsedId.data,
-          actorId: session.actorId,
-          reasonCode: body.data.reasonCode,
-          mode: body.data.mode,
-        });
-
-        let membershipRemoved = false;
-        let mcpKeysRevoked = 0;
-        let reconciledRole: EntityInvitationRole | null = null;
-        if (authPool) {
-          const reconciled = await reconcileMembershipWithActiveInvitations(
-            pool,
+        const { result, membershipRemoved, mcpKeysRevoked, reconciledRole } =
+          await withSerializedInvitationReconciliation(
             authPool,
             session.scope,
-            result.invitation.inviteeUserId,
+            async (authClient) => {
+              const revoked = await revokeEntityInvitation(pool, session.scope, {
+                invitationId: parsedId.data,
+                actorId: session.actorId,
+                reasonCode: body.data.reasonCode,
+                mode: body.data.mode,
+              });
+
+              let memRemoved = false;
+              let keysRevoked = 0;
+              let recRole: EntityInvitationRole | null = null;
+              if (authClient) {
+                const reconciled = await reconcileMembershipWithActiveInvitationsInTx(
+                  pool,
+                  authClient,
+                  session.scope,
+                  revoked.invitation.inviteeUserId,
+                );
+                memRemoved = reconciled.membershipRemoved;
+                keysRevoked = reconciled.mcpKeysRevoked;
+                recRole = reconciled.reconciledRole;
+              }
+              return {
+                result: revoked,
+                membershipRemoved: memRemoved,
+                mcpKeysRevoked: keysRevoked,
+                reconciledRole: recRole,
+              };
+            },
           );
-          membershipRemoved = reconciled.membershipRemoved;
-          mcpKeysRevoked = reconciled.mcpKeysRevoked;
-          reconciledRole = reconciled.reconciledRole;
-        }
 
         const { notice } = await recordExternalNoticeDispatch(pool, session.scope, {
           eventCategory: 'access_revoked',
@@ -850,40 +931,53 @@ export function registerMulticompanyRoutes(
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
 
-    const invitations = await listEntityInvitations(pool, session.scope, {
-      inviteeUserId: body.data.targetUserId,
-    });
-    const toRemove = invitations.filter(
-      (inv) =>
-        inv.status === 'active' &&
-        (body.data.firmId === undefined || inv.firmId === body.data.firmId),
-    );
-
-    const revokedIds: string[] = [];
-    for (const inv of toRemove) {
-      await revokeEntityInvitation(pool, session.scope, {
-        invitationId: inv.id,
-        actorId: session.actorId,
-        reasonCode: body.data.reasonCode,
-        mode: 'removed',
-      });
-      revokedIds.push(inv.id);
-    }
-
-    let membershipRemoved = false;
-    let mcpKeysRevoked = 0;
-    let reconciledRole: EntityInvitationRole | null = null;
-    if (authPool) {
-      const reconciled = await reconcileMembershipWithActiveInvitations(
-        pool,
+    const { revokedIds, membershipRemoved, mcpKeysRevoked, reconciledRole } =
+      await withSerializedInvitationReconciliation(
         authPool,
         session.scope,
-        body.data.targetUserId,
+        async (authClient) => {
+          const invitations = await listEntityInvitations(pool, session.scope, {
+            inviteeUserId: body.data.targetUserId,
+          });
+          const toRemove = invitations.filter(
+            (inv) =>
+              inv.status === 'active' &&
+              (body.data.firmId === undefined || inv.firmId === body.data.firmId),
+          );
+
+          const ids: string[] = [];
+          for (const inv of toRemove) {
+            await revokeEntityInvitation(pool, session.scope, {
+              invitationId: inv.id,
+              actorId: session.actorId,
+              reasonCode: body.data.reasonCode,
+              mode: 'removed',
+            });
+            ids.push(inv.id);
+          }
+
+          let memRemoved = false;
+          let keysRevoked = 0;
+          let recRole: EntityInvitationRole | null = null;
+          if (authClient) {
+            const reconciled = await reconcileMembershipWithActiveInvitationsInTx(
+              pool,
+              authClient,
+              session.scope,
+              body.data.targetUserId,
+            );
+            memRemoved = reconciled.membershipRemoved;
+            keysRevoked = reconciled.mcpKeysRevoked;
+            recRole = reconciled.reconciledRole;
+          }
+          return {
+            revokedIds: ids,
+            membershipRemoved: memRemoved,
+            mcpKeysRevoked: keysRevoked,
+            reconciledRole: recRole,
+          };
+        },
       );
-      membershipRemoved = reconciled.membershipRemoved;
-      mcpKeysRevoked = reconciled.mcpKeysRevoked;
-      reconciledRole = reconciled.reconciledRole;
-    }
 
     const { notice } = await recordExternalNoticeDispatch(pool, session.scope, {
       eventCategory: 'access_revoked',

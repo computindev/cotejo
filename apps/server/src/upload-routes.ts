@@ -22,7 +22,7 @@ import {
   type TenantScope,
 } from '@cotejo/db';
 import {
-  FINANCIAL_MUTATION_ROLES,
+  DOCUMENT_CONTRIBUTION_ROLES,
   parseJsonBody,
   requireRoles,
   type CotejoHono,
@@ -79,7 +79,7 @@ function summarizeAt(loaded: LoadedReadinessFacts, evaluatedAt: Date) {
 }
 
 export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool }): void {
-  app.post('/api/uploads/preview', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
+  app.post('/api/uploads/preview', requireRoles(DOCUMENT_CONTRIBUTION_ROLES), async (c) => {
     const { scope } = c.get('session');
     const rawJson = await parseJsonBody(c);
     if (!rawJson.ok) return c.json({ error: 'INVALID_JSON' }, 400);
@@ -101,7 +101,7 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
     });
   });
 
-  app.post('/api/uploads/commit', requireRoles(FINANCIAL_MUTATION_ROLES), async (c) => {
+  app.post('/api/uploads/commit', requireRoles(DOCUMENT_CONTRIBUTION_ROLES), async (c) => {
     const { scope, actorId } = c.get('session');
     const rawJson = await parseJsonBody(c);
     if (!rawJson.ok) return c.json({ error: 'INVALID_JSON' }, 400);

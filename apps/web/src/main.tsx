@@ -22,6 +22,7 @@ const AppSearchSchema = z.object({
       'pagos',
       'cargar',
       'nominas',
+      'multicompany',
       'inbox',
       'reconciliation',
       'duplicates',

@@ -11,6 +11,7 @@ export const MEMBERSHIP_ROLES = [
   'cfo',
   'controller',
   'analyst',
+  'document_contributor',
   'viewer',
 ] as const;
 export type MembershipRole = (typeof MEMBERSHIP_ROLES)[number];
@@ -292,6 +293,26 @@ export async function upsertTenantMembership(
 }
 
 /**
+ * Removes a user's membership for a single `(tenantId, legalEntityId)` in `auth_runtime`.
+ * Does NOT touch any other entity's memberships or the entity's immutable audit ledger.
+ */
+export async function deleteTenantMembership(
+  authPool: pg.Pool,
+  userId: string,
+  scope: TenantScope,
+): Promise<{ removed: boolean }> {
+  const res = await authPool.query<{ id: string }>(
+    `DELETE FROM tenant_memberships
+      WHERE user_id = $1
+        AND tenant_id = $2
+        AND legal_entity_id = $3
+      RETURNING id`,
+    [userId, scope.tenantId, scope.legalEntityId],
+  );
+  return { removed: (res.rowCount ?? 0) > 0 };
+}
+
+/**
  * Creates a new SHA-256 hashed scoped `/mcp` API key (`ctk_...`).
  * The plaintext `rawKey` is returned ONCE and never persisted.
  */
@@ -463,6 +484,28 @@ export async function revokeMcpApiKey(
 
   const row = res.rows[0];
   return row ? mapApiKeyRow(row) : null;
+}
+
+/**
+ * Revokes all active `/mcp` API keys created by `userId` for a single
+ * `(scope.tenantId, scope.legalEntityId)` without affecting any other entity.
+ */
+export async function revokeUserMcpApiKeysForScope(
+  authPool: pg.Pool,
+  scope: TenantScope,
+  userId: string,
+): Promise<{ revokedCount: number }> {
+  const res = await authPool.query<{ id: string }>(
+    `UPDATE mcp_api_keys
+        SET revoked_at = COALESCE(revoked_at, clock_timestamp())
+      WHERE tenant_id = $1
+        AND legal_entity_id = $2
+        AND created_by_user_id = $3
+        AND revoked_at IS NULL
+      RETURNING id`,
+    [scope.tenantId, scope.legalEntityId, userId],
+  );
+  return { revokedCount: res.rowCount ?? 0 };
 }
 
 /**

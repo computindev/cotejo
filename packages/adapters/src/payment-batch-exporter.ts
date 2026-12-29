@@ -45,8 +45,20 @@ export type PaymentBatchExportResult =
 function sanitizeCsvField(raw: string): string {
   const hasLeadingTabOrCr = /^[\t\r]/.test(raw);
   let clean = raw.replace(/[\r\n]+/g, ' ').replace(/;/g, ' ').trim();
-  if (hasLeadingTabOrCr || /^[=+\-@\t]/.test(clean)) {
+  // Strip any leading quotes/whitespace when inspecting for spreadsheet formula triggers
+  // so values like `"=1+1"` or `""+cmd` cannot bypass neutralization behind RFC-4180 quotes.
+  const withoutLeadingQuotes = clean.replace(/^"+/, '');
+  const withoutLeadingQuotesAndSpace = clean.replace(/^["'\s]+/, '');
+  if (
+    hasLeadingTabOrCr ||
+    /^[=+\-@\t]/.test(clean) ||
+    /^[=+\-@\t\r]/.test(withoutLeadingQuotes) ||
+    /^[=+\-@\t]/.test(withoutLeadingQuotesAndSpace)
+  ) {
     clean = `'${clean}`;
+  }
+  if (clean.includes('"') || clean.includes(';')) {
+    return `"${clean.replace(/"/g, '""')}"`;
   }
   return clean;
 }

@@ -21,17 +21,21 @@ import {
   applyConfirmedRefundOffsetsToBankTxInputs,
   buildPersistedOccurrenceKeys,
   coalesceVerifiedInstallmentOutflows,
-  dedupKeyForTx,
   isSyntheticFitId,
   loadClpBankSnapshotsInTx,
   loadEffectiveRefundAttributionInTx,
   loadEffectiveRefundOffsetsInTx,
   loadInstallmentBackedObligationIdsInTx,
   mapBankTxEvidenceToInput,
+  matchMovementIdentityToEvidence,
+  movementContentDisagrees,
+  movementDayKey,
+  normalizeAccountKey,
   normalizeRutComparable,
   occurrenceDedupKey,
   persistReconciliationAssessmentInTx,
   projectEffectiveBankTxInputsInTx,
+  resolveOrInsertBankMovementInTx,
   type BankTxEvidencePayload,
   type BankTxEvidenceRow,
   type EffectiveRefundAttribution,
@@ -92,9 +96,14 @@ async function mirrorMovementAllocationInTx(
   scope: TenantScope,
   params: {
     movementId?: string | null;
+    accountKey?: string | null;
     fitId?: string | null;
     rawHash?: string | null;
     occurrenceIndex?: number | null;
+    postedAt?: Date | null;
+    counterpartyRut?: string | null;
+    description?: string | null;
+    referenceFolio?: string | null;
     obligationId: string;
     amountClp: number;
     allocationKind: 'payment_match' | 'human_resolution';
@@ -108,22 +117,115 @@ async function mirrorMovementAllocationInTx(
   let movementId = params.movementId ?? null;
   if (!movementId) {
     const fitId = params.fitId?.trim() ?? '';
+    const acctKey = params.accountKey !== undefined ? normalizeAccountKey(params.accountKey) : null;
+    const postedDay = params.postedAt ? movementDayKey(params.postedAt) : '';
     if (isSyntheticFitId(fitId) && params.rawHash && params.occurrenceIndex != null) {
-      const res = await client.query<{ id: string }>(
-        `SELECT id FROM bank_statement_movements
-          WHERE currency = 'CLP' AND raw_hash = $1 AND occurrence_index = $2
-          ORDER BY recorded_at ASC, id ASC LIMIT 1`,
+      const res = await client.query<{ id: string; account_key: string }>(
+        `SELECT m.id, m.account_key
+           FROM bank_statement_movements m
+          WHERE m.currency = 'CLP'
+            AND m.direction = 'outflow'
+            AND m.raw_hash = $1
+            AND m.occurrence_index = $2
+            AND NOT EXISTS (
+              SELECT 1 FROM reconciliation_allocations a
+               WHERE a.tenant_id = m.tenant_id
+                 AND a.legal_entity_id = m.legal_entity_id
+                 AND a.movement_id = m.id
+                 AND a.allocation_kind <> 'ambiguous_hold'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM reconciliation_allocations s
+                    WHERE s.tenant_id = a.tenant_id
+                      AND s.legal_entity_id = a.legal_entity_id
+                      AND s.supersedes_allocation_id = a.id
+                 )
+            )
+          ORDER BY m.recorded_at ASC, m.id ASC`,
         [params.rawHash.trim(), params.occurrenceIndex],
       );
-      movementId = res.rows[0]?.id ?? null;
+      const acctFiltered =
+        acctKey && acctKey !== 'default'
+          ? res.rows.filter(
+              (r) =>
+                normalizeAccountKey(r.account_key) === acctKey ||
+                normalizeAccountKey(r.account_key) === 'default',
+            )
+          : res.rows;
+      const exactAcct =
+        acctKey && acctKey !== 'default'
+          ? acctFiltered.filter((r) => normalizeAccountKey(r.account_key) === acctKey)
+          : acctFiltered;
+      const pool = exactAcct.length > 0 ? exactAcct : acctFiltered;
+      if (pool.length === 1) {
+        movementId = pool[0]!.id;
+      }
     } else if (fitId) {
-      const res = await client.query<{ id: string }>(
-        `SELECT id FROM bank_statement_movements
-          WHERE currency = 'CLP' AND fit_id = $1
-          ORDER BY recorded_at ASC, id ASC LIMIT 1`,
-        [fitId],
+      const res = await client.query<{
+        id: string;
+        account_key: string;
+        amount_clp: string;
+        posted_at: Date;
+        raw_hash: string | null;
+        occurrence_index: number | null;
+        counterparty_rut: string | null;
+        description: string;
+        reference_folio: string | null;
+      }>(
+        `SELECT m.id, m.account_key, m.amount_clp, m.posted_at, m.raw_hash,
+                m.occurrence_index, m.counterparty_rut, m.description, m.reference_folio
+           FROM bank_statement_movements m
+          WHERE m.currency = 'CLP'
+            AND m.direction = 'outflow'
+            AND m.fit_id = $1
+            AND m.amount_clp = $2
+            AND NOT EXISTS (
+              SELECT 1 FROM reconciliation_allocations a
+               WHERE a.tenant_id = m.tenant_id
+                 AND a.legal_entity_id = m.legal_entity_id
+                 AND a.movement_id = m.id
+                 AND a.allocation_kind <> 'ambiguous_hold'
+                 AND NOT EXISTS (
+                   SELECT 1 FROM reconciliation_allocations s
+                    WHERE s.tenant_id = a.tenant_id
+                      AND s.legal_entity_id = a.legal_entity_id
+                      AND s.supersedes_allocation_id = a.id
+                 )
+            )
+          ORDER BY m.recorded_at ASC, m.id ASC`,
+        [fitId, params.amountClp],
       );
-      movementId = res.rows[0]?.id ?? null;
+      const candidates = res.rows.filter((r) => {
+        if (postedDay && movementDayKey(r.posted_at) !== postedDay) return false;
+        const rAcct = normalizeAccountKey(r.account_key);
+        if (acctKey && acctKey !== 'default' && rAcct !== 'default' && rAcct !== acctKey) {
+          return false;
+        }
+        return !movementContentDisagrees(
+          {
+            rawHash: r.raw_hash,
+            occurrenceIndex: r.occurrence_index,
+            counterpartyRut: r.counterparty_rut,
+            description: r.description,
+            referenceFolio: r.reference_folio,
+          },
+          {
+            rawHash: params.rawHash ?? null,
+            occurrenceIndex: params.occurrenceIndex ?? null,
+            counterpartyRut: params.counterpartyRut ?? null,
+            description: params.description ?? null,
+            referenceFolio: params.referenceFolio ?? null,
+          },
+        );
+      });
+      const exactAcct =
+        acctKey && acctKey !== 'default'
+          ? candidates.filter((r) => normalizeAccountKey(r.account_key) === acctKey)
+          : candidates;
+      const pool = exactAcct.length > 0 ? exactAcct : candidates;
+      // Fail closed: ONLY bind when exactly ONE unallocated movement matches unambiguously.
+      if (pool.length === 1) {
+        movementId = pool[0]!.id;
+      }
     }
   }
   if (!movementId) return;
@@ -693,6 +795,11 @@ export async function linkCreditNoteToObligation(
 export interface PendingBankOutflow {
   id: string;
   sourceSnapshotId: string;
+  accountKey: string;
+  /** Canonical `bank_statement_movements.id` resolved 1-to-1 when uniquely identifiable. */
+  movementId: string | null;
+  /** True when multiple indistinguishable movements share the same identity (fail-closed hold). */
+  movementAmbiguous?: boolean;
   fitId: string;
   rawHash: string | null;
   occurrenceIndex: number | null;
@@ -775,6 +882,7 @@ export async function listPendingBankOutflows(
 interface UnmatchedBankOutflowRow {
   id: string;
   source_snapshot_id: string;
+  account_key: string;
   fit_id: string;
   raw_hash: string | null;
   occurrence_index: number | null;
@@ -806,8 +914,167 @@ function mapUnmatchedOutflowRowToInput(row: PendingBankOutflow): BankTransaction
 }
 
 /**
+ * Resolves each `unmatched_bank_outflows` row 1-to-1 to its canonical `bank_statement_movements.id`
+ * using exact `(accountKey, fitId, amountClp, postedDay, direction)` plus `(source_snapshot_id,
+ * raw_hash, occurrence_index, counterparty_rut, description, reference_folio)` ranking.
+ *
+ * Fail-closed guarantee: if the highest-priority matching tier still contains >1 indistinguishable
+ * candidate movement, sets `movementId = null` and `ambiguous = true` rather than guessing.
+ */
+async function resolveUnmatchedOutflowsToMovementsInTx(
+  client: pg.PoolClient,
+  rows: readonly UnmatchedBankOutflowRow[],
+  cutoff: Date,
+): Promise<Map<string, { movementId: string | null; ambiguous: boolean }>> {
+  const result = new Map<string, { movementId: string | null; ambiguous: boolean }>();
+  if (rows.length === 0) return result;
+
+  const movRes = await client.query<{
+    id: string;
+    source_snapshot_id: string;
+    account_key: string;
+    fit_id: string;
+    raw_hash: string | null;
+    occurrence_index: number | null;
+    amount_clp: string;
+    posted_at: Date;
+    counterparty_rut: string | null;
+    description: string;
+    reference_folio: string | null;
+  }>(
+    `SELECT id, source_snapshot_id, account_key, fit_id, raw_hash, occurrence_index,
+            amount_clp, posted_at, counterparty_rut, description, reference_folio
+       FROM bank_statement_movements
+      WHERE direction = 'outflow'
+        AND currency = 'CLP'
+        AND recorded_at <= $1
+      ORDER BY posted_at ASC, recorded_at ASC, id ASC`,
+    [cutoff],
+  );
+
+  const normSig = (input: {
+    counterpartyRut: string | null;
+    description: string;
+    referenceFolio: string | null;
+  }) => ({
+    rut: input.counterpartyRut?.trim() ? normalizeRutComparable(input.counterpartyRut) : null,
+    desc: input.description.trim().replace(/\s+/g, ' ').toLowerCase(),
+    folio: input.referenceFolio?.trim().replace(/^0+/, '') || '',
+  });
+
+  const sigExactMatch = (
+    a: ReturnType<typeof normSig>,
+    b: ReturnType<typeof normSig>,
+  ): boolean => {
+    const anyField = Boolean(a.rut || a.desc || a.folio);
+    return anyField && a.rut === b.rut && a.desc === b.desc && a.folio === b.folio;
+  };
+
+  const claimedMovIds = new Set<string>();
+  for (const row of rows) {
+    const rowAcct = normalizeAccountKey(row.account_key);
+    const rowFit = row.fit_id.trim();
+    const rowAmt = Number(row.amount_clp);
+    const rowDay = movementDayKey(row.posted_at);
+    const rowHash = row.raw_hash?.trim() || null;
+    const rowOcc = row.occurrence_index;
+    const rowSynthetic = isSyntheticFitId(rowFit) && rowHash !== null && rowOcc !== null;
+    const rowSig = normSig({
+      counterpartyRut: row.counterparty_rut,
+      description: row.description,
+      referenceFolio: row.reference_folio,
+    });
+
+    const candidates = movRes.rows.filter((m) => {
+      if (claimedMovIds.has(m.id)) return false;
+      if (Number(m.amount_clp) !== rowAmt) return false;
+      if (movementDayKey(m.posted_at) !== rowDay) return false;
+      const mAcct = normalizeAccountKey(m.account_key);
+      if (rowAcct !== 'default' && mAcct !== 'default' && mAcct !== rowAcct) return false;
+      if (rowSynthetic) {
+        return (m.raw_hash?.trim() || null) === rowHash && (m.occurrence_index ?? 0) === rowOcc;
+      }
+      if (m.fit_id.trim() !== rowFit) return false;
+      return !movementContentDisagrees(
+        {
+          rawHash: rowHash,
+          occurrenceIndex: rowOcc,
+          counterpartyRut: row.counterparty_rut,
+          description: row.description,
+          referenceFolio: row.reference_folio,
+        },
+        {
+          rawHash: m.raw_hash,
+          occurrenceIndex: m.occurrence_index,
+          counterpartyRut: m.counterparty_rut,
+          description: m.description,
+          referenceFolio: m.reference_folio,
+        },
+      );
+    });
+
+    if (candidates.length === 0) {
+      result.set(row.id, { movementId: null, ambiguous: false });
+      continue;
+    }
+
+    const hashMatches = (m: (typeof movRes.rows)[number]): boolean =>
+      rowHash !== null &&
+      (m.raw_hash?.trim() || null) === rowHash &&
+      (rowOcc === null || m.occurrence_index === null || m.occurrence_index === rowOcc);
+
+    const tiers: Array<Array<(typeof movRes.rows)[number]>> = [
+      candidates.filter((m) => m.source_snapshot_id === row.source_snapshot_id && hashMatches(m)),
+      candidates.filter(
+        (m) =>
+          m.source_snapshot_id === row.source_snapshot_id &&
+          sigExactMatch(
+            rowSig,
+            normSig({
+              counterpartyRut: m.counterparty_rut,
+              description: m.description,
+              referenceFolio: m.reference_folio,
+            }),
+          ),
+      ),
+      candidates.filter(
+        (m) => normalizeAccountKey(m.account_key) === rowAcct && hashMatches(m),
+      ),
+      candidates.filter(
+        (m) =>
+          normalizeAccountKey(m.account_key) === rowAcct &&
+          sigExactMatch(
+            rowSig,
+            normSig({
+              counterpartyRut: m.counterparty_rut,
+              description: m.description,
+              referenceFolio: m.reference_folio,
+            }),
+          ),
+      ),
+      candidates.filter((m) => normalizeAccountKey(m.account_key) === rowAcct),
+      candidates,
+    ];
+
+    const bestTier = tiers.find((t) => t.length > 0) ?? [];
+    if (bestTier.length === 1) {
+      const hit = bestTier[0]!;
+      claimedMovIds.add(hit.id);
+      result.set(row.id, { movementId: hit.id, ambiguous: false });
+    } else if (bestTier.length > 1) {
+      result.set(row.id, { movementId: null, ambiguous: true });
+    } else {
+      result.set(row.id, { movementId: null, ambiguous: false });
+    }
+  }
+
+  return result;
+}
+
+/**
  * Loads pending (still-unassigned) bank outflows from `unmatched_bank_outflows` as of `cutoff`,
- * filtering out any outflow already persisted as matched `bank_tx` evidence.
+ * filtering out any outflow already persisted as matched `bank_tx` evidence or reviewed via
+ * `bank_payment_reviews` using exact 1-to-1 movement identity (never bare `fitId`).
  */
 export async function loadPendingBankOutflowsInTx(
   client: pg.PoolClient,
@@ -815,11 +1082,18 @@ export async function loadPendingBankOutflowsInTx(
   existingBankEvidence?: readonly BankTxEvidenceRow[],
 ): Promise<PendingBankOutflow[]> {
   const unmatchedRes = await client.query<UnmatchedBankOutflowRow>(
-    `SELECT id, source_snapshot_id, fit_id, raw_hash, occurrence_index, amount_clp,
-            posted_at, counterparty_rut, counterparty_name, description, reference_folio, recorded_at
-       FROM unmatched_bank_outflows
-      WHERE recorded_at <= $1
-      ORDER BY posted_at ASC, recorded_at ASC, id ASC`,
+    `SELECT u.id, u.source_snapshot_id,
+            COALESCE(NULLIF(btrim(ss.account_key), ''), 'default') AS account_key,
+            u.fit_id, u.raw_hash, u.occurrence_index, u.amount_clp,
+            u.posted_at, u.counterparty_rut, u.counterparty_name, u.description,
+            u.reference_folio, u.recorded_at
+       FROM unmatched_bank_outflows u
+       LEFT JOIN source_snapshots ss
+         ON ss.tenant_id = u.tenant_id
+        AND ss.legal_entity_id = u.legal_entity_id
+        AND ss.id = u.source_snapshot_id
+      WHERE u.recorded_at <= $1
+      ORDER BY u.posted_at ASC, u.recorded_at ASC, u.id ASC`,
     [cutoff],
   );
   if (unmatchedRes.rows.length === 0) return [];
@@ -837,23 +1111,43 @@ export async function loadPendingBankOutflowsInTx(
     bankRows = bankEvRes.rows;
   }
 
-  const persistedFitIds = new Set<string>();
+  const resolvedMovByPendingId = await resolveUnmatchedOutflowsToMovementsInTx(
+    client,
+    unmatchedRes.rows,
+    cutoff,
+  );
+
+  const persistedMovementIds = new Set<string>();
+  const unindexedLegacyEvRows: BankTxEvidenceRow[] = [];
   for (const ev of bankRows) {
-    if (ev.payload.fitId) persistedFitIds.add(ev.payload.fitId.trim());
-    if (ev.payload.txId) persistedFitIds.add(ev.payload.txId.trim());
+    const evDir = ev.payload.direction ?? 'outflow';
+    if (evDir !== 'outflow' || ev.payload.reversed) continue;
+    const evMovId = ev.payload.movementId?.trim() || null;
+    if (evMovId) {
+      persistedMovementIds.add(evMovId);
+    } else {
+      unindexedLegacyEvRows.push(ev);
+    }
   }
-  const persistedOccKeys = buildPersistedOccurrenceKeys(bankRows);
+  const consumedLegacyEvIds = new Set<string>();
 
   // Exclude outflows whose canonical `bank_statement_movements` row already has a human review
-  // in `bank_payment_reviews` (as of `cutoff`): those movements are governed by their latest
-  // review (expense, advance, supplier-only hold, or assigned obligations) rather than raw
-  // legacy pending rematching.
+  // in `bank_payment_reviews` (as of `cutoff`), scoped strictly by `movement_id` when resolved.
   const reviewedMovRes = await client.query<{
+    movement_id: string;
+    account_key: string;
     fit_id: string;
     raw_hash: string | null;
     occurrence_index: number | null;
+    amount_clp: string;
+    posted_at: Date;
+    counterparty_rut: string | null;
+    description: string;
+    reference_folio: string | null;
   }>(
-    `SELECT DISTINCT m.fit_id, m.raw_hash, m.occurrence_index
+    `SELECT DISTINCT m.id AS movement_id, m.account_key, m.fit_id, m.raw_hash,
+                     m.occurrence_index, m.amount_clp, m.posted_at,
+                     m.counterparty_rut, m.description, m.reference_folio
        FROM bank_statement_movements m
        JOIN bank_payment_reviews r
          ON r.tenant_id = m.tenant_id
@@ -865,35 +1159,87 @@ export async function loadPendingBankOutflowsInTx(
         AND r.recorded_at <= $1`,
     [cutoff],
   );
-  const reviewedFitIds = new Set<string>();
-  const reviewedOccKeys = new Set<string>();
-  for (const rm of reviewedMovRes.rows) {
-    const rFit = rm.fit_id.trim();
-    if (isSyntheticFitId(rFit) && rm.raw_hash && rm.occurrence_index !== null) {
-      reviewedOccKeys.add(occurrenceDedupKey(rm.raw_hash, rm.occurrence_index));
-    } else if (rFit) {
-      reviewedFitIds.add(rFit);
-    }
-  }
+  const reviewedMovementIds = new Set(reviewedMovRes.rows.map((r) => r.movement_id));
 
   const pending: PendingBankOutflow[] = [];
   for (const row of unmatchedRes.rows) {
+    const acctKey = normalizeAccountKey(row.account_key);
     const fitId = row.fit_id.trim();
-    const occKey =
-      isSyntheticFitId(fitId) && row.raw_hash && row.occurrence_index !== null
-        ? occurrenceDedupKey(row.raw_hash, row.occurrence_index)
-        : null;
-    const alreadyMatched = occKey !== null ? persistedOccKeys.has(occKey) : persistedFitIds.has(fitId);
-    if (alreadyMatched) continue;
-    const alreadyReviewed = occKey !== null ? reviewedOccKeys.has(occKey) : reviewedFitIds.has(fitId);
-    if (alreadyReviewed) continue;
+    const amountClp = Number(row.amount_clp);
+    const resolved = resolvedMovByPendingId.get(row.id) ?? {
+      movementId: null,
+      ambiguous: false,
+    };
+    const movId = resolved.movementId;
+
+    if (movId && persistedMovementIds.has(movId)) continue;
+    const legacyMatch = matchMovementIdentityToEvidence(
+      {
+        id: movId,
+        fitId,
+        accountKey: acctKey,
+        currency: 'CLP',
+        rawHash: row.raw_hash,
+        occurrenceIndex: row.occurrence_index,
+        postedAt: row.posted_at,
+        direction: 'outflow',
+        expectedAmountClp: amountClp,
+        counterpartyRut: row.counterparty_rut,
+        description: row.description,
+        referenceFolio: row.reference_folio,
+      },
+      unindexedLegacyEvRows,
+      consumedLegacyEvIds,
+    );
+    if (legacyMatch) {
+      consumedLegacyEvIds.add(legacyMatch.id);
+      continue;
+    }
+
+    if (movId && reviewedMovementIds.has(movId)) continue;
+    if (!movId && reviewedMovRes.rows.length > 0) {
+      const rowDay = movementDayKey(row.posted_at);
+      const rowSynthetic =
+        isSyntheticFitId(fitId) && row.raw_hash !== null && row.occurrence_index !== null;
+      const legacyReviewed = reviewedMovRes.rows.some((rm) => {
+        if (Number(rm.amount_clp) !== amountClp) return false;
+        if (movementDayKey(rm.posted_at) !== rowDay) return false;
+        const rAcct = normalizeAccountKey(rm.account_key);
+        if (acctKey !== 'default' && rAcct !== 'default' && rAcct !== acctKey) return false;
+        if (rowSynthetic) {
+          return rm.raw_hash === row.raw_hash && rm.occurrence_index === row.occurrence_index;
+        }
+        if (rm.fit_id.trim() !== fitId) return false;
+        return !movementContentDisagrees(
+          {
+            rawHash: row.raw_hash,
+            occurrenceIndex: row.occurrence_index,
+            counterpartyRut: row.counterparty_rut,
+            description: row.description,
+            referenceFolio: row.reference_folio,
+          },
+          {
+            rawHash: rm.raw_hash,
+            occurrenceIndex: rm.occurrence_index,
+            counterpartyRut: rm.counterparty_rut,
+            description: rm.description,
+            referenceFolio: rm.reference_folio,
+          },
+        );
+      });
+      if (legacyReviewed) continue;
+    }
+
     pending.push({
       id: row.id,
       sourceSnapshotId: row.source_snapshot_id,
+      accountKey: acctKey,
+      movementId: movId,
+      ...(resolved.ambiguous ? { movementAmbiguous: true } : {}),
       fitId,
       rawHash: row.raw_hash,
       occurrenceIndex: row.occurrence_index,
-      amountClp: Number(row.amount_clp),
+      amountClp,
       postedAt: row.posted_at,
       counterpartyRut: row.counterparty_rut,
       counterpartyName: row.counterparty_name,
@@ -937,46 +1283,61 @@ export async function rematchPendingBankOutflowsInTx(
 
   if (matchResult.matches.length === 0) return { matchedCount: 0 };
 
-  const existingDedupByObligation = new Map<string, Set<string>>();
+  const persistedMovementIds = new Set<string>();
+  const unindexedLegacyEvRows: BankTxEvidenceRow[] = [];
   for (const ev of ctx.bankEvidenceRows) {
-    const keySet = existingDedupByObligation.get(ev.obligation_id) ?? new Set<string>();
-    keySet.add(
-      dedupKeyForTx({
-        fitId: ev.payload.fitId || ev.payload.txId,
-        ...(ev.payload.rawHash ? { rawHash: ev.payload.rawHash } : {}),
-        id: ev.id,
-      }),
-    );
-    existingDedupByObligation.set(ev.obligation_id, keySet);
+    const evDir = ev.payload.direction ?? 'outflow';
+    if (evDir !== 'outflow' || ev.payload.reversed) continue;
+    const evMovId = ev.payload.movementId?.trim() || null;
+    if (evMovId) {
+      persistedMovementIds.add(evMovId);
+    } else {
+      unindexedLegacyEvRows.push(ev);
+    }
   }
-  const persistedOccurrenceKeys = buildPersistedOccurrenceKeys(ctx.bankEvidenceRows);
+  const consumedLegacyEvIds = new Set<string>();
   const rawBankTxInputs: BankTransactionInput[] =
     ctx.bankEvidenceRows.map(mapBankTxEvidenceToInput);
 
   let matchedCount = 0;
   const touchedObligationIds = new Set<string>();
+  const appliedMatchTxIds = new Set<string>();
 
   for (const match of matchResult.matches) {
     const row = pendingById.get(match.transactionId);
     if (!row) continue;
-    const dKey = dedupKeyForTx({
-      fitId: row.fitId,
-      ...(row.rawHash ? { rawHash: row.rawHash } : {}),
-      id: row.id,
-    });
-    const occKey =
-      isSyntheticFitId(row.fitId) && row.rawHash && row.occurrenceIndex !== null
-        ? occurrenceDedupKey(row.rawHash, row.occurrenceIndex)
-        : null;
-    const keySet = existingDedupByObligation.get(match.obligationId) ?? new Set<string>();
-    const alreadyPersisted =
-      occKey !== null ? persistedOccurrenceKeys.has(occKey) : keySet.has(dKey);
-    if (alreadyPersisted) continue;
+    // Fail closed: never guess when multiple indistinguishable movements share identity.
+    if (row.movementAmbiguous) continue;
+    if (row.movementId && persistedMovementIds.has(row.movementId)) continue;
+    const legacyMatch = matchMovementIdentityToEvidence(
+      {
+        id: row.movementId,
+        fitId: row.fitId,
+        accountKey: row.accountKey,
+        currency: 'CLP',
+        rawHash: row.rawHash,
+        occurrenceIndex: row.occurrenceIndex,
+        postedAt: row.postedAt,
+        direction: 'outflow',
+        expectedAmountClp: row.amountClp,
+        counterpartyRut: row.counterpartyRut,
+        description: row.description,
+        referenceFolio: row.referenceFolio,
+      },
+      unindexedLegacyEvRows.filter((ev) => ev.obligation_id === match.obligationId),
+      consumedLegacyEvIds,
+    );
+    if (legacyMatch) {
+      consumedLegacyEvIds.add(legacyMatch.id);
+      continue;
+    }
 
     const evidenceId = crypto.randomUUID();
     const payload: BankTxEvidencePayload = {
       txId: row.fitId,
       fitId: row.fitId,
+      ...(row.movementId ? { movementId: row.movementId } : {}),
+      ...(row.accountKey !== 'default' ? { accountKey: row.accountKey } : {}),
       ...(row.rawHash ? { rawHash: row.rawHash } : {}),
       ...(row.occurrenceIndex !== null ? { occurrenceIndex: row.occurrenceIndex } : {}),
       direction: 'outflow',
@@ -1005,9 +1366,15 @@ export async function rematchPendingBankOutflowsInTx(
       ],
     );
     await mirrorMovementAllocationInTx(client, scope, {
+      movementId: row.movementId,
+      accountKey: row.accountKey,
       fitId: row.fitId,
       rawHash: row.rawHash,
       occurrenceIndex: row.occurrenceIndex,
+      postedAt: row.postedAt,
+      counterpartyRut: row.counterpartyRut,
+      description: row.description,
+      referenceFolio: row.referenceFolio,
       obligationId: match.obligationId,
       amountClp: row.amountClp,
       allocationKind: 'payment_match',
@@ -1018,9 +1385,8 @@ export async function rematchPendingBankOutflowsInTx(
       recordedAt: now,
     });
 
-    keySet.add(dKey);
-    existingDedupByObligation.set(match.obligationId, keySet);
-    if (occKey !== null) persistedOccurrenceKeys.add(occKey);
+    if (row.movementId) persistedMovementIds.add(row.movementId);
+    appliedMatchTxIds.add(match.transactionId);
     ctx.validEvidenceIds.add(evidenceId);
     ctx.validSnapshotIds.add(row.sourceSnapshotId);
     rawBankTxInputs.push({
@@ -1040,8 +1406,7 @@ export async function rematchPendingBankOutflowsInTx(
       ctx.netPayableByObl,
       { cutoff: now },
     );
-    const matchedTxIds = new Set(matchResult.matches.map((m) => m.transactionId));
-    const stillPendingInputs = pendingInputs.filter((tx) => !matchedTxIds.has(tx.id));
+    const stillPendingInputs = pendingInputs.filter((tx) => !appliedMatchTxIds.has(tx.id));
     const allBankTxForEval = [...persistedBankTxInputs, ...stillPendingInputs];
     for (const obligation of ctx.obligations) {
       if (!touchedObligationIds.has(obligation.id)) continue;
@@ -1105,11 +1470,18 @@ export async function assignUnmatchedBankOutflow(
           `UNMATCHED_OUTFLOW_NOT_FOUND:Pending bank outflow not found or already assigned: ${input.unmatchedOutflowId}`,
         );
       }
+      if (outflow.movementAmbiguous) {
+        throw new Error(
+          `AMBIGUOUS_MOVEMENT_IDENTITY:Pending bank outflow cannot be bound unambiguously to a single bank movement: ${input.unmatchedOutflowId}`,
+        );
+      }
 
       const evidenceId = crypto.randomUUID();
       const payload: BankTxEvidencePayload = {
         txId: outflow.fitId,
         fitId: outflow.fitId,
+        ...(outflow.movementId ? { movementId: outflow.movementId } : {}),
+        ...(outflow.accountKey !== 'default' ? { accountKey: outflow.accountKey } : {}),
         ...(outflow.rawHash ? { rawHash: outflow.rawHash } : {}),
         ...(outflow.occurrenceIndex !== null ? { occurrenceIndex: outflow.occurrenceIndex } : {}),
         direction: 'outflow',
@@ -1138,9 +1510,15 @@ export async function assignUnmatchedBankOutflow(
         ],
       );
       await mirrorMovementAllocationInTx(client, scope, {
+        movementId: outflow.movementId,
+        accountKey: outflow.accountKey,
         fitId: outflow.fitId,
         rawHash: outflow.rawHash,
         occurrenceIndex: outflow.occurrenceIndex,
+        postedAt: outflow.postedAt,
+        counterpartyRut: outflow.counterpartyRut,
+        description: outflow.description,
+        referenceFolio: outflow.referenceFolio,
         obligationId: targetObligation.id,
         amountClp: outflow.amountClp,
         allocationKind: 'human_resolution',
@@ -1367,21 +1745,21 @@ export async function ingestBankStatementAndReconcile(
         asOfRecordedAt: now,
       });
 
-      // Build per-obligation deduplication index from existing persisted bank_tx evidence
-      const existingDedupByObligation = new Map<string, Set<string>>();
-      const persistedFitIds = new Set<string>();
+      // Build movement-scoped deduplication index from existing persisted bank_tx evidence
+      // so two distinct payments sharing `(account, fitId, amount, date, direction)` NEVER
+      // suppress each other while exact re-imports remain strictly idempotent.
+      const persistedMovementIds = new Set<string>();
+      const unindexedLegacyEvRows: BankTxEvidenceRow[] = [];
       for (const ev of ctx.bankEvidenceRows) {
-        const keySet = existingDedupByObligation.get(ev.obligation_id) ?? new Set<string>();
-        keySet.add(
-          dedupKeyForTx({
-            fitId: ev.payload.fitId || ev.payload.txId,
-            ...(ev.payload.rawHash ? { rawHash: ev.payload.rawHash } : {}),
-            id: ev.id,
-          }),
-        );
-        existingDedupByObligation.set(ev.obligation_id, keySet);
-        if (ev.payload.fitId) persistedFitIds.add(ev.payload.fitId);
+        if (ev.payload.reversed) continue;
+        const evMovId = ev.payload.movementId?.trim() || null;
+        if (evMovId) {
+          persistedMovementIds.add(evMovId);
+        } else {
+          unindexedLegacyEvRows.push(ev);
+        }
       }
+      const consumedLegacyEvIds = new Set<string>();
 
       const rawBankTxInputs: BankTransactionInput[] =
         ctx.bankEvidenceRows.map(mapBankTxEvidenceToInput);
@@ -1403,85 +1781,38 @@ export async function ingestBankStatementAndReconcile(
       };
 
       // Ensure every incoming movement is persisted into the unified `019` `bank_statement_movements`
-      // store (idempotent on (tenant_id, legal_entity_id, account_key, currency, dedup_key)) so
-      // human bank-payment reviews and dismissals can reference the canonical movement UUID.
-      // When `accountKey` is omitted on the legacy endpoint, reuse any existing CLP movement with
-      // the same real FITID or dedup_key across CLP accounts so cross-path imports never duplicate
-      // a movement under `'default'`.
-      const movementIdByTxId = new Map<string, string>();
+      // store with collision-safe identity `(account, fitId, amount, date, direction, content)` so
+      // two distinct payments sharing one operation number are BOTH preserved.
+      const movementResByTxId = new Map<string, { id: string; inserted: boolean }>();
+      const batchUsedMovementIds = new Set<string>();
       for (const tx of normalizedIncoming) {
         const record = incomingById.get(tx.id);
         const txFitId = (tx.fitId ?? tx.id).trim();
-        const occKey = record ? occurrenceKeyFor(record) : null;
-        const movDedupKey = occKey ?? dedupKeyForTx({
-          fitId: txFitId,
-          ...(record?.rawHash ? { rawHash: record.rawHash } : {}),
-          id: tx.id,
-        });
         const txSnapshotAccountKey = record?.snapshotAccountKey ?? primaryAccountKey;
-        if (txSnapshotAccountKey === null) {
-          const isRealFitId = txFitId.length > 0 && !isSyntheticFitId(txFitId);
-          const existingAcrossClp = await client.query<{ id: string }>(
-            `SELECT id FROM bank_statement_movements
-              WHERE currency = 'CLP'
-                AND (dedup_key = $1 OR ($2::boolean AND fit_id = $3))
-              ORDER BY recorded_at ASC, id ASC
-              LIMIT 1`,
-            [movDedupKey, isRealFitId, txFitId],
-          );
-          if (existingAcrossClp.rows[0]) {
-            movementIdByTxId.set(tx.id, existingAcrossClp.rows[0].id);
-            continue;
-          }
-        }
-        const candidateMovId = crypto.randomUUID();
-        const movKind =
-          tx.direction === 'outflow' ? 'payment_outflow' : 'credit_inflow';
         const txMovAccountKey = record?.movementAccountKey ?? movementAccountKey;
-        const insRes = await client.query<{ id: string }>(
-          `INSERT INTO bank_statement_movements
-            (tenant_id, legal_entity_id, id, source_snapshot_id, account_key, currency,
-             fit_id, dedup_key, raw_hash, occurrence_index, direction, movement_kind,
-             amount_clp, posted_at, counterparty_rut, counterparty_name, description,
-             reference_folio, ruts, folios, invoice_folios, reversed, recorded_at)
-           VALUES ($1, $2, $3, $4, $5, 'CLP', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19::text[], $20::text[], $21, $22)
-           ON CONFLICT (tenant_id, legal_entity_id, account_key, currency, dedup_key) DO NOTHING
-           RETURNING id`,
-          [
-            scope.tenantId,
-            scope.legalEntityId,
-            candidateMovId,
-            tx.sourceSnapshotId,
-            txMovAccountKey,
-            txFitId,
-            movDedupKey,
-            record?.rawHash ?? null,
-            record?.occurrenceIndex ?? null,
-            tx.direction,
-            movKind,
-            tx.amountClp,
-            tx.postedAt,
-            tx.counterpartyRut ?? null,
-            tx.counterpartyName ?? '',
-            tx.description ?? '',
-            tx.referenceFolio ?? null,
-            tx.ruts ? JSON.stringify(tx.ruts) : null,
-            tx.folios ?? [],
-            tx.invoiceFolios ?? [],
-            Boolean(tx.reversed),
-            now,
-          ],
-        );
-        let canonicalMovId = insRes.rows[0]?.id;
-        if (!canonicalMovId) {
-          const existingMov = await client.query<{ id: string }>(
-            `SELECT id FROM bank_statement_movements
-              WHERE account_key = $1 AND currency = 'CLP' AND dedup_key = $2`,
-            [txMovAccountKey, movDedupKey],
-          );
-          canonicalMovId = existingMov.rows[0]?.id ?? candidateMovId;
-        }
-        movementIdByTxId.set(tx.id, canonicalMovId);
+        const resolved = await resolveOrInsertBankMovementInTx(client, scope, now, {
+          snapshotId: tx.sourceSnapshotId ?? snapshotId,
+          accountKey: txMovAccountKey,
+          currency: 'CLP',
+          fitId: txFitId,
+          rawHash: record?.rawHash ?? null,
+          occurrenceIndex: record?.occurrenceIndex ?? null,
+          direction: tx.direction,
+          movementKind: tx.direction === 'outflow' ? 'payment_outflow' : 'credit_inflow',
+          amountClp: tx.amountClp,
+          postedAt: tx.postedAt,
+          counterpartyRut: tx.counterpartyRut ?? null,
+          counterpartyName: tx.counterpartyName ?? '',
+          description: tx.description ?? '',
+          referenceFolio: tx.referenceFolio ?? null,
+          ruts: tx.ruts ?? null,
+          folios: tx.folios ?? [],
+          invoiceFolios: tx.invoiceFolios ?? [],
+          reversed: Boolean(tx.reversed),
+          allowCrossAccountDefaultMatch: true,
+          batchUsedMovementIds,
+        });
+        movementResByTxId.set(tx.id, { id: resolved.id, inserted: resolved.inserted });
       }
 
       let insertedEvidenceCount = 0;
@@ -1491,23 +1822,45 @@ export async function ingestBankStatementAndReconcile(
         const record = incomingById.get(match.transactionId);
         if (!record) continue;
         const tx = record.input;
-        const txFitId = tx.fitId ?? tx.id;
-        const dKey = dedupKeyForTx({
-          fitId: txFitId,
-          ...(record.rawHash ? { rawHash: record.rawHash } : {}),
-          id: tx.id,
-        });
+        const txFitId = (tx.fitId ?? tx.id).trim();
+        const txAcct = normalizeAccountKey(record.movementAccountKey);
+        const movRes = movementResByTxId.get(tx.id);
+        const canonicalMovId = movRes?.id ?? null;
 
-        const keySet = existingDedupByObligation.get(match.obligationId) ?? new Set<string>();
         const occKey = occurrenceKeyFor(record);
-        const alreadyPersisted =
-          occKey !== null ? persistedOccurrenceKeys.has(occKey) : keySet.has(dKey);
+        let alreadyPersisted =
+          occKey !== null
+            ? persistedOccurrenceKeys.has(occKey)
+            : Boolean(canonicalMovId && persistedMovementIds.has(canonicalMovId));
+        if (!alreadyPersisted && unindexedLegacyEvRows.length > 0) {
+          const legacyHit = matchMovementIdentityToEvidence(
+            {
+              id: canonicalMovId,
+              fitId: txFitId,
+              accountKey: txAcct,
+              currency: 'CLP',
+              rawHash: record.rawHash ?? null,
+              occurrenceIndex: record.occurrenceIndex ?? null,
+              postedAt: tx.postedAt,
+              direction: tx.direction,
+              expectedAmountClp: tx.amountClp,
+              counterpartyRut: tx.counterpartyRut ?? null,
+              description: tx.description ?? '',
+              referenceFolio: tx.referenceFolio ?? null,
+            },
+            unindexedLegacyEvRows.filter((ev) => ev.obligation_id === match.obligationId),
+            consumedLegacyEvIds,
+          );
+          if (legacyHit) {
+            consumedLegacyEvIds.add(legacyHit.id);
+            alreadyPersisted = true;
+          }
+        }
         if (alreadyPersisted) {
           deduplicatedEvidenceCount += 1;
           continue;
         }
 
-        const canonicalMovId = movementIdByTxId.get(tx.id);
         const evidenceId =
           canonicalMovId && !ctx.validEvidenceIds.has(canonicalMovId)
             ? canonicalMovId
@@ -1515,6 +1868,7 @@ export async function ingestBankStatementAndReconcile(
         const payload: BankTxEvidencePayload = {
           txId: txFitId,
           fitId: txFitId,
+          ...(canonicalMovId ? { movementId: canonicalMovId } : {}),
           ...(record.rawHash ? { rawHash: record.rawHash } : {}),
           ...(record.occurrenceIndex !== undefined
             ? { occurrenceIndex: record.occurrenceIndex }
@@ -1550,10 +1904,15 @@ export async function ingestBankStatementAndReconcile(
           ],
         );
         await mirrorMovementAllocationInTx(client, scope, {
-          movementId: canonicalMovId ?? null,
+          movementId: canonicalMovId,
+          accountKey: txAcct,
           fitId: txFitId,
           rawHash: record.rawHash ?? null,
           occurrenceIndex: record.occurrenceIndex ?? null,
+          postedAt: tx.postedAt,
+          counterpartyRut: tx.counterpartyRut ?? null,
+          description: tx.description ?? '',
+          referenceFolio: tx.referenceFolio ?? null,
           obligationId: match.obligationId,
           amountClp: tx.amountClp,
           allocationKind: 'payment_match',
@@ -1564,9 +1923,7 @@ export async function ingestBankStatementAndReconcile(
           recordedAt: now,
         });
 
-        keySet.add(dKey);
-        existingDedupByObligation.set(match.obligationId, keySet);
-        persistedFitIds.add(txFitId);
+        if (canonicalMovId) persistedMovementIds.add(canonicalMovId);
         if (occKey !== null) persistedOccurrenceKeys.add(occKey);
         ctx.validEvidenceIds.add(evidenceId);
         insertedEvidenceCount += 1;
@@ -1593,11 +1950,15 @@ export async function ingestBankStatementAndReconcile(
           : ctx.effectiveBankTxInputs;
 
       // Persist unmatched & ambiguous outflows into append-only `unmatched_bank_outflows`
-      // (deduplicated against existing `evidence` and `unmatched_bank_outflows`) so:
-      // 1. Outflows arriving before purchases match automatically once purchases are uploaded.
-      // 2. Ambiguous outflows hold every candidate invoice until a human assigns them.
+      // deduplicated strictly by canonical `movementId` (plus 1-to-1 legacy evidence fallback)
+      // so two distinct equal-amount/same-day rows sharing a bank operation number are BOTH
+      // preserved while exact statement re-imports remain strictly idempotent.
       const existingPending = await loadPendingBankOutflowsInTx(client, now, ctx.bankEvidenceRows);
-      const pendingFitIds = new Set(existingPending.map((p) => p.fitId));
+      const pendingMovementIds = new Set(
+        existingPending
+          .map((p) => p.movementId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0),
+      );
       const pendingOccKeys = new Set(
         existingPending
           .filter((p) => isSyntheticFitId(p.fitId) && p.rawHash && p.occurrenceIndex !== null)
@@ -1612,14 +1973,46 @@ export async function ingestBankStatementAndReconcile(
         if (matchedTxIdSet.has(tx.id)) continue;
         const txFitId = (tx.fitId ?? tx.id).trim();
         const record = incomingById.get(tx.id);
+        const txAcct = normalizeAccountKey(record?.movementAccountKey ?? movementAccountKey);
         const occKey = record ? occurrenceKeyFor(record) : null;
-        const alreadyInEvidence =
-          occKey !== null ? persistedOccurrenceKeys.has(occKey) : persistedFitIds.has(txFitId);
+        const movRes = movementResByTxId.get(tx.id);
+        const canonicalMovId = movRes?.id ?? null;
+
+        let alreadyInEvidence =
+          occKey !== null
+            ? persistedOccurrenceKeys.has(occKey)
+            : Boolean(canonicalMovId && persistedMovementIds.has(canonicalMovId));
+        if (!alreadyInEvidence && unindexedLegacyEvRows.length > 0) {
+          const legacyHit = matchMovementIdentityToEvidence(
+            {
+              id: canonicalMovId,
+              fitId: txFitId,
+              accountKey: txAcct,
+              currency: 'CLP',
+              rawHash: record?.rawHash ?? null,
+              occurrenceIndex: record?.occurrenceIndex ?? null,
+              postedAt: tx.postedAt,
+              direction: tx.direction,
+              expectedAmountClp: tx.amountClp,
+              counterpartyRut: tx.counterpartyRut ?? null,
+              description: tx.description ?? '',
+              referenceFolio: tx.referenceFolio ?? null,
+            },
+            unindexedLegacyEvRows,
+            consumedLegacyEvIds,
+          );
+          if (legacyHit) {
+            consumedLegacyEvIds.add(legacyHit.id);
+            alreadyInEvidence = true;
+          }
+        }
         if (alreadyInEvidence) continue;
 
         if (tx.direction === 'outflow' && !tx.reversed) {
           const alreadyPending =
-            occKey !== null ? pendingOccKeys.has(occKey) : pendingFitIds.has(txFitId);
+            occKey !== null
+              ? pendingOccKeys.has(occKey)
+              : Boolean(canonicalMovId && pendingMovementIds.has(canonicalMovId));
           if (!alreadyPending) {
             await client.query(
               `INSERT INTO unmatched_bank_outflows
@@ -1643,7 +2036,7 @@ export async function ingestBankStatementAndReconcile(
                 now,
               ],
             );
-            pendingFitIds.add(txFitId);
+            if (canonicalMovId) pendingMovementIds.add(canonicalMovId);
             if (occKey !== null) pendingOccKeys.add(occKey);
           }
         }
@@ -1684,7 +2077,7 @@ export async function ingestBankStatementAndReconcile(
           .map((txId) => incomingById.get(txId)?.input)
           .filter((tx): tx is BankTransactionInput => Boolean(tx))
           .map((tx) => ({
-            id: movementIdByTxId.get(tx.id) ?? tx.id,
+            id: movementResByTxId.get(tx.id)?.id ?? tx.id,
             txId: tx.fitId ?? tx.id,
             transactionId: tx.id,
             amountClp: tx.amountClp,

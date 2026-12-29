@@ -266,7 +266,10 @@ export function formatCoveredPeriodFromWindow(
 ): { from: string; to: string } | null {
   if (!snapshot.windowStart || !snapshot.windowEnd) return null;
   const fromMs = snapshot.windowStart.getTime();
-  const rawToMs = snapshot.windowEnd.getTime() - DAY_MS;
+  const endMsRaw = snapshot.windowEnd.getTime();
+  const normalizedEndMs =
+    ((endMsRaw % DAY_MS) + DAY_MS) % DAY_MS === DAY_MS - 1 ? endMsRaw + 1 : endMsRaw;
+  const rawToMs = normalizedEndMs - DAY_MS;
   if (!Number.isFinite(fromMs) || !Number.isFinite(rawToMs)) return null;
   const toMs =
     source === 'sii_rcv'

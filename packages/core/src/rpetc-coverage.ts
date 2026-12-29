@@ -24,6 +24,12 @@ function utcDayMs(date: Date): number {
   return Math.floor(date.getTime() / DAY_MS) * DAY_MS;
 }
 
+/** Normalizes legacy inclusive `T23:59:59.999Z` end-of-day timestamps to half-open next UTC midnight. */
+function normalizeWindowEndMs(windowEnd: Date): number {
+  const ms = windowEnd.getTime();
+  return ((ms % DAY_MS) + DAY_MS) % DAY_MS === DAY_MS - 1 ? ms + 1 : ms;
+}
+
 export function isoDay(dayMs: number): string {
   return new Date(dayMs).toISOString().slice(0, 10);
 }
@@ -115,8 +121,8 @@ export function resolveRpetcCoverage(input: ResolveRpetcCoverageInput): RpetcCov
         startMs: hasPeriod ? s.windowStart!.getTime() : complete ? Infinity : -Infinity,
         endMs: hasPeriod
           ? complete
-            ? Math.min(s.windowEnd!.getTime(), lastDayMs + DAY_MS)
-            : s.windowEnd!.getTime()
+            ? Math.min(normalizeWindowEndMs(s.windowEnd!), lastDayMs + DAY_MS)
+            : normalizeWindowEndMs(s.windowEnd!)
           : Infinity,
       };
     });
@@ -277,7 +283,7 @@ export function rpetcCoveredDays(
 ): { from: string; to: string } | null {
   if (!file.windowStart || !file.windowEnd) return null;
   const fromMs = file.windowStart.getTime();
-  const toMs = Math.min(file.windowEnd.getTime() - DAY_MS, chileDayMs(file.effectiveAt));
+  const toMs = Math.min(normalizeWindowEndMs(file.windowEnd) - DAY_MS, chileDayMs(file.effectiveAt));
   return fromMs <= toMs ? { from: isoDay(fromMs), to: isoDay(toMs) } : null;
 }
 
@@ -320,8 +326,8 @@ export function computeRpetcMissingRanges(
         startMs: hasPeriod ? s.windowStart!.getTime() : complete ? Infinity : -Infinity,
         endMs: hasPeriod
           ? complete
-            ? Math.min(s.windowEnd!.getTime(), lastDayMs + DAY_MS)
-            : s.windowEnd!.getTime()
+            ? Math.min(normalizeWindowEndMs(s.windowEnd!), lastDayMs + DAY_MS)
+            : normalizeWindowEndMs(s.windowEnd!)
           : Infinity,
       };
     });

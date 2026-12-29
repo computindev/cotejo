@@ -3,6 +3,7 @@ import type pg from 'pg';
 import { z } from 'zod';
 import {
   accountKey,
+  describeNotRead,
   detectBankStatementEntityMismatch,
   detectRcvEntityMismatch,
   normalizeRut,
@@ -301,8 +302,12 @@ export async function commitRcv(
         input.downloadedAt ? effectiveAt : undefined,
       )
     : null;
+  const answeredNotReadWarnings = answer
+    ? new Set(parsed.notRead.map(describeNotRead))
+    : new Set<string>();
+  const remainingWarnings = parsed.warnings.filter((w) => !answeredNotReadWarnings.has(w));
   const requestedStatus: 'complete' | 'partial' =
-    input.forcePartial || (parsed.notRead.length > 0 && !answer) || parsed.warnings.length > 0
+    input.forcePartial || (parsed.notRead.length > 0 && !answer) || remainingWarnings.length > 0
       ? 'partial'
       : 'complete';
   const monthWindow =
@@ -566,11 +571,18 @@ export async function commitBankStatement(
       : [null];
   }
 
-  const hasUnreadRows = parsed.notRead.length > 0 && !input.notReadAreNotPayments;
+  const hasUnreadRows = parsed.notRead.some((r) => r.needsAnswer) && !input.notReadAreNotPayments;
+  const answeredNotReadWarnings = input.notReadAreNotPayments
+    ? new Set(parsed.notRead.filter((r) => r.needsAnswer).map(describeNotRead))
+    : new Set<string>();
+  const remainingWarnings = parsed.warnings.filter(
+    (w) => !DEDUP_WARNING_RE.test(w) && !answeredNotReadWarnings.has(w),
+  );
   const hasRealWarnings =
     hasUnreadRows ||
-    parsed.warnings.some((w) => !DEDUP_WARNING_RE.test(w)) ||
-    (parsed.transactions.length === 0 && parsed.warnings.length > 0);
+    parsed.problems.length > 0 ||
+    remainingWarnings.length > 0 ||
+    (parsed.transactions.length === 0 && remainingWarnings.length > 0);
   const rawHashById = new Map(parsed.transactions.map((tx) => [tx.id, tx.rawHash]));
   const accountKeyById = new Map(parsed.transactions.map((tx) => [tx.id, tx.accountKey ?? null]));
   const rutsById = new Map(parsed.transactions.map((tx) => [tx.id, tx.ruts]));
@@ -600,8 +612,18 @@ export async function commitBankStatement(
     validUntil: cappedValidUntil,
     payloadSha256: parsed.payloadSha256,
     effectiveAt: input.effectiveAt,
-    windowStart: hasBankConfirmation && from ? new Date(`${from}T00:00:00.000Z`) : null,
-    windowEnd: hasBankConfirmation && to ? new Date(`${to}T23:59:59.999Z`) : null,
+    windowStart:
+      hasBankConfirmation && periodWindow
+        ? periodWindow.windowStart
+        : hasBankConfirmation && from
+          ? new Date(`${from}T00:00:00.000Z`)
+          : null,
+    windowEnd:
+      hasBankConfirmation && periodWindow
+        ? periodWindow.windowEnd
+        : hasBankConfirmation && to
+          ? new Date(Date.parse(`${to}T00:00:00.000Z`) + 86_400_000)
+          : null,
     accountKey: resolvedAccountKeys.length === 1 ? (resolvedAccountKeys[0] ?? null) : null,
     accountKeys: resolvedAccountKeys,
     attestFreshDownload: input.attestFreshDownload ?? false,

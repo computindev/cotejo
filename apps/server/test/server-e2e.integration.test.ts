@@ -50,6 +50,7 @@ describe('Cotejo Server + MCP Streamable HTTP End-to-End Integration (Postgres 1
         if (req.headers.get('authorization') !== 'Bearer valid-session') return null;
         return {
           actorId: 'cfo@e2e.cl',
+          role: 'cfo',
           scope: { tenantId, legalEntityId },
         };
       },

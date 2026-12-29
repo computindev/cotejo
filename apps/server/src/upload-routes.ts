@@ -1,6 +1,7 @@
 import type pg from 'pg';
 import { z } from 'zod';
 import {
+  describeNotRead,
   parseBankStatementCsv,
   parseBankStatementOfx,
   parseSiiRcvCsv,
@@ -201,15 +202,23 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
     let unmatchedTransactions: BankPaymentSummary[] = [];
     try {
       if (file.kind === 'sii_rcv_csv') {
+        const parsedRcv = file.purchases ?? parseSiiRcvCsv(text, { filename: body.data.filename });
+        const answeredRcvNotRead = body.data.notReadAreNotCreditNotes
+          ? new Set(parsedRcv.notRead.map(describeNotRead))
+          : new Set<string>();
+        const rcvForcePartial =
+          file.crossRutMismatch !== null ||
+          file.reasonCode !== null ||
+          file.warnings.some((w) => !answeredRcvNotRead.has(w));
         const committed = await commitRcv(pool, scope, {
-          parsed: file.purchases ?? parseSiiRcvCsv(text, { filename: body.data.filename }),
+          parsed: parsedRcv,
           source: 'sii_rcv_csv',
           recordedBy: actorId,
           filename: body.data.filename,
           sha256: file.payloadSha256,
           downloadedAt: body.data.downloadedAt,
           notReadAreNotCreditNotes: body.data.notReadAreNotCreditNotes,
-          forcePartial: file.willDowngradeToPartial,
+          forcePartial: rcvForcePartial,
           effectiveAt: common.effectiveAt,
           validUntil: common.validUntil,
           attestFreshDownload: body.data.attestFreshDownload ?? false,
@@ -233,20 +242,29 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
         coveredPeriod = committed.coveredPeriod;
         commitWarnings = committed.warnings;
       } else {
+        const parsedBank =
+          file.bank ??
+          (file.kind === 'bank_ofx'
+            ? parseBankStatementOfx(text)
+            : parseBankStatementCsv(
+                text,
+                file.bankProfileId ? { profileId: file.bankProfileId } : {},
+              ));
+        const answeredBankNotRead = body.data.notReadAreNotPayments
+          ? new Set(parsedBank.notRead.filter((r) => r.needsAnswer).map(describeNotRead))
+          : new Set<string>();
+        const bankForcePartial =
+          file.crossRutMismatch !== null ||
+          file.reasonCode !== null ||
+          parsedBank.problems.length > 0 ||
+          file.warnings.some((w) => !answeredBankNotRead.has(w));
         const committed = await commitBankStatement(pool, scope, {
           ...common,
           rawContent: text,
           filename: body.data.filename,
           payloadSha256: file.payloadSha256,
-          parsed:
-            file.bank ??
-            (file.kind === 'bank_ofx'
-              ? parseBankStatementOfx(text)
-              : parseBankStatementCsv(
-                  text,
-                  file.bankProfileId ? { profileId: file.bankProfileId } : {},
-                )),
-          status: file.willDowngradeToPartial ? 'partial' : 'complete',
+          parsed: parsedBank,
+          status: bankForcePartial ? 'partial' : 'complete',
           attestFreshDownload: body.data.attestFreshDownload ?? false,
           periodFrom: body.data.periodFrom,
           periodTo: body.data.periodTo,

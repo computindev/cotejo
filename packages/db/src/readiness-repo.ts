@@ -40,7 +40,7 @@ import {
   type BankStatements,
 } from './bitemporal-repo.js';
 import { ambiguousBankPaymentsInTx } from './bank-payment-review-repo.js';
-import { isSyntheticFitId, occurrenceDedupKey } from './bank-evidence-projection.js';
+import { normalizeRutComparable } from './bank-evidence-projection.js';
 import { withTenantTx, type TenantScope } from './client.js';
 import { evaluateBoundDecisionsStatusInTx } from './approval-binding-repo.js';
 import {
@@ -645,6 +645,12 @@ export async function loadReadinessFactsInTx(
   // Pending (unmatched / ambiguous) bank outflows -> hold every ambiguous candidate invoice.
   // Always match against ALL payable obligations in scope so filtered queries still see peers.
   const ambiguousCountByObl = new Map<string, number>();
+  const ambiguousMovementIdsByObl = new Map<string, Set<string>>();
+  const addAmbiguousMovForObl = (oblId: string, movId: string) => {
+    const set = ambiguousMovementIdsByObl.get(oblId) ?? new Set<string>();
+    set.add(movId);
+    ambiguousMovementIdsByObl.set(oblId, set);
+  };
   const pendingOutflows = await loadPendingBankOutflowsInTx(client, evaluatedAt);
   if (pendingOutflows.length > 0) {
     const allPayableRes = await client.query<{
@@ -757,45 +763,9 @@ export async function loadReadinessFactsInTx(
       creditNotes: allLinkedCns,
       asOfRecordedAt: evaluatedAt,
     });
-    // Map each pending `unmatched_bank_outflows.id` to its canonical `bank_statement_movements.id`
-    // and honor current `review_seq = 0` dismissals in `bank_payment_dismissals` (reviewed
-    // movements are already excluded by `loadPendingBankOutflowsInTx` and governed by `holds`).
-    const movRes = await client.query<{
-      id: string;
-      fit_id: string;
-      raw_hash: string | null;
-      occurrence_index: number | null;
-    }>(
-      `SELECT id, fit_id, raw_hash, occurrence_index
-         FROM bank_statement_movements
-        WHERE tenant_id = $1
-          AND legal_entity_id = $2
-          AND direction = 'outflow'
-          AND currency = 'CLP'
-          AND recorded_at <= $3
-        ORDER BY recorded_at ASC, id ASC`,
-      [scope.tenantId, scope.legalEntityId, evaluatedAt],
-    );
-    const movIdByFitId = new Map<string, string>();
-    const movIdByOccKey = new Map<string, string>();
-    for (const m of movRes.rows) {
-      const mFit = m.fit_id.trim();
-      if (isSyntheticFitId(mFit) && m.raw_hash && m.occurrence_index !== null) {
-        const key = occurrenceDedupKey(m.raw_hash, m.occurrence_index);
-        if (!movIdByOccKey.has(key)) movIdByOccKey.set(key, m.id);
-      } else if (mFit && !movIdByFitId.has(mFit)) {
-        movIdByFitId.set(mFit, m.id);
-      }
-    }
-    const pendingToMovementId = new Map<string, string>();
-    for (const p of pendingOutflows) {
-      const pFit = p.fitId.trim();
-      const canonicalId =
-        isSyntheticFitId(pFit) && p.rawHash && p.occurrenceIndex !== null
-          ? movIdByOccKey.get(occurrenceDedupKey(p.rawHash, p.occurrenceIndex))
-          : movIdByFitId.get(pFit);
-      pendingToMovementId.set(p.id, canonicalId ?? p.id);
-    }
+    // Each pending outflow already carries its 1-to-1 resolved canonical `movementId`
+    // from `loadPendingBankOutflowsInTx` (never falling back to bare `fitId`).
+    const pendingToMovementId = new Map(pendingOutflows.map((p) => [p.id, p.movementId ?? p.id]));
     const dismissRes = await client.query<{ obligation_id: string; movement_id: string }>(
       `SELECT obligation_id, movement_id
          FROM bank_payment_dismissals
@@ -816,12 +786,14 @@ export async function loadReadinessFactsInTx(
       for (const candId of amb.candidateObligationIds) {
         if (dismissedByObl.get(candId)?.has(movId)) continue;
         ambiguousCountByObl.set(candId, (ambiguousCountByObl.get(candId) ?? 0) + 1);
+        addAmbiguousMovForObl(candId, movId);
       }
     }
     for (const m of matched.matches) {
       const movId = pendingToMovementId.get(m.transactionId) ?? m.transactionId;
       if (dismissedByObl.get(m.obligationId)?.has(movId)) continue;
       ambiguousCountByObl.set(m.obligationId, (ambiguousCountByObl.get(m.obligationId) ?? 0) + 1);
+      addAmbiguousMovForObl(m.obligationId, movId);
     }
   }
 
@@ -830,6 +802,42 @@ export async function loadReadinessFactsInTx(
   const batchAmbiguities = await countUnresolvedBatchAmbiguitiesByObligationInTx(client, scope, ids);
   for (const [oblId, count] of batchAmbiguities.entries()) {
     ambiguousCountByObl.set(oblId, (ambiguousCountByObl.get(oblId) ?? 0) + count);
+  }
+  if (batchAmbiguities.size > 0) {
+    const batchHoldMovRes = await client.query<{ obligation_id: string; movement_id: string }>(
+      `SELECT cand.obligation_id, hold.movement_id
+         FROM reconciliation_allocations hold
+         CROSS JOIN LATERAL unnest(hold.candidate_obligation_ids) AS cand(obligation_id)
+        WHERE hold.tenant_id = $1
+          AND hold.legal_entity_id = $2
+          AND hold.allocation_kind = 'ambiguous_hold'
+          AND hold.movement_id IS NOT NULL
+          AND cand.obligation_id = ANY($3::uuid[])
+          AND NOT EXISTS (
+            SELECT 1 FROM reconciliation_allocations res
+             WHERE res.tenant_id = hold.tenant_id
+               AND res.legal_entity_id = hold.legal_entity_id
+               AND res.supersedes_allocation_id = hold.id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM bank_payment_reviews rev
+             WHERE rev.tenant_id = hold.tenant_id
+               AND rev.legal_entity_id = hold.legal_entity_id
+               AND rev.movement_id = hold.movement_id
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM bank_payment_dismissals d
+             WHERE d.tenant_id = hold.tenant_id
+               AND d.legal_entity_id = hold.legal_entity_id
+               AND d.obligation_id = cand.obligation_id
+               AND d.movement_id = hold.movement_id
+               AND d.review_seq = 0
+          )`,
+      [scope.tenantId, scope.legalEntityId, [...batchAmbiguities.keys()]],
+    );
+    for (const r of batchHoldMovRes.rows) {
+      addAmbiguousMovForObl(r.obligation_id, r.movement_id);
+    }
   }
 
   // Subtract confirmed refunds/rejections recorded in `reconciliation_allocations`
@@ -930,6 +938,31 @@ export async function loadReadinessFactsInTx(
   const reviewedMovementIds = new Set(
     holds.paymentReviews.filter((p) => p.review !== null).map((p) => p.id),
   );
+  const unreviewedUnallocatedById = new Map(
+    holds.paymentReviews
+      .filter((p) => p.review === null && p.allocations.length === 0)
+      .map((p) => [p.id, p]),
+  );
+  const humanResolvedMovIds = new Set<string>();
+  if (unreviewedUnallocatedById.size > 0) {
+    const resRes = await client.query<{ movement_id: string }>(
+      `SELECT DISTINCT movement_id::text AS movement_id
+         FROM reconciliation_allocations
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND movement_id::text = ANY($3::text[])
+          AND allocation_kind = 'human_resolution'
+          AND recorded_at <= $4`,
+      [scope.tenantId, scope.legalEntityId, [...unreviewedUnallocatedById.keys()], evaluatedAt],
+    );
+    for (const r of resRes.rows) humanResolvedMovIds.add(r.movement_id);
+  }
+  const mentionsFolio = (description: string, folio: string): boolean => {
+    const cleanFolio = folio.trim().replace(/^0+/, '');
+    if (!cleanFolio) return false;
+    const escaped = cleanFolio.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?<!\\d)0*${escaped}(?!\\d)`).test(description);
+  };
   // Enforce bank/purchases coverage gates whenever explicitly requested OR whenever the entity
   // has adopted period-scoped bank statements (outside 019 batch-reconciliation statement imports,
   // which already enforce their own dossier gate) / monthly RCV readings, so no invoice can ever
@@ -1043,14 +1076,34 @@ export async function loadReadinessFactsInTx(
           entry.bucket !== null,
       );
     const rcvSnapshotPartial =
-      row.document_type === 'dte_61' ? false : latestRcvPartial || rcvPartialOblIds.has(row.id);
+      row.document_type === 'dte_61'
+        ? false
+        : latestRcvPartial ||
+          rcvPartialOblIds.has(row.id) ||
+          rcvEntriesForObl.some(({ bucket }) => bucket.status !== 'complete');
     const bankSnapshotPartial = row.document_type === 'dte_61' ? false : latestBankPartial;
     const refundedFromBank = confirmedRefundsByObl.get(row.id) ?? 0;
     const matchedBankOutflowClp = Math.max(0, (holds.paid.get(row.id) ?? 0) - refundedFromBank);
     const allHeldPayments = row.document_type === 'dte_61' ? [] : (holds.held.get(row.id) ?? []);
+    const netPayableForHold = Math.max(0, toSafeInt(row.amount_clp) - (cnById.get(row.id) ?? 0));
+    const outstandingForHold = Math.max(0, netPayableForHold - matchedBankOutflowClp);
+    const ambiguousMovIds = ambiguousMovementIdsByObl.get(row.id);
+    const rowRutNorm = normalizeRutComparable(row.issuer_rut);
     const ambiguousBankPayments = options.enforceCoverageGates
       ? allHeldPayments
-      : allHeldPayments.filter((p) => reviewedMovementIds.has(p.id));
+      : allHeldPayments.filter((p) => {
+          if (reviewedMovementIds.has(p.id) || Boolean(ambiguousMovIds?.has(p.id))) return true;
+          const reviewable = unreviewedUnallocatedById.get(p.id);
+          if (!reviewable || humanResolvedMovIds.has(p.id)) return false;
+          if (mentionsFolio(p.description, row.folio)) return true;
+          const rutCompatible =
+            reviewable.bankRuts.length === 0 || reviewable.bankRuts.includes(rowRutNorm);
+          return (
+            rutCompatible &&
+            (p.amountClp === netPayableForHold ||
+              (outstandingForHold > 0 && p.amountClp === outstandingForHold))
+          );
+        });
     const hasUnlinkedCreditNote =
       row.document_type === 'dte_61'
         ? false

@@ -1045,17 +1045,26 @@ export async function loadCoverageSnapshotsInTx(
       ORDER BY effective_at DESC, recorded_at DESC, id DESC`,
     [asOf, new Date(asOf.getTime() - DEFAULT_MAX_SNAPSHOT_AGE_MS), source],
   );
-  return res.rows.map((s) => ({
-    id: s.id,
-    source,
-    status: s.status,
-    effectiveAt: s.effective_at,
-    recordedAt: s.recorded_at,
-    validUntil: s.valid_until,
-    windowStart: s.window_start,
-    windowEnd: s.window_end,
-    accountKey: isBank && s.account_key === 'default' ? '' : s.account_key,
-  }));
+  return res.rows.map((s) => {
+    const rawEnd = s.window_end;
+    const normalizedEnd =
+      isBank &&
+      rawEnd &&
+      ((rawEnd.getTime() % 86_400_000) + 86_400_000) % 86_400_000 === 86_399_999
+        ? new Date(rawEnd.getTime() + 1)
+        : rawEnd;
+    return {
+      id: s.id,
+      source,
+      status: s.status,
+      effectiveAt: s.effective_at,
+      recordedAt: s.recorded_at,
+      validUntil: s.valid_until,
+      windowStart: s.window_start,
+      windowEnd: normalizedEnd,
+      accountKey: isBank && s.account_key === 'default' ? '' : s.account_key,
+    };
+  });
 }
 
 export interface BankStatements {

@@ -45,6 +45,7 @@ describe('Cotejo Control #3 Duplicate Detection E2E + MCP Integration (PG17 + FO
         if (req.headers.get('authorization') !== 'Bearer valid-dup-session') return null;
         return {
           actorId: 'controller@dup-e2e.cl',
+          role: 'controller',
           scope: { tenantId, legalEntityId },
         };
       },

@@ -614,4 +614,137 @@ describe('Track C E2E: Unified Bank Payment Reviews, Empty-Month Purchases, Uplo
     expect(dupNewNumbered.commit.status).toBe(400);
     expect(dupNewNumbered.commit.json.error).toBe('BANK_ACCOUNT_KNOWN');
   });
+
+  it('P1-1, P2-3 & P2-4: preserves two CSV payments sharing operation 900, covers back-to-back Nov/Dec bank statements without a Nov 30 gap, and releases partial status when unread rows are validly answered', async () => {
+    const { scope, get, post, makeFile, commitFile } = await setupCompany();
+    const now = new Date();
+    const nowIso = now.toISOString();
+    const todayIso = nowIso.slice(0, 10);
+
+    // P2-4 (RCV): unread non-credit-note row + valid `notReadAreNotCreditNotes` answer -> complete!
+    const rcvNov = makeFile('RCV_COMPRA_REGISTRO_76111222-8_202611.csv', [
+      RCV_HEADER,
+      '33;76.101.202-9;Proveedor Op Compartida A SpA;9001;10/11/2026;10/11/2026;500000',
+      '33;76.202.303-2;Proveedor Op Compartida B SpA;9002;10/11/2026;10/11/2026;700000',
+      '33;76.303.404-6;Proveedor Pendiente C SpA;9003;15/11/2026;15/11/2026;250000',
+      'FILA_INFORMATIVA_NO_LEIDA',
+    ]);
+    const rcvPreview = await post('/api/uploads/preview', rcvNov);
+    expect(rcvPreview.status).toBe(200);
+    expect(rcvPreview.json.purchases.reading.notReadCount).toBe(1);
+    const rcvCommit = await commitFile(rcvNov, {
+      downloadedAt: nowIso,
+      notReadAreNotCreditNotes: rcvPreview.json.purchases.reading,
+    });
+    expect(rcvCommit.preview.status).toBe(200);
+    expect(rcvCommit.commit.status).toBe(200);
+    expect(rcvCommit.commit.json.status).toBe('complete');
+
+    // Fresh RPETC covering Nov 1 through today
+    const rpetcCsv = makeFile('rpetc-nov-dec.txt', [
+      siiCessionsTxt([], { from: '2026-11-01', to: todayIso, rut: '76111222-8' }),
+    ]);
+    const rpetcCommit = await commitFile(rpetcCsv, {
+      downloadedAt: nowIso,
+      attestComplete: true,
+    });
+    expect(rpetcCommit.commit.status).toBe(200);
+
+    // P1-1 + P2-3 + P2-4 (Bank):
+    // 1) Nov 1–30 statement containing TWO rows sharing operation `900` ($500k for 9001 and $700k for 9002)
+    //    plus an unread non-payment row validly answered via `notReadAreNotPayments: true`
+    const bankNov = makeFile('cartola-nov-2026.csv', [
+      BANK_HEADER,
+      '2026-11-20;TEF Factura 9001;500000;0;76.101.202-9;9001;900',
+      '2026-11-20;TEF Factura 9002;700000;0;76.202.303-2;9002;900',
+      'RESUMEN_INFORMATIVO_SIN_FECHA',
+    ]);
+    const bankNovCommit = await commitFile(bankNov, {
+      downloadedAt: nowIso,
+      periodFrom: '2026-11-01',
+      periodTo: '2026-11-30',
+      account: { number: '55443322', isNew: true },
+      notReadAreNotPayments: true,
+    });
+    expect(bankNovCommit.commit.status).toBe(200);
+    expect(bankNovCommit.commit.json.status).toBe('complete');
+
+    // 2) Back-to-back Dec 1–today statement (same account `55443322`)
+    const bankDec = makeFile('cartola-dec-2026.csv', [
+      BANK_HEADER,
+      '2026-12-05;Comision mantencion cuenta;5000;0;;;OP-DEC-FEE',
+    ]);
+    const bankDecCommit = await commitFile(bankDec, {
+      downloadedAt: nowIso,
+      periodFrom: '2026-12-01',
+      periodTo: todayIso,
+      account: { number: '55443322', isNew: false },
+    });
+    expect(bankDecCommit.commit.status).toBe(200);
+    expect(bankDecCommit.commit.json.status).toBe('complete');
+
+    // Verify stored windowEnd on Nov bank snapshot is exact half-open next-midnight (2026-12-01T00:00:00.000Z)
+    const novWindowEnd = await withTenantTx(
+      runtimePool,
+      scope,
+      async (client) => {
+        const r = await client.query<{ window_end: Date }>(
+          `SELECT window_end FROM source_snapshots
+            WHERE source = 'bank_feed'
+              AND window_start = '2026-11-01T00:00:00.000Z'::timestamptz
+            ORDER BY recorded_at DESC
+            LIMIT 1`,
+        );
+        return r.rows[0]?.window_end?.toISOString() ?? null;
+      },
+      { readOnly: true },
+    );
+    expect(novWindowEnd).toBe('2026-12-01T00:00:00.000Z');
+
+    // Verify semaforo:
+    // - 9001 & 9002 are BOTH paid (P1-1: neither collapsed under shared operation `900`)
+    // - 9003 (unpaid Nov invoice) has ZERO RCV_SNAPSHOT_PARTIAL (P2-4), ZERO BANK_STATEMENT_PARTIAL (P2-4),
+    //   and ZERO BANK_PERIOD_NOT_COVERED gap on Nov 30 (P2-3)!
+    const sem = await get('/api/semaforo');
+    expect(sem.status).toBe(200);
+    const items = sem.json.items as Array<{
+      obligationId: string;
+      folio: string;
+      readiness: {
+        state: string;
+        paidClp: number;
+        outstandingClp: number;
+        exportable: boolean;
+        blockers: string[];
+      };
+    }>;
+    const item9001 = items.find((i) => i.folio === '9001')!;
+    const item9002 = items.find((i) => i.folio === '9002')!;
+    const item9003 = items.find((i) => i.folio === '9003')!;
+
+    expect(item9001.readiness).toMatchObject({
+      state: 'pagada',
+      paidClp: 500_000,
+      outstandingClp: 0,
+      exportable: false,
+    });
+    expect(item9002.readiness).toMatchObject({
+      state: 'pagada',
+      paidClp: 700_000,
+      outstandingClp: 0,
+      exportable: false,
+    });
+    expect(item9003.readiness.blockers).not.toContain('RCV_SNAPSHOT_PARTIAL');
+    expect(item9003.readiness.blockers).not.toContain('BANK_STATEMENT_PARTIAL');
+    expect(item9003.readiness.blockers).not.toContain('BANK_PERIOD_NOT_COVERED');
+    expect(sem.json.bankCoverage).toMatchObject({ covered: true });
+
+    // Double-payment export on paid invoice B (9002) MUST fail closed with 409!
+    const doubleExport = await post('/api/export/payment-batch', {
+      obligationIds: [item9002.obligationId],
+      bankFormat: 'bci_cl',
+      idempotencyKey: `double-export-9002-${crypto.randomUUID()}`,
+    });
+    expect(doubleExport.status).toBe(409);
+  });
 });

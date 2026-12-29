@@ -155,16 +155,33 @@ export function parseCanonicalTruth(docsMap) {
     /Todavía no sincroniza ni envía mensajes/i.test(profilesText);
 
   const rpetcText = docsMap.get('docs/RPETC-HOMOLOGATION-GATE.md') ?? '';
+  let rpetcAutomaticDisabled = false;
   if (!rpetcText) {
     violations.push({
       code: 'MISSING_CANONICAL_DOC',
       file: 'docs/RPETC-HOMOLOGATION-GATE.md',
       message: 'Canonical RPETC homologation gate document is missing.',
     });
+  } else {
+    const rpetcExplicitlyDisabled =
+      /automaticChannelEnabled\s*=\s*false/i.test(rpetcText) &&
+      /\|\s*`production`\s*\|\s*`api_json`\s*\|[^|\n]*\|\s*\*\*`pendiente`\*\*/i.test(rpetcText);
+    const rpetcExplicitlyEnabled =
+      /automaticChannelEnabled\s*=\s*true/i.test(rpetcText) &&
+      /\|\s*`production`\s*\|\s*`api_json`\s*\|[^|\n]*\|\s*\*\*`(?:aprobado|habilitado)`\*\*/i.test(
+        rpetcText,
+      );
+    if (rpetcExplicitlyDisabled && !rpetcExplicitlyEnabled) {
+      rpetcAutomaticDisabled = true;
+    } else if (!rpetcExplicitlyEnabled) {
+      violations.push({
+        code: 'UNPARSEABLE_RPETC_GATE_STATUS',
+        file: 'docs/RPETC-HOMOLOGATION-GATE.md',
+        message:
+          'Unable to parse explicit automaticChannelEnabled + production api_json gate status from docs/RPETC-HOMOLOGATION-GATE.md.',
+      });
+    }
   }
-  const rpetcAutomaticDisabled =
-    /automaticChannelEnabled\s*=\s*false/i.test(rpetcText) &&
-    /\|\s*`production`\s*\|\s*`api_json`\s*\|[^|\n]*\|\s*\*\*`pendiente`\*\*/i.test(rpetcText);
 
   const matrixText = docsMap.get('docs/FILE-COVERAGE-COMPATIBILITY.md') ?? '';
   if (!matrixText) {
@@ -647,8 +664,18 @@ export function loadRepoDocs(repoRoot = DEFAULT_REPO_ROOT) {
  * Built-in fail-closed negative self-tests executed on every verifier run.
  */
 export function runNegativeSelfTests({ docsMap, targetFiles, pathExists }) {
-  const cloneWith = (file, transform) => {
+  const holdClosedActFixture = (docsMap.get('docs/PILOT-READINESS-ACT.md') ?? '').replace(
+    /\*\*Decisión actual:\*\*\s*`(?:HOLD_CLOSED|GO_PILOT)`/g,
+    '**Decisión actual:** `HOLD_CLOSED`',
+  );
+  const cloneWith = (file, transform, { forceHoldClosedAct = false } = {}) => {
     const next = new Map(docsMap);
+    if (forceHoldClosedAct && file !== 'docs/PILOT-READINESS-ACT.md') {
+      next.set(
+        'docs/PILOT-READINESS-ACT.md',
+        holdClosedActFixture || '**Decisión actual:** `HOLD_CLOSED`\n',
+      );
+    }
     next.set(file, transform(next.get(file)));
     return next;
   };
@@ -657,7 +684,11 @@ export function runNegativeSelfTests({ docsMap, targetFiles, pathExists }) {
     {
       name: 'rejects Pilot-Ready contradiction in README while act is HOLD_CLOSED',
       expectedCode: 'PILOT_CONTRADICTION',
-      docsMap: cloneWith('README.md', (text) => `${text}\n\nNote: v0.1.0 Pilot-Ready release.\n`),
+      docsMap: cloneWith(
+        'README.md',
+        (text) => `${text}\n\nNote: v0.1.0 Pilot-Ready release.\n`,
+        { forceHoldClosedAct: true },
+      ),
     },
     {
       name: 'rejects piloto habilitado contradiction in docs/vision/README.md',
@@ -665,21 +696,28 @@ export function runNegativeSelfTests({ docsMap, targetFiles, pathExists }) {
       docsMap: cloneWith(
         'docs/vision/README.md',
         (text) => `${text}\n\nEstado: piloto habilitado para clientes reales.\n`,
+        { forceHoldClosedAct: true },
       ),
     },
     {
       name: 'rejects GO_PILOT claim in docs/INDEX.md while act is HOLD_CLOSED',
       expectedCode: 'PILOT_CONTRADICTION',
-      docsMap: cloneWith('docs/INDEX.md', (text) => `${text}\n\nDecisión vigente: GO_PILOT.\n`),
+      docsMap: cloneWith('docs/INDEX.md', (text) => `${text}\n\nDecisión vigente: GO_PILOT.\n`, {
+        forceHoldClosedAct: true,
+      }),
     },
     {
       name: 'rejects README missing HOLD_CLOSED in opening block',
       expectedCode: 'MISSING_REQUIRED_DISCLOSURE',
-      docsMap: cloneWith('README.md', (text) => {
-        const firstHeading = text.search(/^##\s+/m);
-        const opening = text.slice(0, firstHeading).replace(/HOLD_CLOSED/g, 'PENDING');
-        return opening + text.slice(firstHeading);
-      }),
+      docsMap: cloneWith(
+        'README.md',
+        (text) => {
+          const firstHeading = text.search(/^##\s+/m);
+          const opening = text.slice(0, firstHeading).replace(/HOLD_CLOSED/g, 'PENDING');
+          return opening + text.slice(firstHeading);
+        },
+        { forceHoldClosedAct: true },
+      ),
     },
     {
       name: 'rejects broken relative markdown link',
@@ -714,6 +752,14 @@ export function runNegativeSelfTests({ docsMap, targetFiles, pathExists }) {
       name: 'fails closed when PILOT-READINESS-ACT.md decision cannot be parsed',
       expectedCode: 'UNPARSEABLE_ACT_DECISION',
       docsMap: cloneWith('docs/PILOT-READINESS-ACT.md', () => '# Corrupted act without decision\n'),
+    },
+    {
+      name: 'fails closed when RPETC-HOMOLOGATION-GATE.md status cannot be parsed',
+      expectedCode: 'UNPARSEABLE_RPETC_GATE_STATUS',
+      docsMap: cloneWith(
+        'docs/RPETC-HOMOLOGATION-GATE.md',
+        () => '# Unparseable RPETC gate status without canonical markers\n',
+      ),
     },
   ];
 

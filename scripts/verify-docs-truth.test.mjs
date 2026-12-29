@@ -66,3 +66,28 @@ test('extractMarkdownLinks ignores fenced code blocks and inline code', () => {
   const links = extractMarkdownLinks(md);
   assert.deepEqual(links, [{ line: 1, target: 'docs/PILOT-READINESS-ACT.md#section' }]);
 });
+
+test('fails closed on unparseable RPETC gate status and isolates HOLD_CLOSED negative self-tests under GO_PILOT', () => {
+  const loaded = loadRepoDocs();
+
+  const withUnparseableRpetc = new Map(loaded.docsMap);
+  withUnparseableRpetc.set(
+    'docs/RPETC-HOMOLOGATION-GATE.md',
+    '# Nonempty gate text with unrecognized status format\n',
+  );
+  withUnparseableRpetc.set(
+    'README.md',
+    `${withUnparseableRpetc.get('README.md')}\n\nautomaticChannelEnabled: true\n`,
+  );
+  const unparseableRes = evaluateDocsTruth({ ...loaded, docsMap: withUnparseableRpetc });
+  assert.equal(unparseableRes.ok, false);
+  assert.ok(unparseableRes.violations.some((v) => v.code === 'UNPARSEABLE_RPETC_GATE_STATUS'));
+
+  const withGoPilotAct = new Map(loaded.docsMap);
+  withGoPilotAct.set(
+    'docs/PILOT-READINESS-ACT.md',
+    withGoPilotAct.get('docs/PILOT-READINESS-ACT.md').replace('`HOLD_CLOSED`', '`GO_PILOT`'),
+  );
+  const negativeUnderGoPilot = runNegativeSelfTests({ ...loaded, docsMap: withGoPilotAct });
+  assert.ok(negativeUnderGoPilot.length >= 10);
+});

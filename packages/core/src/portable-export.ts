@@ -493,8 +493,8 @@ export const PortableUnmatchedBankOutflowRowSchema = EntityScopedMetaSchema.exte
   amountClp: z.number().int().nonnegative(),
   postedAt: IsoTimestampSchema,
   counterpartyRut: z.string().max(64).nullable(),
-  counterpartyName: z.string().max(300),
-  description: z.string().max(500),
+  counterpartyName: z.string(),
+  description: z.string(),
   referenceFolio: z.string().max(128).nullable(),
   recordedAt: IsoTimestampSchema,
 }).strict();
@@ -700,8 +700,8 @@ export const PortableBankStatementMovementRowSchema = EntityScopedMetaSchema.ext
   amountClp: z.number().int().nonnegative(),
   postedAt: IsoTimestampSchema,
   counterpartyRut: z.string().max(64).nullable(),
-  counterpartyName: z.string().max(300),
-  description: z.string().max(500),
+  counterpartyName: z.string(),
+  description: z.string(),
   referenceFolio: z.string().max(128).nullable(),
   recordedAt: IsoTimestampSchema,
 }).strict();

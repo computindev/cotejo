@@ -545,8 +545,8 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
       amountClp: 1_250_000,
       postedAt: '2026-12-28T09:30:00.000Z',
       counterpartyRut: '76555444-6',
-      counterpartyName: 'Proveedor Sintetico SpA',
-      description: 'Pago 8001',
+      counterpartyName: 'Proveedor Sintetico SpA '.repeat(20),
+      description: 'Pago factura 8001 '.repeat(40),
       referenceFolio: '8001',
       recordedAt: '2026-12-28T09:31:00.000Z',
     });

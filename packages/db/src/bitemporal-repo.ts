@@ -1219,6 +1219,11 @@ export async function recordDecision(
               'APPROVAL_BLOCKED:RCV_SNAPSHOT_PARTIAL: purchases evidence for this invoice is partial/incomplete',
             );
           }
+          if (facts.bankSnapshotPartial) {
+            throw new Error(
+              'APPROVAL_BLOCKED:BANK_STATEMENT_PARTIAL: latest bank statement evidence is partial/incomplete',
+            );
+          }
         }
       }
 

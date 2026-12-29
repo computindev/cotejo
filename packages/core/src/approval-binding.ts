@@ -80,6 +80,7 @@ export const ApprovalConfirmationBlockerSchema = z.enum([
   'CLAIM_WINDOW_BLOCKING',
   'UNLINKED_CREDIT_NOTE',
   'AMBIGUOUS_BANK_PAYMENT',
+  'BANK_STATEMENT_PARTIAL',
   'RCV_SNAPSHOT_PARTIAL',
   'ALREADY_PAID',
   'PARTIAL_PAYMENT',
@@ -172,6 +173,7 @@ export const ApprovalEvidenceSummarySchema = z.object({
   unlinkedCreditNoteCount: NonNegIntSchema.default(0),
   ambiguousBankPaymentCount: NonNegIntSchema.default(0),
   rcvSnapshotPartial: z.boolean().default(false),
+  bankSnapshotPartial: z.boolean().default(false),
   reconciliationAssessmentId: z.string().uuid().nullable().default(null),
   duplicateAssessmentId: z.string().uuid().nullable().default(null),
   claimWindowAssessmentId: z.string().uuid().nullable().default(null),
@@ -379,6 +381,7 @@ export function computeEvidenceDigest(
     unlinkedCreditNoteCount: evidence.unlinkedCreditNoteCount ?? 0,
     ambiguousBankPaymentCount: evidence.ambiguousBankPaymentCount ?? 0,
     rcvSnapshotPartial: evidence.rcvSnapshotPartial ?? false,
+    bankSnapshotPartial: evidence.bankSnapshotPartial ?? false,
     reconciliationAssessmentId: evidence.reconciliationAssessmentId ?? null,
     duplicateAssessmentId: evidence.duplicateAssessmentId ?? null,
     claimWindowAssessmentId: evidence.claimWindowAssessmentId ?? null,
@@ -582,6 +585,7 @@ export function evaluateApprovalConfirmation(
   if (snap.evidence.unlinkedCreditNoteCount > 0) blockers.add('UNLINKED_CREDIT_NOTE');
   if (snap.evidence.ambiguousBankPaymentCount > 0) blockers.add('AMBIGUOUS_BANK_PAYMENT');
   if (snap.evidence.rcvSnapshotPartial) blockers.add('RCV_SNAPSHOT_PARTIAL');
+  if (snap.evidence.bankSnapshotPartial) blockers.add('BANK_STATEMENT_PARTIAL');
   if (snap.evidence.matchedBankOutflowClp > 0) {
     blockers.add(
       snap.evidence.matchedBankOutflowClp >= snap.totalNetAmountClp

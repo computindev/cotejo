@@ -52,6 +52,7 @@ function makeSnapshot(overrides: Partial<ApprovalRevisionSnapshot> = {}): Approv
     unlinkedCreditNoteCount: 0,
     ambiguousBankPaymentCount: 0,
     rcvSnapshotPartial: false,
+    bankSnapshotPartial: false,
     reconciliationAssessmentId: null,
     duplicateAssessmentId: null,
     claimWindowAssessmentId: null,

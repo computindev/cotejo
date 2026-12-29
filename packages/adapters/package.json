@@ -25,6 +25,10 @@
       "types": "./src/durable/index.ts",
       "default": "./src/durable/index.ts"
     },
+    "./cycles": {
+      "types": "./src/cycles/index.ts",
+      "default": "./src/cycles/index.ts"
+    },
     "./live": {
       "types": "./src/live/index.ts",
       "default": "./src/live/index.ts"

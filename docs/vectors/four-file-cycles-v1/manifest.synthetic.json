@@ -1,0 +1,122 @@
+{
+  "schemaVersion": "cotejo.four_file_cycles_bundle.v1",
+  "syntheticOnly": true,
+  "requiresExternalCredentials": false,
+  "requiresLlmModel": false,
+  "requiresAutomaticConnector": false,
+  "entity": {
+    "legalName": "Taller del Lago Sintetico SpA",
+    "rut": "77410001-6",
+    "countryCode": "CL"
+  },
+  "counterparties": {
+    "supplier": {
+      "name": "Proveedor Sintetico Austral SpA",
+      "rut": "76555444-6"
+    },
+    "factoring": {
+      "name": "Factoring Sintetico Austral S.A.",
+      "rut": "96888777-7"
+    }
+  },
+  "syntheticClock": {
+    "cycle1InitialAt": "2026-12-28T12:00:00.000Z",
+    "cycle2BlockedAt": "2026-12-28T12:30:00.000Z",
+    "cycle2ExpiredReimportAt": "2026-12-29T14:00:00.000Z",
+    "cycle3LateCessionAt": "2026-12-28T14:07:00.000Z",
+    "cycle4CorrectedApprovedAt": "2026-12-28T14:15:00.000Z"
+  },
+  "files": {
+    "cycle1Rcv": {
+      "filename": "cycle1-rcv-34-invoices.synthetic.csv",
+      "source": "sii_rcv",
+      "sha256": "a9c398db5572801e05b075a20978d03abcbb4af30861915a37c77ae688e61b99"
+    },
+    "cycle1Rpetc": {
+      "filename": "cycle1-rpetc-initial.synthetic.txt",
+      "source": "sii_rpetc",
+      "sha256": "430ae6d5d9ff873f7a655fd6b4ecef3da342a21d7fc25d66ab13c2876c6bbe6c"
+    },
+    "cycle1Bank": {
+      "filename": "cycle1-bank-complete.synthetic.csv",
+      "source": "bank_feed",
+      "sha256": "300725d4dac771abaf3870b9e2eda6f8e3aa4e516b4f324f818a4a1f483e0314"
+    },
+    "cycle2BankIncomplete": {
+      "filename": "cycle2-bank-incomplete.synthetic.csv",
+      "source": "bank_feed",
+      "sha256": "438f97b5c4abae0e75947e8bed3b4b27bb9c018268178ede23cfde10a7aea3b9"
+    },
+    "cycle2RpetcMissingPeriod": {
+      "filename": "cycle2-rpetc-missing-period.synthetic.txt",
+      "source": "sii_rpetc",
+      "sha256": "1d7301140961b8bf90a87e098a88bd22b7dbfe90c2957de0bedc4a1c0e775784"
+    },
+    "cycle3RpetcLateCession": {
+      "filename": "cycle3-rpetc-late-cession-8041.synthetic.txt",
+      "source": "sii_rpetc",
+      "sha256": "21174e1e009e45904cb230d4af4d69c022e5d00bbef66fd11d80d32a6eb1f70e"
+    },
+    "cycle4BankCorrected": {
+      "filename": "cycle4-bank-corrected-complete.synthetic.csv",
+      "source": "bank_feed",
+      "sha256": "af51dc43a7daedd2851b179c705abcf2e88075957c167510e8a2414406695560"
+    }
+  },
+  "expectedCycles": [
+    {
+      "cycle": 1,
+      "id": "initial_payroll_34_docs_31_approved",
+      "totalDocuments": 34,
+      "totalAmountClp": 22320000,
+      "approvedReadyCount": 31,
+      "approvedReadyClp": 18400000,
+      "inReviewCount": 3,
+      "inReviewClp": 3920000,
+      "exportAllowed": true,
+      "primaryCause": "ALL_MANDATORY_FILE_SOURCES_COMPLETE_AND_FRESH"
+    },
+    {
+      "cycle": 2,
+      "id": "blocked_incomplete_statement_missing_period_and_expired_reimport",
+      "totalDocuments": 34,
+      "totalAmountClp": 22320000,
+      "approvedReadyCount": 0,
+      "approvedReadyClp": 0,
+      "exportAllowed": false,
+      "expectedCauses": [
+        "BANK_STATEMENT_PARTIAL",
+        "RPETC_PERIOD_NOT_COVERED",
+        "RPETC_SNAPSHOT_STALE"
+      ]
+    },
+    {
+      "cycle": 3,
+      "id": "late_cession_after_approval_folio_8041",
+      "totalDocuments": 34,
+      "totalAmountClp": 22320000,
+      "obsoleteBatchCount": 31,
+      "obsoleteBatchExportAllowed": false,
+      "proposedReplacementCount": 30,
+      "proposedReplacementClp": 17150000,
+      "unapprovedReplacementExportAllowed": false,
+      "expectedCauses": [
+        "LATE_CESSION_DETECTED",
+        "BATCH_REVISION_REQUIRES_NEW_APPROVAL"
+      ]
+    },
+    {
+      "cycle": 4,
+      "id": "corrected_revision_with_new_approval_30_docs",
+      "totalDocuments": 34,
+      "totalAmountClp": 22320000,
+      "approvedReadyCount": 30,
+      "approvedReadyClp": 17150000,
+      "exportedCount": 30,
+      "exportedTotalClp": 17150000,
+      "exportAllowed": true,
+      "isBankConfirmation": false,
+      "primaryCause": "CORRECTED_BATCH_REVISION_EXPLICITLY_APPROVED"
+    }
+  ]
+}

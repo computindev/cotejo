@@ -235,8 +235,8 @@ describe('Autonomous Exit Cycle, Expiration, Revocation, Crash Recovery & Pilot 
     await upload(
       'rcv.csv',
       makeRcvCsv([
-        { folio: '6001', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -10)), amount: 1_100_000 },
-        { folio: '6002', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -9)), amount: 700_000 },
+        { folio: '6001', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -14)), amount: 1_100_000 },
+        { folio: '6002', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -13)), amount: 700_000 },
         { folio: '6003', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -75)), amount: 400_000 },
       ]),
     );

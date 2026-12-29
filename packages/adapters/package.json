@@ -13,6 +13,10 @@
       "types": "./src/rpetc/index.ts",
       "default": "./src/rpetc/index.ts"
     },
+    "./catalog": {
+      "types": "./src/catalog/index.ts",
+      "default": "./src/catalog/index.ts"
+    },
     "./connector": {
       "types": "./src/connector/index.ts",
       "default": "./src/connector/index.ts"

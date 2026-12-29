@@ -6,3 +6,6 @@
 /scripts/build-server.mjs @antonioc-cl
 /Dockerfile @antonioc-cl
 /docs/OSS-PROVENANCE.md @antonioc-cl
+/packages/adapters/src/catalog/ @antonioc-cl
+/scripts/verify-capability-catalog.mjs @antonioc-cl
+/docs/CAPABILITY-CATALOG.md @antonioc-cl

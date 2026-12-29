@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+# Least-privilege PR validation: never grants release/signing/publish permissions.
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -53,6 +57,9 @@ jobs:
 
       - name: Build Production Server Bundle
         run: pnpm build:server
+
+      - name: Verify OSS Package Allowlist, SBOM, Provenance & Test Registry Rehearsal
+        run: pnpm verify:oss-package
 
       - name: Compare self-hosted and limited-sync artifacts
         run: pnpm build:limited-sync && pnpm verify:profiles

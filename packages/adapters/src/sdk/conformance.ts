@@ -423,6 +423,21 @@ export function evaluateThirdPartyCatalogGate(input: ThirdPartyCatalogGateInput)
   };
 }
 
+function canonicalJsonStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJsonStringify(item)).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries
+    .map(([k, v]) => `${JSON.stringify(k)}:${canonicalJsonStringify(v)}`)
+    .join(',')}}`;
+}
+
 export function runDualIntegratorConformance(
   input: DualIntegratorConformanceInput,
 ): DualIntegratorConformanceReport {
@@ -536,7 +551,7 @@ export function runDualIntegratorConformance(
   const receiptVerificationMatched =
     enforcesOfflineReceiptPolicy(srcReceipt) &&
     enforcesOfflineReceiptPolicy(dstReceipt) &&
-    JSON.stringify(srcReceipt.report) === JSON.stringify(dstReceipt.report);
+    canonicalJsonStringify(srcReceipt.report) === canonicalJsonStringify(dstReceipt.report);
 
   // 6. Safety guards: exercise BOTH integrator drivers directly against an arbitrary-code template
   const arbitraryCodeTemplate: DeclarativeTemplate = {
@@ -613,10 +628,37 @@ export function runDualIntegratorConformance(
           templateDigestSha256: res.templateDigestSha256,
           datasetKind: res.datasetKind,
           asOfDate: res.asOfDate,
-          observed: res.observed,
-          projected: res.projected,
-          committed: res.committed,
-          scenarios: res.scenarios,
+          observed: {
+            snapshotId: res.observed.snapshotId,
+            observedAt: res.observed.observedAt,
+            openingBalanceClp: res.observed.openingBalanceClp,
+            afterCommittedOutflowsClp: res.observed.afterCommittedOutflowsClp,
+            includesProjectedInflow: res.observed.includesProjectedInflow,
+          },
+          projected: {
+            expectedInflowClp: res.projected.expectedInflowClp,
+            delayDays: res.projected.delayDays,
+            isObserved: res.projected.isObserved,
+          },
+          committed: {
+            scheduledOutflowClp: res.committed.scheduledOutflowClp,
+          },
+          scenarios: {
+            onTime: {
+              netBalanceClp: res.scenarios.onTime.netBalanceClp,
+              status: res.scenarios.onTime.status,
+              deficitClp: res.scenarios.onTime.deficitClp,
+              reliesOnUnobservedProjectedInflow:
+                res.scenarios.onTime.reliesOnUnobservedProjectedInflow,
+            },
+            delayed: {
+              netBalanceClp: res.scenarios.delayed.netBalanceClp,
+              status: res.scenarios.delayed.status,
+              deficitClp: res.scenarios.delayed.deficitClp,
+              reliesOnUnobservedProjectedInflow:
+                res.scenarios.delayed.reliesOnUnobservedProjectedInflow,
+            },
+          },
         }),
         'utf8',
       )
@@ -632,7 +674,7 @@ export function runDualIntegratorConformance(
     verifyControlOutputDigest(srcControl.response) &&
     verifyControlOutputDigest(dstControl.response) &&
     sourceControlDigest === destinationControlDigest &&
-    JSON.stringify(srcControl.response) === JSON.stringify(dstControl.response);
+    canonicalJsonStringify(srcControl.response) === canonicalJsonStringify(dstControl.response);
 
   const sourceTemplateDigest = srcTpl.ok ? srcTpl.result.canonicalOutputSha256 : null;
   const destinationTemplateDigest = dstTpl.ok ? dstTpl.result.canonicalOutputSha256 : null;
@@ -642,7 +684,7 @@ export function runDualIntegratorConformance(
     verifyTemplateOutputDigest(srcTpl.result) &&
     verifyTemplateOutputDigest(dstTpl.result) &&
     sourceTemplateDigest === destinationTemplateDigest &&
-    JSON.stringify(srcTpl.result) === JSON.stringify(dstTpl.result);
+    canonicalJsonStringify(srcTpl.result) === canonicalJsonStringify(dstTpl.result);
 
   const distinctIntegratorCount = new Set([
     sourceIntegrator.integratorId,

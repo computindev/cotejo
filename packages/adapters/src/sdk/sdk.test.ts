@@ -956,6 +956,59 @@ describe('dual independent ERP conformance, operator portability, destination re
     expect(spoofedDigestReport.blockingReasons).toEqual(
       expect.arrayContaining(['CONTROL_PORTABILITY_DIVERGENCE', 'TEMPLATE_PORTABILITY_DIVERGENCE']),
     );
+
+    // An independent integrator returning the exact same control, template, and receipt values
+    // with reversed object property insertion order MUST still pass portability conformance
+    const reverseKeysDeep = <T>(val: T): T => {
+      if (val === null || typeof val !== 'object') return val;
+      if (Array.isArray(val)) return val.map((item) => reverseKeysDeep(item)) as unknown as T;
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(val as Record<string, unknown>).reverse()) {
+        out[k] = reverseKeysDeep(v);
+      }
+      return out as T;
+    };
+    const reorderedKeysDestinationDriver = {
+      ...erpPacifico,
+      evaluateControl(params: Parameters<typeof erpPacifico.evaluateControl>[0]) {
+        const res = erpPacifico.evaluateControl(params);
+        if (!res.ok) return res;
+        return { ok: true as const, response: reverseKeysDeep(res.response) };
+      },
+      evaluateTemplate(params: Parameters<typeof erpPacifico.evaluateTemplate>[0]) {
+        const res = erpPacifico.evaluateTemplate(params);
+        if (!res.ok) return res;
+        return { ok: true as const, result: reverseKeysDeep(res.result) };
+      },
+      verifyReceipt(params: Parameters<typeof erpPacifico.verifyReceipt>[0]) {
+        const res = erpPacifico.verifyReceipt(params);
+        return { ...res, report: reverseKeysDeep(res.report) };
+      },
+    };
+    const reorderedKeysReport = runDualIntegratorConformance({
+      sourceIntegrator: erpAndino,
+      destinationIntegrator: reorderedKeysDestinationDriver,
+      sourceAuthorization: sourceAuth,
+      destinationAuthorization: destinationAuth,
+      foreignEntityAuthorization: foreignEntityAuth,
+      controlRequest,
+      cashflowInput: {
+        datasetKind: 'synthetic',
+        asOfDate: '2026-04-10',
+        observedSnapshotId: SYNTHETIC_SNAPSHOT_ID,
+        observedAt: '2026-04-10T14:00:00.000Z',
+        observedBankBalanceClp: 4_000_000,
+        projectedInflowClp: 5_000_000,
+        scheduledOutflowClp: 7_000_000,
+        delayDays: 7,
+      },
+      receiptRequest: buildReceiptFixture(),
+      evaluatedAt: '2026-04-10T15:15:00.000Z',
+      activationSecret: SHARED_ACTIVATION_SECRET,
+    });
+    expect(reorderedKeysReport.passed).toBe(true);
+    expect(reorderedKeysReport.thirdPartyCatalogOpen).toBe(true);
+    expect(reorderedKeysReport.blockingReasons).toEqual([]);
   });
 
   it('keeps the third-party catalog strictly CLOSED when portability, isolation, or destination reauthorization fails', () => {

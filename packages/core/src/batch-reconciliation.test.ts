@@ -1007,4 +1007,104 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(res.dossiers.find((d) => d.obligationId === 'obl-gr-a')!.remainingBalanceClp).toBe(40_000);
     expect(res.dossiers.find((d) => d.obligationId === 'obl-gr-b')!.remainingBalanceClp).toBe(60_000);
   });
+
+  it('holds ambiguous_hold when a supplier batch {A=40, B=60} competes with open supplier subset {C=30, D=70} for a 100-CLP outflow without folio', () => {
+    const oblA = makeObligation({ id: 'obl-bs-a', folio: '9911', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-bs-b', folio: '9912', issuerRut: '76111222-8', amountClp: 60_000 });
+    const oblC = makeObligation({ id: 'obl-bs-c', folio: '9913', issuerRut: '76111222-8', amountClp: 30_000 });
+    const oblD = makeObligation({ id: 'obl-bs-d', folio: '9914', issuerRut: '76111222-8', amountClp: 70_000 });
+    const batchAB: ExportedBatchForReconciliation = {
+      batchId: 'batch-bs-ab',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-bs-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-bs-b', netAmountClp: 60_000 },
+      ],
+    };
+
+    const mov = makeMovement({
+      id: 'mov-bs-100',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin folio',
+      postedAt: T1,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC, oblD],
+      creditNotes: [],
+      exportedBatches: [batchAB],
+      existingAllocations: [],
+      newMovements: [mov],
+    });
+    expect(props).toHaveLength(1);
+    expect(props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[0]!.ambiguityReason).toBe('MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT');
+    expect(props[0]!.candidateObligationIds).toEqual([
+      'obl-bs-a',
+      'obl-bs-b',
+      'obl-bs-c',
+      'obl-bs-d',
+    ]);
+  });
+
+  it('holds ambiguous_hold when a rejection inflow without folio matches BOTH a single exported 100-CLP invoice AND an exported 40+60 batch', () => {
+    const oblA = makeObligation({ id: 'obl-cr-a', folio: '9921', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-cr-b', folio: '9922', issuerRut: '76111222-8', amountClp: 60_000 });
+    const oblC = makeObligation({ id: 'obl-cr-c', folio: '9923', issuerRut: '76111222-8', amountClp: 100_000 });
+    const batchAB: ExportedBatchForReconciliation = {
+      batchId: 'batch-cr-ab',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-cr-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-cr-b', netAmountClp: 60_000 },
+      ],
+    };
+    const batchC: ExportedBatchForReconciliation = {
+      batchId: 'batch-cr-c',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-cr-c', netAmountClp: 100_000 }],
+    };
+
+    const movRej = makeMovement({
+      id: 'mov-cr-rej',
+      direction: 'inflow',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Rechazo nomina bancaria',
+      postedAt: T1,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [batchAB, batchC],
+      existingAllocations: [],
+      newMovements: [movRej],
+    });
+    expect(props).toHaveLength(1);
+    expect(props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[0]!.ambiguityReason).toBe('MULTIPLE_OUTFLOWS_MATCH_REFUND');
+    expect(props[0]!.candidateObligationIds).toEqual(['obl-cr-a', 'obl-cr-b', 'obl-cr-c']);
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [oblA, oblB, oblC],
+      creditNotes: [],
+      exportedBatches: [batchAB, batchC],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [movRej],
+      allocations: toPersisted(props, T1),
+      evaluatedAt: T2,
+    });
+    for (const d of evaluated.dossiers) {
+      expect(d.status).toBe('unknown');
+      expect(d.mayRepeatPayment).toBe(false);
+    }
+  });
 });

@@ -4,16 +4,22 @@
  *
  * Zero external dependencies. Evaluates changed files (including renames,
  * deletions, symlinks, file-mode changes, and unknown paths) strictly against
- * the canonical machine-readable policy:
+ * the canonical machine-readable policy loaded from the trusted `baseRef`
+ * revision (`git show <baseRef>:.github/merge-policy.json`):
+ * - By default, policy is read from `--base` (never from the untrusted PR working tree),
+ *   so a PR cannot alter its own classification rules.
+ * - If the base revision does not yet contain `.github/merge-policy.json` (or fails validation),
+ *   classification fails closed to `tier: "high"`, `autoMergeEligible: false`.
  * - Unknown paths ALWAYS default to `high`.
  * - Empty or incomplete diffs fail closed to `high`.
+ * - Rename/copy entries without a valid `oldPath` fail closed to `high`.
  * - Symlinks (`120000`), mode changes, and deletions ALWAYS escalate to `high`.
  * - Renames evaluate BOTH oldPath and newPath; highest applicable tier wins.
  * - In `shadow` mode (`autoMergeEnabled: false`), `autoMergeEligible` is ALWAYS `false`.
  *
  * Usage:
  *   node scripts/classify-pr-risk.mjs --base origin/main --head HEAD
- *   node scripts/classify-pr-risk.mjs --json-changes '[{"status":"M","path":"docs/OMITTED-REVENUE-13W-CASHFLOW.md","oldMode":"100644","newMode":"100644"}]'
+ *   node scripts/classify-pr-risk.mjs --policy .github/merge-policy.json --json-changes '[...]'
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -22,24 +28,52 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
-const DEFAULT_POLICY_PATH = path.join(REPO_ROOT, '.github/merge-policy.json');
+const DEFAULT_POLICY_REL_PATH = '.github/merge-policy.json';
+const DEFAULT_POLICY_PATH = path.join(REPO_ROOT, DEFAULT_POLICY_REL_PATH);
 
 const TIER_RANK = Object.freeze({ low: 1, medium: 2, high: 3 });
 
-export function loadMergePolicy(policyPath = DEFAULT_POLICY_PATH) {
-  const raw = fs.readFileSync(policyPath, 'utf8');
-  const policy = JSON.parse(raw);
+export function parseAndValidateMergePolicy(rawJson) {
+  const policy = JSON.parse(rawJson);
   if (
     !policy ||
     policy.schemaVersion !== 'cotejo.merge_policy.v1' ||
     policy.defaultTier !== 'high' ||
-    !policy.tiers?.low?.allowlist ||
-    !policy.tiers?.medium?.allowlist ||
-    !policy.tiers?.high?.explicitlyProtectedPrefixes
+    !Array.isArray(policy.tiers?.low?.allowlist) ||
+    !Array.isArray(policy.tiers?.medium?.allowlist) ||
+    !Array.isArray(policy.tiers?.high?.explicitlyProtectedPrefixes)
   ) {
     throw new Error('Invalid or incomplete .github/merge-policy.json (fail-closed)');
   }
   return policy;
+}
+
+export function loadMergePolicy(policyPath = DEFAULT_POLICY_PATH) {
+  const raw = fs.readFileSync(policyPath, 'utf8');
+  return parseAndValidateMergePolicy(raw);
+}
+
+/**
+ * Load the trusted merge policy directly from a git revision (`git show <baseRef>:.github/merge-policy.json`)
+ * so a PR checkout cannot modify its own risk classification rules.
+ * Returns `{ ok: true, policy }` or `{ ok: false, reason }` fail-closed.
+ */
+export function loadMergePolicyFromGitRef(baseRef, cwd = REPO_ROOT) {
+  try {
+    const raw = execFileSync('git', ['show', `${baseRef}:${DEFAULT_POLICY_REL_PATH}`], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return { ok: true, policy: parseAndValidateMergePolicy(raw), source: `${baseRef}:${DEFAULT_POLICY_REL_PATH}` };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message.split('\n')[0] : String(err);
+    return {
+      ok: false,
+      reason: `BASE_POLICY_UNAVAILABLE_FAIL_CLOSED:${baseRef}:${DEFAULT_POLICY_REL_PATH} (${detail})`,
+    };
+  }
 }
 
 function normalizeRepoPath(p) {
@@ -50,7 +84,11 @@ function matchesProtectedPrefix(repoPath, prefixes) {
   for (const prefix of prefixes) {
     if (prefix.endsWith('/')) {
       if (repoPath.startsWith(prefix)) return prefix;
-    } else if (repoPath === prefix || repoPath.startsWith(`${prefix}.`) || repoPath.startsWith(`${prefix}/`)) {
+    } else if (
+      repoPath === prefix ||
+      repoPath.startsWith(`${prefix}.`) ||
+      repoPath.startsWith(`${prefix}/`)
+    ) {
       return prefix;
     }
   }
@@ -115,19 +153,20 @@ export function classifyDiffEntries(entries, policy = loadMergePolicy()) {
       continue;
     }
 
-    const status = entry.status.toUpperCase();
+    const status = entry.status.trim().toUpperCase();
+    const statusKind = status[0] ?? '';
     const oldMode = entry.oldMode ?? '100644';
     const newMode = entry.newMode ?? '100644';
 
     // Symlinks always escalate to High
-    if (oldMode === '120000' || newMode === '120000' || status === 'T') {
+    if (oldMode === '120000' || newMode === '120000' || statusKind === 'T') {
       bump('high', `SYMLINK_OR_TYPECHANGE:${entry.path}`);
       fileClassifications.push({ path: entry.path, tier: 'high', reason: 'SYMLINK_OR_TYPECHANGE' });
       continue;
     }
 
     // Deletions always escalate to High (fail-closed)
-    if (status === 'D') {
+    if (statusKind === 'D') {
       bump('high', `DELETION_ESCALATED_HIGH:${entry.path}`);
       fileClassifications.push({ path: entry.path, tier: 'high', reason: 'DELETION_ESCALATED_HIGH' });
       continue;
@@ -135,7 +174,7 @@ export function classifyDiffEntries(entries, policy = loadMergePolicy()) {
 
     // Mode changes on modified/renamed files escalate to High
     if (
-      status !== 'A' &&
+      statusKind !== 'A' &&
       oldMode !== '000000' &&
       newMode !== '000000' &&
       oldMode !== newMode
@@ -146,17 +185,30 @@ export function classifyDiffEntries(entries, policy = loadMergePolicy()) {
     }
 
     // Executable new file escalates to High
-    if (status === 'A' && newMode === '100755') {
+    if (statusKind === 'A' && newMode === '100755') {
       bump('high', `EXECUTABLE_FILE_ADDED:${entry.path}`);
       fileClassifications.push({ path: entry.path, tier: 'high', reason: 'EXECUTABLE_FILE_ADDED' });
       continue;
     }
 
     // Unknown git status fails closed
-    if (!['A', 'M', 'R', 'C'].includes(status[0] ?? '')) {
+    if (!['A', 'M', 'R', 'C'].includes(statusKind)) {
       bump('high', `UNKNOWN_DIFF_STATUS:${status}:${entry.path}`);
       fileClassifications.push({ path: entry.path, tier: 'high', reason: 'UNKNOWN_DIFF_STATUS' });
       continue;
+    }
+
+    // Rename and copy entries MUST include a valid non-empty oldPath; otherwise fail closed to High
+    if (statusKind === 'R' || statusKind === 'C') {
+      if (typeof entry.oldPath !== 'string' || entry.oldPath.trim().length === 0) {
+        bump('high', `INCOMPLETE_RENAME_OR_COPY_METADATA:${entry.path}`);
+        fileClassifications.push({
+          path: entry.path,
+          tier: 'high',
+          reason: 'INCOMPLETE_RENAME_OR_COPY_METADATA',
+        });
+        continue;
+      }
     }
 
     const candidates = entry.oldPath ? [entry.oldPath, entry.path] : [entry.path];
@@ -232,12 +284,52 @@ export function collectGitDiffEntries(baseRef, headRef = 'HEAD', cwd = REPO_ROOT
   return entries;
 }
 
+/**
+ * End-to-end git diff classification using ONLY the trusted base-branch policy.
+ * Never loads the PR working tree's own proposed policy unless an explicit `policyOverride`
+ * is provided by the caller.
+ */
+export function classifyGitRange({
+  baseRef = 'origin/main',
+  headRef = 'HEAD',
+  policyOverride = null,
+  cwd = REPO_ROOT,
+} = {}) {
+  let policy;
+  let policySource;
+  if (policyOverride) {
+    policy = policyOverride;
+    policySource = 'explicit_override';
+  } else {
+    const loaded = loadMergePolicyFromGitRef(baseRef, cwd);
+    if (!loaded.ok) {
+      return {
+        schemaVersion: 'cotejo.merge_policy.v1',
+        mode: 'shadow',
+        policySource: `${baseRef}:${DEFAULT_POLICY_REL_PATH}`,
+        tier: 'high',
+        autoMergeEligible: false,
+        reasons: [loaded.reason],
+        fileClassifications: [],
+      };
+    }
+    policy = loaded.policy;
+    policySource = loaded.source;
+  }
+
+  const entries = collectGitDiffEntries(baseRef, headRef, cwd);
+  return {
+    policySource,
+    ...classifyDiffEntries(entries, policy),
+  };
+}
+
 function runCli() {
   const args = process.argv.slice(2);
   let baseRef = 'origin/main';
   let headRef = 'HEAD';
   let jsonChanges = null;
-  let policyPath = DEFAULT_POLICY_PATH;
+  let explicitPolicyPath = null;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -246,18 +338,64 @@ function runCli() {
     } else if (arg === '--head' && args[i + 1]) {
       headRef = args[++i];
     } else if (arg === '--policy' && args[i + 1]) {
-      policyPath = args[++i];
+      explicitPolicyPath = args[++i];
     } else if (arg === '--json-changes' && args[i + 1]) {
       jsonChanges = JSON.parse(args[++i]);
     } else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node scripts/classify-pr-risk.mjs [--base origin/main] [--head HEAD] [--json-changes JSON]');
+      console.log(
+        'Usage: node scripts/classify-pr-risk.mjs [--base origin/main] [--head HEAD] [--policy PATH] [--json-changes JSON]',
+      );
       process.exit(0);
     }
   }
 
-  const policy = loadMergePolicy(policyPath);
-  const entries = jsonChanges ?? collectGitDiffEntries(baseRef, headRef);
-  const report = classifyDiffEntries(entries, policy);
+  if (jsonChanges !== null) {
+    const policy = explicitPolicyPath
+      ? loadMergePolicy(explicitPolicyPath)
+      : (() => {
+          const loaded = loadMergePolicyFromGitRef(baseRef);
+          if (!loaded.ok) {
+            return null;
+          }
+          return loaded.policy;
+        })();
+    if (!policy) {
+      console.log(
+        JSON.stringify(
+          {
+            schemaVersion: 'cotejo.merge_policy.v1',
+            mode: 'shadow',
+            policySource: `${baseRef}:${DEFAULT_POLICY_REL_PATH}`,
+            tier: 'high',
+            autoMergeEligible: false,
+            reasons: [`BASE_POLICY_UNAVAILABLE_FAIL_CLOSED:${baseRef}:${DEFAULT_POLICY_REL_PATH}`],
+            fileClassifications: [],
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    const report = classifyDiffEntries(jsonChanges, policy);
+    console.log(
+      JSON.stringify(
+        {
+          policySource: explicitPolicyPath ?? `${baseRef}:${DEFAULT_POLICY_REL_PATH}`,
+          ...report,
+        },
+        null,
+        2,
+      ),
+    );
+    return;
+  }
+
+  const report = classifyGitRange({
+    baseRef,
+    headRef,
+    policyOverride: explicitPolicyPath ? loadMergePolicy(explicitPolicyPath) : null,
+  });
   console.log(JSON.stringify(report, null, 2));
 }
 

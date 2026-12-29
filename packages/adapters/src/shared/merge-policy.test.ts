@@ -124,5 +124,46 @@ describe('Fail-Closed PR Risk Tier Classifier (.github/merge-policy.json)', () =
       },
     ]);
     expect(chmod.tier).toBe('high');
+
+    // Rename or copy omitting oldPath -> MUST fail closed to high!
+    const renameMissingOldPath = classifyDiffEntries([
+      {
+        status: 'R',
+        path: 'docs/OMITTED-REVENUE-13W-CASHFLOW.md',
+        oldMode: '100644',
+        newMode: '100644',
+      },
+    ]);
+    expect(renameMissingOldPath.tier).toBe('high');
+    expect(renameMissingOldPath.reasons[0]).toContain('INCOMPLETE_RENAME_OR_COPY_METADATA');
+
+    const copyBlankOldPath = classifyDiffEntries([
+      {
+        status: 'C100',
+        oldPath: '   ',
+        path: 'docs/OMITTED-REVENUE-13W-CASHFLOW.md',
+        oldMode: '100644',
+        newMode: '100644',
+      },
+    ]);
+    expect(copyBlankOldPath.tier).toBe('high');
+    expect(copyBlankOldPath.reasons[0]).toContain('INCOMPLETE_RENAME_OR_COPY_METADATA');
+  });
+
+  it('loads default classification policy strictly from the trusted base git ref and fails closed when absent', async () => {
+    const { classifyGitRange, loadMergePolicyFromGitRef } = await import(CLASSIFIER_URL);
+
+    // Loading from a non-existent ref or revision lacking .github/merge-policy.json MUST fail closed to high
+    const missingRef = loadMergePolicyFromGitRef('0000000000000000000000000000000000000000');
+    expect(missingRef.ok).toBe(false);
+    expect(missingRef.reason).toContain('BASE_POLICY_UNAVAILABLE_FAIL_CLOSED');
+
+    const rangeMissingBasePolicy = classifyGitRange({
+      baseRef: '0000000000000000000000000000000000000000',
+      headRef: 'HEAD',
+    });
+    expect(rangeMissingBasePolicy.tier).toBe('high');
+    expect(rangeMissingBasePolicy.autoMergeEligible).toBe(false);
+    expect(rangeMissingBasePolicy.reasons[0]).toContain('BASE_POLICY_UNAVAILABLE_FAIL_CLOSED');
   });
 });

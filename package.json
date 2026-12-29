@@ -28,7 +28,6 @@
     "verify:rpetc-homologation": "node scripts/verify-rpetc-homologation.mjs",
     "verify:portability": "node scripts/verify-portable-restore-and-exit.mjs",
     "verify:omitted-revenue-13w": "node scripts/verify-omitted-revenue-13w.mjs",
-    "verify:offline-all": "node scripts/verify-all-offline.mjs",
     "verify:merge-policy": "node scripts/classify-pr-risk.mjs",
     "verify:autonomous-exit": "node scripts/verify-autonomous-exit.mjs",
     "db:migrate": "node scripts/migrate-db.mjs",

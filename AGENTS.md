@@ -59,7 +59,7 @@
 - **Shared deterministic primitives:** Reuse `@cotejo/adapters/shared` (`packages/adapters/src/shared/primitives.ts`) inside adapter/server layers for canonical JSON hashing, finite ISO UTC parsing, Gregorian calendar validation, safe integer arithmetic, bitemporal sorting, and Ed25519 verification. Never import `@cotejo/adapters/shared` from `packages/core` or `apps/web`.
 - **Avoid God-files:** Keep new runtime modules under ~600 LOC (soft cap; `verify:boundaries` reports files >1,000 LOC). Split schemas, authorization, evaluation, and scenarios into focused files.
 - **SQL migrations:** Existing migrations `001_`–`020_` are immutable (never edit applied migrations). New migrations may use UTC timestamps `YYYYMMDDHHMMSS_<slug>.sql` (sorting lexicographically after `001_`–`099_`); `scripts/migrate-db.mjs` enforces strict filename validation and rejects duplicate numeric prefixes fail-closed.
-- **Offline verification aggregator:** Add standalone offline verifiers as `scripts/verify-*.mjs` so `pnpm verify:offline-all` (`scripts/verify-all-offline.mjs`) auto-discovers them without colliding on root `package.json`.
+- **Offline verification aggregator:** Add standalone offline verifiers as `scripts/verify-*.mjs` so `pnpm verify:drills --offline` (`scripts/verify-all-drills.mjs`) auto-discovers them without colliding on root `package.json` or `.github/workflows/ci.yml`.
 - **GitHub CLI note:** If `gh issue view` fails due to classic Projects GraphQL deprecation, read issues via `gh api repos/computindev/cotejo/issues/<N>`.
 
 ## Mandatory Verification Before Finishing Any Change
@@ -67,7 +67,7 @@
 All existing verification requirements remain mandatory (never relax coverage without formal equivalence):
 
 ```bash
-pnpm verify:boundaries && pnpm test:tla && pnpm typecheck && pnpm test && pnpm build:web && pnpm build:server && pnpm verify:offline-all && pnpm build:limited-sync && pnpm verify:profiles && pnpm test:db && pnpm test:e2e
+pnpm verify:boundaries && pnpm test:tla && pnpm typecheck && pnpm test && pnpm build:web && pnpm build:server && pnpm verify:drills --offline && pnpm build:limited-sync && pnpm verify:profiles && pnpm test:db && pnpm test:e2e
 ```
 
 For local PostgreSQL runs on shared hosts, target a dedicated test database via `DATABASE_*` env vars and never run `pnpm db:up` / `pnpm db:down`.

@@ -615,4 +615,196 @@ describe('Full Batch Export Revalidation E2E — Vision Scenario 34 -> 31 -> 30 
     );
     expect(batchCount).toBe(0);
   });
+
+  it('requires renewed exact-revision approval when an approved replacement changes revision before export (even without expectedBatchRevisionId)', async () => {
+    const revEntityId = crypto.randomUUID();
+    const revScope = { tenantId, legalEntityId: revEntityId };
+    await adminPool.query(
+      `INSERT INTO legal_entities (tenant_id, id, legal_name, country_code)
+       VALUES ($1, $2, 'Entidad Revision Reemplazo SpA', 'CL')`,
+      [tenantId, revEntityId],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+      [tenantId, revEntityId, crypto.randomUUID(), '77410088-8'],
+    );
+
+    const revApp = createCotejoApp({
+      pool: runtimePool,
+      allowedOrigins: [ORIGIN],
+      webBaseUrl: ORIGIN,
+      draftSigningSecret: DRAFT_SECRET,
+      resolveSession: async () => ({
+        actorId: 'cfo-rev@synthetic.invalid',
+        userId: 'usr-cfo-rev',
+        role: 'cfo',
+        scope: revScope,
+      }),
+    });
+
+    const revReq = (path: string, body?: unknown) =>
+      revApp.request(path, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers:
+          body === undefined
+            ? {}
+            : { origin: ORIGIN, 'content-type': 'application/json' },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const o1 = await ingestObligation(runtimePool, revScope, {
+      issuerRut: supplierRut,
+      folio: '8801',
+      documentType: 'dte_33',
+      amountClp: 1_000_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    const o2 = await ingestObligation(runtimePool, revScope, {
+      issuerRut: supplierRut,
+      folio: '8802',
+      documentType: 'dte_33',
+      amountClp: 500_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+
+    await recordSourceSnapshot(runtimePool, revScope, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      windowStart: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      effectiveAt: new Date(now.getTime() - 60_000),
+      validUntil: new Date(now.getTime() + 6 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+    const a1 = await evaluateAndPersistCession(runtimePool, revScope, o1.obligationId);
+    const a2 = await evaluateAndPersistCession(runtimePool, revScope, o2.obligationId);
+    await recordDecision(runtimePool, revScope, {
+      obligationId: o1.obligationId,
+      expectedAssessmentId: a1.id,
+      actorId: 'cfo-rev@synthetic.invalid',
+      action: 'approve_for_payment',
+      idempotencyKey: `rev-o1-${crypto.randomUUID()}`,
+      rationale: 'Aprobación inicial o1',
+    });
+    await recordDecision(runtimePool, revScope, {
+      obligationId: o2.obligationId,
+      expectedAssessmentId: a2.id,
+      actorId: 'cfo-rev@synthetic.invalid',
+      action: 'approve_for_payment',
+      idempotencyKey: `rev-o2-${crypto.randomUUID()}`,
+      rationale: 'Aprobación inicial o2',
+    });
+
+    // Capture 2-doc batch revision
+    const semBefore = (await (await revReq('/api/semaforo')).json()) as {
+      reviewRevision: { readyBatchRevisionId: string };
+    };
+    const rev2Docs = semBefore.reviewRevision.readyBatchRevisionId;
+
+    // Cession arrives on o2 -> exporting [o1, o2] with rev2Docs fails closed & creates replacement proposal P1 for [o1]
+    const snapCede = await recordSourceSnapshot(runtimePool, revScope, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      windowStart: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 6 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+    await recordCessionEvidence(runtimePool, revScope, {
+      obligationId: o2.obligationId,
+      sourceSnapshotId: snapCede.id,
+      cessionaireRut: '96777555-2',
+      cessionaireName: 'Factoring Regresión S.A.',
+      effectiveAt: new Date(),
+    });
+    await evaluateAndPersistCession(runtimePool, revScope, o2.obligationId);
+
+    const blocked2 = await revReq('/api/export/payment-batch', {
+      obligationIds: [o1.obligationId, o2.obligationId],
+      expectedBatchRevisionId: rev2Docs,
+    });
+    expect(blocked2.status).toBe(409);
+    const blocked2Json = (await blocked2.json()) as {
+      proposedRevision: { proposalId: string; proposedBatchRevisionId: string };
+    };
+    const p1Id = blocked2Json.proposedRevision.proposalId;
+    const rev1DocOld = blocked2Json.proposedRevision.proposedBatchRevisionId;
+
+    // Human approves P1 for exact revision rev1DocOld
+    const approveP1 = await revReq(`/api/payment-batches/proposals/${p1Id}/approve`, {
+      expectedBatchRevisionId: rev1DocOld,
+      rationale: 'Apruebo reemplazo de 1 documento antes del refresh',
+    });
+    expect(approveP1.status).toBe(200);
+
+    // Before exporting, fresh RPETC snapshot + re-assessment + renewed individual approval changes [o1]'s live batch revision!
+    await recordSourceSnapshot(runtimePool, revScope, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      windowStart: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 8 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+    const a1Refreshed = await evaluateAndPersistCession(runtimePool, revScope, o1.obligationId);
+    await recordDecision(runtimePool, revScope, {
+      obligationId: o1.obligationId,
+      expectedAssessmentId: a1Refreshed.id,
+      actorId: 'cfo-rev@synthetic.invalid',
+      action: 'approve_for_payment',
+      idempotencyKey: `rev-o1-renewed-${crypto.randomUUID()}`,
+      rationale: 'Aprobación renovada tras refresh RPETC',
+    });
+
+    // Attempting to export [o1] WITHOUT expectedBatchRevisionId MUST fail closed with 409 & zero CSV bytes
+    const blockedChanged = await revReq('/api/export/payment-batch', {
+      obligationIds: [o1.obligationId],
+    });
+    expect(blockedChanged.status).toBe(409);
+    expect(blockedChanged.headers.get('content-disposition')).toBeNull();
+    const blockedChangedJson = (await blockedChanged.json()) as {
+      error: string;
+      proposalId: string;
+      proposedBatchRevisionId: string;
+    };
+    expect(blockedChangedJson.error).toBe('BATCH_REVISION_REQUIRES_NEW_APPROVAL');
+    expect(blockedChangedJson.proposalId).not.toBe(p1Id);
+    expect(blockedChangedJson.proposedBatchRevisionId).not.toBe(rev1DocOld);
+
+    // Old proposal P1 is now superseded and cannot be reused
+    const reApproveOld = await revReq(`/api/payment-batches/proposals/${p1Id}/approve`, {
+      expectedBatchRevisionId: rev1DocOld,
+      rationale: 'Intento tardío sobre propuesta superada',
+    });
+    expect(reApproveOld.status).toBe(409);
+
+    // Explicitly approving the new proposal P2 for the live revision unblocks export
+    const approveP2 = await revReq(
+      `/api/payment-batches/proposals/${blockedChangedJson.proposalId}/approve`,
+      {
+        expectedBatchRevisionId: blockedChangedJson.proposedBatchRevisionId,
+        rationale: 'Apruebo la nueva revisión vigente tras refresh RPETC',
+      },
+    );
+    expect(approveP2.status).toBe(200);
+
+    const exportRenewed = await revReq('/api/export/payment-batch', {
+      obligationIds: [o1.obligationId],
+    });
+    expect(exportRenewed.status).toBe(200);
+    expect(exportRenewed.headers.get('x-cotejo-batch-revision-id')).toBe(
+      blockedChangedJson.proposedBatchRevisionId,
+    );
+  });
 });

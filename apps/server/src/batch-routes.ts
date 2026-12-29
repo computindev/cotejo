@@ -32,6 +32,7 @@ import {
   recordExportedBatchReceiptInTx,
   recordPaymentBatch,
   recordReplacementBatchProposalInTx,
+  reproposeStaleReplacementBatchInTx,
   resolveEntityRutInTx,
   semaforoItemsToRevisionMembers,
   verifyBoundApprovalsForExportInTx,
@@ -827,7 +828,9 @@ export function registerBatchRoutes(app: CotejoHono, { pool }: { pool: pg.Pool }
         }
 
         // 4. Replacement batch proposal guard: a replacement version proposed after a blocked batch
-        //    MUST receive explicit human approval before it can be exported.
+        //    MUST receive explicit human approval for the exact live revision before export.
+        //    If evidence or approvals changed the replacement's live revision before export,
+        //    supersede the stale proposal and require renewed human approval for the live revision.
         const unapprovedProposal = await findPendingUnapprovedProposalInTx(
           client,
           scope,
@@ -835,9 +838,21 @@ export function registerBatchRoutes(app: CotejoHono, { pool }: { pool: pg.Pool }
           result.sortedIds,
         );
         if (unapprovedProposal) {
+          const proposalForLiveRevision =
+            unapprovedProposal.proposedBatchRevisionId === result.batchRevisionId
+              ? unapprovedProposal
+              : await reproposeStaleReplacementBatchInTx(client, scope, {
+                  priorProposal: unapprovedProposal,
+                  liveBatchRevisionId: result.batchRevisionId,
+                  liveTotalAmountClp: result.csvGate.totalAmountClp,
+                  bankFormat,
+                  actorId: session.actorId,
+                  actorRole: session.role ?? 'unknown',
+                  now: result.evaluatedAt,
+                });
           return {
             kind: 'requires_new_approval' as const,
-            proposal: unapprovedProposal,
+            proposal: proposalForLiveRevision,
           };
         }
 

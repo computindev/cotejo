@@ -19,6 +19,7 @@ import {
   recordExportedBatchReceiptInTx,
   recordPaymentBatch,
   recordReplacementBatchProposalInTx,
+  reproposeStaleReplacementBatchInTx,
   recordSourceSnapshot,
   semaforoItemsToRevisionMembers,
   withTenantTx,
@@ -351,5 +352,72 @@ describe('PostgreSQL 17 Full Batch Revalidation, Receipts & Post-Export Alerts (
       { readOnly: true },
     );
     expect(pendingAfter).toBeNull();
+
+    // Regression (PR #45 Codex P2): if the replacement's live revision changes BEFORE export,
+    // the prior exact-revision approval must NOT permit exporting the new live revision.
+    const changedLiveRev = `batch_${'a'.repeat(64)}` as const;
+    const staleGate = await withTenantTx(
+      runtimePool,
+      scopeA1,
+      (client) =>
+        findPendingUnapprovedProposalInTx(
+          client,
+          scopeA1,
+          changedLiveRev,
+          plan!.proposedObligationIds,
+        ),
+      { readOnly: true },
+    );
+    expect(staleGate?.id).toBe(proposal.id);
+
+    // Re-proposing supersedes the stale approved proposal and binds a fresh proposal to the new live revision
+    const reproposed = await withTenantTx(
+      runtimePool,
+      scopeA1,
+      (client) =>
+        reproposeStaleReplacementBatchInTx(client, scopeA1, {
+          priorProposal: staleGate!,
+          liveBatchRevisionId: changedLiveRev,
+          liveTotalAmountClp: plan!.totalAmountClp,
+          bankFormat: 'cl_standard_csv_v1',
+          actorId: 'cfo-a1',
+          actorRole: 'cfo',
+          now: new Date(),
+        }),
+      { serializeEntityWrites: true },
+    );
+    expect(reproposed.id).not.toBe(proposal.id);
+    expect(reproposed.proposedBatchRevisionId).toBe(changedLiveRev);
+    expect(reproposed.status).toBe('proposed');
+
+    // Renewed approval for the exact new live revision clears the gate
+    await withTenantTx(
+      runtimePool,
+      scopeA1,
+      (client) =>
+        approveReplacementBatchProposalInTx(client, scopeA1, {
+          proposalId: reproposed.id,
+          expectedBatchRevisionId: changedLiveRev,
+          liveBatchRevisionId: changedLiveRev,
+          actorId: 'cfo-a1',
+          actorRole: 'cfo',
+          rationale: 'Re-apruebo la nueva revisión vigente de la nómina de reemplazo',
+          now: new Date(),
+        }),
+      { serializeEntityWrites: true },
+    );
+    const pendingAfterRenewedApproval = await withTenantTx(
+      runtimePool,
+      scopeA1,
+      (client) =>
+        findPendingUnapprovedProposalInTx(
+          client,
+          scopeA1,
+          changedLiveRev,
+          plan!.proposedObligationIds,
+        ),
+      { readOnly: true },
+    );
+    expect(pendingAfterRenewedApproval).toBeNull();
   });
 });

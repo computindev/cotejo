@@ -776,8 +776,8 @@ export async function recordReplacementBatchProposalInTx(
   }
 
   const proposalId = crypto.randomUUID();
-  // Supersede any older still-open proposals for the exact same replacement obligation set
-  // so stale revisions cannot ghost-block export once the newer revision is approved.
+  // Supersede any older open ('proposed') or unexported stale ('approved') proposals for the
+  // exact same replacement obligation set so stale revisions stay cleanly superseded.
   const staleOpenRes = await client.query<{ id: string }>(
     `SELECT p.id
        FROM payment_batch_proposals p
@@ -793,8 +793,26 @@ export async function recordReplacementBatchProposalInTx(
       WHERE p.tenant_id = $1
         AND p.legal_entity_id = $2
         AND p.proposed_obligation_ids = $3::uuid[]
-        AND latest.event_type = 'proposed'`,
-    [scope.tenantId, scope.legalEntityId, input.plan.proposedObligationIds],
+        AND (
+          latest.event_type = 'proposed'
+          OR (
+            latest.event_type = 'approved'
+            AND p.proposed_batch_revision_id <> $4
+            AND NOT EXISTS (
+              SELECT 1
+                FROM payment_batch_receipts r
+               WHERE r.tenant_id = p.tenant_id
+                 AND r.legal_entity_id = p.legal_entity_id
+                 AND r.batch_revision_id = p.proposed_batch_revision_id
+            )
+          )
+        )`,
+    [
+      scope.tenantId,
+      scope.legalEntityId,
+      input.plan.proposedObligationIds,
+      input.plan.proposedBatchRevisionId,
+    ],
   );
   for (const stale of staleOpenRes.rows) {
     await client.query(
@@ -863,8 +881,11 @@ export async function recordReplacementBatchProposalInTx(
 
 /**
  * Checks if a replacement batch revision proposed after a blocked batch export is still
- * pending explicit human approval. When found, exporting that replacement subset MUST fail
- * closed until the human explicitly approves the new batch version.
+ * pending explicit human approval for the EXACT live batch revision.
+ *
+ * Also catches the case where a prior proposal for the same obligation set was approved for
+ * an earlier revision (and not yet exported), and subsequent evidence/approval changes altered
+ * the live batch revision: export MUST remain blocked until the new live revision is approved.
  */
 export async function findPendingUnapprovedProposalInTx(
   client: pg.PoolClient,
@@ -912,13 +933,66 @@ export async function findPendingUnapprovedProposalInTx(
           p.proposed_batch_revision_id = $3
           OR p.proposed_obligation_ids = $4::uuid[]
         )
-        AND latest.event_type = 'proposed'
+        AND (
+          latest.event_type = 'proposed'
+          OR (
+            latest.event_type = 'approved'
+            AND p.proposed_batch_revision_id <> $3
+            AND NOT EXISTS (
+              SELECT 1
+                FROM payment_batch_receipts r
+               WHERE r.tenant_id = p.tenant_id
+                 AND r.legal_entity_id = p.legal_entity_id
+                 AND r.batch_revision_id = p.proposed_batch_revision_id
+            )
+          )
+        )
       ORDER BY p.recorded_at DESC
       LIMIT 1`,
     [scope.tenantId, scope.legalEntityId, proposedBatchRevisionId, [...sortedObligationIds]],
   );
   if (!res.rows[0]) return null;
   return loadProposalRecordInTx(client, scope, res.rows[0].id);
+}
+
+/**
+ * Supersedes a stale replacement proposal whose `proposedBatchRevisionId` no longer matches
+ * the live batch revision (e.g., evidence/approvals refreshed before export) and emits a fresh
+ * `'proposed'` replacement bound to `liveBatchRevisionId` so the human can review & approve it.
+ */
+export async function reproposeStaleReplacementBatchInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  input: {
+    priorProposal: BatchProposalRecord;
+    liveBatchRevisionId: BatchRevisionId;
+    liveTotalAmountClp: number;
+    bankFormat: string;
+    actorId: string;
+    actorRole: string;
+    now: Date;
+  },
+): Promise<BatchProposalRecord> {
+  const formattedTotal = input.liveTotalAmountClp.toLocaleString('es-CL');
+  return recordReplacementBatchProposalInTx(client, scope, {
+    plan: {
+      previousBatchRevisionId: input.priorProposal.proposedBatchRevisionId,
+      proposedBatchRevisionId: input.liveBatchRevisionId,
+      requestedObligationIds: input.priorProposal.requestedObligationIds,
+      proposedObligationIds: input.priorProposal.proposedObligationIds,
+      excludedObligationIds: input.priorProposal.excludedObligationIds,
+      rowCount: input.priorProposal.proposedObligationIds.length,
+      totalAmountClp: input.liveTotalAmountClp,
+      requiresNewApproval: true,
+      status: 'pending_human_review',
+      reasonSummaryEs: `La revisión de la nómina de reemplazo cambió antes de exportar (${input.priorProposal.proposedObligationIds.length} documentos por $${formattedTotal}) y exige nueva aprobación humana para la versión vigente.`,
+    },
+    bankFormat: input.bankFormat,
+    blockingCauses: input.priorProposal.blockingCauses,
+    actorId: input.actorId,
+    actorRole: input.actorRole,
+    now: input.now,
+  });
 }
 
 export async function approveReplacementBatchProposalInTx(

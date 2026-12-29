@@ -20,6 +20,8 @@ import {
   FINANCIAL_MUTATION_ROLES,
   parseJsonBody,
   requireRoles,
+  REVIEW_PROPOSAL_ROLES,
+  sessionSatisfiesRoleAndCapability,
   type CotejoHono,
   type SessionContext,
 } from './http.js';
@@ -103,7 +105,7 @@ export function registerReviewRoutes(app: CotejoHono, options: ReviewRoutesOptio
     };
   }
 
-  app.post('/api/drafts', async (c) => {
+  app.post('/api/drafts', requireRoles(REVIEW_PROPOSAL_ROLES), async (c) => {
     const session = c.get('session');
     const rawJson = await parseJsonBody(c);
     if (!rawJson.ok) return c.json({ error: 'INVALID_JSON' }, 400);
@@ -148,7 +150,7 @@ export function registerReviewRoutes(app: CotejoHono, options: ReviewRoutesOptio
       stale: subject.item.cessionAssessmentId !== draft.expectedAssessmentId,
       answered,
       preparedByYou: draft.requestedByUser === session.actorId,
-      canDecide: (FINANCIAL_MUTATION_ROLES as readonly string[]).includes(session.role ?? ''),
+      canDecide: sessionSatisfiesRoleAndCapability(session, FINANCIAL_MUTATION_ROLES, 'approve'),
     });
   });
 

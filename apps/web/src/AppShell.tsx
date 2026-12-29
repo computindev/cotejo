@@ -1,6 +1,12 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { fetchSession, signOut, switchActiveEntity, type AppView } from './api';
+import {
+  fetchSession,
+  setActiveEntityGuardScope,
+  signOut,
+  switchActiveEntity,
+  type AppView,
+} from './api';
 import { ApiKeysPanel } from './ApiKeysPanel';
 import { AuditDrawer } from './AuditDrawer';
 import { ClaimWindowPanel } from './ClaimWindowPanel';
@@ -13,6 +19,7 @@ import { ConnectAiPanel } from './agentes/ConnectAiPanel';
 import { CopilotDrawer, type CopilotRequest } from './ayuda/CopilotDrawer';
 import { CargaPage } from './carga/CargaPage';
 import { describeError } from './copy-es';
+import { MulticompanyPanel } from './multiempresa/MulticompanyPanel';
 import { BatchHistory } from './pagos/BatchHistory';
 import { SemaforoHome } from './pagos/SemaforoHome';
 
@@ -23,6 +30,7 @@ const MAIN_VIEWS: ReadonlyArray<[AppView, string]> = [
 ];
 
 const MORE_VIEWS: ReadonlyArray<[AppView, string]> = [
+  ['multicompany', 'Multiempresa y móvil'],
   ['guia', 'Guía móvil (demo)'],
   ['inbox', 'Bandeja'],
   ['reconciliation', 'Conciliación'],
@@ -35,6 +43,14 @@ const MORE_VIEWS: ReadonlyArray<[AppView, string]> = [
 
 /** Mirrors the server's roles only to hide buttons; the server enforces them. */
 const FINANCE_ROLES: ReadonlySet<string> = new Set(['owner', 'admin', 'cfo', 'controller']);
+const INVITATION_ADMIN_ROLES: ReadonlySet<string> = new Set(['owner', 'admin']);
+const REVIEW_ROLES: ReadonlySet<string> = new Set([
+  'owner',
+  'admin',
+  'cfo',
+  'controller',
+  'analyst',
+]);
 
 export interface AppShellProps {
   view: AppView;
@@ -61,6 +77,14 @@ export function AppShell({
 
   const sessionQuery = useQuery({ queryKey: ['session'], queryFn: fetchSession, retry: false });
 
+  useEffect(() => {
+    setActiveEntityGuardScope(sessionQuery.data?.activeScope ?? null);
+  }, [
+    sessionQuery.data?.activeScope?.tenantId,
+    sessionQuery.data?.activeScope?.legalEntityId,
+    sessionQuery.data?.activeScope?.rut,
+  ]);
+
   /** Drops every cached row, so one company's data never shows under another's name. */
   const forgetCompanyData = () => {
     setAuditId(null);
@@ -73,6 +97,7 @@ export function AppShell({
     mutationFn: async (to: { tenantId: string; legalEntityId: string }) =>
       (await switchActiveEntity(to.tenantId, to.legalEntityId)) ?? (await fetchSession()),
     onSuccess: (next) => {
+      setActiveEntityGuardScope(next?.activeScope ?? null);
       queryClient.setQueryData(['session'], next);
       forgetCompanyData();
     },
@@ -80,6 +105,7 @@ export function AppShell({
   const signOutMutation = useMutation({
     mutationFn: signOut,
     onSuccess: () => {
+      setActiveEntityGuardScope(null);
       queryClient.setQueryData(['session'], null);
       forgetCompanyData();
     },
@@ -108,14 +134,66 @@ export function AppShell({
   }
 
   const { activeScope, memberships, user } = session;
+  if (!activeScope) {
+    return (
+      <main className="cotejo-shell">
+        <div className="page">
+          <section className="card" role="alert" data-testid="no-active-entity-scope">
+            <h1 className="page-title">El acceso a la empresa activa ya no está vigente</h1>
+            <p className="muted-text">
+              La invitación fue revocada o la empresa fue quitada de tu cartera. No se muestra
+              información de esa entidad.
+            </p>
+            {memberships.length > 0 ? (
+              <div className="mc-portfolio-grid">
+                {memberships.map((m) => (
+                  <button
+                    key={`${m.tenantId}:${m.legalEntityId}`}
+                    type="button"
+                    className="btn btn-primary"
+                    disabled={switchMutation.isPending}
+                    onClick={() => switchMutation.mutate(m)}
+                  >
+                    Abrir {m.legalName}
+                    {m.rut ? ` (${m.rut})` : ''}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <p className="muted-text">No tienes otras empresas vigentes en esta sesión.</p>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => signOutMutation.mutate()}
+            >
+              Cerrar sesión
+            </button>
+          </section>
+        </div>
+      </main>
+    );
+  }
+
   const scopeKey = `${activeScope.tenantId}:${activeScope.legalEntityId}`;
   const membership = memberships.find((m) => `${m.tenantId}:${m.legalEntityId}` === scopeKey);
   const companyName = activeScope.legalName ?? membership?.legalName ?? 'tu empresa';
   const canDecide = FINANCE_ROLES.has(membership?.role ?? '');
+  const canManageInvitations = INVITATION_ADMIN_ROLES.has(membership?.role ?? '');
+  const canReviewTemplates = REVIEW_ROLES.has(membership?.role ?? '');
   const backToInbox = () => onChangeView('inbox');
 
   const renderView = (): ReactNode => {
     switch (view) {
+      case 'multicompany':
+        return (
+          <MulticompanyPanel
+            canManageInvitations={canManageInvitations}
+            canReviewTemplates={canReviewTemplates}
+            onSwitchEntity={(target) => switchMutation.mutate(target)}
+            onInspectObligation={setAuditId}
+          />
+        );
       case 'cargar':
         return <CargaPage onDone={() => onChangeView('pagos')} />;
       case 'nominas':

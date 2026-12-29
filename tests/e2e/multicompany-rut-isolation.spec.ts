@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
+import { assertRuntimeRole, withTenantTx } from '../../packages/db/src/client.js';
 
 /**
  * Issue #22 — Evidencia de cierre:
@@ -558,36 +559,87 @@ test.describe('Issue #76: Multicompany reauthentication vs explicit final revisi
       return data.user.id;
     }
 
+    async function assertPg17ForceRlsRuntime() {
+      // Hard Invariant #3: PG17 + non-superuser/non-bypassrls app_runtime + effective FORCE RLS
+      const verRes = await runtimePool.query<{ server_version_num: string }>(
+        `SHOW server_version_num`,
+      );
+      const versionNum = Number(verRes.rows[0]?.server_version_num ?? '0');
+      expect(versionNum, 'Expected PostgreSQL 17+').toBeGreaterThanOrEqual(170000);
+
+      const verifiedRole = await assertRuntimeRole(runtimePool, 'app_runtime');
+      expect(verifiedRole.currentUser).toBe('app_runtime');
+      expect(verifiedRole.sessionUser).toBe('app_runtime');
+
+      const requiredRlsTables = [
+        'obligations',
+        'obligation_ingestions',
+        'source_snapshots',
+        'assessments',
+        'assessment_evidence',
+        'decisions',
+        'payees',
+        'payee_accounts',
+        'payee_account_events',
+        'approval_step_up_challenges',
+        'approval_bindings',
+        'approval_binding_events',
+        'entity_sync_heartbeats',
+      ];
+      const rlsRes = await runtimePool.query<{
+        relname: string;
+        relrowsecurity: boolean;
+        relforcerowsecurity: boolean;
+      }>(
+        `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public'
+            AND c.relname = ANY($1::text[])`,
+        [requiredRlsTables],
+      );
+      expect(rlsRes.rows.map((r) => r.relname).sort()).toEqual([...requiredRlsTables].sort());
+      for (const row of rlsRes.rows) {
+        expect(row.relrowsecurity, `RLS disabled on ${row.relname}`).toBe(true);
+        expect(row.relforcerowsecurity, `FORCE RLS disabled on ${row.relname}`).toBe(true);
+      }
+    }
+
     async function countDecisionsAndBindings(
       legalEntityId: string,
       obligationId: string,
     ): Promise<{ decisions: number; bindings: number }> {
-      const client = await runtimePool.connect();
-      try {
-        await client.query('BEGIN');
-        await client.query(`SELECT set_config('app.tenant_id', $1, true)`, [tenantId]);
-        await client.query(`SELECT set_config('app.legal_entity_id', $1, true)`, [legalEntityId]);
-        const dRes = await client.query<{ c: string }>(
-          `SELECT count(*)::text AS c FROM decisions
-            WHERE tenant_id = $1 AND legal_entity_id = $2 AND obligation_id = $3`,
-          [tenantId, legalEntityId, obligationId],
-        );
-        const bRes = await client.query<{ c: string }>(
-          `SELECT count(*)::text AS c FROM approval_bindings
-            WHERE tenant_id = $1 AND legal_entity_id = $2 AND obligation_id = $3`,
-          [tenantId, legalEntityId, obligationId],
-        );
-        await client.query('COMMIT');
-        return {
-          decisions: Number(dRes.rows[0]?.c ?? '0'),
-          bindings: Number(bRes.rows[0]?.c ?? '0'),
-        };
-      } finally {
-        client.release();
-      }
+      return withTenantTx(
+        runtimePool,
+        { tenantId, legalEntityId },
+        async (client) => {
+          const gucRes = await client.query<{ tid: string; eid: string }>(
+            `SELECT current_setting('app.tenant_id', true) AS tid,
+                    current_setting('app.legal_entity_id', true) AS eid`,
+          );
+          expect(gucRes.rows[0]).toEqual({ tid: tenantId, eid: legalEntityId });
+          const dRes = await client.query<{ c: string }>(
+            `SELECT count(*)::text AS c FROM decisions
+              WHERE tenant_id = $1 AND legal_entity_id = $2 AND obligation_id = $3`,
+            [tenantId, legalEntityId, obligationId],
+          );
+          const bRes = await client.query<{ c: string }>(
+            `SELECT count(*)::text AS c FROM approval_bindings
+              WHERE tenant_id = $1 AND legal_entity_id = $2 AND obligation_id = $3`,
+            [tenantId, legalEntityId, obligationId],
+          );
+          return {
+            decisions: Number(dRes.rows[0]?.c ?? '0'),
+            bindings: Number(bRes.rows[0]?.c ?? '0'),
+          };
+        },
+        { readOnly: true },
+      );
     }
 
     try {
+      await assertPg17ForceRlsRuntime();
+
       // 1. Seed 2 synthetic companies under Grupo Andino
       await adminPool.query(
         `INSERT INTO tenants (id, name) VALUES ($1, 'Grupo Andino Sintetico')`,
@@ -628,16 +680,11 @@ test.describe('Issue #76: Multicompany reauthentication vs explicit final revisi
       const payeeLogId = crypto.randomUUID();
       const accountLogId = crypto.randomUUID();
 
-      // Seed Andino Logistica SpA: fresh complete snapshots, verified payee + account, 3 clean payable invoices
-      {
-        const client = await runtimePool.connect();
-        try {
-          await client.query('BEGIN');
-          await client.query(`SELECT set_config('app.tenant_id', $1, true)`, [tenantId]);
-          await client.query(`SELECT set_config('app.legal_entity_id', $1, true)`, [
-            entityLogistica,
-          ]);
-
+      // Seed Andino Logistica SpA via withTenantTx (app_runtime + FORCE RLS)
+      await withTenantTx(
+        runtimePool,
+        { tenantId, legalEntityId: entityLogistica },
+        async (client) => {
           const snapRpetcLogId = crypto.randomUUID();
           await client.query(
             `INSERT INTO source_snapshots
@@ -733,22 +780,22 @@ test.describe('Issue #76: Multicompany reauthentication vs explicit final revisi
               [tenantId, entityLogistica, assId, snapRpetcLogId],
             );
           }
+        },
+        { serializeEntityWrites: true },
+      );
 
-          await client.query('COMMIT');
-        } finally {
-          client.release();
-        }
-      }
+      // Seed Andino Inmobiliaria Ltda via withTenantTx & verify effective cross-entity FORCE RLS isolation
+      await withTenantTx(
+        runtimePool,
+        { tenantId, legalEntityId: entityInmobiliaria },
+        async (client) => {
+          // Verify FORCE RLS blocks reading entityLogistica's obligation from entityInmobiliaria scope
+          const leakedRes = await client.query<{ id: string }>(
+            `SELECT id FROM obligations WHERE id = $1`,
+            [obl4101],
+          );
+          expect(leakedRes.rows).toHaveLength(0);
 
-      // Seed Andino Inmobiliaria Ltda with device_offline -> requires local confirmation guidance, ZERO remote approval button
-      {
-        const client = await runtimePool.connect();
-        try {
-          await client.query('BEGIN');
-          await client.query(`SELECT set_config('app.tenant_id', $1, true)`, [tenantId]);
-          await client.query(`SELECT set_config('app.legal_entity_id', $1, true)`, [
-            entityInmobiliaria,
-          ]);
           await client.query(
             `INSERT INTO source_snapshots
                (tenant_id, legal_entity_id, id, source, status, effective_at, valid_until, payload_sha256, window_start, window_end)
@@ -794,11 +841,9 @@ test.describe('Issue #76: Multicompany reauthentication vs explicit final revisi
              VALUES ($1, $2, $3, 'pc-inmobiliaria-01', 'device_offline', $4, 'pw-seed')`,
             [crypto.randomUUID(), tenantId, entityInmobiliaria, new Date(now.getTime() - 1_800_000)],
           );
-          await client.query('COMMIT');
-        } finally {
-          client.release();
-        }
-      }
+        },
+        { serializeEntityWrites: true },
+      );
 
       // 2. Register 2 distinct roles: CFO approver (both entities) & Analyst reviewer (Logistica only, no approve)
       const approverId = await signUpViaApi(approverEmail, 'CFO Andino');
@@ -1017,15 +1062,11 @@ test.describe('Issue #76: Multicompany reauthentication vs explicit final revisi
       await page.getByTestId('mc-approval-submit-reauth').click();
       await expect(page.getByTestId('mc-approval-flow')).toHaveAttribute('data-stage', 'confirm');
 
-      // Mutate destination account in PG17 (revoke verified account) while user sits on Confirm step
-      {
-        const client = await runtimePool.connect();
-        try {
-          await client.query('BEGIN');
-          await client.query(`SELECT set_config('app.tenant_id', $1, true)`, [tenantId]);
-          await client.query(`SELECT set_config('app.legal_entity_id', $1, true)`, [
-            entityLogistica,
-          ]);
+      // Mutate destination account in PG17 via withTenantTx (revoke verified account) while user sits on Confirm step
+      await withTenantTx(
+        runtimePool,
+        { tenantId, legalEntityId: entityLogistica },
+        async (client) => {
           await client.query(
             `INSERT INTO payee_account_events
                (id, tenant_id, legal_entity_id, payee_id, account_id, event_type,
@@ -1033,11 +1074,9 @@ test.describe('Issue #76: Multicompany reauthentication vs explicit final revisi
              VALUES ($1, $2, $3, $4, $5, 'revoked', 'controller@andino.test', true, 'ACCOUNT_REVOKED_MID_REVIEW')`,
             [crypto.randomUUID(), tenantId, entityLogistica, payeeLogId, accountLogId],
           );
-          await client.query('COMMIT');
-        } finally {
-          client.release();
-        }
-      }
+        },
+        { serializeEntityWrites: true },
+      );
 
       await page.getByTestId('mc-approval-confirm-btn').click();
       await expect(page.getByTestId('mc-approval-flow')).toHaveCount(0);

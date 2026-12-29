@@ -39,6 +39,7 @@ export interface ApprovalFlowState {
   readonly preview: ApprovalPreviewResponse | null;
   readonly challenge: StepUpChallengeResponse | null;
   readonly idempotencyKey: string | null;
+  readonly confirmInFlight: boolean;
   readonly receipt: ApprovalConfirmResponse | null;
   readonly invalidationNotice: ApprovalInvalidationNotice | null;
 }
@@ -51,6 +52,7 @@ export const INITIAL_APPROVAL_FLOW_STATE: ApprovalFlowState = Object.freeze({
   preview: null,
   challenge: null,
   idempotencyKey: null,
+  confirmInFlight: false,
   receipt: null,
   invalidationNotice: null,
 });
@@ -76,6 +78,8 @@ export type ApprovalFlowAction =
       readonly challenge: StepUpChallengeResponse;
       readonly idempotencyKey: string;
     }
+  | { readonly type: 'CONFIRM_STARTED' }
+  | { readonly type: 'CONFIRM_FAILED_RECOVERABLE' }
   | {
       readonly type: 'CONFIRM_SUCCEEDED';
       readonly entityKey: string;
@@ -137,6 +141,7 @@ export function clearTransientApprovalState(
     preview: null,
     challenge: null,
     idempotencyKey: null,
+    confirmInFlight: false,
     receipt: null,
     invalidationNotice: notice,
   };
@@ -156,6 +161,7 @@ export function reduceApprovalFlow(
         preview: null,
         challenge: null,
         idempotencyKey: null,
+        confirmInFlight: false,
         receipt: null,
         invalidationNotice: null,
       };
@@ -226,7 +232,26 @@ export function reduceApprovalFlow(
         stage: 'confirm',
         challenge: action.challenge,
         idempotencyKey: action.idempotencyKey,
+        confirmInFlight: false,
         receipt: null,
+      };
+    }
+
+    case 'CONFIRM_STARTED': {
+      if (state.stage !== 'confirm' || !state.challenge || state.confirmInFlight) {
+        return state;
+      }
+      return {
+        ...state,
+        confirmInFlight: true,
+      };
+    }
+
+    case 'CONFIRM_FAILED_RECOVERABLE': {
+      if (!state.confirmInFlight) return state;
+      return {
+        ...state,
+        confirmInFlight: false,
       };
     }
 
@@ -249,6 +274,7 @@ export function reduceApprovalFlow(
         stage: 'receipt',
         challenge: null,
         idempotencyKey: null,
+        confirmInFlight: false,
         receipt: action.receipt,
         invalidationNotice: null,
       };
@@ -261,7 +287,8 @@ export function reduceApprovalFlow(
       });
 
     case 'CHECK_CHALLENGE_EXPIRY': {
-      if (state.stage !== 'confirm' || !state.challenge) return state;
+      // Never wipe an in-flight confirmation request; let the authoritative server response reconcile.
+      if (state.stage !== 'confirm' || !state.challenge || state.confirmInFlight) return state;
       const expiresMs = Date.parse(state.challenge.expiresAt);
       if (!Number.isFinite(expiresMs) || action.nowMs >= expiresMs) {
         return clearTransientApprovalState({
@@ -291,6 +318,7 @@ export function reduceApprovalFlow(
       }
       if (
         state.stage === 'receipt' ||
+        state.confirmInFlight ||
         !state.preview ||
         !state.obligationId
       ) {

@@ -160,18 +160,20 @@ export function LocalApprovalFlow({
     };
   }, [state.stage, activeEntityKey, state.obligationId]);
 
-  // Monitor challenge TTL expiration while in `confirm` stage.
+  // Monitor challenge TTL expiration while in `confirm` stage (paused while a confirmation POST is in flight).
   useEffect(() => {
     if (state.stage !== 'confirm' || !state.challenge) return;
     const tick = () => {
       const current = Date.now();
       setNowMs(current);
-      dispatch({ type: 'CHECK_CHALLENGE_EXPIRY', nowMs: current });
+      if (!confirmInFlightRef.current && !state.confirmInFlight) {
+        dispatch({ type: 'CHECK_CHALLENGE_EXPIRY', nowMs: current });
+      }
     };
     tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [state.stage, state.challenge, dispatch]);
+  }, [state.stage, state.challenge, state.confirmInFlight, dispatch]);
 
   if (state.stage === 'idle') {
     return null;
@@ -269,6 +271,7 @@ export function LocalApprovalFlow({
     confirmInFlightRef.current = true;
     setConfirmPending(true);
     setConfirmError(null);
+    dispatch({ type: 'CONFIRM_STARTED' });
     const boundEntityKey = state.entityKey ?? activeEntityKey;
 
     try {
@@ -299,6 +302,8 @@ export function LocalApprovalFlow({
         });
         onRefreshRequired();
       } else {
+        dispatch({ type: 'CONFIRM_FAILED_RECOVERABLE' });
+        dispatch({ type: 'CHECK_CHALLENGE_EXPIRY', nowMs: Date.now() });
         setConfirmError(describeError(err));
       }
     } finally {

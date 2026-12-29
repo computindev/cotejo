@@ -358,6 +358,63 @@ describe('multiempresa 4-step approval flow state machine (Issue #76)', () => {
     expect(cancelled.invalidationNotice?.reason).toBe('CANCELLED');
   });
 
+  it('preserves an in-flight confirmation if the challenge timer expires before the server response arrives', () => {
+    const entityKey = makeEntityKey(TENANT_A, ENTITY_ANDINO_LOG);
+    let state = reduceApprovalFlow(INITIAL_APPROVAL_FLOW_STATE, {
+      type: 'OPEN_PREVIEW',
+      entityKey,
+      itemRef: 'item-001-44444444',
+      obligationId: OBLIGATION_ID,
+    });
+    state = reduceApprovalFlow(state, {
+      type: 'PREVIEW_LOADED',
+      entityKey,
+      obligationId: OBLIGATION_ID,
+      preview: makePreview(),
+    });
+    state = reduceApprovalFlow(state, { type: 'START_REAUTH' });
+    state = reduceApprovalFlow(state, {
+      type: 'REAUTH_VERIFIED',
+      entityKey,
+      challenge: makeChallenge({ expiresAt: '2026-12-29T12:04:00.000Z' }),
+      idempotencyKey: 'mc-confirm-inflight',
+    });
+
+    // User clicks Confirm right before expiry -> in-flight flag protects state from timer tick
+    const inFlight = reduceApprovalFlow(state, { type: 'CONFIRM_STARTED' });
+    expect(inFlight.confirmInFlight).toBe(true);
+
+    const afterExpiryTick = reduceApprovalFlow(inFlight, {
+      type: 'CHECK_CHALLENGE_EXPIRY',
+      nowMs: Date.parse('2026-12-29T12:04:05.000Z'),
+    });
+    expect(afterExpiryTick.stage).toBe('confirm');
+    expect(afterExpiryTick.confirmInFlight).toBe(true);
+    expect(afterExpiryTick.preview?.revisionId).toBe(REVISION_1);
+
+    // Authoritative server confirmation arrives after timer tick -> receipt is shown cleanly!
+    const receiptState = reduceApprovalFlow(afterExpiryTick, {
+      type: 'CONFIRM_SUCCEEDED',
+      entityKey,
+      receipt: makeReceipt(),
+    });
+    expect(receiptState.stage).toBe('receipt');
+    expect(receiptState.confirmInFlight).toBe(false);
+    expect(receiptState.receipt?.decisionId).toBe('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa');
+
+    // Conversely, if a recoverable failure resets confirmInFlight, the expiry check now clears state
+    const afterRecoverableErr = reduceApprovalFlow(afterExpiryTick, {
+      type: 'CONFIRM_FAILED_RECOVERABLE',
+    });
+    expect(afterRecoverableErr.confirmInFlight).toBe(false);
+    const expiredAfterErr = reduceApprovalFlow(afterRecoverableErr, {
+      type: 'CHECK_CHALLENGE_EXPIRY',
+      nowMs: Date.parse('2026-12-29T12:04:05.000Z'),
+    });
+    expect(expiredAfterErr.stage).toBe('idle');
+    expect(expiredAfterErr.invalidationNotice?.reason).toBe('CHALLENGE_EXPIRED');
+  });
+
   it('classifies server stale/account/expiry error codes and formats bounded masked account references', () => {
     expect(classifyServerApprovalError('STALE_REVISION_CONFLICT')?.reason).toBe(
       'ACCOUNT_OR_EVIDENCE_CHANGED',

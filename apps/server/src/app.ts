@@ -78,6 +78,8 @@ import {
   commitRcv,
   commitRpetc,
   resolveRpetcDownloadTime,
+  resolveSourceDownloadTime,
+  SNAPSHOT_TTL_MS,
   WrongEntityUploadError,
 } from './ingest-service.js';
 import type { ReceiptKeyringResolver } from './review-receipt-routes.js';
@@ -162,6 +164,8 @@ const IngestRcvBodySchema = z.object({
   csv: z.string().min(1),
   source: z.string().min(1).default('sii_rcv_csv'),
   filename: z.string().trim().min(1).max(255).optional(),
+  downloadedAt: z.string().datetime({ offset: true }).optional(),
+  attestFreshDownload: z.boolean().default(false),
 });
 
 const IngestRpetcBodySchema = z.object({
@@ -179,6 +183,8 @@ const IngestBankStatementBodySchema = z.object({
   filename: z.string().trim().min(1).max(255).optional(),
   status: z.enum(['complete', 'partial', 'failed']).default('complete'),
   validForHours: z.number().positive().max(168).default(24),
+  downloadedAt: z.string().datetime({ offset: true }).optional(),
+  attestFreshDownload: z.boolean().default(false),
 });
 
 const LinkCreditNoteBodySchema = z.object({
@@ -725,6 +731,12 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
 
+    const now = new Date();
+    const downloadTime = resolveSourceDownloadTime('sii_rcv', body.data.downloadedAt, now);
+    if (!downloadTime.ok) {
+      return c.json({ error: downloadTime.error }, 400);
+    }
+
     const parsed = parseSiiRcvCsv(body.data.csv, { filename: body.data.filename });
     if (parsed.error) {
       return c.json(
@@ -734,18 +746,27 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
 
     try {
-      const { results, snapshotStatus } = await commitRcv(pool, session.scope, {
+      const committed = await commitRcv(pool, session.scope, {
         parsed,
         source: body.data.source,
         recordedBy: session.actorId,
         ...(body.data.filename ? { filename: body.data.filename } : {}),
+        effectiveAt: downloadTime.effectiveAt,
+        validUntil: new Date(downloadTime.effectiveAt.getTime() + SNAPSHOT_TTL_MS),
+        attestFreshDownload: body.data.attestFreshDownload,
+        downloadTimestampOrigin: downloadTime.origin,
       });
       return c.json({
-        ingestedCount: results.length,
-        snapshotStatus,
-        warnings: parsed.warnings,
+        snapshotId: committed.snapshotId,
+        ingestedCount: committed.results.length,
+        snapshotStatus: committed.snapshotStatus,
+        effectiveAt: committed.effectiveAt.toISOString(),
+        validUntil: committed.validUntil.toISOString(),
+        coveredPeriod: committed.coveredPeriod,
+        downloadTimestampOrigin: committed.downloadTimestampOrigin,
+        warnings: committed.warnings,
         payloadSha256: parsed.payloadSha256,
-        results,
+        results: committed.results,
       });
     } catch (err) {
       if (err instanceof WrongEntityUploadError) {
@@ -796,7 +817,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     const validUntil = new Date(
       downloadTime.downloadedAt.getTime() + effectiveHours * 60 * 60 * 1000,
     );
-    const { batch, status, warnings, reevaluated } = await commitRpetc(pool, session.scope, {
+    const committed = await commitRpetc(pool, session.scope, {
       parsed,
       status: body.data.status,
       effectiveAt: downloadTime.downloadedAt,
@@ -806,14 +827,17 @@ export function createCotejoApp(options: CreateServerOptions) {
     });
 
     return c.json({
-      snapshotId: batch.snapshotId,
-      status,
-      validUntil: validUntil.toISOString(),
+      snapshotId: committed.batch.snapshotId,
+      status: committed.status,
+      effectiveAt: committed.effectiveAt.toISOString(),
+      validUntil: committed.validUntil.toISOString(),
+      coveredPeriod: committed.coveredPeriod,
+      downloadTimestampOrigin: committed.downloadTimestampOrigin,
       parsedCessions: parsed.cessions.length,
-      matchedCessions: batch.matchedCount,
-      unmatchedCessions: batch.unmatchedCount,
-      warnings,
-      reevaluated,
+      matchedCessions: committed.batch.matchedCount,
+      unmatchedCessions: committed.batch.unmatchedCount,
+      warnings: committed.warnings,
+      reevaluated: committed.reevaluated,
     });
   });
 
@@ -1091,6 +1115,11 @@ export function createCotejoApp(options: CreateServerOptions) {
     }
 
     const now = new Date();
+    const downloadTime = resolveSourceDownloadTime('bank_feed', body.data.downloadedAt, now);
+    if (!downloadTime.ok) {
+      return c.json({ error: downloadTime.error }, 400);
+    }
+    const effectiveHours = Math.min(body.data.validForHours, 24);
     let reconciled;
     try {
       reconciled = await commitBankStatement(pool, session.scope, {
@@ -1098,9 +1127,13 @@ export function createCotejoApp(options: CreateServerOptions) {
         rawContent: body.data.content,
         ...(body.data.filename ? { filename: body.data.filename } : {}),
         status: body.data.status,
-        effectiveAt: now,
-        validUntil: new Date(now.getTime() + body.data.validForHours * 60 * 60 * 1000),
+        effectiveAt: downloadTime.effectiveAt,
+        validUntil: new Date(
+          downloadTime.effectiveAt.getTime() + effectiveHours * 60 * 60 * 1000,
+        ),
         recordedBy: session.actorId,
+        attestFreshDownload: body.data.attestFreshDownload,
+        downloadTimestampOrigin: downloadTime.origin,
       });
     } catch (err) {
       if (err instanceof WrongEntityUploadError) {
@@ -1120,13 +1153,16 @@ export function createCotejoApp(options: CreateServerOptions) {
       snapshotId: reconciled.snapshotId,
       detectedFormat: parsed.format,
       status: reconciled.status,
+      effectiveAt: reconciled.effectiveAt.toISOString(),
       validUntil: reconciled.validUntil.toISOString(),
+      coveredPeriod: reconciled.coveredPeriod,
+      downloadTimestampOrigin: reconciled.downloadTimestampOrigin,
       payloadSha256: parsed.payloadSha256,
       totalTransactions: reconciled.totalTransactions,
       matchedCount: reconciled.matchedCount,
       unmatchedTransactions: reconciled.unmatchedTransactions,
       ambiguousTransactions: reconciled.ambiguousTransactions,
-      warnings: parsed.warnings,
+      warnings: reconciled.warnings,
       reevaluated: reconciled.assessments.map((a) => ({
         obligationId: a.obligationId,
         folio: a.folio,

@@ -96,6 +96,8 @@ export interface RecordRpetcBatchAtomicInput {
 export interface RecordRpetcBatchAtomicResult {
   snapshotId: string;
   recordedAt: Date;
+  effectiveAt: Date;
+  effectiveValidUntil: Date;
   effectiveStatus: SourceCoverageStatus;
   reimportedFromEffectiveAt?: Date;
   matchedCount: number;
@@ -390,21 +392,29 @@ export async function recordRpetcBatchAtomic(
       const recordedAt = await dbNow(client);
 
       let effectiveStatus: SourceCoverageStatus = input.status;
+      let effectiveAt: Date = input.effectiveAt;
+      let effectiveValidUntil: Date = input.validUntil;
       let reimportedFromEffectiveAt: Date | undefined;
       if (effectiveStatus === 'complete' && !input.attestFreshDownload) {
-        const priorRes = await client.query<{ effective_at: Date }>(
-          `SELECT effective_at
+        const priorRes = await client.query<{ effective_at: Date; valid_until: Date }>(
+          `SELECT effective_at, valid_until
              FROM source_snapshots
             WHERE source = 'sii_rpetc'
               AND payload_sha256 = $1
-              AND effective_at < $2
-            ORDER BY effective_at ASC
+              AND (effective_at < $2 OR valid_until < $3)
+            ORDER BY effective_at ASC, recorded_at ASC
             LIMIT 1`,
-          [input.payloadSha256, input.effectiveAt],
+          [input.payloadSha256, input.effectiveAt, input.validUntil],
         );
         if (priorRes.rows[0]) {
           effectiveStatus = 'partial';
           reimportedFromEffectiveAt = priorRes.rows[0].effective_at;
+          if (priorRes.rows[0].effective_at.getTime() < effectiveAt.getTime()) {
+            effectiveAt = priorRes.rows[0].effective_at;
+          }
+          if (priorRes.rows[0].valid_until.getTime() < effectiveValidUntil.getTime()) {
+            effectiveValidUntil = priorRes.rows[0].valid_until;
+          }
         }
       }
 
@@ -417,9 +427,9 @@ export async function recordRpetcBatchAtomic(
           scope.legalEntityId,
           snapshotId,
           effectiveStatus,
-          input.effectiveAt,
+          effectiveAt,
           recordedAt,
-          input.validUntil,
+          effectiveValidUntil,
           input.payloadSha256,
           input.windowStart ?? null,
           input.windowEnd ?? null,
@@ -808,6 +818,8 @@ export async function recordRpetcBatchAtomic(
       return {
         snapshotId,
         recordedAt,
+        effectiveAt,
+        effectiveValidUntil,
         effectiveStatus,
         ...(reimportedFromEffectiveAt ? { reimportedFromEffectiveAt } : {}),
         matchedCount: matchedObligationIds.length,
@@ -2161,7 +2173,10 @@ export interface IngestObligationsBatchInput {
     effectiveAt: Date;
     validUntil: Date;
     payloadSha256: string;
+    windowStart?: Date | null;
+    windowEnd?: Date | null;
     recordedBy?: string | null;
+    attestFreshDownload?: boolean;
   };
 }
 
@@ -2190,6 +2205,10 @@ export interface IngestObligationsBatchResult {
   linkedUnmatchedCessionCount: number;
   supersededDecisionCount: number;
   rcvSnapshotId?: string;
+  rcvEffectiveStatus?: SourceCoverageStatus;
+  rcvEffectiveAt?: Date;
+  rcvValidUntil?: Date;
+  rcvReimportedFromEffectiveAt?: Date;
   results: IngestObligationBatchItemResult[];
 }
 
@@ -2246,21 +2265,62 @@ export async function ingestObligationsBatchAtomic(
       const recordedAt = await dbNow(client);
 
       let rcvSnapshotId: string | undefined;
+      let rcvEffectiveStatus: SourceCoverageStatus | undefined;
+      let rcvEffectiveAt: Date | undefined;
+      let rcvValidUntil: Date | undefined;
+      let rcvReimportedFromEffectiveAt: Date | undefined;
       if (input.rcvSnapshot) {
         rcvSnapshotId = crypto.randomUUID();
+        rcvEffectiveStatus = input.rcvSnapshot.status;
+        rcvEffectiveAt = input.rcvSnapshot.effectiveAt;
+        rcvValidUntil = input.rcvSnapshot.validUntil;
+
+        if (!input.rcvSnapshot.attestFreshDownload) {
+          const priorRes = await client.query<{ effective_at: Date; valid_until: Date }>(
+            `SELECT effective_at, valid_until
+               FROM source_snapshots
+              WHERE source = 'sii_rcv'
+                AND payload_sha256 = $1
+                AND (effective_at < $2 OR valid_until < $3)
+              ORDER BY effective_at ASC, recorded_at ASC
+              LIMIT 1`,
+            [
+              input.rcvSnapshot.payloadSha256,
+              input.rcvSnapshot.effectiveAt,
+              input.rcvSnapshot.validUntil,
+            ],
+          );
+          if (priorRes.rows[0]) {
+            if (priorRes.rows[0].effective_at.getTime() < rcvEffectiveAt.getTime()) {
+              rcvEffectiveAt = priorRes.rows[0].effective_at;
+            }
+            if (priorRes.rows[0].valid_until.getTime() < rcvValidUntil.getTime()) {
+              rcvValidUntil = priorRes.rows[0].valid_until;
+            }
+            if (priorRes.rows[0].valid_until.getTime() <= recordedAt.getTime()) {
+              rcvReimportedFromEffectiveAt = priorRes.rows[0].effective_at;
+              if (rcvEffectiveStatus === 'complete') {
+                rcvEffectiveStatus = 'partial';
+              }
+            }
+          }
+        }
+
         await client.query(
           `INSERT INTO source_snapshots
             (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key, recorded_by)
-           VALUES ($1, $2, $3, 'sii_rcv', $4, $5, $6, $7, $8, NULL, NULL, NULL, $9)`,
+           VALUES ($1, $2, $3, 'sii_rcv', $4, $5, $6, $7, $8, $9, $10, NULL, $11)`,
           [
             scope.tenantId,
             scope.legalEntityId,
             rcvSnapshotId,
-            input.rcvSnapshot.status,
-            input.rcvSnapshot.effectiveAt,
+            rcvEffectiveStatus,
+            rcvEffectiveAt,
             recordedAt,
-            input.rcvSnapshot.validUntil,
+            rcvValidUntil,
             input.rcvSnapshot.payloadSha256,
+            input.rcvSnapshot.windowStart ?? null,
+            input.rcvSnapshot.windowEnd ?? null,
             normalizeOptionalText(input.rcvSnapshot.recordedBy, RECORDED_BY_MAX_LENGTH),
           ],
         );
@@ -2276,6 +2336,10 @@ export async function ingestObligationsBatchAtomic(
           linkedUnmatchedCessionCount: 0,
           supersededDecisionCount: 0,
           ...(rcvSnapshotId ? { rcvSnapshotId } : {}),
+          ...(rcvEffectiveStatus ? { rcvEffectiveStatus } : {}),
+          ...(rcvEffectiveAt ? { rcvEffectiveAt } : {}),
+          ...(rcvValidUntil ? { rcvValidUntil } : {}),
+          ...(rcvReimportedFromEffectiveAt ? { rcvReimportedFromEffectiveAt } : {}),
           results: [],
         };
       }
@@ -2906,6 +2970,10 @@ export async function ingestObligationsBatchAtomic(
         linkedUnmatchedCessionCount: newEvidenceRows.length,
         supersededDecisionCount: supersededEventRows.length,
         ...(rcvSnapshotId ? { rcvSnapshotId } : {}),
+        ...(rcvEffectiveStatus ? { rcvEffectiveStatus } : {}),
+        ...(rcvEffectiveAt ? { rcvEffectiveAt } : {}),
+        ...(rcvValidUntil ? { rcvValidUntil } : {}),
+        ...(rcvReimportedFromEffectiveAt ? { rcvReimportedFromEffectiveAt } : {}),
         results,
       };
     },

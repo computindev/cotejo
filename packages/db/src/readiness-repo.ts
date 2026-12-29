@@ -1,9 +1,12 @@
 import type pg from 'pg';
 import {
+  bankCoverageGap,
   CEDIBLE_DOCUMENT_TYPES,
   evaluatePaymentReadiness,
+  formatCoveredPeriodFromWindow,
   matchBankTransactionsToObligations,
   planRpetcPeriods,
+  purchasesCoverageGap,
   resolveRpetcCoverage,
   rpetcCoveredDays,
   summarizeReadiness,
@@ -65,6 +68,8 @@ export interface SourceCoverageSnapshot {
   recordedBy: string | null;
   /** `status === 'complete' && validUntil > evaluatedAt`. */
   fresh: boolean;
+  /** Inclusive covered calendar period (`YYYY-MM-DD`) declared by the source file, or null. */
+  coveredPeriod: { from: string; to: string } | null;
 }
 
 /** Latest snapshot per source (null when never ingested). */
@@ -235,10 +240,12 @@ export async function loadReadinessFactsInTx(
     effective_at: Date;
     recorded_at: Date;
     valid_until: Date;
+    window_start: Date | null;
+    window_end: Date | null;
     recorded_by: string | null;
   }>(
     `SELECT DISTINCT ON (source)
-        id, source, status, effective_at, recorded_at, valid_until, recorded_by
+        id, source, status, effective_at, recorded_at, valid_until, window_start, window_end, recorded_by
        FROM source_snapshots
       WHERE tenant_id = $1
         AND legal_entity_id = $2
@@ -256,10 +263,12 @@ export async function loadReadinessFactsInTx(
     effective_at: Date;
     recorded_at: Date;
     valid_until: Date;
+    window_start: Date | null;
+    window_end: Date | null;
     recorded_by: string | null;
   }>(
     `SELECT DISTINCT ON (COALESCE(NULLIF(btrim(account_key), ''), 'default'))
-        id, status, effective_at, recorded_at, valid_until, recorded_by
+        id, status, effective_at, recorded_at, valid_until, window_start, window_end, recorded_by
        FROM source_snapshots
       WHERE tenant_id = $1
         AND legal_entity_id = $2
@@ -278,6 +287,11 @@ export async function loadReadinessFactsInTx(
       validUntil: row.valid_until,
       recordedBy: row.recorded_by,
       fresh: row.status === 'complete' && row.valid_until.getTime() > evaluatedAt.getTime(),
+      coveredPeriod: formatCoveredPeriodFromWindow(row.source, {
+        effectiveAt: row.effective_at,
+        windowStart: row.window_start,
+        windowEnd: row.window_end,
+      }),
     };
   }
   if (bankByAccountRes.rows.length > 0) {
@@ -304,6 +318,11 @@ export async function loadReadinessFactsInTx(
       fresh: bankRows.every(
         (r) => r.status === 'complete' && r.valid_until.getTime() > evaluatedAt.getTime(),
       ),
+      coveredPeriod: formatCoveredPeriodFromWindow('bank_feed', {
+        effectiveAt: latest.effective_at,
+        windowStart: latest.window_start,
+        windowEnd: latest.window_end,
+      }),
     };
   }
 
@@ -623,11 +642,22 @@ export async function loadReadinessFactsInTx(
   // hold payable obligations until a complete statement replaces it.
   const latestBankPartial =
     coverage.bank_feed !== null && coverage.bank_feed.status !== 'complete';
+  const latestBankExpired =
+    coverage.bank_feed !== null &&
+    coverage.bank_feed.status === 'complete' &&
+    !coverage.bank_feed.fresh;
 
   // Purchases (sii_rcv) completeness per obligation:
   // Held if the latest entity sii_rcv snapshot is partial/failed, OR if the obligation's
   // latest ingestion was followed by a partial/failed sii_rcv snapshot without a clean re-upload.
   const latestRcvPartial = coverage.sii_rcv !== null && coverage.sii_rcv.status !== 'complete';
+  const latestRcvExpired =
+    coverage.sii_rcv !== null &&
+    coverage.sii_rcv.status === 'complete' &&
+    !coverage.sii_rcv.fresh;
+  const expiredRcvMonth = coverage.sii_rcv?.coveredPeriod?.from
+    ? coverage.sii_rcv.coveredPeriod.from.slice(0, 7).replace('-', '')
+    : null;
   const rcvPartialOblIds = new Set<string>();
   if (coverage.sii_rcv !== null && !latestRcvPartial) {
     const rcvSnapsRes = await client.query<{ status: SourceCoverageStatus; recorded_at: Date }>(
@@ -775,6 +805,14 @@ export async function loadReadinessFactsInTx(
     const rcvSnapshotPartial =
       row.document_type === 'dte_61' ? false : latestRcvPartial || rcvPartialOblIds.has(row.id);
     const bankSnapshotPartial = row.document_type === 'dte_61' ? false : latestBankPartial;
+    const bankCoverage =
+      row.document_type !== 'dte_61' && latestBankExpired
+        ? bankCoverageGap('BANK_STATEMENT_EXPIRED', coverage.bank_feed?.coveredPeriod ?? null)
+        : undefined;
+    const purchasesCoverage =
+      row.document_type !== 'dte_61' && latestRcvExpired
+        ? purchasesCoverageGap([], expiredRcvMonth ? [expiredRcvMonth] : [])
+        : undefined;
     const facts: PaymentReadinessFacts = {
       obligationId: row.id,
       documentType: row.document_type,
@@ -789,6 +827,8 @@ export async function loadReadinessFactsInTx(
       confirmedCessionEvidenceCount: cessionCount,
       hasUnassessedCessionEvidence,
       matchedBankOutflowClp: bankById.get(row.id) ?? 0,
+      ...(bankCoverage ? { bankCoverage } : {}),
+      ...(purchasesCoverage ? { purchasesCoverage } : {}),
       latestDecision: dec
         ? {
             id: dec.id,

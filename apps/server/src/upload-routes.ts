@@ -31,7 +31,7 @@ import {
   commitBankStatement,
   commitRcv,
   commitRpetc,
-  resolveRpetcDownloadTime,
+  resolveSourceDownloadTime,
   SNAPSHOT_TTL_MS,
   WrongEntityUploadError,
 } from './ingest-service.js';
@@ -46,9 +46,11 @@ const UploadCommitBodySchema = UploadPreviewBodySchema.extend({
   expectedKind: z.enum(['sii_rcv_csv', 'sii_rpetc_csv', 'sii_rpetc_xml', 'bank_csv', 'bank_ofx']),
   expectedTenantId: z.string().uuid(),
   expectedLegalEntityId: z.string().uuid(),
-  /** RPETC only: when the user downloaded the file, and whether they attest it is complete. */
+  /** Required for RPETC, optional for RCV / bank statements: attested download timestamp. */
   downloadedAt: z.string().datetime({ offset: true }).optional(),
   attestComplete: z.boolean().default(false),
+  /** Optional explicit override for fresh-download attestation on identical byte re-imports. */
+  attestFreshDownload: z.boolean().optional(),
 });
 
 function isRpetc(kind: SniffedFinancialFile['kind']): boolean {
@@ -136,21 +138,28 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
     }
 
     const now = new Date();
-    let downloadedAt = now;
-    if (isRpetc(file.kind)) {
-      const resolved = resolveRpetcDownloadTime(body.data.downloadedAt, now);
-      if (!resolved.ok) return c.json({ error: resolved.error }, 400);
-      downloadedAt = resolved.downloadedAt;
-    }
+    const source =
+      file.kind === 'sii_rcv_csv'
+        ? 'sii_rcv'
+        : isRpetc(file.kind)
+          ? 'sii_rpetc'
+          : 'bank_feed';
+    const resolvedTime = resolveSourceDownloadTime(source, body.data.downloadedAt, now);
+    if (!resolvedTime.ok) return c.json({ error: resolvedTime.error }, 400);
 
     const before = await loadFacts(pool, scope);
     const text = file.decodedText;
     const common = {
-      effectiveAt: downloadedAt,
-      validUntil: new Date(downloadedAt.getTime() + SNAPSHOT_TTL_MS),
+      effectiveAt: resolvedTime.effectiveAt,
+      validUntil: new Date(resolvedTime.effectiveAt.getTime() + SNAPSHOT_TTL_MS),
       recordedBy: actorId,
+      downloadTimestampOrigin: resolvedTime.origin,
     };
     let status: string;
+    let finalEffectiveAt: Date = common.effectiveAt;
+    let finalValidUntil: Date = common.validUntil;
+    let coveredPeriod: { from: string; to: string } | null = file.coveredPeriod;
+    let commitWarnings: string[] = [];
     try {
       if (file.kind === 'sii_rcv_csv') {
         const committed = await commitRcv(pool, scope, {
@@ -159,16 +168,28 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
           recordedBy: actorId,
           filename: body.data.filename,
           forcePartial: file.willDowngradeToPartial,
+          effectiveAt: common.effectiveAt,
+          validUntil: common.validUntil,
+          attestFreshDownload: body.data.attestFreshDownload ?? false,
+          downloadTimestampOrigin: common.downloadTimestampOrigin,
         });
         status = committed.snapshotStatus;
+        finalEffectiveAt = committed.effectiveAt;
+        finalValidUntil = committed.validUntil;
+        coveredPeriod = committed.coveredPeriod;
+        commitWarnings = committed.warnings;
       } else if (isRpetc(file.kind)) {
         const committed = await commitRpetc(pool, scope, {
           ...common,
           parsed: file.kind === 'sii_rpetc_xml' ? parseSiiRpetcXml(text) : parseSiiRpetcCsv(text),
           status: body.data.attestComplete && !file.willDowngradeToPartial ? 'complete' : 'partial',
-          attestFreshDownload: body.data.attestComplete,
+          attestFreshDownload: body.data.attestFreshDownload ?? body.data.attestComplete,
         });
         status = committed.status;
+        finalEffectiveAt = committed.effectiveAt;
+        finalValidUntil = committed.validUntil;
+        coveredPeriod = committed.coveredPeriod;
+        commitWarnings = committed.warnings;
       } else {
         const committed = await commitBankStatement(pool, scope, {
           ...common,
@@ -182,8 +203,13 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
                   file.bankProfileId ? { profileId: file.bankProfileId } : {},
                 ),
           status: file.willDowngradeToPartial ? 'partial' : 'complete',
+          attestFreshDownload: body.data.attestFreshDownload ?? false,
         });
         status = committed.status;
+        finalEffectiveAt = committed.effectiveAt;
+        finalValidUntil = committed.validUntil;
+        coveredPeriod = committed.coveredPeriod;
+        commitWarnings = committed.warnings;
       }
     } catch (err) {
       if (err instanceof WrongEntityUploadError) {
@@ -204,8 +230,11 @@ export function registerUploadRoutes(app: CotejoHono, { pool }: { pool: pg.Pool 
       kind: file.kind,
       status,
       recordCount: file.recordCount,
-      validUntil: common.validUntil,
-      warnings: file.warnings,
+      effectiveAt: finalEffectiveAt,
+      validUntil: finalValidUntil,
+      coveredPeriod,
+      downloadTimestampOrigin: resolvedTime.origin,
+      warnings: Array.from(new Set([...file.warnings, ...commitWarnings])),
       delta: diffReadiness(
         summarizeAt(before, after.evaluatedAt),
         summarizeAt(after, after.evaluatedAt),

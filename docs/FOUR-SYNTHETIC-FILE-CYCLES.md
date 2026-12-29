@@ -54,7 +54,16 @@ Verifica las huellas SHA-256 de los 7 archivos en `docs/vectors/four-file-cycles
 
 ```bash
 pnpm db:migrate
-pnpm --filter @cotejo/server exec vitest run test/four-file-cycles-e2e.integration.test.ts
+pnpm --filter @cotejo/server exec vitest run test/four-file-cycles-e2e.integration.test.ts test/source-freshness-and-path-parity-e2e.integration.test.ts
 ```
 
-Ejecuta los 4 ciclos completos contra PostgreSQL 17 bajo `app_runtime` (`rolsuper = false`, `rolbypassrls = false`), sin conectores automáticos activos (`sii: coming_soon`, `banco_chile: coming_soon`, `files: available`).
+Ejecuta los 4 ciclos completos y la matriz de paridad por fuente y vía (`/api/uploads/commit` vs `/api/ingest/*`, política de vigencia `SOURCE_FRESHNESS_POLICIES`, reimportación de vencidos sin renovación en `sii_rpetc`/`sii_rcv`/`bank_feed`, límite horario `America/Santiago` y bloqueo fail-closed con 0 bytes CSV) contra PostgreSQL 17 bajo `app_runtime` (`rolsuper = false`, `rolbypassrls = false`), sin conectores automáticos activos (`sii: coming_soon`, `banco_chile: coming_soon`, `files: available`).
+
+### C. Verificación offline de fuente única de formatos y vigencia por fuente
+
+```bash
+pnpm --filter @cotejo/core test src/source-freshness.test.ts
+pnpm verify:drills --offline   # ejecuta scripts/verify-file-format-matrix.mjs sobre dist-server/
+```
+
+Comprueba byte a byte que `docs/FILE-COVERAGE-COMPATIBILITY.md` coincide con el catálogo ejecutable `FILE_FORMAT_COMPATIBILITY_MATRIX` y que ningún formato no corroborado queda habilitado para piloto (`uncorroborated_disabled` / `rejected_atomically`).

@@ -1,0 +1,668 @@
+import crypto from 'node:crypto';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import pg from 'pg';
+import { assertRuntimeRole, createPool, withTenantTx } from '@cotejo/db';
+import { createCotejoApp } from '../src/app.js';
+
+const ADMIN_URL =
+  process.env.DATABASE_ADMIN_URL ??
+  'postgres://postgres:postgres_dev_only@127.0.0.1:5439/cotejo_dev';
+const RUNTIME_URL =
+  process.env.DATABASE_URL ??
+  'postgres://app_runtime:app_runtime_dev_only@127.0.0.1:5439/cotejo_dev';
+const ORIGIN = 'http://localhost:5173';
+const DRAFT_SECRET = 'synthetic-source-freshness-parity-32b!';
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+
+const RCV_HEADER =
+  'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Recepcion;Monto Total';
+const BANK_HEADER = 'Fecha;Descripcion;Cargo;Abono;RUT;Referencia;N° Operacion';
+const RPETC_HEADER =
+  'VENDEDOR;ESTADO_CESION;DEUDOR;MAIL_DEUDOR;TIPO_DOC;NOMBRE_DOC;FOLIO_DOC;FCH_EMIS_DTE;MNT_TOTAL;CEDENTE;RZ_CEDENTE;MAIL_CEDENTE;CESIONARIO;RZ_CESIONARIO;MAIL_CESIONARIO;FCH_CESION;MNT_CESION;FCH_VENCIMIENTO';
+
+const SUPPLIER_RUT = '76.086.428-5';
+
+function toDdMmYyyy(d: Date): string {
+  const iso = d.toISOString().slice(0, 10);
+  const [y, m, day] = iso.split('-');
+  return `${day}${m}${y}`;
+}
+
+function toDdSlashMmSlashYyyy(d: Date): string {
+  const iso = d.toISOString().slice(0, 10);
+  const [y, m, day] = iso.split('-');
+  return `${day}/${m}/${y}`;
+}
+
+function buildRcvCsv(folio: string, amountClp: number, issuedDate: Date): string {
+  const ddmm = toDdSlashMmSlashYyyy(issuedDate);
+  return [
+    RCV_HEADER,
+    `33;${SUPPLIER_RUT};Proveedor Sintetico Frescura SpA;${folio};${ddmm};${ddmm};${amountClp}`,
+  ].join('\r\n');
+}
+
+function buildRpetcTxt(opts: { holderRut: string; from: Date; to: Date; extra?: string }): string {
+  return [
+    `DATOS_CONSULTA; RUT=${opts.holderRut};TIPO_CONSULTA=DEUDOR;DESDE_DDMMAAAA=${toDdMmYyyy(opts.from)};HASTA_DDMMAAAA=${toDdMmYyyy(opts.to)}`,
+    RPETC_HEADER,
+    ...(opts.extra ? [opts.extra] : []),
+  ].join('\r\n');
+}
+
+function buildBankCsv(day1: Date, day2: Date, opSuffix = '01'): string {
+  return [
+    BANK_HEADER,
+    `${toDdSlashMmSlashYyyy(day1)};Abono Cliente Sintetico;;5.000.000;;REF-A;OP-FRESH-${opSuffix}A`,
+    `${toDdSlashMmSlashYyyy(day2)};Comision Mantencion;15.000;;;REF-B;OP-FRESH-${opSuffix}B`,
+  ].join('\r\n');
+}
+
+describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity E2E (Issue #79)', () => {
+  let adminPool: pg.Pool;
+  let runtimePool: pg.Pool;
+  let app: ReturnType<typeof createCotejoApp>;
+
+  const tenantId = crypto.randomUUID();
+  const entities = new Map<string, { id: string; rut: string }>();
+
+  async function createSyntheticCompany(label: string, rut: string) {
+    const id = crypto.randomUUID();
+    await adminPool.query(
+      `INSERT INTO legal_entities (tenant_id, id, legal_name, country_code)
+       VALUES ($1, $2, $3, 'CL')`,
+      [tenantId, id, label],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+      [tenantId, id, crypto.randomUUID(), rut],
+    );
+    entities.set(id, { id, rut });
+    const scope = { tenantId, legalEntityId: id };
+
+    const req = (routePath: string, opts: { method?: string; body?: unknown } = {}) => {
+      const headers: Record<string, string> = {
+        'x-test-entity-id': id,
+        origin: ORIGIN,
+      };
+      if (opts.body !== undefined) headers['content-type'] = 'application/json';
+      return app.request(routePath, {
+        method: opts.method ?? (opts.body !== undefined ? 'POST' : 'GET'),
+        headers,
+        ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+      });
+    };
+
+    const guidedUpload = async (
+      filename: string,
+      contentText: string,
+      opts: {
+        downloadedAt?: string;
+        attestComplete?: boolean;
+        attestFreshDownload?: boolean;
+      } = {},
+    ) => {
+      const contentBase64 = Buffer.from(contentText, 'utf8').toString('base64');
+      const prevRes = await req('/api/uploads/preview', { body: { filename, contentBase64 } });
+      const prev = (await prevRes.json()) as {
+        tenantId: string;
+        legalEntityId: string;
+        canCommit: boolean;
+        file: { payloadSha256: string; kind: string };
+      };
+      expect(prevRes.status).toBe(200);
+      expect(prev.canCommit).toBe(true);
+      const commitRes = await req('/api/uploads/commit', {
+        body: {
+          filename,
+          contentBase64,
+          expectedSha256: prev.file.payloadSha256,
+          expectedKind: prev.file.kind,
+          expectedTenantId: prev.tenantId,
+          expectedLegalEntityId: prev.legalEntityId,
+          ...(opts.downloadedAt !== undefined ? { downloadedAt: opts.downloadedAt } : {}),
+          ...(opts.attestComplete !== undefined ? { attestComplete: opts.attestComplete } : {}),
+          ...(opts.attestFreshDownload !== undefined
+            ? { attestFreshDownload: opts.attestFreshDownload }
+            : {}),
+        },
+      });
+      return { status: commitRes.status, json: (await commitRes.json()) as Record<string, unknown> };
+    };
+
+    const semaforo = async () =>
+      (await (await req('/api/semaforo?limit=50')).json()) as {
+        coverage: {
+          sii_rcv: {
+            status: string;
+            fresh: boolean;
+            effectiveAt: string;
+            validUntil: string;
+            coveredPeriod: { from: string; to: string } | null;
+          } | null;
+          sii_rpetc: {
+            status: string;
+            fresh: boolean;
+            effectiveAt: string;
+            validUntil: string;
+            coveredPeriod: { from: string; to: string } | null;
+          } | null;
+          bank_feed: {
+            status: string;
+            fresh: boolean;
+            effectiveAt: string;
+            validUntil: string;
+            coveredPeriod: { from: string; to: string } | null;
+          } | null;
+        };
+        summary: { approvedReadyCount: number; pendingApprovalCount: number };
+        items: Array<{
+          obligationId: string;
+          folio: string;
+          cessionAssessmentId: string | null;
+          cessionReasonCode: string | null;
+          readiness: {
+            light: string;
+            state: string;
+            exportable: boolean;
+            blockers: string[];
+            validUntil: string | null;
+          };
+        }>;
+      };
+
+    const approveFolio = async (folio: string) => {
+      const sem = await semaforo();
+      const item = sem.items.find((i) => i.folio === folio);
+      expect(item?.cessionAssessmentId).toBeTruthy();
+      const res = await req('/api/decisions', {
+        body: {
+          obligationId: item!.obligationId,
+          expectedAssessmentId: item!.cessionAssessmentId,
+          action: 'approve_for_payment',
+          idempotencyKey: `approve-${folio}-${crypto.randomUUID()}`,
+          rationale: 'Synthetic approval for freshness & parity verification',
+        },
+      });
+      expect(res.status).toBe(201);
+      return item!.obligationId;
+    };
+
+    const countSnapshots = () =>
+      withTenantTx(runtimePool, scope, async (client) => {
+        const res = await client.query<{ c: string }>('SELECT count(*)::text AS c FROM source_snapshots');
+        return Number(res.rows[0]!.c);
+      });
+
+    return { id, rut, scope, req, guidedUpload, semaforo, approveFolio, countSnapshots };
+  }
+
+  beforeAll(async () => {
+    adminPool = createPool(ADMIN_URL);
+    runtimePool = createPool(RUNTIME_URL);
+    await assertRuntimeRole(runtimePool);
+
+    await adminPool.query(
+      `INSERT INTO tenants (id, name) VALUES ($1, 'Source Freshness Parity Org')`,
+      [tenantId],
+    );
+
+    app = createCotejoApp({
+      pool: runtimePool,
+      allowedOrigins: [ORIGIN],
+      webBaseUrl: ORIGIN,
+      draftSigningSecret: DRAFT_SECRET,
+      resolveSession: async (request) => {
+        const entityId = request.headers.get('x-test-entity-id');
+        if (!entityId || !entities.has(entityId)) return null;
+        return {
+          actorId: 'cfo@freshness-parity.test',
+          role: 'admin',
+          scope: { tenantId, legalEntityId: entityId },
+        };
+      },
+    });
+  });
+
+  afterAll(async () => {
+    await runtimePool.end();
+    await adminPool.end();
+  });
+
+  it('reaches the EXACT same conclusion across guided upload (/api/uploads/commit) and direct API (/api/ingest/*) for initial upload, idempotent re-import, missing gap, and Chile timezone clamping', async () => {
+    const now = new Date();
+    const issuedDate = new Date(now.getTime() - 3 * DAY_MS);
+    const fromDate = new Date(now.getTime() - 10 * DAY_MS);
+    const toDate = new Date(now.getTime() + 1 * DAY_MS);
+    const bankDay1 = new Date(now.getTime() - 2 * DAY_MS);
+    const bankDay2 = new Date(now.getTime() - 1 * DAY_MS);
+    const rcvMonth = issuedDate.toISOString().slice(0, 7).replace('-', '');
+
+    const guided = await createSyntheticCompany('Guided Parity SpA', '77.510.001-K');
+    const apiCo = await createSyntheticCompany('API Parity SpA', '77.510.002-8');
+
+    const rcvCsv = buildRcvCsv('7901', 1_250_000, issuedDate);
+    const rcvFileGuided = `RCV_COMPRA_REGISTRO_77510001-K_${rcvMonth}.csv`;
+    const rcvFileApi = `RCV_COMPRA_REGISTRO_77510002-8_${rcvMonth}.csv`;
+    const rpetcGuided = buildRpetcTxt({ holderRut: '77510001-K', from: fromDate, to: toDate });
+    const rpetcApi = buildRpetcTxt({ holderRut: '77510002-8', from: fromDate, to: toDate });
+    const bankCsv = buildBankCsv(bankDay1, bankDay2, '01');
+    const downloadedAt = new Date(now.getTime() - 30 * 60 * 1000).toISOString();
+
+    // 1. Rejects missing RPETC download time and future download times (> +5m) with ZERO DB writes on BOTH paths
+    const futureTs = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
+    expect(
+      (await guided.guidedUpload('cesiones.txt', rpetcGuided, { attestComplete: true })).json.error,
+    ).toBe('RPETC_DOWNLOAD_TIME_REQUIRED');
+    expect(
+      (
+        (await (
+          await apiCo.req('/api/ingest/rpetc', {
+            body: { format: 'csv', content: rpetcApi, status: 'complete' },
+          })
+        ).json()) as { error: string }
+      ).error,
+    ).toBe('RPETC_DOWNLOAD_TIME_REQUIRED');
+
+    expect(
+      (
+        await guided.guidedUpload(rcvFileGuided, rcvCsv, { downloadedAt: futureTs })
+      ).json.error,
+    ).toBe('RCV_DOWNLOAD_TIME_IN_FUTURE');
+    expect(
+      (
+        (await (
+          await apiCo.req('/api/ingest/rcv', {
+            body: { csv: rcvCsv, filename: rcvFileApi, downloadedAt: futureTs },
+          })
+        ).json()) as { error: string }
+      ).error,
+    ).toBe('RCV_DOWNLOAD_TIME_IN_FUTURE');
+
+    expect(
+      (await guided.guidedUpload('cartola.csv', bankCsv, { downloadedAt: futureTs })).json.error,
+    ).toBe('BANK_DOWNLOAD_TIME_IN_FUTURE');
+    expect(
+      (
+        (await (
+          await apiCo.req('/api/ingest/bank-statement', {
+            body: { format: 'csv', content: bankCsv, downloadedAt: futureTs },
+          })
+        ).json()) as { error: string }
+      ).error,
+    ).toBe('BANK_DOWNLOAD_TIME_IN_FUTURE');
+
+    expect(await guided.countSnapshots()).toBe(0);
+    expect(await apiCo.countSnapshots()).toBe(0);
+
+    // 2. Initial upload across all 3 sources on BOTH paths with identical downloadedAt
+    const gRcv = await guided.guidedUpload(rcvFileGuided, rcvCsv, { downloadedAt });
+    const aRcvRes = await apiCo.req('/api/ingest/rcv', {
+      body: { csv: rcvCsv, filename: rcvFileApi, downloadedAt },
+    });
+    const aRcv = (await aRcvRes.json()) as Record<string, unknown>;
+    expect(gRcv.status).toBe(200);
+    expect(aRcvRes.status).toBe(200);
+    expect(gRcv.json.status).toBe('complete');
+    expect(aRcv.snapshotStatus).toBe('complete');
+    expect(gRcv.json.coveredPeriod).toEqual(aRcv.coveredPeriod);
+    expect(gRcv.json.coveredPeriod).not.toBeNull();
+    expect(gRcv.json.downloadTimestampOrigin).toBe('attested_download');
+    expect(aRcv.downloadTimestampOrigin).toBe('attested_download');
+
+    const gRpetc = await guided.guidedUpload('cesiones.txt', rpetcGuided, {
+      downloadedAt,
+      attestComplete: true,
+    });
+    const aRpetcRes = await apiCo.req('/api/ingest/rpetc', {
+      body: { format: 'csv', content: rpetcApi, status: 'complete', downloadedAt },
+    });
+    const aRpetc = (await aRpetcRes.json()) as Record<string, unknown>;
+    expect(gRpetc.status).toBe(200);
+    expect(aRpetcRes.status).toBe(200);
+    expect(gRpetc.json.status).toBe('complete');
+    expect(aRpetc.status).toBe('complete');
+    expect(gRpetc.json.coveredPeriod).toEqual(aRpetc.coveredPeriod);
+    expect(gRpetc.json.validUntil).toBe(aRpetc.validUntil);
+
+    const gBank = await guided.guidedUpload('cartola.csv', bankCsv, { downloadedAt });
+    const aBankRes = await apiCo.req('/api/ingest/bank-statement', {
+      body: { format: 'csv', content: bankCsv, status: 'complete', downloadedAt },
+    });
+    const aBank = (await aBankRes.json()) as Record<string, unknown>;
+    expect(gBank.status).toBe(200);
+    expect(aBankRes.status).toBe(200);
+    expect(gBank.json.status).toBe('complete');
+    expect(aBank.status).toBe('complete');
+    expect(gBank.json.coveredPeriod).toEqual(aBank.coveredPeriod);
+    expect(gBank.json.validUntil).toBe(aBank.validUntil);
+
+    const [semG, semA] = await Promise.all([guided.semaforo(), apiCo.semaforo()]);
+    expect(semG.coverage.sii_rcv?.coveredPeriod).toEqual(semA.coverage.sii_rcv?.coveredPeriod);
+    expect(semG.coverage.sii_rpetc?.coveredPeriod).toEqual(semA.coverage.sii_rpetc?.coveredPeriod);
+    expect(semG.coverage.bank_feed?.coveredPeriod).toEqual(semA.coverage.bank_feed?.coveredPeriod);
+    expect(semG.items[0]!.readiness.state).toBe('por_aprobar');
+    expect(semA.items[0]!.readiness.state).toBe('por_aprobar');
+
+    // 3. Idempotent re-import of still-fresh RCV & bank statement (newer downloadedAt, attestFreshDownload=false)
+    //    MUST clamp validUntil to the original deadline (never extending TTL!)
+    const laterTs = new Date(now.getTime() - 5 * 60 * 1000).toISOString();
+    const gBankReplay = await guided.guidedUpload('cartola.csv', bankCsv, {
+      downloadedAt: laterTs,
+      attestFreshDownload: false,
+    });
+    const aBankReplay = (await (
+      await apiCo.req('/api/ingest/bank-statement', {
+        body: {
+          format: 'csv',
+          content: bankCsv,
+          status: 'complete',
+          downloadedAt: laterTs,
+          attestFreshDownload: false,
+        },
+      })
+    ).json()) as Record<string, unknown>;
+    expect(gBankReplay.json.status).toBe('complete');
+    expect(aBankReplay.status).toBe('complete');
+    expect(gBankReplay.json.validUntil).toBe(gBank.json.validUntil);
+    expect(aBankReplay.validUntil).toBe(aBank.validUntil);
+
+    // 4. Missing gap / range (`tramo ausente`) on RPETC yields identical RPETC_PERIOD_NOT_COVERED on BOTH paths
+    const gapGuided = await createSyntheticCompany('Gap Guided SpA', '77.510.003-6');
+    const gapApi = await createSyntheticCompany('Gap API SpA', '77.510.004-4');
+    const oldIssued = new Date(now.getTime() - 12 * DAY_MS);
+    const gapCsv = buildRcvCsv('7902', 500_000, oldIssued);
+    const gapRpetcG = buildRpetcTxt({
+      holderRut: '77510003-6',
+      from: new Date(now.getTime() - 5 * DAY_MS),
+      to: toDate,
+    });
+    const gapRpetcA = buildRpetcTxt({
+      holderRut: '77510004-4',
+      from: new Date(now.getTime() - 5 * DAY_MS),
+      to: toDate,
+    });
+
+    await gapGuided.guidedUpload('compras.csv', gapCsv);
+    await gapGuided.guidedUpload('cesiones.txt', gapRpetcG, {
+      downloadedAt,
+      attestComplete: true,
+    });
+    await gapApi.req('/api/ingest/rcv', { body: { csv: gapCsv } });
+    await gapApi.req('/api/ingest/rpetc', {
+      body: { format: 'csv', content: gapRpetcA, status: 'complete', downloadedAt },
+    });
+
+    const [semGapG, semGapA] = await Promise.all([gapGuided.semaforo(), gapApi.semaforo()]);
+    expect(semGapG.items[0]!.cessionReasonCode).toBe('RPETC_PERIOD_NOT_COVERED');
+    expect(semGapA.items[0]!.cessionReasonCode).toBe('RPETC_PERIOD_NOT_COVERED');
+    expect(semGapG.items[0]!.readiness.exportable).toBe(false);
+    expect(semGapA.items[0]!.readiness.exportable).toBe(false);
+
+    // 5. Chile timezone boundary (`America/Santiago`, UTC-3/UTC-4):
+    //    At 02:30Z on UTC day D it is still 23:30 CLST / 22:30 CLT on day D-1 in Santiago,
+    //    so BOTH paths clamp `coveredPeriod.to` to D-1 even when HASTA asks for D+1!
+    const candidateToday0230Z = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 2, 30, 0),
+    );
+    const chileBoundaryTs =
+      candidateToday0230Z.getTime() <= now.getTime()
+        ? candidateToday0230Z
+        : new Date(candidateToday0230Z.getTime() - DAY_MS);
+    const expectedChileDay = new Date(chileBoundaryTs.getTime() - DAY_MS).toISOString().slice(0, 10);
+
+    const tzGuided = await createSyntheticCompany('Chile TZ Guided SpA', '77.510.005-2');
+    const tzApi = await createSyntheticCompany('Chile TZ API SpA', '77.510.006-0');
+    const tzRpetcG = buildRpetcTxt({
+      holderRut: '77510005-2',
+      from: fromDate,
+      to: toDate,
+    });
+    const tzRpetcA = buildRpetcTxt({
+      holderRut: '77510006-0',
+      from: fromDate,
+      to: toDate,
+    });
+    const tzG = await tzGuided.guidedUpload('cesiones-tz.txt', tzRpetcG, {
+      downloadedAt: chileBoundaryTs.toISOString(),
+      attestComplete: true,
+    });
+    const tzARes = await tzApi.req('/api/ingest/rpetc', {
+      body: {
+        format: 'csv',
+        content: tzRpetcA,
+        status: 'complete',
+        downloadedAt: chileBoundaryTs.toISOString(),
+      },
+    });
+    const tzA = (await tzARes.json()) as { coveredPeriod: { from: string; to: string } | null };
+    expect(tzG.status).toBe(200);
+    expect(tzARes.status).toBe(200);
+    expect((tzG.json.coveredPeriod as { to: string } | null)?.to).toBe(expectedChileDay);
+    expect(tzA.coveredPeriod?.to).toBe(expectedChileDay);
+  });
+
+  it('proves re-uploading an expired file WITHOUT fresh attestation NEVER renews validity or unblocks payment CSV (0 bytes) for RPETC, RCV, and bank statements on BOTH paths', async () => {
+    const now = new Date();
+    const issuedDate = new Date(now.getTime() - 3 * DAY_MS);
+    const fromDate = new Date(now.getTime() - 10 * DAY_MS);
+    const toDate = new Date(now.getTime() + 1 * DAY_MS);
+    const bankDay1 = new Date(now.getTime() - 2 * DAY_MS);
+    const bankDay2 = new Date(now.getTime() - 1 * DAY_MS);
+    const expired26hAgo = new Date(now.getTime() - 26 * HOUR_MS).toISOString();
+    const freshNow = now.toISOString();
+
+    // --- A. RPETC expired -> re-upload old bytes without fresh attestation -> 409 (0 bytes CSV) on BOTH paths ---
+    for (const mode of ['guided', 'api'] as const) {
+      const rut = mode === 'guided' ? '77.520.001-4' : '77.520.002-2';
+      const rutPlain = rut.replace(/\./g, '');
+      const co = await createSyntheticCompany(`Expired RPETC ${mode}`, rut);
+      const rcvCsv = buildRcvCsv('7910', 800_000, issuedDate);
+      const rpetcTxt = buildRpetcTxt({ holderRut: rutPlain, from: fromDate, to: toDate });
+
+      if (mode === 'guided') {
+        await co.guidedUpload('compras.csv', rcvCsv, { downloadedAt: freshNow });
+        await co.guidedUpload('cesiones.txt', rpetcTxt, {
+          downloadedAt: expired26hAgo,
+          attestComplete: true,
+        });
+        // Re-upload identical expired bytes claiming downloadedAt = now, attestFreshDownload = false
+        const reupload = await co.guidedUpload('cesiones.txt', rpetcTxt, {
+          downloadedAt: freshNow,
+          attestComplete: true,
+          attestFreshDownload: false,
+        });
+        expect(reupload.status).toBe(200);
+        expect(reupload.json.status).toBe('partial');
+        expect(
+          (reupload.json.warnings as string[]).some((w) => w.startsWith('RPETC_REIMPORTED_PAYLOAD')),
+        ).toBe(true);
+      } else {
+        await co.req('/api/ingest/rcv', { body: { csv: rcvCsv, downloadedAt: freshNow } });
+        await co.req('/api/ingest/rpetc', {
+          body: { format: 'csv', content: rpetcTxt, status: 'complete', downloadedAt: expired26hAgo },
+        });
+        const reuploadRes = await co.req('/api/ingest/rpetc', {
+          body: {
+            format: 'csv',
+            content: rpetcTxt,
+            status: 'complete',
+            downloadedAt: freshNow,
+            attestFreshDownload: false,
+          },
+        });
+        const reupload = (await reuploadRes.json()) as { status: string; warnings: string[] };
+        expect(reuploadRes.status).toBe(200);
+        expect(reupload.status).toBe('partial');
+        expect(reupload.warnings.some((w) => w.startsWith('RPETC_REIMPORTED_PAYLOAD'))).toBe(true);
+      }
+
+      const sem = await co.semaforo();
+      expect(sem.items[0]!.readiness.exportable).toBe(false);
+      expect(sem.items[0]!.readiness.light).toBe('amarillo');
+
+      const expRes = await co.req('/api/export/payment-batch', {
+        body: { obligationIds: [sem.items[0]!.obligationId] },
+      });
+      expect(expRes.status).toBe(409);
+      expect(expRes.headers.get('content-disposition')).toBeNull();
+      expect(expRes.headers.get('content-type')).toContain('application/json');
+
+      // Now supply a fresh attested download -> restores green/por_aprobar and allows approval + CSV export!
+      if (mode === 'guided') {
+        const freshRes = await co.guidedUpload('cesiones.txt', rpetcTxt, {
+          downloadedAt: freshNow,
+          attestComplete: true,
+          attestFreshDownload: true,
+        });
+        expect(freshRes.json.status).toBe('complete');
+      } else {
+        const freshRes = await co.req('/api/ingest/rpetc', {
+          body: {
+            format: 'csv',
+            content: rpetcTxt,
+            status: 'complete',
+            downloadedAt: freshNow,
+            attestFreshDownload: true,
+          },
+        });
+        expect(((await freshRes.json()) as { status: string }).status).toBe('complete');
+      }
+      const oblId = await co.approveFolio('7910');
+      const okExport = await co.req('/api/export/payment-batch', {
+        body: { obligationIds: [oblId] },
+      });
+      expect(okExport.status).toBe(200);
+      expect(okExport.headers.get('content-type')).toContain('text/csv');
+    }
+
+    // --- B. Bank statement expired -> blocks already-approved invoice (0 CSV bytes), re-upload old bytes CANNOT renew ---
+    for (const mode of ['guided', 'api'] as const) {
+      const rut = mode === 'guided' ? '77.520.003-0' : '77.520.004-9';
+      const rutPlain = rut.replace(/\./g, '');
+      const co = await createSyntheticCompany(`Expired Bank ${mode}`, rut);
+      const rcvCsv = buildRcvCsv('7920', 950_000, issuedDate);
+      const rpetcTxt = buildRpetcTxt({ holderRut: rutPlain, from: fromDate, to: toDate });
+      const bankCsv = buildBankCsv(bankDay1, bankDay2, mode === 'guided' ? '02' : '03');
+
+      // Start with fresh RCV + fresh RPETC and approve Folio 7920
+      await co.req('/api/ingest/rcv', { body: { csv: rcvCsv, downloadedAt: freshNow } });
+      await co.req('/api/ingest/rpetc', {
+        body: { format: 'csv', content: rpetcTxt, status: 'complete', downloadedAt: freshNow },
+      });
+      const oblId = await co.approveFolio('7920');
+
+      // Upload expired bank statement (downloaded 26h ago) -> blocks export with 0 CSV bytes!
+      if (mode === 'guided') {
+        await co.guidedUpload('cartola.csv', bankCsv, { downloadedAt: expired26hAgo });
+      } else {
+        await co.req('/api/ingest/bank-statement', {
+          body: { format: 'csv', content: bankCsv, status: 'complete', downloadedAt: expired26hAgo },
+        });
+      }
+      const semExpired = await co.semaforo();
+      expect(semExpired.coverage.bank_feed?.fresh).toBe(false);
+      expect(semExpired.items[0]!.readiness.exportable).toBe(false);
+      expect(semExpired.items[0]!.readiness.blockers).toContain('BANK_STATEMENT_EXPIRED');
+
+      const blocked1 = await co.req('/api/export/payment-batch', {
+        body: { obligationIds: [oblId] },
+      });
+      expect(blocked1.status).toBe(409);
+      expect(blocked1.headers.get('content-disposition')).toBeNull();
+
+      // Re-upload EXACT SAME expired bank CSV claiming downloadedAt=now WITHOUT fresh attestation -> MUST NOT renew!
+      if (mode === 'guided') {
+        const reBank = await co.guidedUpload('cartola.csv', bankCsv, {
+          downloadedAt: freshNow,
+          attestFreshDownload: false,
+        });
+        expect(reBank.json.status).toBe('partial');
+        expect(
+          (reBank.json.warnings as string[]).some((w) => w.startsWith('BANK_REIMPORTED_PAYLOAD')),
+        ).toBe(true);
+      } else {
+        const reBankRes = await co.req('/api/ingest/bank-statement', {
+          body: {
+            format: 'csv',
+            content: bankCsv,
+            status: 'complete',
+            downloadedAt: freshNow,
+            attestFreshDownload: false,
+          },
+        });
+        const reBank = (await reBankRes.json()) as { status: string; warnings: string[] };
+        expect(reBank.status).toBe('partial');
+        expect(reBank.warnings.some((w) => w.startsWith('BANK_REIMPORTED_PAYLOAD'))).toBe(true);
+      }
+
+      const blocked2 = await co.req('/api/export/payment-batch', {
+        body: { obligationIds: [oblId] },
+      });
+      expect(blocked2.status).toBe(409);
+      expect(blocked2.headers.get('content-disposition')).toBeNull();
+      expect(blocked2.headers.get('content-type')).toContain('application/json');
+
+      // Fresh attested bank download restores exportability
+      const freshBankCsv = buildBankCsv(bankDay1, bankDay2, mode === 'guided' ? '04' : '05');
+      if (mode === 'guided') {
+        expect(
+          (await co.guidedUpload('cartola-nueva.csv', freshBankCsv, { downloadedAt: freshNow }))
+            .json.status,
+        ).toBe('complete');
+      } else {
+        expect(
+          (
+            (await (
+              await co.req('/api/ingest/bank-statement', {
+                body: { format: 'csv', content: freshBankCsv, status: 'complete', downloadedAt: freshNow },
+              })
+            ).json()) as { status: string }
+          ).status,
+        ).toBe('complete');
+      }
+      const unblocked = await co.req('/api/export/payment-batch', {
+        body: { obligationIds: [oblId] },
+      });
+      expect(unblocked.status).toBe(200);
+      expect(unblocked.headers.get('content-type')).toContain('text/csv');
+    }
+
+    // --- C. RCV expired -> blocks export (0 CSV bytes), re-upload old bytes CANNOT renew ---
+    const rcvCo = await createSyntheticCompany('Expired RCV SpA', '77.520.005-7');
+    const rcvMonth = issuedDate.toISOString().slice(0, 7).replace('-', '');
+    const rcvFilename = `RCV_COMPRA_REGISTRO_77520005-7_${rcvMonth}.csv`;
+    const rcvCsv = buildRcvCsv('7930', 600_000, issuedDate);
+    const rpetcTxt = buildRpetcTxt({ holderRut: '77520005-7', from: fromDate, to: toDate });
+
+    await rcvCo.guidedUpload(rcvFilename, rcvCsv, { downloadedAt: expired26hAgo });
+    await rcvCo.guidedUpload('cesiones.txt', rpetcTxt, {
+      downloadedAt: freshNow,
+      attestComplete: true,
+    });
+    const semRcvExp = await rcvCo.semaforo();
+    expect(semRcvExp.coverage.sii_rcv?.fresh).toBe(false);
+    expect(semRcvExp.items[0]!.readiness.exportable).toBe(false);
+    expect(semRcvExp.items[0]!.readiness.blockers).toContain('PURCHASES_MONTH_MISSING');
+
+    // Re-upload identical expired RCV bytes claiming downloadedAt=now WITHOUT fresh attestation -> MUST NOT renew!
+    const reRcv = await rcvCo.guidedUpload(rcvFilename, rcvCsv, {
+      downloadedAt: freshNow,
+      attestFreshDownload: false,
+    });
+    expect(reRcv.json.status).toBe('partial');
+    expect(
+      (reRcv.json.warnings as string[]).some((w) => w.startsWith('RCV_REIMPORTED_PAYLOAD')),
+    ).toBe(true);
+    const semAfterReRcv = await rcvCo.semaforo();
+    expect(semAfterReRcv.items[0]!.readiness.exportable).toBe(false);
+
+    const blockedRcvExport = await rcvCo.req('/api/export/payment-batch', {
+      body: { obligationIds: [semAfterReRcv.items[0]!.obligationId] },
+    });
+    expect(blockedRcvExport.status).toBe(409);
+    expect(blockedRcvExport.headers.get('content-disposition')).toBeNull();
+  });
+});

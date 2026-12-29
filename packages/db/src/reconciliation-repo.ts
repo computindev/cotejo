@@ -65,6 +65,10 @@ export interface IngestBankStatementInput {
   validUntil: Date;
   payloadSha256: string;
   effectiveAt: Date;
+  windowStart?: Date | null;
+  windowEnd?: Date | null;
+  accountKey?: string | null;
+  attestFreshDownload?: boolean;
   /** M10: optional provenance persisted to `source_snapshots.recorded_by`. */
   recordedBy?: string | null;
 }
@@ -93,8 +97,10 @@ export interface AmbiguousBankTransactionSummary {
 export interface IngestBankStatementResult {
   snapshotId: string;
   status: SourceCoverageStatus;
+  effectiveAt: Date;
   validUntil: Date;
   recordedAt: Date;
+  reimportedFromEffectiveAt?: Date;
   totalTransactions: number;
   matchedCount: number;
   insertedEvidenceCount: number;
@@ -1038,20 +1044,54 @@ export async function ingestBankStatementAndReconcile(
     async (client) => {
       const now = await dbNow(client);
       const snapshotId = crypto.randomUUID();
+      let effectiveStatus: SourceCoverageStatus = input.status;
+      let effectiveAt: Date = input.effectiveAt;
+      let effectiveValidUntil: Date = input.validUntil;
+      let reimportedFromEffectiveAt: Date | undefined;
+
+      if (!input.attestFreshDownload) {
+        const priorRes = await client.query<{ effective_at: Date; valid_until: Date }>(
+          `SELECT effective_at, valid_until
+             FROM source_snapshots
+            WHERE source = 'bank_feed'
+              AND payload_sha256 = $1
+              AND (effective_at < $2 OR valid_until < $3)
+            ORDER BY effective_at ASC, recorded_at ASC
+            LIMIT 1`,
+          [input.payloadSha256, input.effectiveAt, input.validUntil],
+        );
+        if (priorRes.rows[0]) {
+          if (priorRes.rows[0].effective_at.getTime() < effectiveAt.getTime()) {
+            effectiveAt = priorRes.rows[0].effective_at;
+          }
+          if (priorRes.rows[0].valid_until.getTime() < effectiveValidUntil.getTime()) {
+            effectiveValidUntil = priorRes.rows[0].valid_until;
+          }
+          if (priorRes.rows[0].valid_until.getTime() <= now.getTime()) {
+            reimportedFromEffectiveAt = priorRes.rows[0].effective_at;
+            if (effectiveStatus === 'complete') {
+              effectiveStatus = 'partial';
+            }
+          }
+        }
+      }
 
       await client.query(
         `INSERT INTO source_snapshots
-          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, recorded_by)
-         VALUES ($1, $2, $3, 'bank_feed', $4, $5, $6, $7, $8, $9)`,
+          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key, recorded_by)
+         VALUES ($1, $2, $3, 'bank_feed', $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
         [
           scope.tenantId,
           scope.legalEntityId,
           snapshotId,
-          input.status,
-          input.effectiveAt,
+          effectiveStatus,
+          effectiveAt,
           now,
-          input.validUntil,
+          effectiveValidUntil,
           input.payloadSha256,
+          input.windowStart ?? null,
+          input.windowEnd ?? null,
+          normalizeOptionalText(input.accountKey, 160),
           normalizeRecordedBy(input.recordedBy),
         ],
       );
@@ -1340,9 +1380,11 @@ export async function ingestBankStatementAndReconcile(
 
       return {
         snapshotId,
-        status: input.status,
-        validUntil: input.validUntil,
+        status: effectiveStatus,
+        effectiveAt,
+        validUntil: effectiveValidUntil,
         recordedAt: now,
+        ...(reimportedFromEffectiveAt ? { reimportedFromEffectiveAt } : {}),
         totalTransactions: normalizedIncoming.length,
         matchedCount: matchResult.matches.length,
         insertedEvidenceCount,

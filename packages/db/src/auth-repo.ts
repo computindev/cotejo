@@ -487,6 +487,28 @@ export async function revokeMcpApiKey(
 }
 
 /**
+ * Revokes all active `/mcp` API keys created by `userId` for a single
+ * `(scope.tenantId, scope.legalEntityId)` without affecting any other entity.
+ */
+export async function revokeUserMcpApiKeysForScope(
+  authPool: pg.Pool,
+  scope: TenantScope,
+  userId: string,
+): Promise<{ revokedCount: number }> {
+  const res = await authPool.query<{ id: string }>(
+    `UPDATE mcp_api_keys
+        SET revoked_at = COALESCE(revoked_at, clock_timestamp())
+      WHERE tenant_id = $1
+        AND legal_entity_id = $2
+        AND created_by_user_id = $3
+        AND revoked_at IS NULL
+      RETURNING id`,
+    [scope.tenantId, scope.legalEntityId, userId],
+  );
+  return { revokedCount: res.rowCount ?? 0 };
+}
+
+/**
  * Verifies a plaintext `ctk_...` MCP API key by SHA-256 hash lookup,
  * enforcing non-revoked, non-expired, and read-only/draft scope invariants.
  */

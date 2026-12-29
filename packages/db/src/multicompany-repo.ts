@@ -592,46 +592,53 @@ export async function evaluateUserEntityInvitation(
          WHERE inv.tenant_id = $1
            AND inv.legal_entity_id = $2
            AND inv.invitee_user_id = $3
-         ORDER BY inv.recorded_at DESC
-         LIMIT 1`,
+         ORDER BY inv.recorded_at DESC`,
         [scope.tenantId, scope.legalEntityId, input.userId],
       );
 
-      const row = invRes.rows[0];
-      if (!row) return null;
+      if (invRes.rows.length === 0) return null;
 
-      const invitation = mapInvitationRow(row);
       const authoritativeEntityRut = await resolveAuthoritativeEntityRutInTx(client, scope);
-      const evaluation = evaluateEntityInvitationAccess(
-        {
-          id: invitation.id,
-          firmId: invitation.firmId,
-          firmName: invitation.firmName,
-          tenantId: invitation.tenantId,
-          legalEntityId: invitation.legalEntityId,
-          entityRut: invitation.entityRut,
-          inviteeUserId: invitation.inviteeUserId,
-          inviteeEmail: invitation.inviteeEmail,
-          role: invitation.role,
-          capabilities: invitation.capabilities,
-          allowedMobileFields: invitation.allowedMobileFields,
-          status: invitation.status,
-          validFrom: invitation.validFrom,
-          validUntil: invitation.validUntil,
-          recordedAt: invitation.recordedAt,
-        },
-        {
-          tenantId: scope.tenantId,
-          legalEntityId: scope.legalEntityId,
-          authoritativeEntityRut,
-          ...(input.claimedEntityRut ? { claimedEntityRut: input.claimedEntityRut } : {}),
-          userId: input.userId,
-          requiredCapability: input.requiredCapability,
-        },
-        evaluatedAt,
-      );
+      const evaluated = invRes.rows.map((row) => {
+        const invitation = mapInvitationRow(row);
+        const evaluation = evaluateEntityInvitationAccess(
+          {
+            id: invitation.id,
+            firmId: invitation.firmId,
+            firmName: invitation.firmName,
+            tenantId: invitation.tenantId,
+            legalEntityId: invitation.legalEntityId,
+            entityRut: invitation.entityRut,
+            inviteeUserId: invitation.inviteeUserId,
+            inviteeEmail: invitation.inviteeEmail,
+            role: invitation.role,
+            capabilities: invitation.capabilities,
+            allowedMobileFields: invitation.allowedMobileFields,
+            status: invitation.status,
+            validFrom: invitation.validFrom,
+            validUntil: invitation.validUntil,
+            recordedAt: invitation.recordedAt,
+          },
+          {
+            tenantId: scope.tenantId,
+            legalEntityId: scope.legalEntityId,
+            authoritativeEntityRut,
+            ...(input.claimedEntityRut ? { claimedEntityRut: input.claimedEntityRut } : {}),
+            userId: input.userId,
+            requiredCapability: input.requiredCapability,
+          },
+          evaluatedAt,
+        );
+        return { invitation, evaluation, evaluatedAt };
+      });
 
-      return { invitation, evaluation, evaluatedAt };
+      // Prefer a currently valid allowed invitation (e.g. when a user was invited by
+      // two firms and only one firm's invitation was removed); otherwise prefer any
+      // active invitation (to surface capability blockers accurately), then latest terminal.
+      const allowedMatch = evaluated.find((e) => e.evaluation.allowed);
+      if (allowedMatch) return allowedMatch;
+      const activeMatch = evaluated.find((e) => e.invitation.status === 'active');
+      return activeMatch ?? evaluated[0]!;
     },
     { readOnly: true },
   );

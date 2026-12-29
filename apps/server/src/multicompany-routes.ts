@@ -20,9 +20,11 @@ import {
   type MobileUrgency,
 } from '@cotejo/core';
 import {
+  computeEntityRevisionFromItems,
   createEntityInvitation,
   createRoutineTemplate,
   deleteTenantMembership,
+  evaluateLoadedReadiness,
   evaluateUserEntityInvitation,
   getEntityProfile,
   getLatestEntitySyncHeartbeat,
@@ -30,13 +32,17 @@ import {
   listEntityInvitations,
   listRoutineTemplates,
   listUserMemberships,
+  loadApprovalPreview,
+  loadReadinessFactsInTx,
   loadSemaforo,
   recordEntitySyncHeartbeat,
   recordExternalNoticeDispatch,
   replicateRoutineTemplateToEntity,
   revokeEntityInvitation,
+  revokeUserMcpApiKeysForScope,
   upsertTenantMembership,
   verifyUserMembership,
+  withTenantTx,
   type SemaforoItem,
   type SourceCoverageSummary,
   type TenantScope,
@@ -119,6 +125,8 @@ const ExternalNoticePreviewBodySchema = z
 const MobileSummaryQuerySchema = z.object({
   sort: MulticompanySortModeSchema.default('urgency'),
   previousRevisionId: z.string().min(4).max(128).optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
 });
 
 function toEntityInvitationRole(raw: string | undefined): EntityInvitationRole {
@@ -491,8 +499,13 @@ export function registerMulticompanyRoutes(
       }
     }
 
-    const [semaforo, entity, heartbeat] = await Promise.all([
-      loadSemaforo(pool, session.scope, { limit: 500 }),
+    const [loaded, entity, heartbeat] = await Promise.all([
+      withTenantTx(
+        pool,
+        session.scope,
+        (client) => loadReadinessFactsInTx(client, session.scope),
+        { isolationLevel: 'REPEATABLE READ', readOnly: true },
+      ),
       getEntityProfile(pool, session.scope),
       getLatestEntitySyncHeartbeat(pool, session.scope),
     ]);
@@ -501,27 +514,36 @@ export function registerMulticompanyRoutes(
       return c.json({ error: 'ENTITY_RUT_NOT_REGISTERED' }, 409);
     }
 
-    const coverage = mapSourceCoverage(semaforo.coverage, semaforo.evaluatedAt);
+    const allSemaforoItems = evaluateLoadedReadiness(loaded);
+    const coverage = mapSourceCoverage(loaded.coverage, loaded.evaluatedAt);
     const deviceState = heartbeat?.deviceState ?? 'connector_off_files_only';
     const lastSyncAt = latestSyncFromCoverage(
-      semaforo.coverage,
+      loaded.coverage,
       heartbeat?.lastSyncAt ?? null,
     );
 
-    const pendingItems = semaforo.items
+    const pendingItems = allSemaforoItems
       .filter((item) => item.readiness.light !== 'gris')
-      .map((item) => mapSemaforoItemToMobilePending(item, semaforo.evaluatedAt));
+      .map((item) => mapSemaforoItemToMobilePending(item, loaded.evaluatedAt));
 
     const previousRevisionId = parsedQuery.data.previousRevisionId ?? null;
-    const currentRevisionId = semaforo.reviewRevision.entityRevisionId;
+    const currentRevisionId = computeEntityRevisionFromItems({
+      scope: session.scope,
+      entityRut: entity.rut,
+      items: allSemaforoItems,
+    });
     const changedCount =
       previousRevisionId && previousRevisionId !== currentRevisionId
         ? pendingItems.filter((i) => i.light === 'rojo' || i.isStale).length || 1
         : 0;
 
+    // Build whole-entity totals and deterministic sort over ALL pending obligations
+    // BEFORE applying explicit limit/offset pagination (zero silent 500-row truncation).
     const summary = buildAuthorizedMobileSummary({
-      evaluatedAt: semaforo.evaluatedAt,
+      evaluatedAt: loaded.evaluatedAt,
       sortMode: parsedQuery.data.sort,
+      limit: parsedQuery.data.limit,
+      offset: parsedQuery.data.offset,
       tenantId: session.scope.tenantId,
       legalEntityId: session.scope.legalEntityId,
       legalName: entity.legalName,
@@ -539,6 +561,38 @@ export function registerMulticompanyRoutes(
       changedCount,
       items: pendingItems,
     });
+
+    // For approvers with non-stale evidence, bind each displayed `por_aprobar` item's
+    // confirmationCircuit to its exact per-obligation approval preview revision (#12)
+    // rather than the whole-entity Semáforo revision.
+    const canApprove = summary.entityScope.capabilities.includes('approve');
+    if (canApprove && !summary.syncStatus.isStale) {
+      const enrichedItems = await Promise.all(
+        summary.items.map(async (item) => {
+          if (item.statusCode !== 'por_aprobar' || !item.obligationId || item.isExpired) {
+            return item;
+          }
+          const preview = await loadApprovalPreview(pool, session.scope, {
+            obligationId: item.obligationId,
+          });
+          if (!preview) {
+            return item;
+          }
+          return {
+            ...item,
+            confirmationCircuit: {
+              ...item.confirmationCircuit,
+              canConfirm: preview.approvable,
+              requiredRevisionId: preview.revisionId,
+              blockedReason: preview.approvable
+                ? null
+                : preview.blockers[0] ?? 'APPROVAL_PREVIEW_BLOCKED',
+            },
+          };
+        }),
+      );
+      return c.json({ ...summary, items: enrichedItems });
+    }
 
     return c.json(summary);
   });
@@ -582,17 +636,33 @@ export function registerMulticompanyRoutes(
       });
 
       if (authPool) {
-        const userExists = await authPool.query<{ id: string }>(
-          `SELECT id FROM "user" WHERE id = $1 LIMIT 1`,
-          [body.data.inviteeUserId],
-        );
-        if (userExists.rows[0]) {
-          await upsertTenantMembership(authPool, {
-            userId: body.data.inviteeUserId,
-            tenantId: session.scope.tenantId,
-            legalEntityId: session.scope.legalEntityId,
-            role: body.data.role,
-          });
+        try {
+          const userExists = await authPool.query<{ id: string }>(
+            `SELECT id FROM "user" WHERE id = $1 LIMIT 1`,
+            [body.data.inviteeUserId],
+          );
+          if (userExists.rows[0]) {
+            await upsertTenantMembership(authPool, {
+              userId: body.data.inviteeUserId,
+              tenantId: session.scope.tenantId,
+              legalEntityId: session.scope.legalEntityId,
+              role: body.data.role,
+            });
+          }
+        } catch (authErr) {
+          // Compensate in append-only ledger so no orphaned active invitation survives
+          // if the least-privilege auth_runtime pool fails after app_runtime committed.
+          try {
+            await revokeEntityInvitation(pool, session.scope, {
+              invitationId: invitation.id,
+              actorId: session.actorId,
+              reasonCode: 'MEMBERSHIP_SYNC_FAILED_COMPENSATION',
+              mode: 'revoked',
+            });
+          } catch {
+            // Never mask the root auth_runtime failure
+          }
+          throw authErr;
         }
       }
 
@@ -626,6 +696,7 @@ export function registerMulticompanyRoutes(
         });
 
         let membershipRemoved = false;
+        let mcpKeysRevoked = 0;
         if (authPool) {
           const remaining = await listEntityInvitations(pool, session.scope, {
             inviteeUserId: result.invitation.inviteeUserId,
@@ -638,6 +709,12 @@ export function registerMulticompanyRoutes(
               session.scope,
             );
             membershipRemoved = removed.removed;
+            const revokedKeys = await revokeUserMcpApiKeysForScope(
+              authPool,
+              session.scope,
+              result.invitation.inviteeUserId,
+            );
+            mcpKeysRevoked = revokedKeys.revokedCount;
           }
         }
 
@@ -648,7 +725,10 @@ export function registerMulticompanyRoutes(
           webBaseUrl,
         });
 
-        return c.json({ ...result, membershipRemoved, externalNotice: notice }, 200);
+        return c.json(
+          { ...result, membershipRemoved, mcpKeysRevoked, externalNotice: notice },
+          200,
+        );
       } catch (err) {
         const mapped = mapMulticompanyError(err);
         return c.json(mapped.body, mapped.status);
@@ -686,13 +766,26 @@ export function registerMulticompanyRoutes(
     }
 
     let membershipRemoved = false;
+    let mcpKeysRevoked = 0;
     if (authPool) {
-      const removed = await deleteTenantMembership(
-        authPool,
-        body.data.targetUserId,
-        session.scope,
-      );
-      membershipRemoved = removed.removed;
+      const remaining = await listEntityInvitations(pool, session.scope, {
+        inviteeUserId: body.data.targetUserId,
+      });
+      const hasOtherActive = remaining.some((inv) => inv.status === 'active');
+      if (!hasOtherActive) {
+        const removed = await deleteTenantMembership(
+          authPool,
+          body.data.targetUserId,
+          session.scope,
+        );
+        membershipRemoved = removed.removed;
+        const revokedKeys = await revokeUserMcpApiKeysForScope(
+          authPool,
+          session.scope,
+          body.data.targetUserId,
+        );
+        mcpKeysRevoked = revokedKeys.revokedCount;
+      }
     }
 
     const { notice } = await recordExternalNoticeDispatch(pool, session.scope, {
@@ -707,6 +800,7 @@ export function registerMulticompanyRoutes(
       targetUserId: body.data.targetUserId,
       revokedInvitationIds: revokedIds,
       membershipRemoved,
+      mcpKeysRevoked,
       auditPreservedForEntityOwners: true,
       externalNotice: notice,
     });

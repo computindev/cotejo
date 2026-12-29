@@ -25,6 +25,7 @@ import {
   FINANCIAL_MUTATION_ROLES,
   parseJsonBody,
   requireRoles,
+  sessionHasCapability,
   type CotejoHono,
   type SessionContext,
 } from './http.js';
@@ -382,7 +383,9 @@ export function registerApprovalRoutes(app: CotejoHono, options: ApprovalRoutesO
 
     return c.json({
       binding: false,
-      canConfirm: (FINANCIAL_MUTATION_ROLES as readonly string[]).includes(session.role ?? ''),
+      canConfirm:
+        (FINANCIAL_MUTATION_ROLES as readonly string[]).includes(session.role ?? '') &&
+        sessionHasCapability(session, 'approve'),
       ...preview,
       ...(draftPayload
         ? {

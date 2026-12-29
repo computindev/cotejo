@@ -1,12 +1,27 @@
 import type { Hono, MiddlewareHandler } from 'hono';
+import type { EntityAccessCapability } from '@cotejo/core';
 import type { TenantScope } from '@cotejo/db';
 
 export interface SessionContext {
   actorId: string;
   userId?: string;
   role?: string;
+  /**
+   * When present (caller is operating under an entity invitation), restricts
+   * operations to the invitation's effective capabilities even if the underlying
+   * membership role has broader permissions.
+   */
+  capabilities?: readonly EntityAccessCapability[];
   scopes?: Array<'mcp:read' | 'mcp:draft'>;
   scope: TenantScope;
+}
+
+export function sessionHasCapability(
+  session: SessionContext | undefined,
+  capability: EntityAccessCapability,
+): boolean {
+  if (!session?.capabilities) return true;
+  return session.capabilities.includes(capability);
 }
 
 export type CotejoHono = Hono<{ Variables: { session: SessionContext } }>;
@@ -56,16 +71,35 @@ export function decisionFailure(err: unknown): {
   return { status: 400, body: { error: 'DECISION_FAILED', detail } };
 }
 
+function requiredCapabilityForRoles(
+  allowed: ReadonlySet<string>,
+): EntityAccessCapability {
+  if (allowed.has('document_contributor')) return 'contribute_documents';
+  if (allowed.has('analyst')) return 'review';
+  return 'approve';
+}
+
 export function requireRoles(
   allowedRoles: readonly string[],
 ): MiddlewareHandler<{ Variables: { session: SessionContext } }> {
   const allowed = new Set(allowedRoles);
+  const requiredCapability = requiredCapabilityForRoles(allowed);
   return async (c, next) => {
     const session = c.get('session');
     const currentRole = session?.role ?? 'unknown';
     if (!allowed.has(currentRole)) {
       return c.json(
         { error: 'FORBIDDEN_ROLE', requiredRoles: [...allowedRoles], currentRole },
+        403,
+      );
+    }
+    if (session?.capabilities && !session.capabilities.includes(requiredCapability)) {
+      return c.json(
+        {
+          error: 'CAPABILITY_NOT_GRANTED',
+          requiredCapability,
+          grantedCapabilities: [...session.capabilities],
+        },
         403,
       );
     }

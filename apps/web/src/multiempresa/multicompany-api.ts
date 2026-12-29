@@ -60,7 +60,8 @@ export const AuthorizedMobilePendingItemSchema = z.object({
   confirmationCircuit: z.object({
     canConfirm: z.boolean(),
     requiresLocalStepUp: z.literal(true),
-    requiredRevisionId: z.string(),
+    requiredRevisionId: z.string().nullable(),
+    previewEndpoint: z.literal('/api/approvals/preview'),
     confirmationEndpoint: z.literal('/api/approvals/confirm'),
     stepUpEndpoint: z.literal('/api/approvals/step-up'),
     blockedReason: z.string().nullable(),
@@ -105,6 +106,13 @@ export const AuthorizedMobileSummarySchema = z.object({
     blockedClp: z.number().nullable(),
     uncertainClp: z.number().nullable(),
     verifiedReadyClp: z.number().nullable(),
+  }),
+  pagination: z.object({
+    limit: z.number(),
+    offset: z.number(),
+    totalPendingCount: z.number(),
+    returnedCount: z.number(),
+    hasMore: z.boolean(),
   }),
   items: z.array(AuthorizedMobilePendingItemSchema),
 });
@@ -286,6 +294,19 @@ export function revokeEntityInvitationApi(input: {
   );
 }
 
+export function previewLocalApprovalApi(input: { obligationId: string }) {
+  return postJson(
+    '/api/approvals/preview',
+    { obligationId: input.obligationId },
+    z.object({
+      canConfirm: z.boolean(),
+      approvable: z.boolean(),
+      revisionId: z.string(),
+      blockers: z.array(z.string()),
+    }),
+  );
+}
+
 export function issueLocalStepUpApi(input: {
   revisionId: string;
   reauthProof: string;
@@ -298,11 +319,9 @@ export function issueLocalStepUpApi(input: {
       reauthProof: input.reauthProof,
     },
     z.object({
-      challenge: z.object({
-        id: z.string(),
-        revisionId: z.string(),
-        expiresAt: z.string(),
-      }),
+      challengeId: z.string(),
+      revisionId: z.string(),
+      expiresAt: z.string(),
     }),
   );
 }

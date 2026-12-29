@@ -144,11 +144,15 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
   const password = 'CotejoMcPassword2026!';
   const suffix = crypto.randomBytes(4).toString('hex');
   const owner1Email = `owner1-${suffix}@estudio-norte.test`;
+  const verifier1Email = `verifier1-${suffix}@estudio-norte.test`;
+  const restrictedCtrlEmail = `ctrl-ro-${suffix}@estudio-norte.test`;
   const reviewer1Email = `rev1-${suffix}@estudio-norte.test`;
   const contributor1Email = `contrib1-${suffix}@estudio-norte.test`;
   const viewer2Email = `viewer2-${suffix}@estudio-sur.test`;
 
   let owner1Id = '';
+  let verifier1Id = '';
+  let restrictedCtrlId = '';
   let reviewer1Id = '';
   let contributor1Id = '';
   let viewer2Id = '';
@@ -311,6 +315,10 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
   it('enforces role separation, active-entity confusion guards (API & MCP), zero-data template replication, zero-leakage external notices, and immediate mid-review revocation', async () => {
     const owner1 = await signUpAndSignIn(owner1Email, 'Dueño Lago Uno');
     owner1Id = owner1.userId;
+    const verifier1 = await signUpAndSignIn(verifier1Email, 'Contralor Verificador Uno');
+    verifier1Id = verifier1.userId;
+    const restrictedCtrl = await signUpAndSignIn(restrictedCtrlEmail, 'Controller Solo Lectura');
+    restrictedCtrlId = restrictedCtrl.userId;
     const reviewer1 = await signUpAndSignIn(reviewer1Email, 'Revisora Estudio Norte');
     reviewer1Id = reviewer1.userId;
     const contributor1 = await signUpAndSignIn(contributor1Email, 'Aportante Estudio Norte');
@@ -318,12 +326,18 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     const viewer2 = await signUpAndSignIn(viewer2Email, 'Lectura Estudio Sur');
     viewer2Id = viewer2.userId;
 
-    // Assign Owner 1 to Entity 1 & Entity 2; Viewer 2 to Entity 3 (Firm 2)
+    // Assign Owner 1 & independent Verifier 1 to Entity 1; Owner 1 to Entity 2; Viewer 2 to Entity 3 (Firm 2)
     await upsertTenantMembership(authPool, {
       userId: owner1Id,
       tenantId: tenantFirm1,
       legalEntityId: entity1,
       role: 'owner',
+    });
+    await upsertTenantMembership(authPool, {
+      userId: verifier1Id,
+      tenantId: tenantFirm1,
+      legalEntityId: entity1,
+      role: 'controller',
     });
     await upsertTenantMembership(authPool, {
       userId: owner1Id,
@@ -398,6 +412,21 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     });
     expect(invContrib1E1.status).toBe(201);
 
+    // Regression #1 (P1): Invite a `controller` with restricted `capabilities: ['read']` ONLY.
+    // Must NEVER bypass capability restrictions on uploads, drafts, invitations, decisions, step-up, or MCP drafts!
+    const invRestrictedCtrl = await owner1.agent.req('POST', '/api/multicompany/invitations', {
+      firmId: 'firm-norte',
+      firmName: 'Estudio Contable Norte',
+      inviteeUserId: restrictedCtrlId,
+      inviteeEmail: restrictedCtrlEmail,
+      role: 'controller',
+      capabilities: ['read'],
+      allowedMobileFields: ['status', 'urgency', 'responsible', 'validity', 'coverage', 'last_sync'],
+      validFrom,
+      validUntil,
+    });
+    expect(invRestrictedCtrl.status).toBe(201);
+
     // Separately invite Reviewer 1 to Entity 2
     expect(
       (await owner1.agent.req('POST', '/api/session/active-entity', scope2)).status,
@@ -418,6 +447,68 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     expect(
       (await owner1.agent.req('POST', '/api/session/active-entity', scope1)).status,
     ).toBe(200);
+
+    // Regression #1 (P1): `controller` invited with `capabilities: ['read']` can read,
+    // but is blocked with `403 CAPABILITY_NOT_GRANTED` across ALL mutating operations and has `mcp:draft` stripped.
+    expect((await restrictedCtrl.agent.req('GET', '/api/multicompany/mobile-summary')).status).toBe(
+      200,
+    );
+    const ctrlUpload = await restrictedCtrl.agent.req('POST', '/api/uploads/preview', {
+      filename: 'blocked.csv',
+      contentBase64: Buffer.from('x', 'utf8').toString('base64'),
+    });
+    expect(ctrlUpload.status).toBe(403);
+    expect(ctrlUpload.json.error).toBe('CAPABILITY_NOT_GRANTED');
+
+    const ctrlDraft = await restrictedCtrl.agent.req('POST', '/api/drafts', {
+      obligationId: obl1ReadyId,
+      expectedAssessmentId: obl1ReadyAssessId,
+      proposedAction: 'approve_for_payment',
+      rationale: 'No debe poder crear borrador',
+    });
+    expect(ctrlDraft.status).toBe(403);
+    expect(ctrlDraft.json.error).toBe('CAPABILITY_NOT_GRANTED');
+
+    const ctrlInvite = await restrictedCtrl.agent.req('POST', '/api/multicompany/invitations', {
+      firmId: 'firm-norte',
+      firmName: 'Estudio Contable Norte',
+      inviteeUserId: viewer2Id,
+      inviteeEmail: viewer2Email,
+      role: 'viewer',
+      validFrom,
+      validUntil,
+    });
+    expect(ctrlInvite.status).toBe(403);
+    expect(ctrlInvite.json.error).toBe('CAPABILITY_NOT_GRANTED');
+
+    const ctrlDecision = await restrictedCtrl.agent.req('POST', '/api/decisions', {
+      obligationId: obl1ReadyId,
+      expectedAssessmentId: obl1ReadyAssessId,
+      action: 'hold_payment',
+      idempotencyKey: `ctrl-ro-forbid-${suffix}`,
+      rationale: 'No debe poder decidir',
+    });
+    expect(ctrlDecision.status).toBe(403);
+    expect(ctrlDecision.json.error).toBe('CAPABILITY_NOT_GRANTED');
+
+    const ctrlPreview = await restrictedCtrl.agent.req('POST', '/api/approvals/preview', {
+      obligationId: obl1ReadyId,
+    });
+    expect(ctrlPreview.status).toBe(200);
+    expect(ctrlPreview.json.canConfirm).toBe(false);
+
+    const ctrlMcpTools = await restrictedCtrl.agent.req(
+      'POST',
+      '/mcp',
+      { jsonrpc: '2.0', id: 99, method: 'tools/list', params: {} },
+      { accept: 'application/json, text/event-stream' },
+    );
+    expect(ctrlMcpTools.status).toBe(200);
+    const ctrlToolNames = (
+      (ctrlMcpTools.json.result as { tools: Array<{ name: string }> }).tools
+    ).map((t) => t.name);
+    expect(ctrlToolNames).not.toContain('propose_decision_draft');
+    expect(ctrlToolNames).toHaveLength(11);
 
     // -----------------------------------------------------------------------
     // 1. Role separation verification (viewer vs document_contributor vs analyst vs owner)
@@ -615,7 +706,7 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     expect(mcpMatchPayload.items.map((i) => i.folio)).toEqual(['9102']);
 
     // -----------------------------------------------------------------------
-    // 3. Sorting, device_offline, stale status, and zero-leakage external notice
+    // 3. Sorting, pagination totals, #12 approval revision binding, device_offline & external notice
     // -----------------------------------------------------------------------
     const summaryUrgency = await reviewer1.agent.req(
       'GET',
@@ -625,13 +716,127 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     const urgencyFolios = (summaryUrgency.json.items as Array<{ folio: string }>).map((i) => i.folio);
     expect(urgencyFolios).toEqual(['9102', '9101']);
 
+    // Regression #3 (P2): pagination slices items AFTER computing whole-entity totals over ALL items
+    const paged0 = await reviewer1.agent.req(
+      'GET',
+      '/api/multicompany/mobile-summary?sort=urgency&limit=1&offset=0',
+    );
+    expect(paged0.status).toBe(200);
+    expect((paged0.json.items as Array<{ folio: string }>).map((i) => i.folio)).toEqual(['9102']);
+    expect(paged0.json.totals).toMatchObject({
+      totalPendingCount: 2,
+      blockedClp: 2_890_000,
+      verifiedReadyClp: 1_450_000,
+    });
+    expect(paged0.json.pagination).toEqual({
+      limit: 1,
+      offset: 0,
+      totalPendingCount: 2,
+      returnedCount: 1,
+      hasMore: true,
+    });
+
+    const paged1 = await reviewer1.agent.req(
+      'GET',
+      '/api/multicompany/mobile-summary?sort=urgency&limit=1&offset=1',
+    );
+    expect(paged1.status).toBe(200);
+    expect((paged1.json.items as Array<{ folio: string }>).map((i) => i.folio)).toEqual(['9101']);
+    expect(paged1.json.totals).toMatchObject({
+      totalPendingCount: 2,
+      blockedClp: 2_890_000,
+      verifiedReadyClp: 1_450_000,
+    });
+    expect(paged1.json.pagination).toEqual({
+      limit: 1,
+      offset: 1,
+      totalPendingCount: 2,
+      returnedCount: 1,
+      hasMore: false,
+    });
+
+    // Regression #2 (P2): mobile confirmationCircuit binds step-up challenges to the exact per-obligation
+    // approval preview revision (#12), NOT the whole-entity Semáforo revision!
+    const regPayee = await owner1.agent.req('POST', '/api/payees', {
+      issuerRut: supplierRut,
+      legalName: 'Proveedor Limpio Uno SpA',
+      provenanceSource: 'supplier_onboarding',
+      provenanceRef: `onboard-${suffix}`,
+    });
+    expect(regPayee.status).toBe(201);
+    const payeeId = (regPayee.json as { payeeId: string }).payeeId;
+
+    const propAcc = await owner1.agent.req('POST', `/api/payees/${payeeId}/accounts`, {
+      bankCode: '001',
+      accountType: 'checking',
+      accountNumber: '001234567890',
+      provenanceSource: 'bank_confirmation',
+      provenanceRef: `cert-${suffix}`,
+    });
+    expect(propAcc.status).toBe(201);
+    const accountId = (propAcc.json as { account: { accountId: string } }).account.accountId;
+
+    // Independent verifier verifies the payee account (dual-control #12)
+    expect(
+      (await verifier1.agent.req('POST', '/api/session/active-entity', scope1)).status,
+    ).toBe(200);
+    const verAcc = await verifier1.agent.req(
+      'POST',
+      `/api/payees/${payeeId}/accounts/${accountId}/verify`,
+      {
+        verificationChannel: 'known_callback',
+        verificationRef: `cb-${suffix}`,
+        validUntil: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+      },
+    );
+    expect(verAcc.status).toBe(200);
+
+    const ownerSummaryOnline = await owner1.agent.req('GET', '/api/multicompany/mobile-summary');
+    expect(ownerSummaryOnline.status).toBe(200);
+    const entityRevision = (
+      ownerSummaryOnline.json.changesSinceLastReview as { currentRevisionId: string }
+    ).currentRevisionId;
+    const mobile9101 = (
+      ownerSummaryOnline.json.items as Array<{
+        folio: string;
+        confirmationCircuit: {
+          canConfirm: boolean;
+          requiredRevisionId: string | null;
+          previewEndpoint: string;
+        };
+      }>
+    ).find((i) => i.folio === '9101')!;
+    expect(mobile9101.confirmationCircuit.canConfirm).toBe(true);
+    expect(mobile9101.confirmationCircuit.previewEndpoint).toBe('/api/approvals/preview');
+    expect(mobile9101.confirmationCircuit.requiredRevisionId).toBeTruthy();
+    expect(mobile9101.confirmationCircuit.requiredRevisionId).not.toBe(entityRevision);
+
+    // Step-up issued against mobile9101.confirmationCircuit.requiredRevisionId authorizes /api/approvals/confirm!
+    const stepUpRes = await owner1.agent.req('POST', '/api/approvals/step-up', {
+      revisionId: mobile9101.confirmationCircuit.requiredRevisionId,
+      authMethod: 'reauth_password',
+      reauthProof: password,
+    });
+    expect(stepUpRes.status).toBe(201);
+    const challengeId = (stepUpRes.json as { challengeId: string }).challengeId;
+
+    const confirmRes = await owner1.agent.req('POST', '/api/approvals/confirm', {
+      obligationId: obl1ReadyId,
+      expectedAssessmentId: obl1ReadyAssessId,
+      expectedRevisionId: mobile9101.confirmationCircuit.requiredRevisionId,
+      stepUpChallengeId: challengeId,
+      idempotencyKey: `mobile-confirm-9101-${suffix}`,
+      rationale: 'Aprobación local vinculada a la revisión exacta desde el resumen móvil',
+    });
+    expect(confirmRes.status).toBe(201);
+
     const summaryResp = await reviewer1.agent.req(
       'GET',
       '/api/multicompany/mobile-summary?sort=responsible',
     );
     expect(summaryResp.status).toBe(200);
     const respFolios = (summaryResp.json.items as Array<{ folio: string }>).map((i) => i.folio);
-    expect(respFolios).toEqual(['9101', '9102']);
+    expect(respFolios).toEqual(['9102', '9101']);
 
     // Report device_offline heartbeat -> mobile summary surfaces equipo apagado & blocks confirmation
     expect(
@@ -744,6 +949,22 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     ).toBe(200);
     expect((await reviewer1.agent.req('GET', '/api/multicompany/mobile-summary')).status).toBe(200);
 
+    // Regression #4 (P2): create a Bearer MCP key for Reviewer 1 on Entity 1,
+    // verify bearer access to /api/receipt-keys works BEFORE revocation and fails closed AFTER revocation!
+    const rev1McpKey = await createMcpApiKey(authPool, {
+      tenantId: tenantFirm1,
+      legalEntityId: entity1,
+      createdByUserId: reviewer1Id,
+      label: `rev1-receipt-key-${suffix}`,
+      scopes: ['mcp:read'],
+    });
+    const receiptBeforeRevoke = await app.request('http://localhost:4100/api/receipt-keys', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${rev1McpKey.rawKey}` },
+    });
+    // Auth passed and reached receipt route (503 because test app has no Ed25519 keyring configured)
+    expect(receiptBeforeRevoke.status).toBe(503);
+
     // Owner 1 revokes Reviewer 1's invitation on Entity 1 mid-review
     const revoked = await owner1.agent.req(
       'POST',
@@ -752,6 +973,32 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     );
     expect(revoked.status).toBe(200);
     expect(revoked.json.membershipRemoved).toBe(true);
+    expect(revoked.json.mcpKeysRevoked).toBe(1);
+
+    // Bearer receipt request with Reviewer 1's revoked key fails closed immediately
+    const receiptAfterRevoke = await app.request('http://localhost:4100/api/receipt-keys', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${rev1McpKey.rawKey}` },
+    });
+    expect(receiptAfterRevoke.status).toBe(401);
+
+    // Even if a Bearer key itself is NOT revoked in mcp_api_keys (e.g. invitation expired without key revocation),
+    // verifyActiveEntityGuard inside isBearerReadReceiptEndpoint STILL rejects it with 403 INVITATION_REVOKED!
+    const unrevokedKeyAfterInviteRevoked = await createMcpApiKey(authPool, {
+      tenantId: tenantFirm1,
+      legalEntityId: entity1,
+      createdByUserId: reviewer1Id,
+      label: `rev1-post-key-${suffix}`,
+      scopes: ['mcp:read'],
+    });
+    const receiptBlockedByGuard = await app.request('http://localhost:4100/api/receipt-keys', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${unrevokedKeyAfterInviteRevoked.rawKey}` },
+    });
+    expect(receiptBlockedByGuard.status).toBe(403);
+    expect(((await receiptBlockedByGuard.json()) as { error: string }).error).toBe(
+      'INVITATION_REVOKED',
+    );
 
     // Reviewer 1's VERY NEXT requests on Entity 1 fail closed immediately with ZERO data!
     for (const blockedPath of [
@@ -804,6 +1051,45 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     ).toBe(true);
     expect((await owner1.agent.req('GET', `/api/obligations/${obl1CededId}/audit`)).status).toBe(
       200,
+    );
+
+    // Regression (PR Lens #2): entities/remove with a specific firmId preserves membership when
+    // another firm still holds an active invitation for the same user on Entity 1, and removes
+    // membership once the last active invitation is removed!
+    const dualFirmAlpha = await owner1.agent.req('POST', '/api/multicompany/invitations', {
+      firmId: 'firm-alpha',
+      firmName: 'Estudio Alpha',
+      inviteeUserId: contributor1Id,
+      inviteeEmail: contributor1Email,
+      role: 'document_contributor',
+      capabilities: ['read', 'contribute_documents'],
+      validFrom,
+      validUntil,
+    });
+    expect(dualFirmAlpha.status).toBe(201);
+
+    const removeAlphaOnly = await owner1.agent.req('POST', '/api/multicompany/entities/remove', {
+      targetUserId: contributor1Id,
+      firmId: 'firm-alpha',
+      reasonCode: 'REMOVE_ALPHA_KEEP_NORTE',
+    });
+    expect(removeAlphaOnly.status).toBe(200);
+    // contributor1 still holds active invitation from 'firm-norte', so membership MUST stay!
+    expect(removeAlphaOnly.json.membershipRemoved).toBe(false);
+    expect((await contributor1.agent.req('GET', '/api/multicompany/mobile-summary')).status).toBe(
+      200,
+    );
+
+    // Removing the remaining firm ('firm-norte') removes membership immediately!
+    const removeNorte = await owner1.agent.req('POST', '/api/multicompany/entities/remove', {
+      targetUserId: contributor1Id,
+      firmId: 'firm-norte',
+      reasonCode: 'REMOVE_LAST_FIRM',
+    });
+    expect(removeNorte.status).toBe(200);
+    expect(removeNorte.json.membershipRemoved).toBe(true);
+    expect((await contributor1.agent.req('GET', '/api/multicompany/mobile-summary')).status).toBe(
+      403,
     );
   });
 });

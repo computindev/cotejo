@@ -476,6 +476,8 @@ export const MobilePendingItemInputSchema = z
     nextStep: z.string().min(1),
     canConfirmInCurrentState: z.boolean(),
     confirmationBlockedReason: z.string().nullable(),
+    /** Per-obligation approval revision from `loadApprovalPreview` (never whole-entity Semáforo revision). */
+    approvalRevisionId: z.string().min(1).nullable().optional(),
   })
   .strict();
 export type MobilePendingItemInput = z.infer<typeof MobilePendingItemInputSchema>;
@@ -502,7 +504,8 @@ export const AuthorizedMobilePendingItemSchema = z
       .object({
         canConfirm: z.boolean(),
         requiresLocalStepUp: z.literal(true),
-        requiredRevisionId: z.string().min(1),
+        requiredRevisionId: z.string().min(1).nullable(),
+        previewEndpoint: z.literal('/api/approvals/preview'),
         confirmationEndpoint: z.literal('/api/approvals/confirm'),
         stepUpEndpoint: z.literal('/api/approvals/step-up'),
         blockedReason: z.string().nullable(),
@@ -627,6 +630,15 @@ export const AuthorizedMobileSummarySchema = z
         verifiedReadyClp: z.number().int().nonnegative().nullable(),
       })
       .strict(),
+    pagination: z
+      .object({
+        limit: z.number().int().positive(),
+        offset: z.number().int().nonnegative(),
+        totalPendingCount: z.number().int().nonnegative(),
+        returnedCount: z.number().int().nonnegative(),
+        hasMore: z.boolean(),
+      })
+      .strict(),
     items: z.array(AuthorizedMobilePendingItemSchema),
   })
   .strict();
@@ -635,6 +647,8 @@ export type AuthorizedMobileSummary = z.infer<typeof AuthorizedMobileSummarySche
 export interface BuildAuthorizedMobileSummaryInput {
   readonly evaluatedAt: Date;
   readonly sortMode: MulticompanySortMode;
+  readonly limit?: number;
+  readonly offset?: number;
   readonly tenantId: string;
   readonly legalEntityId: string;
   readonly legalName: string;
@@ -706,6 +720,7 @@ export function buildAuthorizedMobileSummary(
     }
 
     let blockedReason: string | null = item.confirmationBlockedReason;
+    const approvalRevisionId = item.approvalRevisionId ?? null;
     if (!canApproveByRole) {
       blockedReason = 'ROLE_CANNOT_APPROVE';
     } else if (effectiveStale || item.isExpired) {
@@ -713,9 +728,15 @@ export function buildAuthorizedMobileSummary(
         input.deviceState === 'device_offline'
           ? 'DEVICE_OFFLINE_OR_STALE_EVIDENCE'
           : 'EVIDENCE_STALE_OR_EXPIRED';
+    } else if (item.canConfirmInCurrentState && !approvalRevisionId) {
+      blockedReason = 'APPROVAL_PREVIEW_REQUIRED';
     }
     const canConfirm =
-      canApproveByRole && item.canConfirmInCurrentState && !effectiveStale && !item.isExpired;
+      canApproveByRole &&
+      item.canConfirmInCurrentState &&
+      approvalRevisionId !== null &&
+      !effectiveStale &&
+      !item.isExpired;
 
     const itemRef = `item-${String(idx + 1).padStart(3, '0')}-${item.obligationId.slice(0, 8)}`;
 
@@ -739,7 +760,8 @@ export function buildAuthorizedMobileSummary(
       confirmationCircuit: {
         canConfirm,
         requiresLocalStepUp: true,
-        requiredRevisionId: input.currentRevisionId,
+        requiredRevisionId: approvalRevisionId,
+        previewEndpoint: '/api/approvals/preview',
         confirmationEndpoint: '/api/approvals/confirm',
         stepUpEndpoint: '/api/approvals/step-up',
         blockedReason: canConfirm ? null : blockedReason ?? 'CONFIRMATION_NOT_READY',
@@ -748,6 +770,11 @@ export function buildAuthorizedMobileSummary(
   });
 
   const orderedItems = sortMulticompanyPendingItems(projectedItems, input.sortMode);
+  const totalPendingCount = orderedItems.length;
+  const offset = Math.max(0, input.offset ?? 0);
+  const limit = Math.max(1, input.limit ?? Math.max(1, totalPendingCount));
+  const pagedItems = orderedItems.slice(offset, offset + limit);
+  const hasMore = offset + pagedItems.length < totalPendingCount;
   const changedCount = input.changedCount ?? 0;
   const hasChanges =
     Boolean(input.previousRevisionId && input.previousRevisionId !== input.currentRevisionId) ||
@@ -789,13 +816,20 @@ export function buildAuthorizedMobileSummary(
     },
     totals: {
       amountsRedacted: !canSeeAmounts,
-      totalPendingCount: orderedItems.length,
+      totalPendingCount,
       criticalCount,
       blockedClp: canSeeAmounts ? blockedClp : null,
       uncertainClp: canSeeAmounts ? uncertainClp : null,
       verifiedReadyClp: canSeeAmounts ? (isEntityStale ? 0 : verifiedReadyClp) : null,
     },
-    items: orderedItems,
+    pagination: {
+      limit,
+      offset,
+      totalPendingCount,
+      returnedCount: pagedItems.length,
+      hasMore,
+    },
+    items: pagedItems,
   });
 }
 

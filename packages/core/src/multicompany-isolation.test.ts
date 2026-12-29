@@ -307,6 +307,7 @@ describe('Issue #22 core: pending sorting, authorized mobile summary & zero-leak
       nextStep: 'Confirmar con validación local de versión exacta.',
       canConfirmInCurrentState: true,
       confirmationBlockedReason: null,
+      approvalRevisionId: 'rev_' + '1'.repeat(64),
     },
     {
       obligationId: '44444444-4444-4444-8444-444444444402',
@@ -411,8 +412,65 @@ describe('Issue #22 core: pending sorting, authorized mobile summary & zero-leak
       expect(item.confirmationCircuit.canConfirm).toBe(false);
       expect(item.confirmationCircuit.blockedReason).toBe('ROLE_CANNOT_APPROVE');
       expect(item.confirmationCircuit.requiresLocalStepUp).toBe(true);
-      expect(item.confirmationCircuit.requiredRevisionId).toBe(revId);
+      expect(item.confirmationCircuit.previewEndpoint).toBe('/api/approvals/preview');
+      expect(item.confirmationCircuit.requiredRevisionId).not.toBe(revId);
     }
+
+    // Whole-entity revision must never satisfy per-obligation approval binding when approvalRevisionId is absent
+    const missingPreviewCfo = buildAuthorizedMobileSummary({
+      evaluatedAt: NOW,
+      sortMode: 'urgency',
+      tenantId: TENANT_A,
+      legalEntityId: ENTITY_A1,
+      legalName: 'Taller del Lago SpA',
+      entityRut: '77410001-6',
+      activeRole: 'cfo',
+      capabilities: ['read', 'contribute_documents', 'review', 'approve'],
+      allowedMobileFields: [...FULL_AUTHORIZED_MOBILE_FIELDS],
+      lastSyncAt: new Date('2026-12-28T14:20:00.000Z'),
+      deviceState: 'online',
+      coverage: FRESH_COVERAGE,
+      currentRevisionId: revId,
+      items: [{ ...sampleItems[0]!, approvalRevisionId: null }],
+    });
+    expect(missingPreviewCfo.items[0]!.confirmationCircuit.canConfirm).toBe(false);
+    expect(missingPreviewCfo.items[0]!.confirmationCircuit.requiredRevisionId).toBeNull();
+    expect(missingPreviewCfo.items[0]!.confirmationCircuit.blockedReason).toBe(
+      'APPROVAL_PREVIEW_REQUIRED',
+    );
+
+    // Pagination computes whole-entity totals over ALL items before slicing offset..offset+limit
+    const pagedSummary = buildAuthorizedMobileSummary({
+      evaluatedAt: NOW,
+      sortMode: 'urgency',
+      limit: 1,
+      offset: 0,
+      tenantId: TENANT_A,
+      legalEntityId: ENTITY_A1,
+      legalName: 'Taller del Lago SpA',
+      entityRut: '77410001-6',
+      activeRole: 'cfo',
+      capabilities: ['read', 'contribute_documents', 'review', 'approve'],
+      allowedMobileFields: [...FULL_AUTHORIZED_MOBILE_FIELDS],
+      lastSyncAt: new Date('2026-12-28T14:20:00.000Z'),
+      deviceState: 'online',
+      coverage: FRESH_COVERAGE,
+      currentRevisionId: revId,
+      items: sampleItems,
+    });
+    expect(pagedSummary.totals.totalPendingCount).toBe(3);
+    expect(pagedSummary.totals.blockedClp).toBe(1_250_000);
+    expect(pagedSummary.totals.uncertainClp).toBe(540_000);
+    expect(pagedSummary.totals.verifiedReadyClp).toBe(1_500_000);
+    expect(pagedSummary.pagination).toEqual({
+      limit: 1,
+      offset: 0,
+      totalPendingCount: 3,
+      returnedCount: 1,
+      hasMore: true,
+    });
+    expect(pagedSummary.items).toHaveLength(1);
+    expect(pagedSummary.items[0]!.folio).toBe('8041');
 
     // Device offline marks entity stale, zeroes verifiedReadyClp, and blocks confirmation even for CFO
     const offlineCfoSummary = buildAuthorizedMobileSummary({

@@ -18,6 +18,7 @@ import {
   normalizeCanonicalRutForComparison,
   RuleDefinitionSchema,
   RuleModeSchema,
+  type EntityAccessCapability,
 } from '@cotejo/core';
 import {
   assignUnmatchedBankOutflow,
@@ -290,7 +291,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     session: SessionContext,
     req: Request,
   ): Promise<
-    | { ok: true }
+    | { ok: true; effectiveCapabilities?: readonly EntityAccessCapability[] }
     | { ok: false; status: 403 | 409; body: Record<string, unknown> }
   > {
     const expectedEntityHeader = req.headers.get('x-cotejo-expected-entity')?.trim();
@@ -332,18 +333,24 @@ export function createCotejoApp(options: CreateServerOptions) {
         userId: session.userId,
         requiredCapability: 'read',
       });
-      if (invCheck && !invCheck.evaluation.allowed) {
-        const isExpired =
-          invCheck.evaluation.blockers.includes('INVITATION_EXPIRED') &&
-          !invCheck.evaluation.blockers.includes('INVITATION_REVOKED') &&
-          !invCheck.evaluation.blockers.includes('INVITATION_REMOVED');
+      if (invCheck) {
+        if (!invCheck.evaluation.allowed) {
+          const isExpired =
+            invCheck.evaluation.blockers.includes('INVITATION_EXPIRED') &&
+            !invCheck.evaluation.blockers.includes('INVITATION_REVOKED') &&
+            !invCheck.evaluation.blockers.includes('INVITATION_REMOVED');
+          return {
+            ok: false,
+            status: 403,
+            body: {
+              error: isExpired ? 'INVITATION_EXPIRED' : 'INVITATION_REVOKED',
+              blockers: invCheck.evaluation.blockers,
+            },
+          };
+        }
         return {
-          ok: false,
-          status: 403,
-          body: {
-            error: isExpired ? 'INVITATION_EXPIRED' : 'INVITATION_REVOKED',
-            blockers: invCheck.evaluation.blockers,
-          },
+          ok: true,
+          effectiveCapabilities: invCheck.evaluation.effectiveCapabilities,
         };
       }
     }
@@ -432,9 +439,19 @@ export function createCotejoApp(options: CreateServerOptions) {
       if (!scopes.includes('mcp:read')) {
         return c.json({ error: 'INSUFFICIENT_SCOPE' }, 403);
       }
-      c.set('session', {
+      const normalizedBearerSession: SessionContext = {
         ...bearerSession,
         role: bearerSession.role ?? 'viewer',
+      };
+      const bearerGuard = await verifyActiveEntityGuard(normalizedBearerSession, c.req.raw);
+      if (!bearerGuard.ok) {
+        return c.json(bearerGuard.body, bearerGuard.status);
+      }
+      c.set('session', {
+        ...normalizedBearerSession,
+        ...(bearerGuard.effectiveCapabilities
+          ? { capabilities: bearerGuard.effectiveCapabilities }
+          : {}),
       });
       await next();
       return;
@@ -453,7 +470,10 @@ export function createCotejoApp(options: CreateServerOptions) {
       if (!guard.ok) {
         return c.json(guard.body, guard.status);
       }
-      c.set('session', normalizedSession);
+      c.set('session', {
+        ...normalizedSession,
+        ...(guard.effectiveCapabilities ? { capabilities: guard.effectiveCapabilities } : {}),
+      });
       await next();
       return;
     }
@@ -484,7 +504,10 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json(guard.body, guard.status);
     }
 
-    c.set('session', humanSession);
+    c.set('session', {
+      ...humanSession,
+      ...(guard.effectiveCapabilities ? { capabilities: guard.effectiveCapabilities } : {}),
+    });
     await next();
   });
 
@@ -1472,7 +1495,12 @@ export function createCotejoApp(options: CreateServerOptions) {
       return c.json(mcpGuard.body, mcpGuard.status);
     }
 
-    const mcpScopes: McpApiKeyScope[] = session.scopes ?? ['mcp:read', 'mcp:draft'];
+    const baseMcpScopes: McpApiKeyScope[] = session.scopes ?? ['mcp:read', 'mcp:draft'];
+    // Enforce invitation capability ceiling on MCP: without `review` capability, strip `mcp:draft`.
+    const mcpScopes: McpApiKeyScope[] =
+      mcpGuard.effectiveCapabilities && !mcpGuard.effectiveCapabilities.includes('review')
+        ? baseMcpScopes.filter((s) => s !== 'mcp:draft')
+        : baseMcpScopes;
 
     const mcpServer = createCotejoMcpServer({
       pool,

@@ -9,6 +9,7 @@ import {
   fetchRoutineTemplates,
   issueLocalStepUpApi,
   previewExternalNoticeApi,
+  previewLocalApprovalApi,
   replicateRoutineTemplateApi,
   revokeEntityInvitationApi,
   type ExternalNotice,
@@ -62,6 +63,7 @@ export function MulticompanyPanel({
   const [lastNotice, setLastNotice] = useState<ExternalNotice | null>(null);
   const [stepUpPassword, setStepUpPassword] = useState('');
   const [stepUpTargetItemRef, setStepUpTargetItemRef] = useState<string | null>(null);
+  const [stepUpResolvedRevisionId, setStepUpResolvedRevisionId] = useState<string | null>(null);
   const [stepUpVerifiedId, setStepUpVerifiedId] = useState<string | null>(null);
 
   const portfolioQuery = useQuery({
@@ -144,10 +146,19 @@ export function MulticompanyPanel({
   });
 
   const stepUpMutation = useMutation({
-    mutationFn: (args: { revisionId: string; reauthProof: string }) =>
-      issueLocalStepUpApi(args),
+    mutationFn: async (args: { obligationId: string; reauthProof: string }) => {
+      const preview = await previewLocalApprovalApi({ obligationId: args.obligationId });
+      if (!preview.canConfirm || !preview.approvable) {
+        throw new Error(preview.blockers[0] ?? 'APPROVAL_PREVIEW_BLOCKED');
+      }
+      setStepUpResolvedRevisionId(preview.revisionId);
+      return issueLocalStepUpApi({
+        revisionId: preview.revisionId,
+        reauthProof: args.reauthProof,
+      });
+    },
     onSuccess: (res) => {
-      setStepUpVerifiedId(res.challenge.id);
+      setStepUpVerifiedId(res.challengeId);
       setStepUpPassword('');
     },
   });
@@ -342,8 +353,14 @@ export function MulticompanyPanel({
             <div className="mc-section-head">
               <div>
                 <h2 className="section-title">
-                  Pendientes de {summary.entityScope.legalName} ({summary.items.length})
+                  Pendientes de {summary.entityScope.legalName} ({summary.totals.totalPendingCount})
                 </h2>
+                {summary.pagination.hasMore && (
+                  <p className="muted-text">
+                    Mostrando {summary.pagination.returnedCount} de{' '}
+                    {summary.pagination.totalPendingCount} pendientes ordenados.
+                  </p>
+                )}
                 <p className="muted-text">
                   {summary.totals.amountsRedacted
                     ? 'Detalle acotado por tu invitación: montos, proveedor y folio permanecen ocultos.'
@@ -427,12 +444,15 @@ export function MulticompanyPanel({
                           Ver auditoría
                         </button>
                       )}
-                      {item.confirmationCircuit.canConfirm ? (
+                      {item.confirmationCircuit.canConfirm && item.obligationId ? (
                         <button
                           type="button"
                           className="btn btn-sm btn-success"
                           onClick={() => {
                             setStepUpTargetItemRef(item.itemRef);
+                            setStepUpResolvedRevisionId(
+                              item.confirmationCircuit.requiredRevisionId,
+                            );
                             setStepUpVerifiedId(null);
                           }}
                         >
@@ -445,20 +465,22 @@ export function MulticompanyPanel({
                       )}
                     </div>
 
-                    {stepUpTargetItemRef === item.itemRef && (
+                    {stepUpTargetItemRef === item.itemRef && item.obligationId && (
                       <form
                         className="mc-stepup-box"
                         onSubmit={(e) => {
                           e.preventDefault();
                           stepUpMutation.mutate({
-                            revisionId: item.confirmationCircuit.requiredRevisionId,
+                            obligationId: item.obligationId!,
                             reauthProof: stepUpPassword,
                           });
                         }}
                       >
                         <p className="muted-text mono">
-                          Circuito local #12 · Versión exacta:{' '}
-                          {item.confirmationCircuit.requiredRevisionId}
+                          Circuito local #12 · Revisión de aprobación:{' '}
+                          {stepUpResolvedRevisionId ??
+                            item.confirmationCircuit.requiredRevisionId ??
+                            'se resolverá desde /api/approvals/preview'}
                         </p>
                         <label className="field">
                           <span className="field-label">

@@ -21,6 +21,7 @@
     "build:server": "node scripts/build-server.mjs",
     "build:self-hosted": "pnpm build:web && pnpm build:server",
     "build:limited-sync": "node scripts/build-limited-sync.mjs",
+    "verify:drills": "node scripts/verify-all-drills.mjs",
     "verify:profiles": "node scripts/verify-profiles.mjs",
     "verify:oss-package": "node scripts/verify-oss-package.mjs",
     "verify:catalog": "node scripts/verify-capability-catalog.mjs",

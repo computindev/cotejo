@@ -10,7 +10,61 @@ permissions:
   contents: read
 
 jobs:
-  verify:
+  static-and-unit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify Architectural Boundaries
+        run: pnpm verify:boundaries
+
+      - name: Formal Verification (tla-ts)
+        run: pnpm test:tla
+
+      - name: Strict Typecheck
+        run: pnpm typecheck
+
+      - name: Unit & Property Tests (BDD + fast-check)
+        run: pnpm test
+
+  offline-verifiers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Web UI
+        run: pnpm build:web
+
+      - name: Build Production Server Bundle
+        run: pnpm build:server
+
+      - name: Run Offline Verifiers (OSS Package, Catalog, RPETC, Omitted Revenue 13w & auto-discovered)
+        run: pnpm verify:drills --offline
+
+      - name: Compare self-hosted and limited-sync artifacts
+        run: pnpm build:limited-sync && pnpm verify:profiles
+
+  db-and-integration:
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -40,39 +94,6 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Verify Architectural Boundaries
-        run: pnpm verify:boundaries
-
-      - name: Formal Verification (tla-ts)
-        run: pnpm test:tla
-
-      - name: Strict Typecheck
-        run: pnpm typecheck
-
-      - name: Unit & Property Tests (BDD + fast-check)
-        run: pnpm test
-
-      - name: Build Web UI
-        run: pnpm build:web
-
-      - name: Build Production Server Bundle
-        run: pnpm build:server
-
-      - name: Verify OSS Package Allowlist, SBOM, Provenance & Test Registry Rehearsal
-        run: pnpm verify:oss-package
-
-      - name: Verify Capability Catalog (Offline, Zero-Credentials & Governance)
-        run: pnpm verify:catalog
-
-      - name: Verify RPETC Homologation Gate, Parallel Observation & Pause/Fallback (Offline)
-        run: pnpm verify:rpetc-homologation
-
-      - name: Verify Omitted Revenue & 13-Week Cash-Flow (Offline, Zero-Model)
-        run: pnpm verify:omitted-revenue-13w
-
-      - name: Compare self-hosted and limited-sync artifacts
-        run: pnpm build:limited-sync && pnpm verify:profiles
-
       - name: Apply PostgreSQL 17 Migrations (Idempotent)
         run: pnpm db:migrate
 
@@ -82,20 +103,118 @@ jobs:
       - name: End-to-End Server, CSRF & Streamable HTTP MCP Test
         run: pnpm test:e2e
 
+  playwright-e2e:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_dev_only
+          POSTGRES_DB: cotejo_dev
+        ports:
+          - 5439:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d cotejo_dev"
+          --health-interval=2s
+          --health-timeout=3s
+          --health-retries=15
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Web UI (Single-Origin SPA)
+        run: pnpm build:web
+
+      - name: Apply PostgreSQL 17 Migrations (Idempotent)
+        run: pnpm db:migrate
+
       - name: Seed Local Demo Data for Browser E2E
         run: pnpm dev:seed
 
+      - name: Resolve Playwright version from pnpm-lock.yaml
+        id: playwright-version
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const lock = fs.readFileSync('pnpm-lock.yaml', 'utf8');
+            const m = lock.match(/'@playwright\\/test':\\s*\\n\\s*specifier:[^\\n]*\\n\\s*version:\\s*([^\\s(]+)/);
+            if (!m) throw new Error('Could not resolve @playwright/test version in pnpm-lock.yaml');
+            console.log('version=' + m[1]);
+          " >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium browser
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
+
       - name: Install Playwright Chromium Browser
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: pnpm exec playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium OS Dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: pnpm exec playwright install-deps chromium
 
       - name: Real-Browser Playwright E2E Suite (Single-Origin Server)
         run: pnpm test:browser
 
-      - name: Clean Offline Autonomous Cycle, Crash Recovery & Incident Drill
-        run: pnpm verify:autonomous-exit
+  db-drills-and-profiles:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres_dev_only
+          POSTGRES_DB: cotejo_dev
+        ports:
+          - 5439:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d cotejo_dev"
+          --health-interval=2s
+          --health-timeout=3s
+          --health-retries=15
 
-      - name: Two-Isolated-Installations Portable Restore & Sync-Disabled Exit Verification
-        run: pnpm verify:portability
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Web UI
+        run: pnpm build:web
+
+      - name: Build Production Server Bundle
+        run: pnpm build:server
+
+      - name: Build Limited-Sync Artifact
+        run: pnpm build:limited-sync
+
+      - name: Apply PostgreSQL 17 Migrations (Idempotent)
+        run: pnpm db:migrate
+
+      - name: Clean Offline Autonomous Cycle, Crash Recovery, Incident & Portability Drills
+        run: pnpm verify:drills --db
 
       # Last step: only this job's disposable PostgreSQL service.
       - name: Verify startup and effective SQL privileges of both distributions
@@ -154,3 +273,41 @@ jobs:
 
           # Clean empty DB starts limited-sync on loopback only, while self-hosted starts on cotejo_dev.
           node scripts/verify-profile-start.mjs
+
+  verify:
+    runs-on: ubuntu-latest
+    needs:
+      - static-and-unit
+      - offline-verifiers
+      - db-and-integration
+      - playwright-e2e
+      - db-drills-and-profiles
+    if: always()
+    steps:
+      - name: Check all upstream CI jobs succeeded
+        env:
+          STATIC_AND_UNIT: ${{ needs.static-and-unit.result }}
+          OFFLINE_VERIFIERS: ${{ needs.offline-verifiers.result }}
+          DB_AND_INTEGRATION: ${{ needs.db-and-integration.result }}
+          PLAYWRIGHT_E2E: ${{ needs.playwright-e2e.result }}
+          DB_DRILLS_AND_PROFILES: ${{ needs.db-drills-and-profiles.result }}
+        run: |
+          failed=0
+          for pair in \
+            "static-and-unit:${STATIC_AND_UNIT}" \
+            "offline-verifiers:${OFFLINE_VERIFIERS}" \
+            "db-and-integration:${DB_AND_INTEGRATION}" \
+            "playwright-e2e:${PLAYWRIGHT_E2E}" \
+            "db-drills-and-profiles:${DB_DRILLS_AND_PROFILES}"; do
+            name="${pair%%:*}"
+            result="${pair#*:}"
+            echo "Job ${name}: ${result}"
+            if [ "${result}" != "success" ]; then
+              failed=1
+            fi
+          done
+          if [ "${failed}" -ne 0 ]; then
+            echo "ERROR: One or more upstream CI jobs did not succeed." >&2
+            exit 1
+          fi
+          echo "All upstream CI jobs succeeded."

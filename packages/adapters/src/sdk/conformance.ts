@@ -22,7 +22,6 @@ import {
   CASHFLOW_DELAY_7D_TEMPLATE_V1,
   activateTemplateOnSyntheticData,
   evaluateDeclarativeCashflowTemplate,
-  validateDeclarativeTemplate,
   type CashflowDelayEvaluationInput,
   type CashflowDelayEvaluationResult,
   type DeclarativeTemplate,
@@ -451,8 +450,8 @@ export function runDualIntegratorConformance(
     !crossEntityAttempt.ok && crossEntityAttempt.code === 'CROSS_ENTITY_ISOLATION_VIOLATION';
   const crossEntityRejectCode = crossEntityAttempt.ok ? null : crossEntityAttempt.code;
 
-  // 4. Template parity across both ERPs + synthetic-first activation check
-  const prodWithoutSynthetic = sourceIntegrator.evaluateTemplate({
+  // 4. Template parity across both ERPs + synthetic-first activation check on BOTH drivers
+  const srcProdWithoutSynthetic = sourceIntegrator.evaluateTemplate({
     authorization: sourceAuthorization,
     tenantId: controlRequest.obligation.tenantId,
     legalEntityId: controlRequest.obligation.legalEntityId,
@@ -460,8 +459,19 @@ export function runDualIntegratorConformance(
     evaluationInput: { ...cashflowInput, datasetKind: 'production' },
     evaluatedAt,
   });
+  const dstProdWithoutSynthetic = destinationIntegrator.evaluateTemplate({
+    authorization: destinationAuthorization,
+    tenantId: controlRequest.obligation.tenantId,
+    legalEntityId: controlRequest.obligation.legalEntityId,
+    template: CASHFLOW_DELAY_7D_TEMPLATE_V1,
+    evaluationInput: { ...cashflowInput, datasetKind: 'production' },
+    evaluatedAt,
+  });
   const syntheticFirstActivationEnforced =
-    !prodWithoutSynthetic.ok && prodWithoutSynthetic.code === 'SYNTHETIC_ACTIVATION_REQUIRED';
+    !srcProdWithoutSynthetic.ok &&
+    srcProdWithoutSynthetic.code === 'SYNTHETIC_ACTIVATION_REQUIRED' &&
+    !dstProdWithoutSynthetic.ok &&
+    dstProdWithoutSynthetic.code === 'SYNTHETIC_ACTIVATION_REQUIRED';
 
   const syntheticActivation = activateTemplateOnSyntheticData(
     CASHFLOW_DELAY_7D_TEMPLATE_V1,
@@ -500,12 +510,32 @@ export function runDualIntegratorConformance(
     srcReceipt.mayAuthorizePayment === false &&
     dstReceipt.mayAuthorizePayment === false;
 
-  // 6. Safety guards: arbitrary code in template & binding actions in SDK
-  const codeAttempt = validateDeclarativeTemplate({
+  // 6. Safety guards: exercise BOTH integrator drivers directly against an arbitrary-code template
+  const arbitraryCodeTemplate: DeclarativeTemplate = {
     ...CASHFLOW_DELAY_7D_TEMPLATE_V1,
     description: '() => process.exit(1)',
+  };
+  const srcCodeAttempt = sourceIntegrator.evaluateTemplate({
+    authorization: sourceAuthorization,
+    tenantId: controlRequest.obligation.tenantId,
+    legalEntityId: controlRequest.obligation.legalEntityId,
+    template: arbitraryCodeTemplate,
+    evaluationInput: { ...cashflowInput, datasetKind: 'synthetic' },
+    evaluatedAt,
   });
-  const arbitraryCodeRejected = !codeAttempt.ok && codeAttempt.code === 'ARBITRARY_CODE_FORBIDDEN';
+  const dstCodeAttempt = destinationIntegrator.evaluateTemplate({
+    authorization: destinationAuthorization,
+    tenantId: controlRequest.obligation.tenantId,
+    legalEntityId: controlRequest.obligation.legalEntityId,
+    template: arbitraryCodeTemplate,
+    evaluationInput: { ...cashflowInput, datasetKind: 'synthetic' },
+    evaluatedAt,
+  });
+  const arbitraryCodeRejected =
+    !srcCodeAttempt.ok &&
+    srcCodeAttempt.code === 'ARBITRARY_CODE_FORBIDDEN' &&
+    !dstCodeAttempt.ok &&
+    dstCodeAttempt.code === 'ARBITRARY_CODE_FORBIDDEN';
 
   const bindingSdkActionsBlocked =
     !assertSdkOperationAllowed('approve_for_payment').allowed &&

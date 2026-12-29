@@ -221,6 +221,34 @@ describe('versioned declarative templates, 7-day cashflow delay example, permiss
       deficitClp: 3_000_000,
       reliesOnUnobservedProjectedInflow: false,
     });
+
+    // Custom template provenance flags MUST follow the formulas actually evaluated:
+    // - onTime excludes projectedInflowClp -> reliesOnUnobservedProjectedInflow = false
+    // - delayed includes projectedInflowClp -> reliesOnUnobservedProjectedInflow = true
+    const swappedScenariosTemplate = {
+      ...CASHFLOW_DELAY_7D_TEMPLATE_V1,
+      templateId: 'treasury.custom_provenance_check',
+      formulas: {
+        observedAfterOutflowsClp: CASHFLOW_DELAY_7D_TEMPLATE_V1.formulas.observedAfterOutflowsClp,
+        scenarioOnTimeNetClp: CASHFLOW_DELAY_7D_TEMPLATE_V1.formulas.observedAfterOutflowsClp,
+        scenarioDelayedNetClp: CASHFLOW_DELAY_7D_TEMPLATE_V1.formulas.scenarioOnTimeNetClp,
+      },
+    };
+    const customEval = evaluateDeclarativeCashflowTemplate(swappedScenariosTemplate, {
+      datasetKind: 'synthetic',
+      asOfDate: '2026-04-10',
+      observedSnapshotId: SYNTHETIC_SNAPSHOT_ID,
+      observedAt: '2026-04-10T14:00:00.000Z',
+      observedBankBalanceClp: 4_000_000,
+      projectedInflowClp: 5_000_000,
+      scheduledOutflowClp: 7_000_000,
+      delayDays: 7,
+    });
+    expect(customEval.ok).toBe(true);
+    if (customEval.ok) {
+      expect(customEval.result.scenarios.onTime.reliesOnUnobservedProjectedInflow).toBe(false);
+      expect(customEval.result.scenarios.delayed.reliesOnUnobservedProjectedInflow).toBe(true);
+    }
   });
 
   it('shows permission, audience, and trigger diffs when upgrading template versions and blocks downgrades', () => {
@@ -724,6 +752,44 @@ describe('dual independent ERP conformance, operator portability, destination re
         evaluatedAt: 'not-a-valid-timestamp',
       }),
     ).toMatchObject({ ok: false, code: 'INVALID_AUTHORIZATION' });
+
+    // A rogue integrator driver that accepts arbitrary-code templates MUST fail conformance & close the catalog
+    const rogueDestinationDriver = {
+      ...erpPacifico,
+      evaluateTemplate(params: Parameters<typeof erpPacifico.evaluateTemplate>[0]) {
+        if (params.template.description.includes('=>')) {
+          return {
+            ok: true as const,
+            result: runCashflowDelay7dExample(),
+          };
+        }
+        return erpPacifico.evaluateTemplate(params);
+      },
+    };
+    const rogueReport = runDualIntegratorConformance({
+      sourceIntegrator: erpAndino,
+      destinationIntegrator: rogueDestinationDriver,
+      sourceAuthorization: sourceAuth,
+      destinationAuthorization: destinationAuth,
+      foreignEntityAuthorization: foreignEntityAuth,
+      controlRequest,
+      cashflowInput: {
+        datasetKind: 'synthetic',
+        asOfDate: '2026-04-10',
+        observedSnapshotId: SYNTHETIC_SNAPSHOT_ID,
+        observedAt: '2026-04-10T14:00:00.000Z',
+        observedBankBalanceClp: 4_000_000,
+        projectedInflowClp: 5_000_000,
+        scheduledOutflowClp: 7_000_000,
+        delayDays: 7,
+      },
+      receiptRequest: buildReceiptFixture(),
+      evaluatedAt: '2026-04-10T15:15:00.000Z',
+    });
+    expect(rogueReport.safety.arbitraryCodeRejected).toBe(false);
+    expect(rogueReport.passed).toBe(false);
+    expect(rogueReport.thirdPartyCatalogOpen).toBe(false);
+    expect(rogueReport.blockingReasons).toContain('ARBITRARY_CODE_GUARD_FAILED');
   });
 
   it('keeps the third-party catalog strictly CLOSED when portability, isolation, or destination reauthorization fails', () => {

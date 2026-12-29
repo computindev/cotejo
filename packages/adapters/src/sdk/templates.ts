@@ -518,6 +518,7 @@ export interface CashflowDelayEvaluationResult {
 function evalFormulaExpr(
   expr: DeclarativeFormulaExpr,
   env: Readonly<Record<string, number>>,
+  usedInputs: Set<string>,
   depth = 0,
 ): number {
   if (depth > 16) throw new Error('FORMULA_DEPTH_EXCEEDED');
@@ -527,6 +528,7 @@ function evalFormulaExpr(
       if (typeof val !== 'number' || !Number.isSafeInteger(val)) {
         throw new Error(`MISSING_NUMERIC_INPUT:${expr.name}`);
       }
+      usedInputs.add(expr.name);
       return val;
     }
     case 'literal_clp':
@@ -534,22 +536,24 @@ function evalFormulaExpr(
     case 'add': {
       let sum = 0;
       for (const item of expr.operands) {
-        sum += evalFormulaExpr(item, env, depth + 1);
+        sum += evalFormulaExpr(item, env, usedInputs, depth + 1);
         if (!Number.isSafeInteger(sum)) throw new Error('ARITHMETIC_OVERFLOW');
       }
       return sum;
     }
     case 'subtract': {
       const diff =
-        evalFormulaExpr(expr.left, env, depth + 1) - evalFormulaExpr(expr.right, env, depth + 1);
+        evalFormulaExpr(expr.left, env, usedInputs, depth + 1) -
+        evalFormulaExpr(expr.right, env, usedInputs, depth + 1);
       if (!Number.isSafeInteger(diff)) throw new Error('ARITHMETIC_OVERFLOW');
       return diff;
     }
     case 'if_delay_exceeds_zero': {
       const delayVal = env[expr.delayInputName] ?? 0;
+      usedInputs.add(expr.delayInputName);
       return delayVal > 0
-        ? evalFormulaExpr(expr.whenDelayed, env, depth + 1)
-        : evalFormulaExpr(expr.whenOnTime, env, depth + 1);
+        ? evalFormulaExpr(expr.whenDelayed, env, usedInputs, depth + 1)
+        : evalFormulaExpr(expr.whenOnTime, env, usedInputs, depth + 1);
     }
   }
 }
@@ -728,13 +732,24 @@ export function evaluateDeclarativeCashflowTemplate(
     numericEnv[key] = runtimeValuesByName[key];
   }
 
+  const usedObservedInputs = new Set<string>();
+  const usedOnTimeInputs = new Set<string>();
+  const usedDelayedInputs = new Set<string>();
   let observedAfterOutflowsClp: number;
   let onTimeNetClp: number;
   let delayedNetClp: number;
   try {
-    observedAfterOutflowsClp = evalFormulaExpr(tpl.formulas.observedAfterOutflowsClp, numericEnv);
-    onTimeNetClp = evalFormulaExpr(tpl.formulas.scenarioOnTimeNetClp, numericEnv);
-    delayedNetClp = evalFormulaExpr(tpl.formulas.scenarioDelayedNetClp, numericEnv);
+    observedAfterOutflowsClp = evalFormulaExpr(
+      tpl.formulas.observedAfterOutflowsClp,
+      numericEnv,
+      usedObservedInputs,
+    );
+    onTimeNetClp = evalFormulaExpr(tpl.formulas.scenarioOnTimeNetClp, numericEnv, usedOnTimeInputs);
+    delayedNetClp = evalFormulaExpr(
+      tpl.formulas.scenarioDelayedNetClp,
+      numericEnv,
+      usedDelayedInputs,
+    );
   } catch (err) {
     const reason = err instanceof Error ? err.message : 'FORMULA_EVALUATION_ERROR';
     return {
@@ -743,6 +758,18 @@ export function evaluateDeclarativeCashflowTemplate(
       message: 'Declarative formula evaluation failed safely',
     };
   }
+
+  const reliesOnProjectedInflow = (usedInputs: ReadonlySet<string>): boolean => {
+    for (const name of usedInputs) {
+      const canonical = Object.prototype.hasOwnProperty.call(CANONICAL_CASHFLOW_INPUT_SPECS, name)
+        ? CANONICAL_CASHFLOW_INPUT_SPECS[name as keyof typeof CANONICAL_CASHFLOW_INPUT_SPECS]
+        : null;
+      if (canonical?.provenance === 'projected' && (numericEnv[name] ?? 0) !== 0) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const body = {
     templateId: tpl.templateId,
@@ -766,8 +793,8 @@ export function evaluateDeclarativeCashflowTemplate(
       scheduledOutflowClp: input.scheduledOutflowClp,
     },
     scenarios: {
-      onTime: toScenario(onTimeNetClp, input.projectedInflowClp > 0),
-      delayed: toScenario(delayedNetClp, false),
+      onTime: toScenario(onTimeNetClp, reliesOnProjectedInflow(usedOnTimeInputs)),
+      delayed: toScenario(delayedNetClp, reliesOnProjectedInflow(usedDelayedInputs)),
     },
   };
 

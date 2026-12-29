@@ -18,6 +18,10 @@ export const CONTROL_COPY = {
   approval: 'Aprobación',
 } as const;
 
+/** This state depends on neither the cessions files nor complete statements: the rest may be ceded or already paid. */
+const PARTIAL_PAYMENT =
+  'La cartola muestra un pago por menos del total. Cotejo no aprueba el saldo. Antes de pagar la diferencia, revisa las cartolas anteriores, porque puede haber otro pago, y confirma con el proveedor cuánto falta. Revisa también en el SII que la factura no esté cedida.';
+
 export const STATE_COPY: Record<ReadinessState, { label: string; explain: string }> = {
   lista: { label: 'Lista para pagar', explain: 'Sin cesiones informadas y aprobada.' },
   por_aprobar: { label: 'Lista para aprobar', explain: 'No tiene problemas. Falta que alguien la apruebe.' },
@@ -29,7 +33,7 @@ export const STATE_COPY: Record<ReadinessState, { label: string; explain: string
   },
   sin_verificar: { label: 'Falta verificar', explain: 'Faltan archivos de cesiones del SII. En Cargar archivos verás qué meses pedir.' },
   vence_pronto: { label: 'Verificación por vencer', explain: 'La revisión de cesiones vence en menos de 2 horas.' },
-  pago_parcial: { label: 'Pago parcial', explain: 'La cartola muestra un pago por menos del total.' },
+  pago_parcial: { label: 'Pago parcial', explain: PARTIAL_PAYMENT },
   retenida: { label: 'Retenida', explain: 'La retuvo una persona o el plazo de reclamo del SII.' },
   pagada: { label: 'Pagada', explain: 'Ya aparece pagada en la cartola.' },
   en_nomina: { label: 'En nómina', explain: 'Ya salió en una nómina. Para volver a pagarla, apruébala de nuevo.' },
@@ -74,7 +78,7 @@ const BLOCK_REASON_COPY: readonly [prefix: string, label: string][] = [
   ['ALREADY_PAID', 'Ya está pagada según la cartola.'],
   ['ALREADY_SETTLED_AT_BANK_CONFIRMED', 'Ya quedó confirmada como pagada en el banco.'],
   ['POST_EXPORT_RECONCILIATION_REQUIRED', 'La nómina anterior quedó superada y exige conciliación antes de continuar.'],
-  ['PARTIAL_PAYMENT', 'Tiene un pago parcial por cuadrar.'],
+  ['PARTIAL_PAYMENT', PARTIAL_PAYMENT],
   ['ALREADY_IN_PAYMENT_BATCH', 'Ya salió en una nómina.'],
   ['NET_PAYABLE_ZERO', 'No tiene saldo por pagar.'],
   ['UNASSESSED_RPETC_CESSION_EVIDENCE', 'Llegó una cesión nueva. No la pagues.'],

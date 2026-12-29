@@ -146,6 +146,49 @@ describe('Feature 6: Control #2 — Bank Reconciliation, Duplicate Payments & Pa
     expect([...provisional.held.keys()].sort()).toEqual(['exempt', baseObligation.id]);
   });
 
+  it('keeps an unexplained partial-allocation remainder holding pre-existing invoices unless explicitly disposed', () => {
+    const invA = { ...baseObligation, id: 'inv-a', folio: '101', amountClp: 50 };
+    const invB = { ...baseObligation, id: 'inv-b', folio: '102', amountClp: 50 };
+    const tx = makeOutflow({
+      id: 'tx-100',
+      amountClp: 100,
+      matchedObligationId: null,
+      referenceFolio: null,
+      description: 'TEF',
+    });
+
+    // Allocating $50 of $100 to invA without remainderReason leaves $50 unexplained -> must still hold invB.
+    const unexplained = findBankPaymentHolds({
+      obligations: [invA, invB],
+      asOfRecordedAt: T1,
+      bankTransactions: [tx],
+      reviews: new Map([
+        ['tx-100', { supplierRut: null, recordedAt: T1, allocations: [{ obligationId: 'inv-a', amountClp: 50 }] }],
+      ]),
+    });
+    expect(unexplained.paid.get('inv-a')).toBe(50);
+    expect(unexplained.held.get('inv-b')).toMatchObject([{ id: 'tx-100', amountClp: 50 }]);
+
+    // Once the review explicitly explains the remainder via remainderReason, pre-existing invB is released.
+    const disposed = findBankPaymentHolds({
+      obligations: [invA, invB],
+      asOfRecordedAt: T1,
+      bankTransactions: [tx],
+      reviews: new Map([
+        [
+          'tx-100',
+          {
+            supplierRut: null,
+            recordedAt: T1,
+            allocations: [{ obligationId: 'inv-a', amountClp: 50 }],
+            remainderReason: 'bank_fee',
+          },
+        ],
+      ]),
+    });
+    expect(disposed.held.has('inv-b')).toBe(false);
+  });
+
   it('holds only open balances, including a partial provisional allocation itself', () => {
     const other = { ...baseObligation, id: 'other', folio: '1043', amountClp: 500_000 };
     const tx = makeOutflow({ id: 'payment', amountClp: 4_000_000 });

@@ -227,8 +227,14 @@ export function resolveBankCoverage(input: {
   evaluatedAt: Date;
 }): BankCoverage {
   const { issuedAt, evaluatedAt } = input;
+  const evaluatedAtMs = evaluatedAt.getTime();
   const from = new Date(issuedAt.getTime() - DEFAULT_PREPAYMENT_WINDOW_DAYS * DAY_MS);
-  const snapshots = input.snapshots.filter((s) => s.source === 'bank_feed');
+  const snapshots = input.snapshots.filter(
+    (s) =>
+      s.source === 'bank_feed' &&
+      s.recordedAt.getTime() <= evaluatedAtMs &&
+      s.effectiveAt.getTime() <= evaluatedAtMs,
+  );
   if (snapshots.length === 0) return bankCoverageGap('BANK_STATEMENT_MISSING');
   const accountsOf = (s: SourceSnapshot) => (s.accountKey ?? '').split(',');
   const known = [...input.accounts, ...snapshots.flatMap((s) => (s.accountKey == null ? [] : accountsOf(s)))];

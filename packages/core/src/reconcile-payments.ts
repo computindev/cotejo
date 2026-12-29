@@ -913,7 +913,15 @@ export function findBankPaymentHolds(input: Omit<BatchMatchInput, 'bankTransacti
     paymentReviews.push(payment);
     if (remaining <= 0) continue;
     const limited = !review && rut && supplierExplains(tx, rut, cutoff, toleranceClp, payables, paid, allocation?.obligation.id);
-    const reviewedSupplier = !assigned && normalizeRutCore(review?.supplierRut);
+    const unexplainedRemainder = Boolean(
+      review &&
+      assigned > 0 &&
+      remaining > 0 &&
+      !review.remainderReason &&
+      !review.advanceRut &&
+      !review.unlistedAdvance,
+    );
+    const reviewedSupplier = (!assigned || unexplainedRemainder) ? normalizeRutCore(review?.supplierRut) : null;
     for (const { obligation, normalizedRut, normalizedFolio, outstanding, netPayableClp } of open) {
       const formerTarget = reviewedSupplier && (obligation.id === tx.matchedObligationId || review?.previousTargets?.includes(obligation.id));
       if (!review?.advanceRut && !formerTarget && obligation.issuedAt.getTime() >= cutoff) continue;
@@ -927,6 +935,8 @@ export function findBankPaymentHolds(input: Omit<BatchMatchInput, 'bankTransacti
         }
       } else if (reviewedSupplier) {
         if (normalizedRut !== reviewedSupplier && !formerTarget) continue;
+      } else if (unexplainedRemainder) {
+        if (limited && normalizedRut !== rut && !named && !sameAmount) continue;
       } else if (review) {
         if ((rut && rut !== normalizedRut) || obligation.recordedAt <= review.recordedAt || !(named || sameAmount)) continue;
         payment.reopened = true;

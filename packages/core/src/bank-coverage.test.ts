@@ -137,4 +137,40 @@ describe('resolveBankCoverage', () => {
     expect(message([statement('2026-11-01', '2026-12-27', { status: 'partial' })])).toContain('incompleta o sin confirmar');
     expect(message([statement('2026-11-01', '2026-12-20')])).toContain('del 21-12-2026 al 27-12-2026');
   });
+
+  it('ignores statements recorded or downloaded after evaluatedAt (bitemporal as-of)', () => {
+    const dec27Complete = statement('2026-11-01', '2026-12-27', {
+      accountKey: 'aa',
+      effectiveAt: new Date('2026-12-27T14:00:00Z'),
+      recordedAt: new Date('2026-12-27T14:00:00Z'),
+    });
+    const dec28Partial = statement(null, null, {
+      status: 'partial',
+      accountKey: 'bb',
+      effectiveAt: new Date('2026-12-28T10:00:00Z'),
+      recordedAt: new Date('2026-12-28T10:00:00Z'),
+    });
+    // Historical evaluation at Dec 27 must not be retroactively invalidated or see future accounts/throughMs.
+    expect(
+      resolveBankCoverage({
+        issuedAt: day('2026-12-01'),
+        snapshots: [dec27Complete, dec28Partial],
+        accounts: ['aa'],
+        evaluatedAt: NOW,
+      }),
+    ).toEqual({
+      covered: true,
+      through: '2026-12-27',
+      validUntil: new Date('2026-12-28T14:00:00Z'),
+    });
+    // Evaluating on Dec 28 sees the partial upload and reports BANK_STATEMENT_INCOMPLETE.
+    expect(
+      resolveBankCoverage({
+        issuedAt: day('2026-12-01'),
+        snapshots: [dec27Complete, dec28Partial],
+        accounts: ['aa'],
+        evaluatedAt: new Date('2026-12-28T12:00:00Z'),
+      }),
+    ).toMatchObject({ covered: false, gap: 'BANK_STATEMENT_INCOMPLETE' });
+  });
 });

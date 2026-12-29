@@ -221,6 +221,7 @@ export function MobileGuidedReviewPage({ onBackToApp }: MobileGuidedReviewPagePr
   };
 
   const loadSyntheticFile = (source: GuidedSourceFileRequirement['source']) => {
+    const label = snapshot.sources.find((s) => s.source === source)?.sourceLabel ?? source;
     setFilesState((prev) => {
       if (source === 'sii_rcv') {
         return { ...prev, rcvNovemberLoaded: true };
@@ -230,7 +231,7 @@ export function MobileGuidedReviewPage({ onBackToApp }: MobileGuidedReviewPagePr
       }
       return { ...prev, bankLateNovLoaded: true };
     });
-    setAnnouncement(`Archivo sintético cargado para ${source}. Resumen recalculado por el contrato.`);
+    setAnnouncement(`Archivo sintético cargado para ${label}. Resumen recalculado por el contrato.`);
   };
 
   return (

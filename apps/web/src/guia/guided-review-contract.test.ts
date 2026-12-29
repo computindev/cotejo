@@ -71,7 +71,10 @@ describe('Mobile guided review contract double (Issue #15)', () => {
 
     expect(expired.totals.verifiedForReviewClp).toBe(0);
     expect(expired.trustValidUntil).toBeNull();
-    expect(expired.sources.find((s) => s.source === 'sii_rpetc')?.status).toBe('expired');
+    const expiredRpetc = expired.sources.find((s) => s.source === 'sii_rpetc');
+    expect(expiredRpetc?.status).toBe('expired');
+    expect(expiredRpetc?.missingSegment).toContain('02/12 11:50 UTC');
+    expect(expiredRpetc?.validUntil).toBe('2026-12-02T11:50:00.000Z');
     expect(expired.topChangeNotice?.currentVersion).toBe('rev-2026-12-02.4');
 
     // Schema must reject any attempt to fabricate non-zero verifiedForReviewClp when RPETC is expired.

@@ -302,7 +302,7 @@ export function evaluateGuidedDemoDossier(
       missingSegment: !state.rpetcCurrentLoaded
         ? 'Archivo faltante: Cesiones RPETC deudor para tramo 01/10/2026 al 01/12/2026.'
         : effectiveExpired
-          ? 'Corte vencido el 02/12 12:00 UTC: debes subir un archivo RPETC descargado hoy.'
+          ? 'Corte vencido el 02/12 11:50 UTC: debes subir un archivo RPETC descargado hoy.'
           : null,
       lastCutoffAt: !state.rpetcCurrentLoaded
         ? null
@@ -559,8 +559,8 @@ export function evaluateGuidedDemoDossier(
             sourceLabel: effectiveExpired
               ? 'Cesiones SII (RPETC) · corte vencido'
               : 'Expediente incompleto · archivos locales',
-            cutoffAt: effectiveExpired ? '2026-12-01T11:50:00.000Z' : sources[0]!.lastCutoffAt,
-            validUntil: effectiveExpired ? '2026-12-02T11:50:00.000Z' : null,
+            cutoffAt: effectiveExpired ? rpetcCutoff : sources[0]!.lastCutoffAt,
+            validUntil: effectiveExpired ? rpetcValidUntil : null,
             isExpired: effectiveExpired,
             revisionId,
             policyVersion: 1,

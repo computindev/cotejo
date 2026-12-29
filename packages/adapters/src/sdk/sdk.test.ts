@@ -166,24 +166,31 @@ describe('open ERP SDK hygiene, strict contracts, and agent boundary exclusions'
       }),
     ).toThrow();
 
-    expect(() =>
-      buildOpenDraftProposal(
-        {
-          schemaVersion: OPEN_DRAFT_PROPOSAL_VERSION,
-          tenantId: SYNTHETIC_TENANT_ID,
-          legalEntityId: SYNTHETIC_ENTITY_ID,
-          obligationId: SYNTHETIC_OBLIGATION_ID,
-          expectedAssessmentId: '55555555-5555-4555-8555-555555555555',
-          proposedAction: 'approve_for_payment',
-          rationale: 'Attempt insecure HTTP redirect',
-          agentLabel: 'erp-example-agent',
-          reviewBaseUrl: 'http://untrusted.example.com',
-          issuedAt: '2026-04-10T15:05:00.000Z',
-          ttlSeconds: 900,
-        },
-        { draftSigningSecret: SYNTHETIC_DRAFT_SIGNING_SECRET },
-      ),
-    ).toThrow();
+    // Lookalike loopback hostnames (http://127.0.0.1.evil.com) and non-HTTPS hosts MUST be rejected
+    for (const badBaseUrl of [
+      'http://untrusted.example.com',
+      'http://127.0.0.1.evil.com',
+      'http://user:pass@127.0.0.1:4100',
+    ]) {
+      expect(() =>
+        buildOpenDraftProposal(
+          {
+            schemaVersion: OPEN_DRAFT_PROPOSAL_VERSION,
+            tenantId: SYNTHETIC_TENANT_ID,
+            legalEntityId: SYNTHETIC_ENTITY_ID,
+            obligationId: SYNTHETIC_OBLIGATION_ID,
+            expectedAssessmentId: '55555555-5555-4555-8555-555555555555',
+            proposedAction: 'approve_for_payment',
+            rationale: 'Attempt insecure or lookalike host redirect',
+            agentLabel: 'erp-example-agent',
+            reviewBaseUrl: badBaseUrl,
+            issuedAt: '2026-04-10T15:05:00.000Z',
+            ttlSeconds: 900,
+          },
+          { draftSigningSecret: SYNTHETIC_DRAFT_SIGNING_SECRET },
+        ),
+      ).toThrow();
+    }
   });
 });
 
@@ -346,11 +353,25 @@ describe('versioned declarative templates, 7-day cashflow delay example, permiss
     expect(syntheticActivation.ok).toBe(true);
     if (!syntheticActivation.ok) return;
 
-    // Production run with matching synthetic receipt succeeds
+    // Production run with matching authentic synthetic receipt succeeds
     const prodRun = evaluateDeclarativeCashflowTemplate(CASHFLOW_DELAY_7D_TEMPLATE_V1, prodInput, {
       syntheticDryRunReceipt: syntheticActivation.receipt,
     });
     expect(prodRun.ok).toBe(true);
+
+    // Forged plain-object synthetic activation receipt MUST be rejected
+    const forgedReceipt = {
+      ...syntheticActivation.receipt,
+      activationSignature: 'forged-signature-not-issued-by-activator',
+    };
+    expect(
+      evaluateDeclarativeCashflowTemplate(CASHFLOW_DELAY_7D_TEMPLATE_V1, prodInput, {
+        syntheticDryRunReceipt: forgedReceipt,
+      }),
+    ).toMatchObject({
+      ok: false,
+      code: 'SYNTHETIC_ACTIVATION_REQUIRED',
+    });
 
     // Upgraded v2.0.0 CANNOT reuse v1.0.0 synthetic receipt!
     const v2WithV1Receipt = evaluateDeclarativeCashflowTemplate(
@@ -689,6 +710,20 @@ describe('dual independent ERP conformance, operator portability, destination re
         evaluatedAt: '2026-04-10T15:15:00.000Z',
       }),
     ).toMatchObject({ ok: false, code: 'INVALID_AUTHORIZATION_SIGNATURE' });
+
+    // Invalid evaluatedAt timestamp MUST fail closed (never fail open via NaN comparisons)
+    expect(
+      verifyOperatorAuthorization({
+        token: destinationAuth,
+        trustedAuthorities,
+        expectedOperatorId: erpPacifico.operatorId,
+        expectedIntegratorId: erpPacifico.integratorId,
+        expectedTenantId: SYNTHETIC_TENANT_ID,
+        expectedLegalEntityId: SYNTHETIC_ENTITY_ID,
+        requiredScope: 'sdk:read_control',
+        evaluatedAt: 'not-a-valid-timestamp',
+      }),
+    ).toMatchObject({ ok: false, code: 'INVALID_AUTHORIZATION' });
   });
 
   it('keeps the third-party catalog strictly CLOSED when portability, isolation, or destination reauthorization fails', () => {

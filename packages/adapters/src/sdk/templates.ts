@@ -575,6 +575,85 @@ export interface SyntheticDryRunReceipt {
   readonly datasetKind: 'synthetic';
   readonly passed: true;
   readonly canonicalOutputSha256: string;
+  readonly activationSignature: string;
+}
+
+/** Module-private ephemeral key so callers cannot forge plain synthetic activation receipts. */
+const EPHEMERAL_ACTIVATION_KEY = crypto.randomBytes(32);
+
+function resolveActivationKey(customSecret?: string): Buffer {
+  if (customSecret !== undefined) {
+    if (customSecret.length < 16) {
+      throw new Error('INVALID_ACTIVATION_SECRET: expected secret of at least 16 characters');
+    }
+    return Buffer.from(
+      crypto.hkdfSync('sha256', customSecret, '', 'cotejo:template-synthetic-activation:v1', 32),
+    );
+  }
+  return EPHEMERAL_ACTIVATION_KEY;
+}
+
+function computeSyntheticActivationSignature(
+  receipt: Omit<SyntheticDryRunReceipt, 'activationSignature'>,
+  key: Buffer,
+): string {
+  const canonical = [
+    'cotejo:template-synthetic-activation:v1',
+    receipt.templateId,
+    receipt.templateVersion,
+    receipt.templateDigestSha256,
+    receipt.executedAt,
+    receipt.datasetKind,
+    String(receipt.passed),
+    receipt.canonicalOutputSha256,
+  ].join('|');
+  return crypto.createHmac('sha256', key).update(canonical, 'utf8').digest('base64url');
+}
+
+function isValidSyntheticActivationReceipt(
+  receipt: SyntheticDryRunReceipt | null | undefined,
+  expected: {
+    readonly templateId: string;
+    readonly templateVersion: string;
+    readonly templateDigestSha256: string;
+  },
+  customSecret?: string,
+): boolean {
+  if (
+    !receipt ||
+    receipt.passed !== true ||
+    receipt.datasetKind !== 'synthetic' ||
+    receipt.templateId !== expected.templateId ||
+    receipt.templateVersion !== expected.templateVersion ||
+    receipt.templateDigestSha256 !== expected.templateDigestSha256 ||
+    typeof receipt.executedAt !== 'string' ||
+    typeof receipt.canonicalOutputSha256 !== 'string' ||
+    typeof receipt.activationSignature !== 'string' ||
+    receipt.activationSignature.length === 0
+  ) {
+    return false;
+  }
+  let key: Buffer;
+  try {
+    key = resolveActivationKey(customSecret);
+  } catch {
+    return false;
+  }
+  const expectedSig = computeSyntheticActivationSignature(
+    {
+      templateId: receipt.templateId,
+      templateVersion: receipt.templateVersion,
+      templateDigestSha256: receipt.templateDigestSha256,
+      executedAt: receipt.executedAt,
+      datasetKind: receipt.datasetKind,
+      passed: receipt.passed,
+      canonicalOutputSha256: receipt.canonicalOutputSha256,
+    },
+    key,
+  );
+  const a = Buffer.from(expectedSig, 'utf8');
+  const b = Buffer.from(receipt.activationSignature, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 export function evaluateDeclarativeCashflowTemplate(
@@ -582,6 +661,7 @@ export function evaluateDeclarativeCashflowTemplate(
   rawInput: unknown,
   options?: {
     readonly syntheticDryRunReceipt?: SyntheticDryRunReceipt | null;
+    readonly activationSecret?: string;
   },
 ):
   | { readonly ok: true; readonly result: CashflowDelayEvaluationResult }
@@ -600,21 +680,22 @@ export function evaluateDeclarativeCashflowTemplate(
   const tpl = validatedTpl.template;
   const input = parsedInput.data;
 
-  // Enforce synthetic-first activation rule before running on production data
+  // Enforce synthetic-first activation rule with unforgeable HMAC-verified receipt
   if (input.datasetKind === 'production') {
-    const receipt = options?.syntheticDryRunReceipt;
-    if (
-      !receipt ||
-      !receipt.passed ||
-      receipt.datasetKind !== 'synthetic' ||
-      receipt.templateId !== tpl.templateId ||
-      receipt.templateVersion !== tpl.templateVersion ||
-      receipt.templateDigestSha256 !== validatedTpl.templateDigestSha256
-    ) {
+    const validReceipt = isValidSyntheticActivationReceipt(
+      options?.syntheticDryRunReceipt,
+      {
+        templateId: tpl.templateId,
+        templateVersion: tpl.templateVersion,
+        templateDigestSha256: validatedTpl.templateDigestSha256,
+      },
+      options?.activationSecret,
+    );
+    if (!validReceipt) {
       return {
         ok: false,
         code: 'SYNTHETIC_ACTIVATION_REQUIRED',
-        message: 'Template must be activated and verified on synthetic data before running on production data',
+        message: 'Template must be activated and verified on synthetic data with an authentic receipt before running on production data',
       };
     }
   }
@@ -708,6 +789,7 @@ export function activateTemplateOnSyntheticData(
   rawTemplate: unknown,
   rawSyntheticInput: unknown,
   executedAt: string,
+  options?: { readonly activationSecret?: string },
 ):
   | {
       readonly ok: true;
@@ -733,18 +815,25 @@ export function activateTemplateOnSyntheticData(
   const res = evaluateDeclarativeCashflowTemplate(rawTemplate, parsedInput.data);
   if (!res.ok) return res;
 
+  const unsignedReceipt: Omit<SyntheticDryRunReceipt, 'activationSignature'> = {
+    templateId: res.result.templateId,
+    templateVersion: res.result.templateVersion,
+    templateDigestSha256: res.result.templateDigestSha256,
+    executedAt,
+    datasetKind: 'synthetic',
+    passed: true,
+    canonicalOutputSha256: res.result.canonicalOutputSha256,
+  };
+  const key = resolveActivationKey(options?.activationSecret);
+  const receipt: SyntheticDryRunReceipt = {
+    ...unsignedReceipt,
+    activationSignature: computeSyntheticActivationSignature(unsignedReceipt, key),
+  };
+
   return {
     ok: true,
-    receipt: {
-      templateId: res.result.templateId,
-      templateVersion: res.result.templateVersion,
-      templateDigestSha256: res.result.templateDigestSha256,
-      executedAt,
-      datasetKind: 'synthetic',
-      passed: true,
-      canonicalOutputSha256: res.result.canonicalOutputSha256,
-    },
-    evaluation: res.result,
+    receipt: structuredClone(receipt),
+    evaluation: structuredClone(res.result),
   };
 }
 

@@ -427,7 +427,15 @@ export function verifyOperatorAuthorization(input: {
       message: `Authorization token lacks required scope ${input.requiredScope}`,
     };
   }
-  const evalMs = Date.parse(input.evaluatedAt);
+  const parsedEvalAt = IsoUtcSchema.safeParse(input.evaluatedAt);
+  const evalMs = parsedEvalAt.success ? Date.parse(parsedEvalAt.data) : Number.NaN;
+  if (!Number.isFinite(evalMs)) {
+    return {
+      ok: false,
+      code: 'INVALID_AUTHORIZATION',
+      message: 'evaluatedAt must be a valid ISO-8601 timestamp with offset',
+    };
+  }
   if (evalMs < Date.parse(tok.issuedAt)) {
     return {
       ok: false,
@@ -694,6 +702,9 @@ export function verifyOpenDecisionDraftToken(
   draftSigningSecret: string,
   nowMs: number,
 ): OpenDecisionDraftTokenPayload {
+  if (!Number.isFinite(nowMs)) {
+    throw new Error('INVALID_EVALUATION_TIME');
+  }
   const parts = token.split('.');
   if (parts.length !== 2) {
     throw new Error('INVALID_DRAFT_TOKEN_FORMAT');
@@ -727,8 +738,17 @@ export const OpenDraftProposalRequestSchema = z
     reviewBaseUrl: z
       .string()
       .url()
-      .refine((u) => u.startsWith('https://') || u.startsWith('http://127.0.0.1'), {
-        message: 'reviewBaseUrl must use https:// or http://127.0.0.1',
+      .refine((u) => {
+        try {
+          const parsed = new URL(u);
+          if (parsed.username !== '' || parsed.password !== '') return false;
+          if (parsed.protocol === 'https:') return true;
+          return parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1';
+        } catch {
+          return false;
+        }
+      }, {
+        message: 'reviewBaseUrl must use https:// or http://127.0.0.1 (parsed hostname)',
       }),
     issuedAt: IsoUtcSchema,
     ttlSeconds: z.number().int().min(60).max(86_400),

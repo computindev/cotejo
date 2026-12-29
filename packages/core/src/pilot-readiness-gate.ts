@@ -104,7 +104,37 @@ export const PilotReadinessInputSchema = z
     independentReviews: z.array(BoundaryIndependentReviewSchema),
     evaluatedAt: z.string().datetime(),
   })
-  .strict();
+  .strict()
+  .superRefine((data, ctx) => {
+    const checkUnique = (items: ReadonlyArray<string>, field: string, label: string) => {
+      const seen = new Set<string>();
+      items.forEach((key, idx) => {
+        if (seen.has(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [field, idx],
+            message: `Duplicate ${label} entry "${key}" is forbidden`,
+          });
+        }
+        seen.add(key);
+      });
+    };
+    checkUnique(
+      data.suites.map((s) => s.suite),
+      'suites',
+      'suite',
+    );
+    checkUnique(
+      data.incidentDrillPhases.map((p) => p.phase),
+      'incidentDrillPhases',
+      'incident drill phase',
+    );
+    checkUnique(
+      data.independentReviews.map((r) => r.boundary),
+      'independentReviews',
+      'boundary review',
+    );
+  });
 export type PilotReadinessInput = z.infer<typeof PilotReadinessInputSchema>;
 
 export const PilotReadinessBlockerCodeSchema = z.enum([

@@ -137,6 +137,26 @@ function cookieHeader(jar) {
     .join('; ');
 }
 
+function santiagoIsoDay(date) {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Santiago',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
+function addDaysToIso(isoDay, deltaDays) {
+  const [y, m, d] = isoDay.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  return dt.toISOString().slice(0, 10);
+}
+
+function isoToDdmmyyyySlash(isoDay) {
+  const [y, m, d] = isoDay.split('-');
+  return `${d}/${m}/${y}`;
+}
+
 function makeRcvCsv(invoices) {
   const header = 'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Recepcion;Monto Total';
   return [
@@ -148,7 +168,7 @@ function makeRcvCsv(invoices) {
   ].join('\n');
 }
 
-function makeRpetcTxt(rows, { from = '2026-11-01', to = '2026-12-31' } = {}) {
+function makeRpetcTxt(rows, { from, to }) {
   const ddmmyyyy = (iso) => iso.split('-').reverse().join('');
   const header =
     'VENDEDOR;ESTADO_CESION;DEUDOR;MAIL_DEUDOR;TIPO_DOC;NOMBRE_DOC;FOLIO_DOC;FCH_EMIS_DTE;MNT_TOTAL;CEDENTE;RZ_CEDENTE;MAIL_CEDENTE;CESIONARIO;RZ_CESIONARIO;MAIL_CESIONARIO;FCH_CESION;MNT_CESION;FCH_VENCIMIENTO';
@@ -157,7 +177,7 @@ function makeRpetcTxt(rows, { from = '2026-11-01', to = '2026-12-31' } = {}) {
     header,
     ...rows.map(
       (r) =>
-        `${r.issuerRut};Cesion Vigente;${BUYER_RUT};null;33;Factura Electronica;${r.folio};2026-11-01;1000000;${r.issuerRut};PROVEEDOR SPA;pagos@proveedor.invalid;96888777-K;Factoring Drill S.A.;a@factoring.invalid;b@factoring.invalid;2026-11-05 13:31;1000000;2026-12-16`,
+        `${r.issuerRut};Cesion Vigente;${BUYER_RUT};null;33;Factura Electronica;${r.folio};${from};1000000;${r.issuerRut};PROVEEDOR SPA;pagos@proveedor.invalid;96888777-K;Factoring Drill S.A.;a@factoring.invalid;b@factoring.invalid;${to} 13:31;1000000;${addDaysToIso(to, 30)}`,
     ),
     '',
   ].join('\r\n');
@@ -165,13 +185,27 @@ function makeRpetcTxt(rows, { from = '2026-11-01', to = '2026-12-31' } = {}) {
 
 function verifyEgressGuardSelfTest() {
   const probeCode = `
+    import dgram from 'node:dgram';
+    import dns from 'node:dns';
     import net from 'node:net';
     let fetchBlocked = false;
     try { await fetch('https://example.invalid/probe'); } catch (e) { fetchBlocked = e?.code === 'EGRESS_BLOCKED'; }
     let tcpBlocked = false;
     try { net.connect({ host: '198.51.100.1', port: 443 }); } catch (e) { tcpBlocked = e?.code === 'EGRESS_BLOCKED'; }
-    if (!fetchBlocked || !tcpBlocked) {
-      console.error(JSON.stringify({ fetchBlocked, tcpBlocked }));
+    let resolverMxBlocked = false;
+    await new Promise((resolve) => {
+      new dns.Resolver().resolveMx('example.invalid', (e) => {
+        resolverMxBlocked = e?.code === 'EGRESS_BLOCKED';
+        resolve();
+      });
+    });
+    let resolverAnyBlocked = false;
+    try { await new dns.promises.Resolver().resolveAny('example.invalid'); } catch (e) { resolverAnyBlocked = e?.code === 'EGRESS_BLOCKED'; }
+    let udpBlocked = false;
+    const sock = dgram.createSocket('udp4');
+    try { sock.send(Buffer.from('x'), 53, '198.51.100.1'); } catch (e) { udpBlocked = e?.code === 'EGRESS_BLOCKED'; } finally { sock.close(); }
+    if (!fetchBlocked || !tcpBlocked || !resolverMxBlocked || !resolverAnyBlocked || !udpBlocked) {
+      console.error(JSON.stringify({ fetchBlocked, tcpBlocked, resolverMxBlocked, resolverAnyBlocked, udpBlocked }));
       process.exit(1);
     }
     console.log('EGRESS_GUARD_SELF_TEST_OK');
@@ -306,7 +340,16 @@ async function backupAndRestoreDatabase({
 
   // Version-independent deterministic logical backup & restore over pg protocol
   // (used when CI runner's postgresql-client major version is older than PG17 container).
-  const srcPool = new pgMod.Pool({ connectionString: primaryAdminUrl });
+  // Read date/timestamp/timestamptz OIDs as raw PostgreSQL text strings so microsecond
+  // precision (`clock_timestamp()`) is preserved losslessly (never truncated to JS Date ms).
+  const LOSSLESS_TIME_OIDS = new Set([1082, 1114, 1184, 1115, 1182, 1185]);
+  const srcPool = new pgMod.Pool({
+    connectionString: primaryAdminUrl,
+    types: {
+      getTypeParser: (oid, format) =>
+        LOSSLESS_TIME_OIDS.has(oid) ? (val) => val : pgMod.types.getTypeParser(oid, format),
+    },
+  });
   const dstPool = new pgMod.Pool({ connectionString: restoredAdminUrl });
   try {
     const tablesRes = await srcPool.query(`
@@ -606,24 +649,28 @@ async function main() {
       return commitRes.json();
     };
 
-    // (A) Upload synthetic SII RCV CSV with 4 invoices:
-    //   - 5001 (1.000.000): clean -> MCP draft -> human approve -> export!
-    //   - 5002 (600.000): clean -> approve -> revoke decision (must NOT revive after restore!)
-    //   - 5003 (450.000): issued outside RPETC window -> missing mandatory evidence -> MUST block export (0 bytes)!
-    //   - 5004 (800.000): clean -> MCP draft -> crash mid-review (SIGKILL) -> recover & verify!
+    // (A) Derive execution-relative dates in America/Santiago so the drill stays valid across years:
+    //   - RPETC coverage window: [today - 30d, today]
+    //   - 5001 (1.000.000), 5002 (600.000), 5004 (800.000): issued inside the window (today - 10/9/8d)
+    //   - 5003 (450.000): issued outside the window (today - 75d) -> missing mandatory evidence -> MUST block (0 bytes)!
+    const drillNow = new Date();
+    const todaySantiago = santiagoIsoDay(drillNow);
+    const rpetcFrom = addDaysToIso(todaySantiago, -30);
+    const rpetcTo = todaySantiago;
+
     await uploadFile(
-      'rcv-nov.csv',
+      'rcv-period.csv',
       makeRcvCsv([
-        { folio: '5001', date: '05/11/2026', amount: 1_000_000 },
-        { folio: '5002', date: '06/11/2026', amount: 600_000 },
-        { folio: '5003', date: '05/09/2026', amount: 450_000 },
-        { folio: '5004', date: '07/11/2026', amount: 800_000 },
+        { folio: '5001', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -10)), amount: 1_000_000 },
+        { folio: '5002', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -9)), amount: 600_000 },
+        { folio: '5003', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -75)), amount: 450_000 },
+        { folio: '5004', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -8)), amount: 800_000 },
       ]),
     );
 
-    // Upload complete SII RPETC covering ONLY Nov-Dec 2026 (so 5003 from Sep 2026 has missing mandatory evidence!)
-    await uploadFile('rpetc-nov-dec.txt', makeRpetcTxt([], { from: '2026-11-01', to: '2026-12-31' }), {
-      downloadedAt: new Date().toISOString(),
+    // Upload complete SII RPETC covering [today - 30d, today] (so 5003 from today - 75d has missing mandatory evidence!)
+    await uploadFile('rpetc-period.txt', makeRpetcTxt([], { from: rpetcFrom, to: rpetcTo }), {
+      downloadedAt: drillNow.toISOString(),
       attestComplete: true,
     });
 
@@ -825,12 +872,34 @@ async function main() {
       env: { ...process.env, DATABASE_ADMIN_URL: restoredAdminUrl },
       stdio: 'pipe',
     });
+    // Capture exact microsecond timestamps of scoped_permission_events before restore to prove lossless recovery
+    const readPermEventMicros = async (adminUrl) => {
+      const p = new pgMod.Pool({ connectionString: adminUrl });
+      try {
+        const res = await p.query(
+          `SELECT id, to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') AS ts_us
+             FROM scoped_permission_events
+            ORDER BY event_seq ASC`,
+        );
+        return res.rows;
+      } finally {
+        await p.end();
+      }
+    };
+    const primaryPermEventMicros = await readPermEventMicros(primaryAdminUrl);
+
     const { mode: backupMode, backupSha256 } = await backupAndRestoreDatabase({
       pgMod,
       primaryAdminUrl,
       restoredAdminUrl,
       backupFile,
     });
+    const restoredPermEventMicros = await readPermEventMicros(restoredAdminUrl);
+    assert.deepEqual(
+      restoredPermEventMicros,
+      primaryPermEventMicros,
+      'Restored ledger timestamps must preserve exact PostgreSQL microsecond precision',
+    );
     await primaryServer.stop('SIGKILL');
     primaryServer = null;
 

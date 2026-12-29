@@ -139,6 +139,29 @@ describe('Pilot Readiness & Incident-Drill Gate (Issue #16)', () => {
     expect(revivedRes.blockingReasons).toContain('OBSOLETE_AUTHORIZATION_REVIVED');
   });
 
+  it('rejects duplicate suite, incident drill phase, or boundary review keys fail-closed', () => {
+    const dupReview = buildAllGreenInput();
+    dupReview.independentReviews.unshift({
+      ...dupReview.independentReviews[0]!,
+      status: 'changes_requested',
+      openCriticalFindings: 2,
+      independentOfAuthor: false,
+    });
+    expect(() => evaluatePilotReadinessGate(dupReview)).toThrow(/Duplicate boundary review/i);
+
+    const dupSuite = buildAllGreenInput();
+    dupSuite.suites.unshift({ ...dupSuite.suites[0]!, passed: false });
+    expect(() => evaluatePilotReadinessGate(dupSuite)).toThrow(/Duplicate suite/i);
+
+    const dupPhase = buildAllGreenInput();
+    dupPhase.incidentDrillPhases.unshift({
+      ...dupPhase.incidentDrillPhases[0]!,
+      passed: false,
+      obsoleteAuthorizationsRevived: 1,
+    });
+    expect(() => evaluatePilotReadinessGate(dupPhase)).toThrow(/Duplicate incident drill phase/i);
+  });
+
   it('public act contains ONLY version, scope, aggregate result, and enablement decision (zero reviewer refs or drill owners)', () => {
     const res = evaluatePilotReadinessGate(buildAllGreenInput());
     const serialized = JSON.stringify(res.publicAct);

@@ -65,6 +65,25 @@ function cookieHeader(jar: Map<string, string>): string {
     .join('; ');
 }
 
+function santiagoIsoDay(date: Date): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'America/Santiago',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date);
+}
+
+function addDaysToIso(isoDay: string, deltaDays: number): string {
+  const [y, m, d] = isoDay.split('-').map(Number);
+  return new Date(Date.UTC(y!, m! - 1, d! + deltaDays)).toISOString().slice(0, 10);
+}
+
+function isoToDdmmyyyySlash(isoDay: string): string {
+  const [y, m, d] = isoDay.split('-');
+  return `${d}/${m}/${y}`;
+}
+
 function makeRcvCsv(invoices: Array<{ folio: string; date: string; amount: number }>): string {
   const header = 'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Fecha Recepcion;Monto Total';
   return [
@@ -207,16 +226,22 @@ describe('Autonomous Exit Cycle, Expiration, Revocation, Crash Recovery & Pilot 
       expect(committed.status).toBe(200);
     };
 
+    // 4. Derive execution-relative dates in America/Santiago (6001 & 6002 inside [today-30d, today], 6003 outside at today-75d)
+    const testNow = new Date();
+    const todaySantiago = santiagoIsoDay(testNow);
+    const rpetcFrom = addDaysToIso(todaySantiago, -30);
+    const rpetcTo = todaySantiago;
+
     await upload(
       'rcv.csv',
       makeRcvCsv([
-        { folio: '6001', date: '05/11/2026', amount: 1_100_000 },
-        { folio: '6002', date: '06/11/2026', amount: 700_000 },
-        { folio: '6003', date: '05/09/2026', amount: 400_000 },
+        { folio: '6001', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -10)), amount: 1_100_000 },
+        { folio: '6002', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -9)), amount: 700_000 },
+        { folio: '6003', date: isoToDdmmyyyySlash(addDaysToIso(todaySantiago, -75)), amount: 400_000 },
       ]),
     );
-    await upload('rpetc.txt', siiCessionsTxt([], { rut: BUYER_RUT, from: '2026-11-01', to: '2026-12-31' }), {
-      downloadedAt: new Date().toISOString(),
+    await upload('rpetc.txt', siiCessionsTxt([], { rut: BUYER_RUT, from: rpetcFrom, to: rpetcTo }), {
+      downloadedAt: testNow.toISOString(),
       attestComplete: true,
     });
 

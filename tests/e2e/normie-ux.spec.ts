@@ -114,14 +114,18 @@ async function loadInvoices(page: Page, invoices: string[]) {
 }
 
 const invoiceCard = (page: Page, folio: string) =>
-  page.getByRole('listitem').filter({ hasText: `Factura ${folio}` });
+  page.getByRole('list', { name: /^Facturas: / }).getByRole('listitem').filter({ hasText: `Factura ${folio}` });
+
+/** The invoices that share a state and its explanation, by one of them. */
+const invoiceGroup = (page: Page, folio: string) =>
+  page.locator('main').getByRole('region', { name: /: / }).filter({ has: page.getByText(`Factura ${folio} `) });
 
 async function approve(page: Page, folio: string) {
   const card = invoiceCard(page, folio);
   await card.getByRole('button', { name: 'Aprobar', exact: true }).click();
   await card.getByLabel(/^Motivo/).fill('Servicio recibido conforme');
   await card.getByRole('button', { name: /^Aprobar \$/ }).click();
-  await expect(card).toContainText('Lista para pagar');
+  await expect(invoiceGroup(page, folio)).toContainText('Lista para pagar');
 }
 
 async function countDecisions(company: Company): Promise<number> {
@@ -205,10 +209,28 @@ test.describe('Milestone 10: normie-first UX', () => {
     await expect(lights.getByRole('button', { name: 'Se pueden pagar' })).toContainText('$1.190.000');
     await expect(lights.getByRole('button', { name: 'No pagar' })).toContainText('1 factura');
 
-    await invoiceCard(page, '101').getByText('¿Qué archivos lo respaldan?').click();
-    await expect(invoiceCard(page, '101')).toContainText(`subido por ${email}`);
+    await expect(page.getByRole('list', { name: 'Archivos que las respaldan' })).toContainText(
+      `subido por ${email}`,
+    );
+
+    // Digest modal drawer opens, shows summary totals, traps keyboard focus, and restores focus on Escape.
+    const shareTrigger = page.getByRole('button', { name: 'Compartir resumen' });
+    await shareTrigger.click();
+    const digest = page.getByRole('dialog', { name: 'Resumen del día' });
+    await expect(digest).toContainText('$1.190.000');
+    for (let i = 0; i < 6; i += 1) {
+      await page.keyboard.press('Tab');
+      const focusInsideDigest = await digest.evaluate((el) => el.contains(document.activeElement));
+      expect(focusInsideDigest).toBe(true);
+    }
+    await page.keyboard.press('Shift+Tab');
+    expect(await digest.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+    await page.keyboard.press('Escape');
+    await expect(digest).toHaveCount(0);
+    await expect(shareTrigger).toBeFocused();
+
     await approve(page, '101');
-    await page.getByRole('button', { name: 'Preparar nómina con 1 aprobadas' }).click();
+    await page.getByRole('button', { name: 'Preparar nómina con 1 aprobada' }).click();
     const review = page.getByRole('region', { name: 'Revisar nómina' });
     await expect(review).toContainText('$1.190.000');
     const [first] = await Promise.all([
@@ -242,8 +264,7 @@ test.describe('Milestone 10: normie-first UX', () => {
     const purchases = await dropFile(page, csv('compras.csv', [RCV_HEADER, old]));
     await loadFiles(page);
     await expect(purchases.getByText('Archivo cargado')).toBeVisible();
-    await page.getByText(/^Meses anteriores: \d+ \(\d+ por subir\)$/).click();
-    await expect(page.getByRole('list', { name: 'Meses anteriores de cesiones' })).toContainText(
+    await expect(page.getByRole('list', { name: 'Meses de cesiones que necesitas' })).toContainText(
       'Del 01-06-2025 al 30-06-2025 · 1 factura',
     );
   });
@@ -422,7 +443,7 @@ test.describe('Milestone 10: normie-first UX', () => {
       .getByRole('group', { name: 'Semáforo de pagos' })
       .getByRole('button', { name: 'Por revisar' })
       .click();
-    await expect(invoiceCard(page, '101')).toContainText('Retenida');
+    await expect(invoiceGroup(page, '101')).toContainText('Retenida');
   });
 
   test('Ayuda explains an invoice and at most prepares a draft', async ({

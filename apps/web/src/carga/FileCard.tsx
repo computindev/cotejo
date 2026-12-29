@@ -1,6 +1,7 @@
 import type { UseQueryResult } from '@tanstack/react-query';
 import type { UploadCommit, UploadPreview } from '../cockpit-api';
-import { FILE_KIND_COPY, describeError, formatDay, formatWhen } from '../copy-es';
+import { FILE_KIND_COPY, describeError, formatClp, formatDay, formatWhen } from '../copy-es';
+import { Loading } from '../Loading';
 
 export interface FileCardProps {
   name: string;
@@ -12,6 +13,74 @@ export interface FileCardProps {
   committed: UploadCommit | undefined;
   commitError: unknown;
   onRemove: () => void;
+}
+
+const SAMPLE_COPY: Record<string, string> = {
+  issuerRut: 'RUT proveedor',
+  issuerName: 'Proveedor',
+  documentType: 'Documento',
+  folio: 'Folio',
+  referenceFolio: 'Folio',
+  amountClp: 'Monto',
+  issuedAt: 'Emisión',
+  postedAt: 'Fecha',
+  effectiveAt: 'Fecha de cesión',
+  description: 'Descripción',
+  direction: 'Tipo',
+  counterpartyRut: 'RUT',
+  cessionaireRut: 'RUT factoring',
+  cessionaireName: 'Factoring',
+};
+
+const DOCUMENT_COPY: Record<string, string> = {
+  dte_33: 'Factura',
+  dte_34: 'Factura exenta',
+  dte_61: 'Nota de crédito',
+  dte_56: 'Nota de débito',
+  dte_39: 'Boleta',
+  other: 'Otro',
+};
+
+function sampleValue(key: string, value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') return formatClp(value);
+  if (key.endsWith('At')) return formatDay(value.slice(0, 10));
+  if (key === 'documentType') return DOCUMENT_COPY[value] ?? value;
+  if (key === 'direction') return value === 'outflow' ? 'Cargo' : 'Abono';
+  return value;
+}
+
+/** The first rows as Cotejo read them, to compare with the file. */
+function SampleRows({ rows }: { rows: UploadPreview['file']['sampleRows'] }) {
+  const columns = Object.keys(rows[0]!).filter(
+    (key) => SAMPLE_COPY[key] && rows.some((row) => row[key] !== null),
+  );
+  if (columns.length === 0) return null;
+  return (
+    <div className="months sample">
+      <table>
+        <caption>Primeras filas que leyó Cotejo</caption>
+        <thead>
+          <tr>
+            {columns.map((key) => (
+              <th key={key} scope="col">
+                {SAMPLE_COPY[key]}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row, i) => (
+            <tr key={i}>
+              {columns.map((key) => (
+                <td key={key}>{sampleValue(key, row[key])}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
 }
 
 /** One dropped file: what it is, what it covers and, once loaded, what changed. */
@@ -47,7 +116,7 @@ export function FileCard({
           El archivo es muy grande. El máximo es 5 MB.
         </p>
       )}
-      {previewQuery.isLoading && <p className="muted-text">Revisando el archivo…</p>}
+      {previewQuery.isLoading && <Loading label="Revisando el archivo…" rows={2} />}
       {previewQuery.isError && (
         <p className="error-text" role="alert">
           {describeError(previewQuery.error)}
@@ -109,29 +178,22 @@ export function FileCard({
             </p>
           )}
 
-          {(preview.file.warnings.length > 0 || preview.file.sampleRows.length > 0) && (
-            <details className="tech-details">
-              <summary>Detalle técnico</summary>
-              {preview.file.warnings.length > 0 && (
-                <ul>
-                  {preview.file.warnings.map((warning, i) => (
-                    <li key={`${i}-${warning}`}>{warning}</li>
-                  ))}
-                </ul>
-              )}
-              {preview.file.sampleRows.length > 0 && (
-                <pre className="payload-pre">
-                  {JSON.stringify(preview.file.sampleRows, null, 2)}
-                </pre>
-              )}
-            </details>
+          {preview.file.warnings.length > 0 && (
+            <ul className="muted-text">
+              {preview.file.warnings.map((warning, i) => (
+                <li key={`${i}-${warning}`}>{warning}</li>
+              ))}
+            </ul>
           )}
+          {preview.file.sampleRows.length > 0 && <SampleRows rows={preview.file.sampleRows} />}
         </>
       )}
 
       {committed && (
         <div role="status" className="commit-result">
-          <strong>{committed.status === 'complete' ? 'Archivo cargado' : 'Cargado como incompleto'}</strong>
+          <strong>
+            {committed.status === 'complete' ? 'Archivo cargado' : 'Cargado como incompleto'}
+          </strong>
           <ul>
             {committed.delta.summaryLinesEs.map((line) => (
               <li key={line}>{line}</li>

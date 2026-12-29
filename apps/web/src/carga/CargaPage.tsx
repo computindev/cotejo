@@ -5,15 +5,15 @@ import {
   commitUpload,
   fetchConnections,
   previewUpload,
-  type Coverage,
   type RpetcPeriod,
   type UploadCommit,
 } from '../cockpit-api';
 import { SOURCE_COPY, describeError, describeSource, formatDay, invoiceCount } from '../copy-es';
+import { Loading } from '../Loading';
 import { FileCard } from './FileCard';
 
 const STEPS: ReadonlyArray<{
-  source: keyof Coverage;
+  source: keyof typeof SOURCE_COPY;
   why: string;
   optional?: boolean;
   where: readonly string[];
@@ -56,7 +56,6 @@ const CONNECTOR_COPY: Record<string, string> = {
 
 const RPETC_URL = 'https://palena.sii.cl/rtc/RTC/RTCMenu.html';
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
-const VISIBLE_PERIODS = 12;
 
 /** `datetime-local` wants local wall-clock time without a zone. */
 function toLocalInput(epochMs: number): string {
@@ -86,7 +85,11 @@ function PeriodList({ periods }: { periods: readonly RpetcPeriod[] }) {
       !p.covered &&
       p.missingRanges &&
       p.missingRanges.length > 0 &&
-      !(p.missingRanges.length === 1 && p.missingRanges[0]!.from === p.from && p.missingRanges[0]!.to === p.to)
+      !(
+        p.missingRanges.length === 1 &&
+        p.missingRanges[0]!.from === p.from &&
+        p.missingRanges[0]!.to === p.to
+      )
         ? p.missingRanges
         : null;
     return (
@@ -111,27 +114,14 @@ function PeriodList({ periods }: { periods: readonly RpetcPeriod[] }) {
       </li>
     );
   });
-  const older = periods.slice(VISIBLE_PERIODS);
-  const olderMissing = older.filter((p) => !p.covered).length;
   return (
     <>
       <ul className="plain-list compact-list" aria-label="Meses de cesiones que necesitas">
-        {rows.slice(0, VISIBLE_PERIODS)}
+        {rows}
       </ul>
-      {older.length > 0 && (
-        <details>
-          <summary>
-            Meses anteriores: {older.length}
-            {olderMissing > 0 ? ` (${olderMissing} por subir)` : ''}
-          </summary>
-          <ul className="plain-list compact-list" aria-label="Meses anteriores de cesiones">
-            {rows.slice(VISIBLE_PERIODS)}
-          </ul>
-        </details>
-      )}
       <p className="muted-text">
-        Una factura pasa a verde cuando están todos los meses desde su emisión hasta hoy. Empieza por
-        el más reciente.
+        Una factura pasa a verde cuando están todos los meses desde su emisión hasta hoy. Empieza
+        por el más reciente.
       </p>
     </>
   );
@@ -165,6 +155,11 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
     const data = previews[i]?.data;
     return data?.preview.canCommit && !entry.committed ? [{ entry, ...data }] : [];
   });
+  // Load purchases first so cessions and statements can evaluate against the new invoices.
+  ready.sort(
+    (a, b) =>
+      Number(b.preview.file.kind === 'sii_rcv_csv') - Number(a.preview.file.kind === 'sii_rcv_csv'),
+  );
   const readyCessions = ready.filter(({ preview }) => preview.requiresAttestation);
   const checking = previews.some((p) => p.isLoading);
 
@@ -200,8 +195,9 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
   });
 
   const connectionsQuery = useQuery({ queryKey: ['connections'], queryFn: fetchConnections });
-  const coverage = connectionsQuery.data?.coverage;
-  const periods = connectionsQuery.data?.rpetcPeriods ?? [];
+  const connections = connectionsQuery.data;
+  const coverage = connections?.coverage;
+  const periods = connections?.rpetcPeriods ?? [];
 
   const addFiles = (list: FileList | null) => {
     if (!list) return;
@@ -245,7 +241,9 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
         }}
       >
         <p className="dropzone-title">Suelta aquí tus archivos del SII o del banco</p>
-        <p className="muted-text">Puedes soltarlos todos juntos. TXT, CSV, Excel u OFX, hasta 5 MB cada uno.</p>
+        <p className="muted-text">
+          Puedes soltarlos todos juntos. TXT, CSV, Excel u OFX, hasta 5 MB cada uno.
+        </p>
         <button
           type="button"
           className="btn btn-primary btn-lg"
@@ -293,8 +291,8 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
                   onChange={(e) => setAttested(e.target.checked)}
                 />
                 <span>
-                  Confirmo que los archivos de cesiones se descargaron del SII en la fecha indicada y
-                  que nadie los modificó
+                  Confirmo que los archivos de cesiones se descargaron del SII en la fecha indicada
+                  y que nadie los modificó
                 </span>
               </label>
               {!attested && (
@@ -325,6 +323,7 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
 
       <section aria-label="Pasos para conectar tus datos">
         <h2 className="section-title">Qué archivos necesitas</h2>
+        {connectionsQuery.isPending && <Loading label="Revisando tus archivos…" rows={3} />}
         {connectionsQuery.isError && (
           <p className="error-text" role="alert">
             {describeError(connectionsQuery.error)}
@@ -332,7 +331,16 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
         )}
         <ol className="step-list">
           {STEPS.map((step) => {
-            const status = coverage ? describeSource(step.source, coverage, periods) : null;
+            const status =
+              connections && coverage
+                ? describeSource(
+                    step.source,
+                    coverage,
+                    periods,
+                    connections.bankCoverage,
+                    connections.purchasesHold,
+                  )
+                : null;
             return (
               <li key={step.source} className="card">
                 <div className="card-head">
@@ -350,8 +358,8 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
                   )}
                 </div>
                 {step.source === 'sii_rpetc' && coverage && <PeriodList periods={periods} />}
-                <details>
-                  <summary>Dónde descargarlo</summary>
+                <div className="where">
+                  <h4>Dónde descargarlo</h4>
                   <ol>
                     {step.where.map((line) => (
                       <li key={line}>{line}</li>
@@ -362,7 +370,7 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
                       Abrir el registro en sii.cl
                     </a>
                   )}
-                </details>
+                </div>
               </li>
             );
           })}
@@ -372,11 +380,11 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
       {connectionsQuery.data && (
         <section aria-label="Conexión automática">
           <h2 className="section-title">Conexión automática</h2>
-          <ul className="plain-list">
+          <ul className="plain-list compact-list">
             {connectionsQuery.data.connectors
               .filter((c) => c.availability === 'coming_soon')
               .map((c) => (
-                <li key={c.id} className="card card-row">
+                <li key={c.id}>
                   <span>{CONNECTOR_COPY[c.id] ?? c.id}</span>
                   <span className="status-chip">Próximamente</span>
                 </li>

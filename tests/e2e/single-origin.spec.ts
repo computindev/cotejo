@@ -81,13 +81,13 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     await expect(entitySelect).toBeVisible();
     await expect(entitySelect.locator('option:checked')).toContainText('Andino Logistica SpA');
 
-    await expect(page.getByRole('heading', { name: '¿Qué puedo pagar hoy?' })).toBeVisible();
+    await expect(page.getByRole('group', { name: 'Semáforo de pagos' })).toBeVisible();
     await page
       .getByRole('group', { name: 'Semáforo de pagos' })
       .getByRole('button', { name: 'No pagar' })
       .click();
-    await expect(page.getByRole('listitem').filter({ hasText: 'Factura 4002' })).toContainText(
-      'Cedida a factoring',
+    await expect(page.getByRole('region', { name: 'No pagar: Cedida a factoring' })).toContainText(
+      'Factura 4002',
     );
 
     // Every invoice is in Cesiones at once, with nothing to open or filter

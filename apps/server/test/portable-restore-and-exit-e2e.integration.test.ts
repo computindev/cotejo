@@ -17,6 +17,7 @@ import {
   PORTABLE_EXPORT_SCHEMA_ID,
   canonicalizePortableJson,
   compareInstallationSnapshots,
+  computeExportReceiptDigest,
   sealPortableExportPayload,
   type InstallationDomainSnapshot,
   type PortableEntityExportBundle,
@@ -26,7 +27,6 @@ import {
   createPool,
   grantScopedPermission,
   ingestObligation,
-  recordSourceSnapshot,
   withTenantTx,
 } from '@cotejo/db';
 import { signDecisionDraftToken } from '@cotejo/mcp';
@@ -476,22 +476,31 @@ describe('Two-Isolated-Installations Portable Restore, Rejection Matrix & Sync-D
       rawHash: 'e'.repeat(64),
       issuerName: 'Proveedor Corte Vencido SpA',
     });
-    const expiredSnap = await recordSourceSnapshot(runtimePool, scopeA, {
-      source: 'sii_rpetc',
-      status: 'complete',
-      effectiveAt: new Date(pastValidUntil.getTime() - 24 * 3_600_000),
-      validUntil: pastValidUntil,
-      payloadSha256: 'd'.repeat(64),
-      windowStart: new Date(now.getTime() - 50 * 86_400_000),
-      windowEnd: new Date(now.getTime() - 40 * 86_400_000),
-    });
+    const expiredSnapId = crypto.randomUUID();
+    const expiredSnapRecordedAt = new Date(pastValidUntil.getTime() - 24 * 3_600_000);
     await withTenantTx(runtimePool, scopeA, async (client) => {
+      await client.query(
+        `INSERT INTO source_snapshots
+          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at,
+           valid_until, payload_sha256, window_start, window_end)
+         VALUES ($1, $2, $3, 'sii_rpetc', 'complete', $4, $4, $5, $6, $7, $8)`,
+        [
+          scopeA.tenantId,
+          scopeA.legalEntityId,
+          expiredSnapId,
+          expiredSnapRecordedAt,
+          pastValidUntil,
+          'd'.repeat(64),
+          new Date(now.getTime() - 50 * 86_400_000),
+          new Date(now.getTime() - 40 * 86_400_000),
+        ],
+      );
       const expAsmId = crypto.randomUUID();
       await client.query(
         `INSERT INTO assessments
           (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code,
            summary, clean_valid_until, effective_at, recorded_at)
-         VALUES ($1, $2, $3, $4, 'cession_control', 'clean', 'NO_CESSION_FOUND',
+         VALUES ($1, $2, $3, $4, 'cl.sii.rpetc_cession', 'clean', 'NO_CESSION_FOUND',
                  'Corte historico caducado', $5, $6, $6)`,
         [
           scopeA.tenantId,
@@ -506,7 +515,7 @@ describe('Two-Isolated-Installations Portable Restore, Rejection Matrix & Sync-D
         `INSERT INTO assessment_evidence
           (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
          VALUES ($1, $2, $3, $4, NULL)`,
-        [scopeA.tenantId, scopeA.legalEntityId, expAsmId, expiredSnap.id],
+        [scopeA.tenantId, scopeA.legalEntityId, expAsmId, expiredSnapId],
       );
     });
 
@@ -880,6 +889,49 @@ describe('Two-Isolated-Installations Portable Restore, Rejection Matrix & Sync-D
       expect(itemB.readiness.recommendedAction).toBe(itemA.readiness.recommendedAction);
       expect(itemB.latestDecisionStatus).toBe(itemA.latestDecisionStatus);
     }
+
+    // Verify restored payment batch receipt digest matches its restored batchId and anonymized actorRef (Codex P2)
+    const inv8101B = semBFinal.items.find((i) => i.folio === '8101') as
+      | (typeof semBFinal.items)[number] & { latestBatchId?: string | null }
+      | undefined;
+    expect(inv8101B?.latestBatchId).toBeTruthy();
+    const restoredReceiptRes = await appB.request(
+      `/api/payment-batches/${inv8101B!.latestBatchId}/receipt`,
+      { headers: { cookie: cookieHeader(jarOwnerB) } },
+    );
+    expect(restoredReceiptRes.status).toBe(200);
+    const restoredReceiptBody = (await restoredReceiptRes.json()) as {
+      receipt: {
+        batchId: string;
+        batchRevisionId: string;
+        entityRut: string | null;
+        policyVersion: number;
+        bankFormat: string;
+        rowCount: number;
+        totalAmountClp: number;
+        csvSha256: string;
+        exportedAt: string;
+        exportedByActorRef: string;
+        receiptSha256: string;
+        isBankConfirmation: boolean;
+      };
+    };
+    const rr = restoredReceiptBody.receipt;
+    expect(rr.isBankConfirmation).toBe(false);
+    expect(rr.receiptSha256).toBe(
+      computeExportReceiptDigest({
+        batchId: rr.batchId,
+        batchRevisionId: rr.batchRevisionId,
+        entityRut: rr.entityRut,
+        policyVersion: rr.policyVersion,
+        bankFormat: rr.bankFormat,
+        rowCount: rr.rowCount,
+        totalAmountClp: rr.totalAmountClp,
+        csvSha256: rr.csvSha256,
+        exportedAtIso: rr.exportedAt,
+        exportedByActorRef: rr.exportedByActorRef,
+      }),
+    );
 
     // Superseded decision (8102) & expired cut (8104) MUST remain blocked (409, 0 bytes CSV) on Install B
     const inv8102B = semBFinal.items.find((i) => i.folio === '8102')!;

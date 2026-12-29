@@ -7,6 +7,7 @@ import {
   RuleDefinitionSchema,
   anonymizeHistoricalActorRef,
   canonicalizePortableJson,
+  computeExportReceiptDigest,
   deriveRestoredUuid,
   sealPortableExportPayload,
   sha256HexPure,
@@ -84,7 +85,10 @@ export async function exportPortableEntityBundle(
   scope: TenantScope,
   options: ExportPortableEntityOptions = {},
 ): Promise<PortableEntityExportBundle> {
-  return withTenantTx(pool, scope, async (client) => {
+  return withTenantTx(
+    pool,
+    scope,
+    async (client) => {
     const nowRes = await client.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
     const exportedAt = (options.exportedAt ?? nowRes.rows[0]!.ts).toISOString();
 
@@ -793,7 +797,9 @@ export async function exportPortableEntityBundle(
       throw new Error(`EXPORT_SELF_CHECK_FAILED:${selfCheck.code}:${selfCheck.message}`);
     }
     return bundle;
-  });
+    },
+    { isolationLevel: 'REPEATABLE READ', readOnly: true },
+  );
 }
 
 function topologicallySortPayeeAccounts(
@@ -1334,6 +1340,19 @@ export async function restorePortableEntityBundle(
           );
         }
         for (const r of sections.paymentBatchReceipts) {
+          const restoredBatchId = mapId(r.batchId);
+          const restoredReceiptSha256 = computeExportReceiptDigest({
+            batchId: restoredBatchId,
+            batchRevisionId: r.batchRevisionId,
+            entityRut: r.entityRut,
+            policyVersion: r.policyVersion,
+            bankFormat: r.bankFormat,
+            rowCount: r.rowCount,
+            totalAmountClp: r.totalAmountClp,
+            csvSha256: r.csvSha256,
+            exportedAtIso: r.recordedAt,
+            exportedByActorRef: r.exportedByActorRef,
+          });
           await client.query(
             `INSERT INTO payment_batch_receipts
               (id, tenant_id, legal_entity_id, batch_id, batch_revision_id, entity_rut,
@@ -1345,7 +1364,7 @@ export async function restorePortableEntityBundle(
               countRemap(r.id),
               targetScope.tenantId,
               targetScope.legalEntityId,
-              mapId(r.batchId),
+              restoredBatchId,
               r.batchRevisionId,
               r.entityRut,
               r.policyVersion,
@@ -1358,7 +1377,7 @@ export async function restorePortableEntityBundle(
               r.isBankConfirmation,
               r.bankConfirmationStatus,
               r.disclaimerEs,
-              r.receiptSha256,
+              restoredReceiptSha256,
               r.recordedAt,
             ],
           );
@@ -1434,7 +1453,10 @@ export async function snapshotInstallationDomainState(
   scope: TenantScope,
   options: { readonly activeMcpKeysCount?: number } = {},
 ): Promise<InstallationDomainSnapshot> {
-  return withTenantTx(pool, scope, async (client) => {
+  return withTenantTx(
+    pool,
+    scope,
+    async (client) => {
     const entityRes = await client.query<{ legal_name: string; country_code: string }>(
       `SELECT legal_name, country_code
        FROM legal_entities
@@ -1669,5 +1691,7 @@ export async function snapshotInstallationDomainState(
       activePermissionsCount: Number(permCountRes.rows[0]?.cnt ?? '0'),
       activeMcpKeysCount: options.activeMcpKeysCount ?? 0,
     };
-  });
+    },
+    { isolationLevel: 'REPEATABLE READ', readOnly: true },
+  );
 }

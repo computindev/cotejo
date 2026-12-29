@@ -6,7 +6,7 @@ import { ControlResultSchema, DocumentTypeSchema } from './types.js';
 export const PORTABLE_EXPORT_SCHEMA_ID = 'cotejo.portable_export.v1' as const;
 export const PORTABLE_EXPORT_FORMAT_MAJOR = 1 as const;
 export const PORTABLE_EXPORT_FORMAT_MINOR = 0 as const;
-export const PORTABLE_EXPORT_MAX_BYTES = 16 * 1024 * 1024;
+export const PORTABLE_EXPORT_MAX_BYTES = 8 * 1024 * 1024;
 
 export const PORTABLE_EXPORT_EXCLUDED_CATEGORIES = [
   'vault_credentials_and_secrets',
@@ -1349,11 +1349,12 @@ export function validatePortableExportPackageRaw(
       );
     }
   }
-  for (const row of sections.assessments) {
-    if (!obligationIds.has(row.obligationId)) {
-      return failValidation('DANGLING_REFERENCE', 'assessments references missing obligationId.');
-    }
-  }
+  const snapshotById = new Map(sections.sourceSnapshots.map((s) => [s.id, s]));
+  const evidenceById = new Map(sections.evidence.map((e) => [e.id, e]));
+  const assessmentEvidenceByAsmId = new Map<
+    string,
+    PortableEntityExportPayload['sections']['assessmentEvidence'][number][]
+  >();
   for (const row of sections.assessmentEvidence) {
     if (!assessmentIds.has(row.assessmentId)) {
       return failValidation(
@@ -1372,6 +1373,61 @@ export function validatePortableExportPackageRaw(
         'DANGLING_REFERENCE',
         'assessmentEvidence references missing evidenceId.',
       );
+    }
+    const list = assessmentEvidenceByAsmId.get(row.assessmentId);
+    if (list) list.push(row);
+    else assessmentEvidenceByAsmId.set(row.assessmentId, [row]);
+  }
+
+  for (const row of sections.assessments) {
+    if (!obligationIds.has(row.obligationId)) {
+      return failValidation('DANGLING_REFERENCE', 'assessments references missing obligationId.');
+    }
+    // Hard Invariant #1 (No False `clean`): every clean cession assessment MUST be backed by a
+    // visible, complete, non-expired-at-evaluation `sii_rpetc` snapshot with cleanValidUntil <= validUntil
+    // and zero linked cession evidence.
+    if (
+      row.result === 'clean' &&
+      (row.controlKey === 'cl.sii.rpetc_cession' || row.controlKey === 'cession_control')
+    ) {
+      if (!row.cleanValidUntil) {
+        return failValidation(
+          'INVALID_SCHEMA',
+          'Clean cession assessment must carry a non-null cleanValidUntil.',
+        );
+      }
+      const asmRecordedMs = Date.parse(row.recordedAt);
+      const asmCleanValidUntilMs = Date.parse(row.cleanValidUntil);
+      const links = assessmentEvidenceByAsmId.get(row.id) ?? [];
+      for (const link of links) {
+        if (link.evidenceId) {
+          const ev = evidenceById.get(link.evidenceId);
+          if (ev?.kind === 'sii_rpetc_cession') {
+            return failValidation(
+              'INVALID_SCHEMA',
+              'Clean cession assessment cannot reference sii_rpetc_cession evidence.',
+            );
+          }
+        }
+      }
+      const hasValidBackingRpetcSnapshot = links.some((link) => {
+        if (!link.sourceSnapshotId) return false;
+        const snap = snapshotById.get(link.sourceSnapshotId);
+        if (!snap || snap.source !== 'sii_rpetc' || snap.status !== 'complete') return false;
+        const snapRecordedMs = Date.parse(snap.recordedAt);
+        const snapValidUntilMs = Date.parse(snap.validUntil);
+        return (
+          snapRecordedMs <= asmRecordedMs &&
+          asmRecordedMs < snapValidUntilMs &&
+          asmCleanValidUntilMs <= snapValidUntilMs
+        );
+      });
+      if (!hasValidBackingRpetcSnapshot) {
+        return failValidation(
+          'INVALID_SCHEMA',
+          'Clean cession assessment lacks a backing visible complete sii_rpetc snapshot with consistent validUntil bound.',
+        );
+      }
     }
   }
   for (const row of sections.decisions) {

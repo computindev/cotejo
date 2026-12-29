@@ -194,15 +194,27 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
       issuerName: 'Proveedor Portabilidad SpA',
     });
 
-    // Record an already-expired RPETC snapshot for oblExpired
-    const expiredSnap = await recordSourceSnapshot(runtimePool, scopeA, {
-      source: 'sii_rpetc',
-      status: 'complete',
-      effectiveAt: new Date(pastValidUntil.getTime() - 24 * 3_600_000),
-      validUntil: pastValidUntil,
-      payloadSha256: 'e'.repeat(64),
-      windowStart,
-      windowEnd: now,
+    // Record an already-expired historical RPETC snapshot for oblExpired
+    // (recorded 24h before its past valid_until so historical backing is authentic)
+    const expiredSnapId = crypto.randomUUID();
+    const expiredSnapRecordedAt = new Date(pastValidUntil.getTime() - 24 * 3_600_000);
+    await withTenantTx(runtimePool, scopeA, async (client) => {
+      await client.query(
+        `INSERT INTO source_snapshots
+          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at,
+           valid_until, payload_sha256, window_start, window_end)
+         VALUES ($1, $2, $3, 'sii_rpetc', 'complete', $4, $4, $5, $6, $7, $8)`,
+        [
+          scopeA.tenantId,
+          scopeA.legalEntityId,
+          expiredSnapId,
+          expiredSnapRecordedAt,
+          pastValidUntil,
+          'e'.repeat(64),
+          windowStart,
+          now,
+        ],
+      );
     });
     // Record a fresh complete RPETC snapshot
     const freshSnap = await recordSourceSnapshot(runtimePool, scopeA, {
@@ -214,7 +226,7 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
       windowStart,
       windowEnd: now,
     });
-    expect(expiredSnap.id).not.toBe(freshSnap.id);
+    expect(expiredSnapId).not.toBe(freshSnap.id);
 
     const asmClean = await evaluateAndPersistCession(runtimePool, scopeA, oblClean.obligationId);
     const asmSup1 = await evaluateAndPersistCession(runtimePool, scopeA, oblSuperseded.obligationId);
@@ -245,7 +257,7 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
         `INSERT INTO assessment_evidence
           (tenant_id, legal_entity_id, assessment_id, source_snapshot_id, evidence_id)
          VALUES ($1, $2, $3, $4, NULL)`,
-        [scopeA.tenantId, scopeA.legalEntityId, expAsmId, expiredSnap.id],
+        [scopeA.tenantId, scopeA.legalEntityId, expAsmId, expiredSnapId],
       );
     });
 

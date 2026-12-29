@@ -15,6 +15,7 @@ import {
 } from '@cotejo/adapters';
 import {
   ControlResultSchema,
+  PORTABLE_EXPORT_MAX_BYTES,
   RuleDefinitionSchema,
   RuleModeSchema,
 } from '@cotejo/core';
@@ -314,11 +315,11 @@ export function createCotejoApp(options: CreateServerOptions) {
   // Explicit CSRF protection on all mutating /api/* routes (including JSON & Better-auth mutations)
   app.use('/api/*', jsonCsrfGuard(allowedOrigins));
 
-  // 5 MiB files travel as base64 JSON (~7 MB), plus room for the envelope.
+  // 5 MiB files travel as base64 JSON (~7 MB), aligned with PORTABLE_EXPORT_MAX_BYTES (8 MiB).
   app.use(
     '/api/*',
     bodyLimit({
-      maxSize: 8 * 1024 * 1024,
+      maxSize: PORTABLE_EXPORT_MAX_BYTES,
       onError: (c) => c.json({ error: 'PAYLOAD_TOO_LARGE' }, 413),
     }),
   );

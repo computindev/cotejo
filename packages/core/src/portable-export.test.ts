@@ -4,6 +4,7 @@ import {
   PORTABLE_EXPORT_EXCLUDED_CATEGORIES,
   PORTABLE_EXPORT_FORMAT_MAJOR,
   PORTABLE_EXPORT_FORMAT_MINOR,
+  PORTABLE_EXPORT_MAX_BYTES,
   PORTABLE_EXPORT_SCHEMA_ID,
   PORTABLE_EXPORT_SCOPE_MANIFEST,
   anonymizeHistoricalActorRef,
@@ -386,6 +387,38 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
       ok: false,
       code: 'INVALID_SCHEMA',
     });
+
+    // 6. Codex P1 regression: forged clean cession assessment with empty sourceSnapshots & assessmentEvidence
+    //    MUST be rejected even when counts and SHA-256 are recomputed!
+    const forgedCleanPayload = buildValidPayload();
+    forgedCleanPayload.sections.assessments[0]!.controlKey = 'cl.sii.rpetc_cession';
+    forgedCleanPayload.sections.sourceSnapshots = [];
+    forgedCleanPayload.sections.assessmentEvidence = [];
+    forgedCleanPayload.manifest.counts.sourceSnapshots = 0;
+    forgedCleanPayload.manifest.counts.assessmentEvidence = 0;
+    const forgedCleanBundle = sealPortableExportPayload(forgedCleanPayload);
+    expect(validatePortableExportPackageRaw(JSON.stringify(forgedCleanBundle))).toMatchObject({
+      ok: false,
+      code: 'INVALID_SCHEMA',
+    });
+
+    // 6b. Clean cession assessment backed only by a partial snapshot or with cleanValidUntil > snap.validUntil
+    const partialBackedPayload = buildValidPayload();
+    partialBackedPayload.sections.assessments[0]!.controlKey = 'cl.sii.rpetc_cession';
+    partialBackedPayload.sections.sourceSnapshots[0]!.status = 'partial';
+    expect(
+      validatePortableExportPackageRaw(JSON.stringify(sealPortableExportPayload(partialBackedPayload))),
+    ).toMatchObject({ ok: false, code: 'INVALID_SCHEMA' });
+
+    const exceededTtlPayload = buildValidPayload();
+    exceededTtlPayload.sections.assessments[0]!.controlKey = 'cl.sii.rpetc_cession';
+    exceededTtlPayload.sections.assessments[0]!.cleanValidUntil = '2027-01-15T00:00:00.000Z';
+    expect(
+      validatePortableExportPackageRaw(JSON.stringify(sealPortableExportPayload(exceededTtlPayload))),
+    ).toMatchObject({ ok: false, code: 'INVALID_SCHEMA' });
+
+    // 7. Codex P2 regression: PORTABLE_EXPORT_MAX_BYTES is aligned with HTTP 8 MiB bodyLimit
+    expect(PORTABLE_EXPORT_MAX_BYTES).toBe(8 * 1024 * 1024);
   });
 
   it('derives deterministic collision-free destination UUIDs and compares cross-installation snapshots independently of IDs', () => {

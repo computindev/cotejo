@@ -281,6 +281,7 @@ async function startCleanServer({ entryJs, port, dbUrl, authDbUrl, betterAuthSec
   // Strictly scrubbed env: ZERO hosted account, ZERO provider keys, ZERO model/LLM keys, ZERO vault key
   const scrubbedEnv = {
     PATH: process.env.PATH ?? '/usr/local/bin:/usr/bin:/bin',
+    TZ: process.env.TZ ?? 'UTC',
     NODE_ENV: 'production',
     COTEJO_PROFILE: 'self-hosted',
     PORT: String(port),
@@ -540,13 +541,14 @@ async function main() {
     const builderIdentity =
       'https://github.com/computindev/cotejo/.github/workflows/release-provenance.yml@refs/tags/v0.1.0-exit-drill';
 
+    const installNowIso = new Date(cleanInstallStart).toISOString();
     writeSignedRevocations({
       outDir: revocationsDir,
       revokedVersions: [],
       revokedBundleDigests: [],
       keyId: 'exit-drill-key-2026',
       privateKeyPem: privatePem,
-      updatedAt: new Date().toISOString(),
+      updatedAt: installNowIso,
     });
     const signedManifests = createSignedReleaseManifests({
       distDir: cleanDistDir,
@@ -557,7 +559,7 @@ async function main() {
       builderIdentity,
       keyId: 'exit-drill-key-2026',
       privateKeyPem: privatePem,
-      builtAt: new Date().toISOString(),
+      builtAt: installNowIso,
     });
     const verifiedInstall = verifyReleaseBundle({
       distDir: cleanDistDir,
@@ -828,6 +830,7 @@ async function main() {
     assert.equal(hold5002.status, 201);
 
     // Create a scoped permission AND immediately revoke it pre-backup (must NOT revive after restore!)
+    const permNowMs = Date.now();
     const permRes = await authedPost('/api/permissions', {
       subjectPersonId: 'agent-offline-drill',
       applicationId: 'cotejo-web',
@@ -836,8 +839,8 @@ async function main() {
       purpose: 'review_obligations',
       operations: ['start_review', 'resume_review', 'export_batch'],
       allowedFields: ['obligation.folio', 'assessment.result'],
-      validFrom: new Date(Date.now() - 60_000).toISOString(),
-      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      validFrom: new Date(permNowMs - 60_000).toISOString(),
+      validUntil: new Date(permNowMs + 24 * 60 * 60 * 1000).toISOString(),
     });
     assert.equal(permRes.status, 201, `create permission failed: ${await permRes.clone().text()}`);
     const createdPerm = await permRes.json();

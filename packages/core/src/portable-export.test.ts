@@ -157,6 +157,7 @@ function buildValidPayload(): PortableEntityExportPayload {
           source: 'sii_rcv',
           rawHash: 'b'.repeat(64),
           isDuplicate: false,
+          amountClp: 1_250_000,
           issuerName: 'Proveedor Sintetico SpA',
           recordedAt: '2026-12-28T09:00:00.000Z',
         },
@@ -415,6 +416,24 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
     exceededTtlPayload.sections.assessments[0]!.cleanValidUntil = '2027-01-15T00:00:00.000Z';
     expect(
       validatePortableExportPackageRaw(JSON.stringify(sealPortableExportPayload(exceededTtlPayload))),
+    ).toMatchObject({ ok: false, code: 'INVALID_SCHEMA' });
+
+    // 6c. Codex P1 regression: complete unexpired RPETC snapshot with NULL windowStart/windowEnd
+    //     or period not covering obligation.issuedAt MUST be rejected via resolveRpetcCoverage!
+    const nullWindowPayload = buildValidPayload();
+    nullWindowPayload.sections.assessments[0]!.controlKey = 'cl.sii.rpetc_cession';
+    nullWindowPayload.sections.sourceSnapshots[0]!.windowStart = null;
+    nullWindowPayload.sections.sourceSnapshots[0]!.windowEnd = null;
+    expect(
+      validatePortableExportPackageRaw(JSON.stringify(sealPortableExportPayload(nullWindowPayload))),
+    ).toMatchObject({ ok: false, code: 'INVALID_SCHEMA' });
+
+    const uncoveredWindowPayload = buildValidPayload();
+    uncoveredWindowPayload.sections.assessments[0]!.controlKey = 'cl.sii.rpetc_cession';
+    uncoveredWindowPayload.sections.sourceSnapshots[0]!.windowStart = '2026-12-15T00:00:00.000Z';
+    uncoveredWindowPayload.sections.sourceSnapshots[0]!.windowEnd = '2026-12-28T23:59:59.000Z';
+    expect(
+      validatePortableExportPackageRaw(JSON.stringify(sealPortableExportPayload(uncoveredWindowPayload))),
     ).toMatchObject({ ok: false, code: 'INVALID_SCHEMA' });
 
     // 7. Codex P2 regression: PORTABLE_EXPORT_MAX_BYTES is aligned with HTTP 8 MiB bodyLimit

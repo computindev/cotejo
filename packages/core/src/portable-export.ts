@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { sha256HexPure } from './approval-binding.js';
 import { RuleDefinitionSchema, RuleModeSchema } from './policy-engine.js';
-import { ControlResultSchema, DocumentTypeSchema } from './types.js';
+import { DEFAULT_MAX_SNAPSHOT_AGE_MS, resolveRpetcCoverage } from './rpetc-coverage.js';
+import { ControlResultSchema, DocumentTypeSchema, type SourceSnapshot } from './types.js';
 
 export const PORTABLE_EXPORT_SCHEMA_ID = 'cotejo.portable_export.v1' as const;
 export const PORTABLE_EXPORT_FORMAT_MAJOR = 1 as const;
@@ -395,6 +396,7 @@ export const PortableObligationIngestionRowSchema = EntityScopedMetaSchema.exten
   source: z.string().min(1).max(64),
   rawHash: z.string().min(1).max(128),
   isDuplicate: z.boolean(),
+  amountClp: z.number().int().nonnegative().nullable(),
   issuerName: z.string().max(300).nullable(),
   recordedAt: IsoTimestampSchema,
 }).strict();
@@ -1349,8 +1351,18 @@ export function validatePortableExportPackageRaw(
       );
     }
   }
+  const obligationById = new Map(sections.obligations.map((o) => [o.id, o]));
   const snapshotById = new Map(sections.sourceSnapshots.map((s) => [s.id, s]));
   const evidenceById = new Map(sections.evidence.map((e) => [e.id, e]));
+  const cessionEvidenceByOblId = new Map<string, number[]>();
+  for (const ev of sections.evidence) {
+    if (ev.kind === 'sii_rpetc_cession') {
+      const list = cessionEvidenceByOblId.get(ev.obligationId);
+      const recMs = Date.parse(ev.recordedAt);
+      if (list) list.push(recMs);
+      else cessionEvidenceByOblId.set(ev.obligationId, [recMs]);
+    }
+  }
   const assessmentEvidenceByAsmId = new Map<
     string,
     PortableEntityExportPayload['sections']['assessmentEvidence'][number][]
@@ -1380,12 +1392,15 @@ export function validatePortableExportPackageRaw(
   }
 
   for (const row of sections.assessments) {
-    if (!obligationIds.has(row.obligationId)) {
+    const obligation = obligationById.get(row.obligationId);
+    if (!obligation) {
       return failValidation('DANGLING_REFERENCE', 'assessments references missing obligationId.');
     }
-    // Hard Invariant #1 (No False `clean`): every clean cession assessment MUST be backed by a
-    // visible, complete, non-expired-at-evaluation `sii_rpetc` snapshot with cleanValidUntil <= validUntil
-    // and zero linked cession evidence.
+    // Hard Invariant #1 (No False `clean`): every clean cession assessment MUST be backed by
+    // linked complete, non-expired-at-evaluation `sii_rpetc` snapshots that satisfy
+    // `resolveRpetcCoverage` from the obligation's issue date through the historical assessment
+    // timestamp (respecting windowStart/windowEnd and freshness limits), with
+    // `cleanValidUntil <= coverage.validUntil` and zero visible cession evidence.
     if (
       row.result === 'clean' &&
       (row.controlKey === 'cl.sii.rpetc_cession' || row.controlKey === 'cession_control')
@@ -1396,9 +1411,22 @@ export function validatePortableExportPackageRaw(
           'Clean cession assessment must carry a non-null cleanValidUntil.',
         );
       }
-      const asmRecordedMs = Date.parse(row.recordedAt);
+      const asmRecordedAt = new Date(row.recordedAt);
+      const asmRecordedMs = asmRecordedAt.getTime();
       const asmCleanValidUntilMs = Date.parse(row.cleanValidUntil);
       const links = assessmentEvidenceByAsmId.get(row.id) ?? [];
+
+      const visibleCessions = (cessionEvidenceByOblId.get(row.obligationId) ?? []).filter(
+        (recMs) => recMs <= asmRecordedMs,
+      );
+      if (visibleCessions.length > 0) {
+        return failValidation(
+          'INVALID_SCHEMA',
+          'Clean cession assessment contradicts visible sii_rpetc_cession evidence.',
+        );
+      }
+
+      const linkedSnapshots: SourceSnapshot[] = [];
       for (const link of links) {
         if (link.evidenceId) {
           const ev = evidenceById.get(link.evidenceId);
@@ -1409,23 +1437,34 @@ export function validatePortableExportPackageRaw(
             );
           }
         }
+        if (link.sourceSnapshotId) {
+          const snap = snapshotById.get(link.sourceSnapshotId);
+          if (snap) {
+            linkedSnapshots.push({
+              id: snap.id,
+              source: snap.source,
+              status: snap.status,
+              effectiveAt: new Date(snap.effectiveAt),
+              recordedAt: new Date(snap.recordedAt),
+              validUntil: new Date(snap.validUntil),
+              ...(snap.windowStart ? { windowStart: new Date(snap.windowStart) } : {}),
+              ...(snap.windowEnd ? { windowEnd: new Date(snap.windowEnd) } : {}),
+            });
+          }
+        }
       }
-      const hasValidBackingRpetcSnapshot = links.some((link) => {
-        if (!link.sourceSnapshotId) return false;
-        const snap = snapshotById.get(link.sourceSnapshotId);
-        if (!snap || snap.source !== 'sii_rpetc' || snap.status !== 'complete') return false;
-        const snapRecordedMs = Date.parse(snap.recordedAt);
-        const snapValidUntilMs = Date.parse(snap.validUntil);
-        return (
-          snapRecordedMs <= asmRecordedMs &&
-          asmRecordedMs < snapValidUntilMs &&
-          asmCleanValidUntilMs <= snapValidUntilMs
-        );
+
+      const coverage = resolveRpetcCoverage({
+        from: new Date(obligation.issuedAt),
+        snapshots: linkedSnapshots,
+        asOfRecordedAt: asmRecordedAt,
+        evaluatedAt: asmRecordedAt,
+        maxSnapshotAgeMs: DEFAULT_MAX_SNAPSHOT_AGE_MS,
       });
-      if (!hasValidBackingRpetcSnapshot) {
+      if (!coverage.covered || asmCleanValidUntilMs > coverage.validUntil.getTime()) {
         return failValidation(
           'INVALID_SCHEMA',
-          'Clean cession assessment lacks a backing visible complete sii_rpetc snapshot with consistent validUntil bound.',
+          `Clean cession assessment lacks valid RPETC period coverage at assessment time (${coverage.covered ? 'CLEAN_VALID_UNTIL_EXCEEDS_SNAPSHOT' : coverage.gap}).`,
         );
       }
     }
@@ -1579,6 +1618,7 @@ export interface InstallationObligationSummary {
   readonly issuedAt: string;
   readonly effectiveAt: string;
   readonly siiReceivedAt: string | null;
+  readonly ingestionAmountsClp?: readonly (number | null)[];
   readonly latestAssessmentsByControl: Readonly<
     Record<
       string,

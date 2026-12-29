@@ -492,7 +492,7 @@ describe('Two-Isolated-Installations Portable Restore, Rejection Matrix & Sync-D
           pastValidUntil,
           'd'.repeat(64),
           new Date(now.getTime() - 50 * 86_400_000),
-          new Date(now.getTime() - 40 * 86_400_000),
+          expiredSnapRecordedAt,
         ],
       );
       const expAsmId = crypto.randomUUID();
@@ -508,7 +508,7 @@ describe('Two-Isolated-Installations Portable Restore, Rejection Matrix & Sync-D
           expAsmId,
           expiredObl.obligationId,
           pastValidUntil,
-          new Date(pastValidUntil.getTime() - 12 * 3_600_000),
+          new Date(pastValidUntil.getTime() - 23 * 3_600_000),
         ],
       );
       await client.query(

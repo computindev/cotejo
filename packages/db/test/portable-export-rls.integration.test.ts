@@ -13,6 +13,7 @@ import {
   createPool,
   createRuleVersion,
   evaluateAndPersistCession,
+  evaluateAndPersistDuplicates,
   exportPortableEntityBundle,
   grantScopedPermission,
   ingestObligation,
@@ -57,6 +58,10 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
   const entityD = crypto.randomUUID();
   const scopeD = { tenantId: tenantD, legalEntityId: entityD };
 
+  const tenantMismatch = crypto.randomUUID();
+  const entityMismatch = crypto.randomUUID();
+  const scopeMismatch = { tenantId: tenantMismatch, legalEntityId: entityMismatch };
+
   const companyRut = '77410001-6';
   const otherCompanyRut = '77419999-3';
   const supplierRut = '76555444-6';
@@ -72,6 +77,7 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
       [tenantB, 'Install B Clean Org', entityB, 'Taller del Lago Sintetico SpA'],
       [tenantC, 'Install C Preexisting Org', entityC, 'Taller del Lago Sintetico SpA'],
       [tenantD, 'Install D Rollback Org', entityD, 'Taller del Lago Sintetico SpA'],
+      [tenantMismatch, 'Install Mismatch Org', entityMismatch, 'Otra Empresa Distinta SpA'],
     ] as const) {
       await adminPool.query(`INSERT INTO tenants (id, name) VALUES ($1, $2)`, [tid, tname]);
       await adminPool.query(
@@ -194,8 +200,27 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
       issuerName: 'Proveedor Portabilidad SpA',
     });
 
+    // Re-ingest oblClean with a conflicting amount to verify obligation_ingestions.amount_clp
+    // survives portable export/restore and still triggers DOCUMENTARY_AMOUNT_MISMATCH (Codex P1)
+    await ingestObligation(runtimePool, scopeA, {
+      issuerRut: supplierRut,
+      folio: '9001',
+      documentType: 'dte_33',
+      amountClp: 1_750_000,
+      issuedAt: issuedDay,
+      effectiveAt: issuedDay,
+      siiReceivedAt: issuedDay,
+      source: 'sii_rcv',
+      rawHash: '8'.repeat(64),
+      issuerName: 'Proveedor Portabilidad SpA',
+    });
+    const dupResA = await evaluateAndPersistDuplicates(runtimePool, scopeA);
+    const dup9001A = dupResA.assessments.find((a) => a.obligationId === oblClean.obligationId);
+    expect(dup9001A?.assessment.result).toBe('exception');
+    expect(dup9001A?.assessment.reasonCode).toBe('DOCUMENTARY_AMOUNT_MISMATCH');
+
     // Record an already-expired historical RPETC snapshot for oblExpired
-    // (recorded 24h before its past valid_until so historical backing is authentic)
+    // (recorded 24h before its past valid_until covering issuedDay..downloadDay so historical backing is authentic)
     const expiredSnapId = crypto.randomUUID();
     const expiredSnapRecordedAt = new Date(pastValidUntil.getTime() - 24 * 3_600_000);
     await withTenantTx(runtimePool, scopeA, async (client) => {
@@ -212,7 +237,7 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
           pastValidUntil,
           'e'.repeat(64),
           windowStart,
-          now,
+          expiredSnapRecordedAt,
         ],
       );
     });
@@ -250,7 +275,7 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
           expAsmId,
           oblExpired.obligationId,
           pastValidUntil,
-          new Date(pastValidUntil.getTime() - 12 * 3_600_000),
+          new Date(pastValidUntil.getTime() - 23 * 3_600_000),
         ],
       );
       await client.query(
@@ -416,6 +441,14 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
     expect(byFolioB.get('9003')?.latestDecisionStatus).toBe('revoked'); // revoked never reactivated
     // Folio 9004 had only an EXPIRED assessment -> stays non-verde (never revived as verde!)
     expect(byFolioB.get('9004')?.readiness.light).not.toBe('verde');
+
+    // Re-running Control #3 (duplicates) on restored Installation B MUST still detect
+    // DOCUMENTARY_AMOUNT_MISMATCH because obligation_ingestions.amount_clp was preserved (Codex P1)
+    const obl9001B = byFolioB.get('9001')!.obligationId;
+    const dupResB = await evaluateAndPersistDuplicates(runtimePool, scopeB);
+    const dup9001B = dupResB.assessments.find((a) => a.obligationId === obl9001B);
+    expect(dup9001B?.assessment.result).toBe('exception');
+    expect(dup9001B?.assessment.reasonCode).toBe('DOCUMENTARY_AMOUNT_MISMATCH');
   });
 
   it('rejects incomplete files, mixed entities, incompatible formats, forbidden data, non-empty targets, and mid-tx failures atomically while preserving pre-existing state', async () => {
@@ -504,5 +537,15 @@ describe('PostgreSQL 17 Portable Entity Export & Atomic Restore (FORCE RLS app_r
       code: 'MIXED_ENTITY_BUNDLE',
       rolledBackAtomically: true,
     });
+
+    // 9. Destination with mismatched legal_name or country_code rejects restore with MIXED_ENTITY_BUNDLE (Codex P2)
+    const wrongNameTarget = await restorePortableEntityBundle(runtimePool, scopeMismatch, validRaw);
+    expect(wrongNameTarget).toMatchObject({
+      ok: false,
+      code: 'MIXED_ENTITY_BUNDLE',
+      rolledBackAtomically: true,
+    });
+    const mismatchSnap = await snapshotInstallationDomainState(runtimePool, scopeMismatch);
+    expect(mismatchSnap.obligations.length).toBe(0);
   });
 });

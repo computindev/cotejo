@@ -185,10 +185,11 @@ export async function exportPortableEntityBundle(
       source: string;
       raw_hash: string;
       is_duplicate: boolean;
+      amount_clp: string | null;
       issuer_name: string | null;
       recorded_at: Date;
     }>(
-      `SELECT id, obligation_id, source, raw_hash, is_duplicate, issuer_name, recorded_at
+      `SELECT id, obligation_id, source, raw_hash, is_duplicate, amount_clp, issuer_name, recorded_at
        FROM obligation_ingestions
        ORDER BY recorded_at ASC, id ASC`,
     );
@@ -554,6 +555,7 @@ export async function exportPortableEntityBundle(
         source: r.source,
         rawHash: r.raw_hash,
         isDuplicate: r.is_duplicate,
+        amountClp: r.amount_clp !== null ? Number(r.amount_clp) : null,
         issuerName: r.issuer_name,
         recordedAt: toIso(r.recorded_at),
       })),
@@ -875,15 +877,31 @@ export async function restorePortableEntityBundle(
       pool,
       targetScope,
       async (client) => {
-        // Confirm destination legal entity exists under RLS
-        const entityRes = await client.query<{ id: string }>(
-          `SELECT id FROM legal_entities WHERE tenant_id = $1 AND id = $2`,
+        // Confirm destination legal entity exists under RLS and matches sourceScope identity metadata
+        const entityRes = await client.query<{
+          id: string;
+          legal_name: string;
+          country_code: string;
+        }>(
+          `SELECT id, legal_name, country_code
+           FROM legal_entities
+           WHERE tenant_id = $1 AND id = $2`,
           [targetScope.tenantId, targetScope.legalEntityId],
         );
-        if (entityRes.rows.length === 0) {
+        const targetEntity = entityRes.rows[0];
+        if (!targetEntity) {
           throw new AtomicRestoreAbortError(
             'INVALID_SCHEMA',
             `Target legal entity ${targetScope.legalEntityId} does not exist in target tenant.`,
+          );
+        }
+        if (
+          targetEntity.legal_name !== sourceScope.legalName ||
+          targetEntity.country_code !== sourceScope.countryCode
+        ) {
+          throw new AtomicRestoreAbortError(
+            'MIXED_ENTITY_BUNDLE',
+            'Target legal entity legalName or countryCode does not match bundle sourceScope.',
           );
         }
 
@@ -1046,8 +1064,8 @@ export async function restorePortableEntityBundle(
           await client.query(
             `INSERT INTO obligation_ingestions
               (tenant_id, legal_entity_id, id, obligation_id, source, raw_hash,
-               is_duplicate, issuer_name, recorded_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+               is_duplicate, amount_clp, issuer_name, recorded_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
             [
               targetScope.tenantId,
               targetScope.legalEntityId,
@@ -1056,6 +1074,7 @@ export async function restorePortableEntityBundle(
               r.source,
               r.rawHash,
               r.isDuplicate,
+              r.amountClp,
               r.issuerName,
               r.recordedAt,
             ],
@@ -1625,12 +1644,28 @@ export async function snapshotInstallationDomainState(
       decsByObl.set(d.obligation_id, list);
     }
 
+    const ingAmtRes = await client.query<{
+      obligation_id: string;
+      amount_clp: string | null;
+    }>(
+      `SELECT obligation_id, amount_clp
+       FROM obligation_ingestions
+       ORDER BY recorded_at ASC, id ASC`,
+    );
+    const ingAmountsByObl = new Map<string, (number | null)[]>();
+    for (const ing of ingAmtRes.rows) {
+      const list = ingAmountsByObl.get(ing.obligation_id) ?? [];
+      list.push(ing.amount_clp !== null ? Number(ing.amount_clp) : null);
+      ingAmountsByObl.set(ing.obligation_id, list);
+    }
+
     const obligations: InstallationObligationSummary[] = oblRes.rows.map((o) => ({
       businessKey: `${o.issuer_rut}|${o.document_type}|${o.folio}`,
       amountClp: Number(o.amount_clp),
       issuedAt: toIso(o.issued_at),
       effectiveAt: toIso(o.effective_at),
       siiReceivedAt: toIsoNullable(o.sii_received_at),
+      ingestionAmountsClp: ingAmountsByObl.get(o.id) ?? [],
       latestAssessmentsByControl: latestAsmByObl.get(o.id) ?? {},
       decisions: decsByObl.get(o.id) ?? [],
     }));

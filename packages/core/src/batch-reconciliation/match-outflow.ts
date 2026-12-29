@@ -46,13 +46,16 @@ export function matchOutflowMovement(
     if (txRut && txFolio) {
       const folioCandidates = oblIndex.filter((o) => o.rut === txRut && o.folio === txFolio);
       if (priorHold) {
-        const supplierOpenIds = oblIndex
-          .filter((o) => o.rut === txRut && o.remainingClp > 0)
-          .map((o) => o.obligation.id);
+        const freshFolioCands =
+          folioCandidates.length > 0
+            ? folioCandidates.map((c) => c.obligation.id)
+            : oblIndex
+                .filter((o) => o.rut === txRut && o.remainingClp > 0)
+                .map((o) => o.obligation.id);
         maybeEmitExpandedHold(
           mov,
           priorHold,
-          [...folioCandidates.map((c) => c.obligation.id), ...supplierOpenIds],
+          freshFolioCands,
           'MULTIPLE_OBLIGATIONS_MATCH_FOLIO_AND_RUT',
         );
         return;

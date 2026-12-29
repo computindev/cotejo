@@ -3,8 +3,10 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { evaluateReconciliationControl, type BankTransactionInput } from '@cotejo/core';
 import {
+  aggregateClpBankSnapshots,
   applyConfirmedRefundOffsetsToBankTxInputs,
   assertRuntimeRole,
+  buildCombinedLegacyEvidenceProjection,
   coalesceVerifiedInstallmentOutflows,
   createPool,
   evaluateAndPersistCession,
@@ -14,7 +16,11 @@ import {
   linkCreditNoteToObligation,
   listPendingBankOutflows,
   listReconciliationStatus,
+  loadClpBankSnapshotsInTx,
+  loadEffectiveRefundAttributionInTx,
+  loadInstallmentBackedObligationIdsInTx,
   loadSemaforo,
+  matchMovementIdentityToEvidence,
   queryObligationAsOf,
   recordCessionEvidence,
   recordDecision,
@@ -1005,5 +1011,248 @@ describe('PostgreSQL 17 Control #2 Bank Reconciliation & FORCE RLS Integration',
     expect(byId.get(oblAmb2.obligationId)?.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
     expect(byId.get(oblForeignRut.obligationId)?.readiness.state).toBe('retenida');
     expect(byId.get(oblForeignRut.obligationId)?.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
+  });
+
+  it('enforces unified canonical bank-evidence projection: currency-isolated FITID matching, exact accountKey preference, combined legacy+batch refund/installment queries, and per-account CLP snapshot completeness under PG17 FORCE RLS', async () => {
+    const scopeIso = { tenantId: tenantA, legalEntityId: entityA2 };
+    const t0 = new Date('2026-12-01T10:00:00Z');
+    const t1 = new Date('2026-12-02T10:00:00Z');
+    const t2 = new Date('2026-12-03T10:00:00Z');
+    const t3 = new Date('2026-12-04T10:00:00Z');
+
+    // 1. Canonical helper unit invariants: currency isolation + accountKey preference
+    const legacyEv = {
+      id: 'ev-legacy-clp',
+      obligation_id: 'obl-1',
+      payload: {
+        txId: 'OP-UNIFY-1',
+        fitId: 'OP-UNIFY-1',
+        direction: 'outflow' as const,
+        amountClp: 50_000,
+        postedAt: t1.toISOString(),
+        counterpartyRut: '76111222-8',
+        counterpartyName: 'Proveedor Sintetico',
+        description: 'Legacy CLP payment',
+        referenceFolio: '1',
+        matchStrategy: 'folio_and_rut' as const,
+      },
+      effective_at: t1,
+      recorded_at: t1,
+    };
+    const acctBEv = {
+      ...legacyEv,
+      id: 'ev-acct-b-clp',
+      payload: { ...legacyEv.payload, accountKey: 'cta-clp-b' },
+    };
+
+    // USD movement with identical FITID MUST NEVER match CLP legacy evidence
+    expect(
+      matchMovementIdentityToEvidence(
+        {
+          fitId: 'OP-UNIFY-1',
+          accountKey: 'cta-usd-1',
+          currency: 'USD',
+          rawHash: null,
+          occurrenceIndex: null,
+        },
+        [legacyEv, acctBEv],
+      ),
+    ).toBeNull();
+
+    // CLP movement for cta-clp-b MUST prefer exact accountKey match over legacy null accountKey
+    expect(
+      matchMovementIdentityToEvidence(
+        {
+          fitId: 'OP-UNIFY-1',
+          accountKey: 'cta-clp-b',
+          currency: 'CLP',
+          rawHash: null,
+          occurrenceIndex: null,
+        },
+        [legacyEv, acctBEv],
+      )?.id,
+    ).toBe('ev-acct-b-clp');
+
+    // buildCombinedLegacyEvidenceProjection keeps USD allocation from hiding legacy CLP payment
+    const combinedWithUsd = buildCombinedLegacyEvidenceProjection(
+      [
+        {
+          id: 'alloc-usd',
+          movementId: 'mov-usd',
+          obligationId: 'obl-1',
+          batchId: null,
+          allocationKind: 'payment_match',
+          matchRule: 'unique_exact_net_amount_and_rut',
+          allocatedAmountClp: 50_000,
+          candidateObligationIds: ['obl-1'],
+          ambiguityReason: null,
+          resolutionType: null,
+          causeCode: 'TEST',
+          rationale: null,
+          actorId: 'system',
+          supersedesAllocationId: null,
+          recordedAt: t2,
+        },
+      ],
+      new Map([
+        [
+          'mov-usd',
+          {
+            fitId: 'OP-UNIFY-1',
+            accountKey: 'cta-usd-1',
+            currency: 'USD',
+            rawHash: null,
+            occurrenceIndex: null,
+          },
+        ],
+      ]),
+      [legacyEv],
+    );
+    expect(combinedWithUsd.representedEvidenceIds.size).toBe(0);
+    expect(combinedWithUsd.legacyOpeningAllocations).toHaveLength(1);
+    expect(combinedWithUsd.legacyOpeningAllocations[0]!.allocatedAmountClp).toBe(50_000);
+
+    // Per-account CLP snapshot aggregation preserves worst status & earliest validUntil
+    const agg = aggregateClpBankSnapshots([
+      {
+        id: 'snap-b-complete',
+        status: 'complete',
+        account_key: 'cta-clp-b',
+        effective_at: t3,
+        recorded_at: t3,
+        valid_until: new Date('2026-12-20T00:00:00Z'),
+      },
+      {
+        id: 'snap-a-partial',
+        status: 'partial',
+        account_key: 'cta-clp-a',
+        effective_at: t1,
+        recorded_at: t1,
+        valid_until: new Date('2026-12-05T00:00:00Z'),
+      },
+    ]);
+    expect(agg.latestSummary?.status).toBe('partial');
+    expect(agg.latestSummary?.validUntil.toISOString()).toBe('2026-12-05T00:00:00.000Z');
+    expect(agg.snapshotsForControl2[0]?.status).toBe('partial');
+    expect(agg.snapshotsForControl2[0]?.validUntil.toISOString()).toBe('2026-12-05T00:00:00.000Z');
+
+    // 2. PG17 + FORCE RLS check: USD movement sharing FITID with legacy CLP payment MUST NOT
+    //    collide inside loadEffectiveRefundAttributionInTx or loadInstallmentBackedObligationIdsInTx
+    const oblIso = await ingestObligation(runtimePool, scopeIso, {
+      issuerRut: '76222333-4',
+      folio: '9910',
+      documentType: 'dte_33',
+      amountClp: 100_000,
+      issuedAt: t0,
+      effectiveAt: t0,
+      source: 'sii_rcv',
+      rawHash: `unify-iso-9910-${tenantA}`,
+    });
+    const sharedFitId = `OP-UNIFY-FX-COLLISION-${tenantA}`;
+    const snapClp = await recordSourceSnapshot(runtimePool, scopeIso, {
+      source: 'bank_feed',
+      status: 'complete',
+      effectiveAt: t1,
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      payloadSha256: `unify-clp-${tenantA}`,
+    });
+
+    await ingestBankStatementAndReconcile(runtimePool, scopeIso, {
+      status: 'complete',
+      payloadSha256: `unify-legacy-stmt-${tenantA}`,
+      effectiveAt: t1,
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      transactions: [
+        {
+          id: 'tx-unify-legacy-clp',
+          fitId: sharedFitId,
+          direction: 'outflow',
+          amountClp: 100_000,
+          postedAt: t1,
+          counterpartyRut: '76222333-4',
+          description: 'Pago Factura 9910',
+          referenceFolio: '9910',
+        },
+      ],
+    });
+
+    await withTenantTx(runtimePool, scopeIso, async (client) => {
+      // Seed a USD statement snapshot + movement with identical FITID, plus a CLP refund
+      const usdSnapId = crypto.randomUUID();
+      const usdMovId = crypto.randomUUID();
+      const clpRefMovId = crypto.randomUUID();
+
+      await client.query(
+        `INSERT INTO source_snapshots
+          (tenant_id, legal_entity_id, id, source, status, account_key, currency, effective_at, recorded_at, valid_until, payload_sha256)
+         VALUES ($1, $2, $3, 'bank_feed', 'complete', 'cta-usd-iso', 'USD', $4, $4, $5, $6)`,
+        [
+          scopeIso.tenantId,
+          scopeIso.legalEntityId,
+          usdSnapId,
+          t2,
+          new Date(Date.now() + 24 * 60 * 60 * 1000),
+          `unify-usd-${tenantA}`,
+        ],
+      );
+      await client.query(
+        `INSERT INTO bank_statement_movements
+          (tenant_id, legal_entity_id, id, source_snapshot_id, account_key, currency, fit_id, dedup_key,
+           direction, movement_kind, amount_clp, posted_at, counterparty_rut, counterparty_name, description, recorded_at)
+         VALUES
+          ($1, $2, $3, $4, 'cta-usd-iso', 'USD', $5, $6, 'outflow', 'payment_outflow', 100000, $7, '76222333-4', 'USD Wire', 'FX wire same fitId', $7),
+          ($1, $2, $8, $9, 'cta-clp-iso', 'CLP', $10, $11, 'inflow', 'refund_or_return_inflow', 100000, $12, '76222333-4', 'Refund', 'Devolucion 9910', $12)`,
+        [
+          scopeIso.tenantId,
+          scopeIso.legalEntityId,
+          usdMovId,
+          usdSnapId,
+          sharedFitId,
+          `fitId:${sharedFitId}`,
+          t3,
+          clpRefMovId,
+          snapClp.id,
+          `OP-UNIFY-REF-${tenantA}`,
+          `fitId:OP-UNIFY-REF-${tenantA}`,
+          t2,
+        ],
+      );
+      await client.query(
+        `INSERT INTO reconciliation_allocations
+          (tenant_id, legal_entity_id, id, movement_id, obligation_id, batch_id, allocation_kind, match_rule,
+           allocated_amount_clp, candidate_obligation_ids, cause_code, actor_id, recorded_at)
+         VALUES
+          ($1, $2, $3, $4, $5, NULL, 'payment_match', 'unique_exact_net_amount_and_rut', 100000, $6::uuid[], 'TEST_USD_COLLISION', 'system', $7),
+          ($1, $2, $8, $9, $5, NULL, 'refund_return', 'unique_folio_and_rut', 100000, $6::uuid[], 'TEST_CLP_REFUND', 'system', $7)`,
+        [
+          scopeIso.tenantId,
+          scopeIso.legalEntityId,
+          crypto.randomUUID(),
+          usdMovId,
+          oblIso.obligationId,
+          [oblIso.obligationId],
+          t3,
+          crypto.randomUUID(),
+          clpRefMovId,
+        ],
+      );
+
+      // USD allocation MUST NOT count as installment backing for the CLP obligation
+      const backed = await loadInstallmentBackedObligationIdsInTx(client, {
+        obligationIds: [oblIso.obligationId],
+      });
+      expect(backed.has(oblIso.obligationId)).toBe(false);
+
+      // CLP refund (t2) MUST reverse the legacy CLP payment (t1), NOT link to the USD movement (t3)
+      const refundAttr = await loadEffectiveRefundAttributionInTx(client, {
+        obligationIds: [oblIso.obligationId],
+      });
+      expect(refundAttr.refundedByObligation.get(oblIso.obligationId)).toBe(100_000);
+      expect([...refundAttr.reversedAmountByEvidenceId.values()]).toEqual([100_000]);
+
+      // Canonical CLP snapshot loader sees only CLP accounts (never USD)
+      const clpSnaps = await loadClpBankSnapshotsInTx(client);
+      expect(clpSnaps.snapshotsForControl2.every((s) => s.id !== usdSnapId)).toBe(true);
+    });
   });
 });

@@ -807,4 +807,166 @@ describe('Full Batch Export Revalidation E2E — Vision Scenario 34 -> 31 -> 30 
       blockedChangedJson.proposedBatchRevisionId,
     );
   });
+
+  it('keeps unaffected obligations of a settled_at_bank_confirmed batch permanently blocked from re-export even with allowReexport: true', async () => {
+    const setEntityId = crypto.randomUUID();
+    const setScope = { tenantId, legalEntityId: setEntityId };
+    await adminPool.query(
+      `INSERT INTO legal_entities (tenant_id, id, legal_name, country_code)
+       VALUES ($1, $2, 'Entidad Banco Pagado SpA', 'CL')`,
+      [tenantId, setEntityId],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (tenant_id, legal_entity_id, id, scheme, value)
+       VALUES ($1, $2, $3, 'CL_RUT', $4)`,
+      [tenantId, setEntityId, crypto.randomUUID(), '77410077-2'],
+    );
+
+    const setApp = createCotejoApp({
+      pool: runtimePool,
+      allowedOrigins: [ORIGIN],
+      webBaseUrl: ORIGIN,
+      draftSigningSecret: DRAFT_SECRET,
+      resolveSession: async () => ({
+        actorId: 'cfo-set@synthetic.invalid',
+        userId: 'usr-cfo-set',
+        role: 'cfo',
+        scope: setScope,
+      }),
+    });
+
+    const setReq = (path: string, body?: unknown) =>
+      setApp.request(path, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers:
+          body === undefined
+            ? {}
+            : { origin: ORIGIN, 'content-type': 'application/json' },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const oClean = await ingestObligation(runtimePool, setScope, {
+      issuerRut: supplierRut,
+      folio: '7701',
+      documentType: 'dte_33',
+      amountClp: 900_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    const oLateCede = await ingestObligation(runtimePool, setScope, {
+      issuerRut: supplierRut,
+      folio: '7702',
+      documentType: 'dte_33',
+      amountClp: 600_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+
+    await recordSourceSnapshot(runtimePool, setScope, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      windowStart: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      effectiveAt: new Date(now.getTime() - 60_000),
+      validUntil: new Date(now.getTime() + 6 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+    const aClean = await evaluateAndPersistCession(runtimePool, setScope, oClean.obligationId);
+    const aLate = await evaluateAndPersistCession(runtimePool, setScope, oLateCede.obligationId);
+    await recordDecision(runtimePool, setScope, {
+      obligationId: oClean.obligationId,
+      expectedAssessmentId: aClean.id,
+      actorId: 'cfo-set@synthetic.invalid',
+      action: 'approve_for_payment',
+      idempotencyKey: `set-clean-${crypto.randomUUID()}`,
+      rationale: 'Aprobación limpia',
+    });
+    await recordDecision(runtimePool, setScope, {
+      obligationId: oLateCede.obligationId,
+      expectedAssessmentId: aLate.id,
+      actorId: 'cfo-set@synthetic.invalid',
+      action: 'approve_for_payment',
+      idempotencyKey: `set-late-${crypto.randomUUID()}`,
+      rationale: 'Aprobación limpia',
+    });
+
+    // Export both obligations
+    const exported = await setReq('/api/export/payment-batch', {
+      obligationIds: [oClean.obligationId, oLateCede.obligationId],
+    });
+    expect(exported.status).toBe(200);
+    const batchId = exported.headers.get('x-cotejo-batch-id')!;
+
+    // Post-export cession hits oLateCede -> batch becomes superseded_post_export
+    const snapCede = await recordSourceSnapshot(runtimePool, setScope, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      windowStart: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 6 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+    await recordCessionEvidence(runtimePool, setScope, {
+      obligationId: oLateCede.obligationId,
+      sourceSnapshotId: snapCede.id,
+      cessionaireRut: '96222111-9',
+      cessionaireName: 'Factoring PostPago S.A.',
+      effectiveAt: new Date(),
+    });
+    await evaluateAndPersistCession(runtimePool, setScope, oLateCede.obligationId);
+
+    // Reconcile batch as settled_at_bank_confirmed (bank already paid before bank statement import!)
+    const reconcileRes = await setReq(`/api/payment-batches/${batchId}/reconcile`, {
+      outcome: 'settled_at_bank_confirmed',
+      rationale: 'Banco confirmó que la nómina ya fue ejecutada y pagada',
+    });
+    expect(reconcileRes.status).toBe(200);
+
+    // Attempting to re-export the unaffected clean obligation with allowReexport: true MUST be blocked (0 CSV bytes)
+    const reexportAttempt = await setReq('/api/export/payment-batch', {
+      obligationIds: [oClean.obligationId],
+      allowReexport: true,
+    });
+    expect(reexportAttempt.status).toBe(409);
+    expect(reexportAttempt.headers.get('content-disposition')).toBeNull();
+    const reexportJson = (await reexportAttempt.json()) as {
+      error: string;
+      blockedItems: Array<{ obligationId: string; reason: string }>;
+    };
+    expect(reexportJson.error).toBe('PAYMENT_BATCH_BLOCKED');
+    expect(reexportJson.blockedItems).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          obligationId: oClean.obligationId,
+          reason: 'ALREADY_SETTLED_AT_BANK_CONFIRMED',
+        }),
+      ]),
+    );
+
+    // Even preview reports the settled obligation as non-exportable
+    const previewRes = await setReq('/api/payment-batches/preview', {
+      obligationIds: [oClean.obligationId],
+    });
+    expect(previewRes.status).toBe(200);
+    const previewJson = (await previewRes.json()) as {
+      exportable: boolean;
+      blockedItems: Array<{ obligationId: string; reason: string }>;
+    };
+    expect(previewJson.exportable).toBe(false);
+    expect(previewJson.blockedItems).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          obligationId: oClean.obligationId,
+          reason: 'ALREADY_SETTLED_AT_BANK_CONFIRMED',
+        }),
+      ]),
+    );
+  });
 });

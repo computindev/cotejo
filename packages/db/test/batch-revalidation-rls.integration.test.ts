@@ -9,9 +9,11 @@ import {
   confirmPostExportBatchReconciliation,
   createPool,
   evaluateAndPersistCession,
+  findBankSettledBatchesForObligationsInTx,
   findPendingUnapprovedProposalInTx,
   getExportedBatchReceiptAndLifecycle,
   ingestObligation,
+  listBatchProposals,
   listPostExportBatchAlerts,
   loadSemaforo,
   recordCessionEvidence,
@@ -419,5 +421,149 @@ describe('PostgreSQL 17 Full Batch Revalidation, Receipts & Post-Export Alerts (
       { readOnly: true },
     );
     expect(pendingAfterRenewedApproval).toBeNull();
+
+    // Set-based listBatchProposals returns both proposals with their full event trails
+    const listed = await listBatchProposals(runtimePool, scopeA1, 20);
+    expect(listed.length).toBeGreaterThanOrEqual(2);
+    const listedReproposed = listed.find((p) => p.id === reproposed.id);
+    expect(listedReproposed?.status).toBe('approved');
+    expect(listedReproposed?.events.map((e) => e.eventType)).toEqual(['proposed', 'approved']);
+    const listedOriginal = listed.find((p) => p.id === proposal.id);
+    expect(listedOriginal?.status).toBe('superseded');
+  });
+
+  it('detects bank-settled batches via findBankSettledBatchesForObligationsInTx after settled_at_bank_confirmed reconciliation', async () => {
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const oSettled1 = await ingestObligation(runtimePool, scopeA1, {
+      issuerRut: supplierRut,
+      folio: `SET1-${crypto.randomUUID().slice(0, 6)}`,
+      documentType: 'dte_33',
+      amountClp: 800_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    const oSettled2 = await ingestObligation(runtimePool, scopeA1, {
+      issuerRut: supplierRut,
+      folio: `SET2-${crypto.randomUUID().slice(0, 6)}`,
+      documentType: 'dte_33',
+      amountClp: 400_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+    await recordSourceSnapshot(runtimePool, scopeA1, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      windowStart: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      effectiveAt: new Date(now.getTime() - 60_000),
+      validUntil: new Date(now.getTime() + 6 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+    const a1 = await evaluateAndPersistCession(runtimePool, scopeA1, oSettled1.obligationId);
+    const a2 = await evaluateAndPersistCession(runtimePool, scopeA1, oSettled2.obligationId);
+    const d1 = await recordDecision(runtimePool, scopeA1, {
+      obligationId: oSettled1.obligationId,
+      expectedAssessmentId: a1.id,
+      actorId: 'cfo-a1',
+      action: 'approve_for_payment',
+      idempotencyKey: `set-d1-${crypto.randomUUID()}`,
+      rationale: 'Aprobación para prueba settled_at_bank_confirmed',
+    });
+    const d2 = await recordDecision(runtimePool, scopeA1, {
+      obligationId: oSettled2.obligationId,
+      expectedAssessmentId: a2.id,
+      actorId: 'cfo-a1',
+      action: 'approve_for_payment',
+      idempotencyKey: `set-d2-${crypto.randomUUID()}`,
+      rationale: 'Aprobación para prueba settled_at_bank_confirmed',
+    });
+
+    const batch = await withTenantTx(
+      runtimePool,
+      scopeA1,
+      async (client) => {
+        const b = await recordPaymentBatch(client, scopeA1, {
+          idempotencyKey: `set-batch-${crypto.randomUUID()}`,
+          bankFormat: 'cl_standard_csv_v1',
+          rowCount: 2,
+          totalAmountClp: 1_200_000,
+          csvSha256: crypto.randomBytes(32).toString('hex'),
+          exportedByUserId: 'user-owner-a1',
+          exportedByEmail: 'owner@a1.invalid',
+          items: [
+            {
+              obligationId: oSettled1.obligationId,
+              decisionId: d1.id,
+              assessmentId: a1.id,
+              grossAmountClp: 800_000,
+              creditNoteDeductionClp: 0,
+              netAmountClp: 800_000,
+            },
+            {
+              obligationId: oSettled2.obligationId,
+              decisionId: d2.id,
+              assessmentId: a2.id,
+              grossAmountClp: 400_000,
+              creditNoteDeductionClp: 0,
+              netAmountClp: 400_000,
+            },
+          ],
+        });
+        await recordExportedBatchReceiptInTx(client, scopeA1, {
+          batchId: b.id,
+          batchRevisionId: `batch_${'b'.repeat(64)}`,
+          entityRut: entityRutA1,
+          bankFormat: 'cl_standard_csv_v1',
+          rowCount: 2,
+          totalAmountClp: 1_200_000,
+          csvSha256: b.csvSha256,
+          exportedAtIso: b.recordedAt,
+          exportedByActorRef: 'user-owner-a1',
+        });
+        return b;
+      },
+      { serializeEntityWrites: true },
+    );
+
+    // Post-export cession on oSettled1 -> reconcile as settled_at_bank_confirmed
+    const snapCede = await recordSourceSnapshot(runtimePool, scopeA1, {
+      source: 'sii_rpetc',
+      status: 'complete',
+      windowStart: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
+      windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 6 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+    await recordCessionEvidence(runtimePool, scopeA1, {
+      obligationId: oSettled1.obligationId,
+      sourceSnapshotId: snapCede.id,
+      cessionaireRut: '96444333-1',
+      cessionaireName: 'Factoring Settled S.A.',
+      effectiveAt: new Date(),
+    });
+    await evaluateAndPersistCession(runtimePool, scopeA1, oSettled1.obligationId);
+
+    await confirmPostExportBatchReconciliation(runtimePool, scopeA1, {
+      batchId: batch.id,
+      outcome: 'settled_at_bank_confirmed',
+      rationale: 'Banco confirmó ejecución total de la nómina antes de la cartola',
+      actorId: 'cfo-a1',
+    });
+
+    // Unaffected member oSettled2 is still detected as bank-settled!
+    const settled = await withTenantTx(
+      runtimePool,
+      scopeA1,
+      (client) =>
+        findBankSettledBatchesForObligationsInTx(client, scopeA1, [oSettled2.obligationId]),
+      { readOnly: true },
+    );
+    expect(settled).toEqual([{ batchId: batch.id, obligationIds: [oSettled2.obligationId] }]);
   });
 });

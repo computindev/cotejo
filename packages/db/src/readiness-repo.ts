@@ -29,6 +29,8 @@ import { evaluateBoundDecisionsStatusInTx } from './approval-binding-repo.js';
 import {
   computeBatchRevisionFromItems,
   computeEntityRevisionFromItems,
+  findBankSettledBatchesForObligationsInTx,
+  findUnreconciledSupersededBatchesForObligationsInTx,
   resolveEntityRutInTx,
 } from './batch-revalidation-repo.js';
 import { loadPendingBankOutflowsInTx } from './reconciliation-repo.js';
@@ -794,13 +796,24 @@ export async function loadSemaforo(
   const offset = clampInt(options.offset, 0, 0, Number.MAX_SAFE_INTEGER);
   const light = options.light ?? null;
 
-  const { loaded, entityRut } = await withTenantTx(
+  const { loaded, entityRut, blockedByPostExportLifecycle } = await withTenantTx(
     pool,
     scope,
     async (client) => {
       const facts = await loadReadinessFactsInTx(client, scope);
       const rut = await resolveEntityRutInTx(client, scope);
-      return { loaded: facts, entityRut: rut };
+      const allIds = facts.items.map((item) => item.obligationId);
+      const unreconciled = await findUnreconciledSupersededBatchesForObligationsInTx(
+        client,
+        scope,
+        allIds,
+      );
+      const bankSettled = await findBankSettledBatchesForObligationsInTx(client, scope, allIds);
+      const blockedIds = new Set<string>([
+        ...unreconciled.flatMap((b) => b.obligationIds),
+        ...bankSettled.flatMap((b) => b.obligationIds),
+      ]);
+      return { loaded: facts, entityRut: rut, blockedByPostExportLifecycle: blockedIds };
     },
     {
       isolationLevel: 'REPEATABLE READ',
@@ -809,7 +822,9 @@ export async function loadSemaforo(
   );
 
   const all = sortSemaforoItems(evaluateLoadedReadiness(loaded));
-  const readyItems = all.filter((item) => item.readiness.exportable);
+  const readyItems = all.filter(
+    (item) => item.readiness.exportable && !blockedByPostExportLifecycle.has(item.obligationId),
+  );
   const summary = summarizeReadiness(
     all.map((item) =>
       toReadinessSummaryItem(item.readiness, {

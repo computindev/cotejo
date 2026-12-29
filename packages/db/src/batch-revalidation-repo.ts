@@ -555,6 +555,48 @@ export async function findUnreconciledSupersededBatchesForObligationsInTx(
   }));
 }
 
+/**
+ * Finds obligations belonging to any prior payment batch whose post-export reconciliation
+ * confirmed bank settlement (`settled_at_bank_confirmed`). Those obligations MUST remain
+ * blocked from re-export (even with `allowReexport: true` or before bank statements arrive)
+ * so confirmed bank-settled batches cannot be paid a second time.
+ */
+export async function findBankSettledBatchesForObligationsInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  obligationIds: readonly string[],
+): Promise<Array<{ batchId: string; obligationIds: string[] }>> {
+  if (obligationIds.length === 0) return [];
+  const res = await client.query<{ batch_id: string; obligation_id: string }>(
+    `SELECT DISTINCT pbi.batch_id, pbi.obligation_id
+       FROM payment_batch_items pbi
+      WHERE pbi.tenant_id = $1
+        AND pbi.legal_entity_id = $2
+        AND pbi.obligation_id = ANY($3::uuid[])
+        AND EXISTS (
+          SELECT 1
+            FROM payment_batch_lifecycle_events ev
+           WHERE ev.tenant_id = pbi.tenant_id
+             AND ev.legal_entity_id = pbi.legal_entity_id
+             AND ev.batch_id = pbi.batch_id
+             AND ev.event_type = 'reconciliation_confirmed'
+             AND ev.reconciliation_outcome = 'settled_at_bank_confirmed'
+        )`,
+    [scope.tenantId, scope.legalEntityId, [...obligationIds]],
+  );
+
+  const byBatch = new Map<string, string[]>();
+  for (const row of res.rows) {
+    const arr = byBatch.get(row.batch_id) ?? [];
+    arr.push(row.obligation_id);
+    byBatch.set(row.batch_id, arr);
+  }
+  return Array.from(byBatch.entries()).map(([batchId, ids]) => ({
+    batchId,
+    obligationIds: ids.sort(),
+  }));
+}
+
 export async function confirmPostExportBatchReconciliation(
   pool: pg.Pool,
   scope: TenantScope,
@@ -1117,19 +1159,86 @@ export async function listBatchProposals(
     pool,
     scope,
     async (client) => {
-      const res = await client.query<{ id: string }>(
-        `SELECT id FROM payment_batch_proposals
+      const propRes = await client.query<{
+        id: string;
+        previous_batch_revision_id: BatchRevisionId;
+        proposed_batch_revision_id: BatchRevisionId;
+        bank_format: string;
+        requested_obligation_ids: string[];
+        proposed_obligation_ids: string[];
+        excluded_obligation_ids: string[];
+        proposed_row_count: number;
+        proposed_total_amount_clp: string;
+        blocking_causes: unknown[];
+        created_by_actor_id: string;
+        recorded_at: Date;
+      }>(
+        `SELECT id, previous_batch_revision_id, proposed_batch_revision_id, bank_format,
+                requested_obligation_ids, proposed_obligation_ids, excluded_obligation_ids,
+                proposed_row_count, proposed_total_amount_clp, blocking_causes,
+                created_by_actor_id, recorded_at
+           FROM payment_batch_proposals
           WHERE tenant_id = $1 AND legal_entity_id = $2
-          ORDER BY recorded_at DESC
+          ORDER BY recorded_at DESC, id DESC
           LIMIT $3`,
         [scope.tenantId, scope.legalEntityId, safeLimit],
       );
-      const out: BatchProposalRecord[] = [];
-      for (const r of res.rows) {
-        const rec = await loadProposalRecordInTx(client, scope, r.id);
-        if (rec) out.push(rec);
+      if (propRes.rows.length === 0) return [];
+
+      const proposalIds = propRes.rows.map((r) => r.id);
+      const evRes = await client.query<{
+        id: string;
+        proposal_id: string;
+        event_seq: string | number;
+        event_type: BatchProposalStatus;
+        actor_id: string;
+        actor_role: string;
+        rationale: string;
+        recorded_at: Date;
+      }>(
+        `SELECT id, proposal_id, event_seq, event_type, actor_id, actor_role, rationale, recorded_at
+           FROM payment_batch_proposal_events
+          WHERE tenant_id = $1
+            AND legal_entity_id = $2
+            AND proposal_id = ANY($3::uuid[])
+          ORDER BY proposal_id ASC, event_seq ASC`,
+        [scope.tenantId, scope.legalEntityId, proposalIds],
+      );
+
+      const eventsByProposal = new Map<string, BatchProposalRecord['events']>();
+      for (const e of evRes.rows) {
+        const list = eventsByProposal.get(e.proposal_id) ?? [];
+        list.push({
+          id: e.id,
+          eventSeq: Number(e.event_seq),
+          eventType: e.event_type,
+          actorId: e.actor_id,
+          actorRole: e.actor_role,
+          rationale: e.rationale,
+          recordedAt: e.recorded_at.toISOString(),
+        });
+        eventsByProposal.set(e.proposal_id, list);
       }
-      return out;
+
+      return propRes.rows.map((row) => {
+        const events = eventsByProposal.get(row.id) ?? [];
+        return {
+          id: row.id,
+          previousBatchRevisionId: row.previous_batch_revision_id,
+          proposedBatchRevisionId: row.proposed_batch_revision_id,
+          bankFormat: row.bank_format,
+          requestedObligationIds: row.requested_obligation_ids,
+          proposedObligationIds: row.proposed_obligation_ids,
+          excludedObligationIds: row.excluded_obligation_ids,
+          proposedRowCount: Number(row.proposed_row_count),
+          proposedTotalAmountClp: Number(row.proposed_total_amount_clp),
+          blockingCauses: row.blocking_causes ?? [],
+          status: events[events.length - 1]?.eventType ?? 'proposed',
+          createdByActorId: row.created_by_actor_id,
+          recordedAt: row.recorded_at.toISOString(),
+          events,
+        };
+      });
     },
     { readOnly: true },
   );

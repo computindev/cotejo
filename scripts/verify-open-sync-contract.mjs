@@ -200,7 +200,7 @@ async function main() {
           `  OpenSyncContractPin,`,
           `  OpenSyncEnvelope,`,
           `  OpenSyncStatus,`,
-          `} from './pkg-v1.0.0/types/standalone.js';`,
+          `} from './pkg-v1.0.0/types/open-sync/standalone.js';`,
           `import {`,
           `  OPEN_SYNC_CONSUMER_CAPABILITIES,`,
           `  OPEN_SYNC_PROTOCOL_VERSION,`,
@@ -208,7 +208,7 @@ async function main() {
           `  createOpenSyncConsumerValidator,`,
           `  runOpenSyncConformanceSuite,`,
           `  verifyOpenSyncContractProvenance,`,
-          `} from './pkg-v1.0.0/types/standalone.js';`,
+          `} from './pkg-v1.0.0/types/open-sync/standalone.js';`,
           ``,
           `export function checkTypes(`,
           `  trust: ConformanceTrustBindingsFile,`,
@@ -501,6 +501,15 @@ const rollbackV100 = contract.verifyOpenSyncContractProvenance({
   revocations: cfg.revocationsV101Revoked,
 });
 assert.equal(rollbackV100.ok, true, 'Rollback to approved v1.0.0 unexpectedly failed');
+
+// C10. Null / non-object revocations JSON fails closed
+const negNullRevocations = contract.verifyOpenSyncContractProvenance({
+  ...readBundleInputs(cfg.dirs.v1),
+  pin,
+  revocations: { revocationsJson: 'null', revocationsSig: 'invalid' },
+});
+assert.equal(negNullRevocations.ok, false);
+assert.ok(negNullRevocations.failures.some((f) => f.code === 'INVALID_REVOCATIONS_JSON'));
 
 // D. Execute ALL published vectors in deterministic sequence with declared initial state & injected clock
 const vectorsDir = path.join(cfg.dirs.v1, 'vectors');

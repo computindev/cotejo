@@ -8,6 +8,7 @@ import {
   serializeCanonicalSyncStatus as coreSerializeCanonicalSyncStatus,
 } from '@cotejo/core';
 import { describe, expect, it } from 'vitest';
+import { canonicalJsonString } from '../shared/canonical-json.js';
 import {
   OPEN_SYNC_DISCLOSURE_CONTRACT as PROTOCOL_DISCLOSURE_CONTRACT,
   generateDeviceEd25519KeyPair,
@@ -29,6 +30,7 @@ import {
   OpenSyncEd25519PublicJwkSchema,
   OpenSyncStatusSchema,
   OpenSyncVectorSequenceManifestSchema,
+  canonicalizeOpenSyncJson,
   computeOpenSyncArtifactDigest,
   computeOpenSyncContractDigestSha256,
   computeSyncStatusContractDigestSha256,
@@ -117,7 +119,10 @@ function makeSignedProvenanceFixture() {
       includesSignerAccess: false,
       includesCredentialVault: false,
       includesApprovalOrPaymentPath: false,
-      localSourceInputs: STANDALONE_SOURCE_FILES.map((f) => `packages/adapters/src/open-sync/${f}`),
+      localSourceInputs: [
+        ...STANDALONE_SOURCE_FILES.map((f) => `packages/adapters/src/open-sync/${f}`),
+        'packages/adapters/src/shared/canonical-json.ts',
+      ],
       externalBuiltins: ['node:crypto'],
       bundledDependencies: ['zod'],
     },
@@ -217,6 +222,11 @@ describe('standalone Open Sync v1 consumer contract — boundaries & parity', ()
     expect(OpenSyncEd25519PublicJwkSchema.safeParse({ ...kp.publicKeyJwk, d: 'secret' }).success).toBe(
       false,
     );
+
+    // Regression: canonicalizeOpenSyncJson reuses shared canonicalJsonString and preserves own "__proto__" keys
+    const protoParsed = JSON.parse('{"__proto__":{"v":1},"ok":2}') as unknown;
+    expect(canonicalizeOpenSyncJson(protoParsed)).toBe('{"__proto__":{"v":1},"ok":2}');
+    expect(canonicalizeOpenSyncJson(protoParsed)).toBe(canonicalJsonString(protoParsed));
   });
 });
 
@@ -354,6 +364,22 @@ describe('standalone Open Sync v1 consumer — provenance & version compatibilit
     });
     expect(revoked.ok).toBe(false);
     expect(revoked.failures.map((f) => f.code)).toContain('ARTIFACT_VERSION_REVOKED');
+
+    // Regression: supplied revocationsJson containing JSON null or non-object primitives MUST fail closed
+    for (const badRevJson of ['null', '[]', '123', '"revoked"', 'true']) {
+      const signedBadSig = `${crypto.sign(null, Buffer.from(badRevJson, 'utf8'), fx.privPem).toString('base64')}\n`;
+      const badRevRes = verifyOpenSyncContractProvenance({
+        provenanceJson: fx.provenanceJson,
+        provenanceSig: fx.provenanceSig,
+        checksumsText: fx.checksumsText,
+        ossContractManifestJson: fx.manifestJson,
+        actualFiles: fx.actualFiles,
+        pin: fx.pin,
+        revocations: { revocationsJson: badRevJson, revocationsSig: signedBadSig },
+      });
+      expect(badRevRes.ok, `revocationsJson=${badRevJson}`).toBe(false);
+      expect(badRevRes.failures.map((f) => f.code)).toContain('INVALID_REVOCATIONS_JSON');
+    }
   });
 });
 

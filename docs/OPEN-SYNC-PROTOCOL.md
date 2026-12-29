@@ -149,8 +149,8 @@ Un implementador independiente puede validar mensajes `cotejo.open_sync.v1` sin 
 
 | Categoría | Contenido exacto del artefacto |
 |---|---|
-| **Runtime ESM autocontenido** | `dist/index.js` — empaquetado desde `consumer-{types,schemas,crypto,validator,conformance,provenance}.ts` + `standalone.ts`, con única dependencia externa `node:crypto` y `zod` embebido. |
-| **Tipos TypeScript estrictos** | `types/*.d.ts` — declaraciones estrictas autocontenidas sin referencias a `@cotejo/*` ni dependencias externas de tipos. |
+| **Runtime ESM autocontenido** | `dist/index.js` — empaquetado desde `consumer-{types,schemas,crypto,validator,conformance,provenance}.ts`, `standalone.ts` y `shared/canonical-json.ts`, con única dependencia externa `node:crypto` y `zod` embebido. |
+| **Tipos TypeScript estrictos** | `types/**/*.d.ts` — declaraciones estrictas autocontenidas sin referencias a `@cotejo/*` ni dependencias externas de tipos. |
 | **Manifiesto y procedencia** | `manifest/oss-contract-manifest.json`, `checksums.sha256`, `provenance.json` y firma separada `provenance.sig` (Ed25519). |
 | **Vectores sintéticos y secuencia** | `vectors/trust-bindings.synthetic.json`, los 16 vectores `vectors/*.synthetic.json` (sin alterar un solo byte firmado) y `vectors/sequence.json` con el orden determinista, estado inicial y reloj inyectado. |
 | **Metadatos del paquete** | `package.json`, `LICENSE` (Apache-2.0) y `README.md`. |

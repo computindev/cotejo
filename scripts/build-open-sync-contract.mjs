@@ -32,6 +32,7 @@ export const EXPECTED_LOCAL_SOURCE_INPUTS = Object.freeze([
   'packages/adapters/src/open-sync/consumer-types.ts',
   'packages/adapters/src/open-sync/consumer-validator.ts',
   'packages/adapters/src/open-sync/standalone.ts',
+  'packages/adapters/src/shared/canonical-json.ts',
 ]);
 
 export const EXPECTED_EXTERNAL_BUILTINS = Object.freeze(['node:crypto']);
@@ -384,10 +385,10 @@ export async function buildOpenSyncContractArtifact({
     `Unexpected bundled third-party dependencies in standalone Open Sync contract bundle: ${JSON.stringify(bundledDependencies)}`,
   );
 
-  // 2. Emit strict standalone TypeScript declarations (types/*.d.ts) with zero external type deps.
+  // 2. Emit strict standalone TypeScript declarations (types/**/*.d.ts) with zero external type deps.
   const tscBin = path.join(repoRoot, 'node_modules/typescript/bin/tsc');
   assert.ok(fs.existsSync(tscBin), 'Workspace TypeScript compiler not found. Run `pnpm install` first.');
-  const openSyncDir = path.join(repoRoot, 'packages/adapters/src/open-sync');
+  const adaptersSrcDir = path.join(repoRoot, 'packages/adapters/src');
   const tmpTsConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cotejo-open-sync-dts-'));
   try {
     const tmpTsConfigPath = path.join(tmpTsConfigDir, 'tsconfig.json');
@@ -410,7 +411,7 @@ export async function buildOpenSyncContractArtifact({
               path.join(repoRoot, 'node_modules/.pnpm/node_modules/@types'),
             ],
             types: ['node'],
-            rootDir: openSyncDir,
+            rootDir: adaptersSrcDir,
             outDir: path.join(resolvedOutDir, 'types'),
             declaration: true,
             emitDeclarationOnly: true,
@@ -489,10 +490,10 @@ export async function buildOpenSyncContractArtifact({
     engines: {
       node: '>=22.12.0',
     },
-    types: './types/standalone.d.ts',
+    types: './types/open-sync/standalone.d.ts',
     exports: {
       '.': {
-        types: './types/standalone.d.ts',
+        types: './types/open-sync/standalone.d.ts',
         import: './dist/index.js',
       },
       './manifest': './manifest/oss-contract-manifest.json',

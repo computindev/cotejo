@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { canonicalJsonString } from '../shared/canonical-json.js';
 import {
   OpenSyncContractProvenanceSchema,
   OpenSyncContractRevocationsSchema,
@@ -74,25 +75,8 @@ function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function canonicalizeValue(value: unknown): unknown {
-  if (value === null || typeof value !== 'object') {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeValue(item));
-  }
-  const obj = value as Record<string, unknown>;
-  const sorted: Record<string, unknown> = {};
-  for (const key of Object.keys(obj).sort(compareCodeUnits)) {
-    const entry = obj[key];
-    if (entry === undefined) continue;
-    sorted[key] = canonicalizeValue(entry);
-  }
-  return sorted;
-}
-
 export function canonicalizeOpenSyncJson(value: unknown): string {
-  return JSON.stringify(canonicalizeValue(value));
+  return canonicalJsonString(value);
 }
 
 export function sha256HexUtf8(text: string): string {
@@ -323,11 +307,12 @@ export function verifyOpenSyncContractProvenance(
 
   // 3. Minimal consumer inventory invariants
   const allowedBuiltins = new Set(['node:crypto']);
+  const isAllowedLocalSource = (src: string): boolean =>
+    src.startsWith('packages/adapters/src/open-sync/') ||
+    src === 'packages/adapters/src/shared/canonical-json.ts';
   if (
     provenance.minimalInventory.externalBuiltins.some((mod) => !allowedBuiltins.has(mod)) ||
-    provenance.minimalInventory.localSourceInputs.some(
-      (src) => !src.startsWith('packages/adapters/src/open-sync/'),
-    )
+    provenance.minimalInventory.localSourceInputs.some((src) => !isAllowedLocalSource(src))
   ) {
     failures.push({
       code: 'MINIMAL_INVENTORY_VIOLATION',
@@ -341,6 +326,7 @@ export function verifyOpenSyncContractProvenance(
   let verifiedSyncStatusDigestSha256: string | null = null;
 
   let rawManifest: unknown;
+  let manifestParsedOk = true;
   try {
     rawManifest = JSON.parse(input.ossContractManifestJson);
   } catch {
@@ -348,9 +334,10 @@ export function verifyOpenSyncContractProvenance(
       code: 'INVALID_OSS_MANIFEST',
       detail: 'oss-contract-manifest.json is not valid JSON',
     });
+    manifestParsedOk = false;
   }
 
-  if (rawManifest && typeof rawManifest === 'object' && !Array.isArray(rawManifest)) {
+  if (manifestParsedOk && rawManifest && typeof rawManifest === 'object' && !Array.isArray(rawManifest)) {
     const manifestObj = rawManifest as Record<string, unknown>;
     if (manifestObj['schemaVersion'] !== 'cotejo.oss_contract_manifest.v1') {
       failures.push({
@@ -425,7 +412,7 @@ export function verifyOpenSyncContractProvenance(
         });
       }
     }
-  } else if (rawManifest !== undefined) {
+  } else if (manifestParsedOk) {
     failures.push({
       code: 'INVALID_OSS_MANIFEST',
       detail: 'oss-contract-manifest.json must be a JSON object',
@@ -547,6 +534,7 @@ export function verifyOpenSyncContractProvenance(
   // 7. Verify optional signed revocations list
   if (input.revocations) {
     let parsedRevRaw: unknown;
+    let revParsedOk = true;
     try {
       parsedRevRaw = JSON.parse(input.revocations.revocationsJson);
     } catch {
@@ -554,9 +542,9 @@ export function verifyOpenSyncContractProvenance(
         code: 'INVALID_REVOCATIONS_JSON',
         detail: 'revocations.json is not valid JSON',
       });
-      parsedRevRaw = null;
+      revParsedOk = false;
     }
-    if (parsedRevRaw !== null) {
+    if (revParsedOk) {
       const parsedRev = OpenSyncContractRevocationsSchema.safeParse(parsedRevRaw);
       if (!parsedRev.success) {
         failures.push({

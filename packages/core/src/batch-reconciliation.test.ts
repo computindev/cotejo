@@ -2105,4 +2105,80 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     );
     expect(secondProps[0]!.candidateObligationIds).toEqual(['obl-pg-a', 'obl-pg-b', 'obl-pg-c']);
   });
+
+  it('holds a Pago nomina outflow when a non-returned paid batch (40+60) competes with a newly exported batch (30+70) of the same total', () => {
+    const oblA = makeObligation({ id: 'obl-pb-a', folio: '9811', issuerRut: '76111222-8', amountClp: 40_000 });
+    const oblB = makeObligation({ id: 'obl-pb-b', folio: '9812', issuerRut: '77111222-6', amountClp: 60_000 });
+    const oblC = makeObligation({ id: 'obl-pb-c', folio: '9813', issuerRut: '76111222-8', amountClp: 30_000 });
+    const oblD = makeObligation({ id: 'obl-pb-d', folio: '9814', issuerRut: '77111222-6', amountClp: 70_000 });
+
+    const batch1: ExportedBatchForReconciliation = {
+      batchId: 'batch-pb-1',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-pb-a', netAmountClp: 40_000 },
+        { obligationId: 'obl-pb-b', netAmountClp: 60_000 },
+      ],
+    };
+    const batch2: ExportedBatchForReconciliation = {
+      batchId: 'batch-pb-2',
+      totalAmountClp: 100_000,
+      recordedAt: T2,
+      currency: 'CLP',
+      items: [
+        { obligationId: 'obl-pb-c', netAmountClp: 30_000 },
+        { obligationId: 'obl-pb-d', netAmountClp: 70_000 },
+      ],
+    };
+
+    const movPay1 = makeMovement({
+      id: 'mov-pb-1',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Pago nomina lote uno',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movPay2 = makeMovement({
+      id: 'mov-pb-2',
+      amountClp: 100_000,
+      counterpartyRut: null,
+      description: 'Pago nomina lote dos',
+      postedAt: T3,
+      recordedAt: T3,
+    });
+
+    // Step 1: batch1 paid (non-returned)
+    const props1 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batch1],
+      existingAllocations: [],
+      newMovements: [movPay1],
+    });
+    expect(props1).toHaveLength(2);
+    const allocs1 = toPersisted(props1, T1);
+
+    // Step 2: batch2 exported with same 100k total -> 2nd Pago nomina without RUT/folio MUST hold [A, B, C, D]!
+    const props2 = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB, oblC, oblD],
+      creditNotes: [],
+      exportedBatches: [batch1, batch2],
+      existingAllocations: allocs1,
+      newMovements: [movPay2],
+      movementPostedAtById: new Map([['mov-pb-1', T1]]),
+    });
+    expect(props2).toHaveLength(1);
+    expect(props2[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props2[0]!.ambiguityReason).toBe('MULTIPLE_BATCHES_MATCH_GROUPED_AMOUNT');
+    expect(props2[0]!.causeCode).toBe('POSSIBLE_DUPLICATE_GROUPED_BATCH_PAYMENT_REQUIRES_HUMAN_REVIEW');
+    expect(props2[0]!.candidateObligationIds).toEqual([
+      'obl-pb-a',
+      'obl-pb-b',
+      'obl-pb-c',
+      'obl-pb-d',
+    ]);
+  });
 });

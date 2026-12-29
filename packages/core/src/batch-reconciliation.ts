@@ -609,6 +609,31 @@ export function matchStatementMovementsToBatchesAndObligations(
     }
   }
 
+  // Reconstruct which already-allocated grouped batches were fully returned/reversed
+  // so non-returned paid batches compete with newly exported same-total batches while
+  // fully returned batches never block a legitimate retry batch.
+  const returnedBatchIds = new Set<string>();
+  {
+    const splitAllocsByBatch = new Map<string, PersistedAllocationRecord[]>();
+    for (const alloc of input.existingAllocations) {
+      if (alloc.batchId && alloc.allocationKind === 'grouped_payment_split') {
+        const list = splitAllocsByBatch.get(alloc.batchId) ?? [];
+        list.push(alloc);
+        splitAllocsByBatch.set(alloc.batchId, list);
+      }
+    }
+    for (const [bId, allocs] of splitAllocsByBatch.entries()) {
+      if (
+        allocs.length > 0 &&
+        allocs.every(
+          (a) => (initialReversedByAllocId.get(a.id) ?? 0) >= a.allocatedAmountClp - toleranceClp,
+        )
+      ) {
+        returnedBatchIds.add(bId);
+      }
+    }
+  }
+
   const proposals: ProposedStatementAllocation[] = [];
   const sortedMovements = [...input.newMovements]
     .filter((m) => !allocatedMovementIds.has(m.id))
@@ -804,6 +829,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         hasGroupedReturnEvidence
       ) {
         const batch = batchReturnCandidates[0]!;
+        returnedBatchIds.add(batch.batchId);
         for (const item of batch.items) {
           const prop: ProposedStatementAllocation = {
             movementId: mov.id,
@@ -1033,6 +1059,9 @@ export function matchStatementMovementsToBatchesAndObligations(
     });
     const batchCandidates = matchingBatches.filter((b) => !allocatedBatchIds.has(b.batchId));
     const alreadyAllocatedBatches = matchingBatches.filter((b) => allocatedBatchIds.has(b.batchId));
+    const nonReturnedPaidBatches = alreadyAllocatedBatches.filter(
+      (b) => !returnedBatchIds.has(b.batchId),
+    );
 
     // If a distinct outflow matches ONLY an already-allocated grouped batch total, do NOT drop it:
     // hold all obligations of the batch(es) for human duplicate-payment review!
@@ -1129,6 +1158,7 @@ export function matchStatementMovementsToBatchesAndObligations(
 
       if (
         batchCandidates.length === 1 &&
+        nonReturnedPaidBatches.length === 0 &&
         hasExplicitGroupedEvidence &&
         sameRutSingleMatches.length === 0 &&
         !hasCompetingSupplierSubset
@@ -1165,6 +1195,7 @@ export function matchStatementMovementsToBatchesAndObligations(
       const allBatchOblIds = Array.from(
         new Set([
           ...batchCandidates.flatMap((b) => b.items.map((i) => i.obligationId)),
+          ...nonReturnedPaidBatches.flatMap((b) => b.items.map((i) => i.obligationId)),
           ...sameRutSingleMatches.map((o) => o.obligation.id),
           ...competingSupplierSubsetIds,
         ]),
@@ -1182,11 +1213,14 @@ export function matchStatementMovementsToBatchesAndObligations(
           : hasExplicitGroupedEvidence
             ? 'MULTIPLE_BATCHES_MATCH_GROUPED_AMOUNT'
             : 'UNATTRIBUTED_OUTFLOW_CANDIDATE_BATCH',
-        causeCode: hasCompetingSupplierSubset
-          ? 'AMBIGUOUS_BATCH_VS_SUPPLIER_SUBSET_REQUIRES_HUMAN_REVIEW'
-          : hasExplicitGroupedEvidence
-            ? 'AMBIGUOUS_GROUPED_BATCH_REQUIRES_HUMAN_REVIEW'
-            : 'UNATTRIBUTED_OUTFLOW_MATCHES_BATCH_TOTAL_WITHOUT_BATCH_EVIDENCE',
+        causeCode:
+          nonReturnedPaidBatches.length > 0
+            ? 'POSSIBLE_DUPLICATE_GROUPED_BATCH_PAYMENT_REQUIRES_HUMAN_REVIEW'
+            : hasCompetingSupplierSubset
+              ? 'AMBIGUOUS_BATCH_VS_SUPPLIER_SUBSET_REQUIRES_HUMAN_REVIEW'
+              : hasExplicitGroupedEvidence
+                ? 'AMBIGUOUS_GROUPED_BATCH_REQUIRES_HUMAN_REVIEW'
+                : 'UNATTRIBUTED_OUTFLOW_MATCHES_BATCH_TOTAL_WITHOUT_BATCH_EVIDENCE',
       });
       continue;
     }

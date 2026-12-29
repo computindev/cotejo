@@ -869,15 +869,19 @@ export function matchStatementMovementsToBatchesAndObligations(
       const totalReturnInterpretations = candidates.length + totalGroupedReturnCandidates;
       const hasGroupedReturnEvidence = GROUPED_BATCH_RE.test(mov.description) || Boolean(txRut);
 
-      // When no folio is supplied, ALSO check whether any consolidated subset of >=2 separately
-      // paid/exported obligations from the same supplier sums to `mov.amountClp` (e.g. A=100 vs
-      // B=40 + C=60, or batch {A=40, B=60} vs separate {C=30, D=70}), OR whether another
-      // obligation has an unreversed individual payment installment matching `mov.amountClp`
-      // (e.g. A=40 vs B=100 paid via 40+60 installments). Never auto-assign a folio-less return
-      // when any competing consolidated or installment interpretation exists.
+      // When no folio is supplied, ALSO check whether:
+      //  (a) any consolidated subset of >=2 separately paid/exported obligations from the same
+      //      supplier sums to `mov.amountClp` (e.g. A=100 vs B=40+C=60),
+      //  (b) another obligation has an unreversed individual payment installment matching
+      //      `mov.amountClp` (e.g. A=40 vs B=100 paid via 40+60 installments), OR
+      //  (c) another paid/exported obligation, grouped payment, or multi-item batch with a
+      //      strictly larger amount could receive `mov` as a partial refund/rejection
+      //      (e.g. A=40 vs B=100 paid in full receiving a 40-CLP return without folio).
+      // Never auto-assign a folio-less return when any competing interpretation exists.
       const consolidatedReturnSubsets: string[][] = [];
       const truncatedConsolidatedOblIds = new Set<string>();
       const competingInstallmentIds = new Set<string>();
+      const competingPartialRefundIds = new Set<string>();
 
       if (!txFolio) {
         const rutsToInspect = txRut
@@ -946,9 +950,16 @@ export function matchStatementMovementsToBatchesAndObligations(
 
         const returnCandidateIdSet = new Set(candidates.map((c) => c.obligation.id));
         for (const o of oblIndex) {
-          if (returnCandidateIdSet.has(o.obligation.id)) continue;
           if (txRut && o.rut !== txRut) continue;
-          if (o.netPaidClp <= mov.amountClp + toleranceClp) continue;
+          if (!isChronologicallyEligibleForReturn(o, mov.postedAt)) continue;
+          const hasLargerPaid = o.netPaidClp > mov.amountClp + toleranceClp;
+          const hasLargerExported =
+            batchesByObl.has(o.obligation.id) && o.netPayableClp > mov.amountClp + toleranceClp;
+          if (hasLargerPaid || hasLargerExported) {
+            competingPartialRefundIds.add(o.obligation.id);
+          }
+          if (returnCandidateIdSet.has(o.obligation.id)) continue;
+          if (!hasLargerPaid) continue;
           const allocs = runningAllocsByObl.get(o.obligation.id) ?? [];
           const hasMatchingUnreversedInstallment = allocs.some((a) => {
             const isPaymentAlloc =
@@ -969,12 +980,45 @@ export function matchStatementMovementsToBatchesAndObligations(
             competingInstallmentIds.add(o.obligation.id);
           }
         }
+
+        for (const g of groupedPaymentMovements) {
+          if (
+            !g.alreadyReturned &&
+            g.totalAmountClp > mov.amountClp + toleranceClp &&
+            mov.postedAt.getTime() >= g.postedAtMs - 2 * 24 * 60 * 60 * 1000 &&
+            (txRut ? g.supplierRuts.has(txRut) : GROUPED_BATCH_RE.test(mov.description))
+          ) {
+            for (const item of g.items) competingPartialRefundIds.add(item.obligationId);
+          }
+        }
+        for (const b of sortedBatches) {
+          if (
+            !returnedBatchIds.has(b.batchId) &&
+            b.currency === mov.currency &&
+            b.items.length >= 2 &&
+            b.totalAmountClp > mov.amountClp + toleranceClp &&
+            mov.postedAt.getTime() >= b.recordedAt.getTime() - 2 * 24 * 60 * 60 * 1000 &&
+            (txRut
+              ? b.items.some((i) => oblById.get(i.obligationId)?.rut === txRut)
+              : GROUPED_BATCH_RE.test(mov.description))
+          ) {
+            for (const item of b.items) competingPartialRefundIds.add(item.obligationId);
+          }
+        }
       }
 
-      const hasCompetingConsolidatedOrInstallmentReturn = (
+      const hasCompetingReturnInterpretation = (
         matchedObligationIds?: ReadonlySet<string>,
       ): boolean => {
         if (competingInstallmentIds.size > 0) return true;
+        if (competingPartialRefundIds.size > 0) {
+          if (
+            !matchedObligationIds ||
+            Array.from(competingPartialRefundIds).some((id) => !matchedObligationIds.has(id))
+          ) {
+            return true;
+          }
+        }
         for (const subset of consolidatedReturnSubsets) {
           if (
             !matchedObligationIds ||
@@ -1023,6 +1067,7 @@ export function matchStatementMovementsToBatchesAndObligations(
           ...batchReturnCandidates.flatMap((b) => b.items.map((i) => i.obligationId)),
           ...supplierGroupedReturnCandidates.flatMap((g) => g.items.map((i) => i.obligationId)),
           ...allConsolidatedReturnOblIds,
+          ...competingPartialRefundIds,
           ...supplierReturnableIds,
         ];
         maybeEmitExpandedHold(mov, priorHold, freshReturnCands, 'MULTIPLE_OUTFLOWS_MATCH_REFUND');
@@ -1032,7 +1077,7 @@ export function matchStatementMovementsToBatchesAndObligations(
       if (
         candidates.length === 1 &&
         totalGroupedReturnCandidates === 0 &&
-        !hasCompetingConsolidatedOrInstallmentReturn()
+        !hasCompetingReturnInterpretation(new Set([candidates[0]!.obligation.id]))
       ) {
         const target = candidates[0]!;
         const matchedBatch = resolveBatchForMovement(target.obligation.id, mov.postedAt);
@@ -1092,7 +1137,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         batchReturnCandidates.length === 1 &&
         supplierGroupedReturnCandidates.length === 0 &&
         hasGroupedReturnEvidence &&
-        !hasCompetingConsolidatedOrInstallmentReturn(
+        !hasCompetingReturnInterpretation(
           new Set(batchReturnCandidates[0]!.items.map((i) => i.obligationId)),
         )
       ) {
@@ -1131,7 +1176,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         batchReturnCandidates.length === 0 &&
         supplierGroupedReturnCandidates.length === 1 &&
         hasGroupedReturnEvidence &&
-        !hasCompetingConsolidatedOrInstallmentReturn(
+        !hasCompetingReturnInterpretation(
           new Set(supplierGroupedReturnCandidates[0]!.items.map((i) => i.obligationId)),
         )
       ) {
@@ -1161,6 +1206,7 @@ export function matchStatementMovementsToBatchesAndObligations(
             ...batchReturnCandidates.flatMap((b) => b.items.map((i) => i.obligationId)),
             ...supplierGroupedReturnCandidates.flatMap((g) => g.items.map((i) => i.obligationId)),
             ...allConsolidatedReturnOblIds,
+            ...competingPartialRefundIds,
           ]),
         ).sort();
         proposals.push({

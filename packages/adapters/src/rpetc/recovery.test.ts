@@ -12,6 +12,7 @@ import {
   assertCheckpointHasNoSecrets,
   computeIntentKey,
   createFileRpetcRecoveryStore,
+  createIdempotentEvidenceAcceptor,
   createInMemoryRpetcRecoveryStore,
   createRpetcAsyncRecoveryRunner,
   createRpetcDebtorSimulator,
@@ -142,25 +143,30 @@ function makeSyntheticCession(): RpetcDebtorCessionRecord {
 
 function makeRecordingAcceptor() {
   const acceptedCalls: Array<{
+    acceptanceIdempotencyKey: string;
     intentKey: string;
     taskId: string | null;
     recordCount: number;
     coverageStatus: string;
+    receiptId: string;
   }> = [];
-  const acceptor: RpetcEvidenceAcceptor = {
-    accept({ checkpoint, coverage }) {
+  const acceptor = createIdempotentEvidenceAcceptor({
+    accept({ acceptanceIdempotencyKey, checkpoint, coverage }) {
+      const receiptId = `receipt-${checkpoint.taskId ?? 'none'}-${acceptedCalls.length + 1}`;
       acceptedCalls.push({
+        acceptanceIdempotencyKey,
         intentKey: checkpoint.intentKey,
         taskId: checkpoint.taskId,
         recordCount: coverage.recordCount,
         coverageStatus: coverage.coverageStatus,
+        receiptId,
       });
       return {
         accepted: true,
-        receiptId: `receipt-${checkpoint.taskId ?? 'none'}-${acceptedCalls.length}`,
+        receiptId,
       };
     },
-  };
+  });
   return { acceptor, acceptedCalls };
 }
 
@@ -343,6 +349,7 @@ describe('RPETC async recovery crash-before-and-after every transition with fake
     'after_download_transport',
     'after_download_persisted',
     'before_accept_evidence',
+    'after_accept_evidence',
     'after_accept_persisted',
   ];
 
@@ -1425,5 +1432,117 @@ describe('RPETC async recovery 429, 404, expiry, revocation, actor isolation, li
       spyOpen.mockRestore();
       spyFsync.mockRestore();
     }
+  });
+
+  it('enforces Retry-After backoff, rateLimitHits and maxTotalWaitMs during task-list reconciliation', () => {
+    const clock = createFakeClock();
+    const store = createInMemoryRpetcRecoveryStore();
+    const simulator = createRpetcDebtorSimulator({
+      environment: 'certification',
+      clock: clock.now,
+      defaultScript: { queuedPolls: 0, processingPolls: 0, terminalState: 'empty' },
+    });
+    const port = createSimulatedRpetcAsyncPort(simulator, {
+      clock: clock.now,
+      faults: {
+        loseCreateAfterRealTask: true,
+        rateLimitListRemaining: 1,
+        rateLimitRetryAfterSeconds: 45,
+      },
+    });
+    const runner = createRpetcAsyncRecoveryRunner({
+      store,
+      port,
+      clock: clock.now,
+      workerId: 'worker-list-429',
+      policy: { initialDelayMs: 5_000, maxDelayMs: 30_000, maxTotalWaitMs: 300_000, maxRateLimitHits: 2 },
+    });
+    const access = makeAccess();
+    const listGrant = makeTaskListGrant();
+    const intent = makeIntent({ cycleId: 'reconcile-list-429' });
+    const { intentKey } = computeIntentKey(intent);
+
+    expect(runner.reserveNewRefresh(access, intent).ok).toBe(true);
+    expect(runner.dispatchCreateTask(access, intentKey, 'new_refresh').code).toBe(
+      'AMBIGUOUS_CREATE_STOPPED',
+    );
+
+    // 1st list call hits 429 with Retry-After=45s -> schedules 45s wait (preserving >30s maxDelayMs).
+    const rl = runner.reconcileAmbiguousIntent(access, intentKey, { taskListGrant: listGrant });
+    expect(rl.ok).toBe(false);
+    expect(rl.code).toBe('RATE_LIMITED_BACKOFF');
+    expect(rl.checkpoint?.rateLimitHits).toBe(1);
+    expect(port.metrics.listCalls).toBe(1);
+
+    // Retrying before 45s elapses is blocked locally without hitting upstream!
+    clock.advanceSeconds(35);
+    const tooEarly = runner.reconcileAmbiguousIntent(access, intentKey, { taskListGrant: listGrant });
+    expect(tooEarly.ok).toBe(false);
+    expect(tooEarly.code).toBe('WAITING_BACKOFF');
+    expect(port.metrics.listCalls).toBe(1);
+
+    // After 45s elapses, reconciliation succeeds and adopts the unique task!
+    clock.advanceSeconds(11);
+    const ok = runner.reconcileAmbiguousIntent(access, intentKey, { taskListGrant: listGrant });
+    expect(ok.ok).toBe(true);
+    expect(ok.code).toBe('RECONCILED_BY_TASK_LIST');
+    expect(port.metrics.listCalls).toBe(2);
+    expect(port.metrics.createCalls).toBe(1);
+  });
+
+  it('deduplicates evidence acceptance and recovers original receipt when crashing between acceptor.accept and checkpoint commit', () => {
+    const clock = createFakeClock();
+    const storePath = makeTempStorePath();
+    const store1 = createFileRpetcRecoveryStore(storePath);
+    const simulator = createRpetcDebtorSimulator({
+      environment: 'certification',
+      clock: clock.now,
+      defaultScript: { queuedPolls: 0, processingPolls: 0, terminalState: 'empty' },
+    });
+    const port = createSimulatedRpetcAsyncPort(simulator, { clock: clock.now });
+    const access = makeAccess();
+    const intent = makeIntent({ cycleId: 'idempotent-accept-crash' });
+    const { intentKey } = computeIntentKey(intent);
+    const { acceptor, acceptedCalls } = makeRecordingAcceptor();
+
+    const worker1 = createRpetcAsyncRecoveryRunner({
+      store: store1,
+      port,
+      clock: clock.now,
+      workerId: 'worker-accept-crash-1',
+      hooks: {
+        onPoint(stage) {
+          if (stage === 'after_accept_evidence') {
+            throw new Error('CRASH_AFTER_ACCEPT_BEFORE_CHECKPOINT');
+          }
+        },
+      },
+    });
+
+    expect(worker1.reserveNewRefresh(access, intent).ok).toBe(true);
+    expect(worker1.dispatchCreateTask(access, intentKey, 'new_refresh').ok).toBe(true);
+    expect(worker1.pollTaskStatus(access, intentKey).code).toBe('READY_TO_ACCEPT_EMPTY');
+    expect(() => worker1.acceptTaskEvidence(access, intentKey, { report: null, acceptor })).toThrow(
+      'CRASH_AFTER_ACCEPT_BEFORE_CHECKPOINT',
+    );
+    expect(acceptedCalls).toHaveLength(1);
+    const originalReceiptId = acceptedCalls[0]!.receiptId;
+    expect(store1.get(intentKey)?.state).toBe('ready_to_accept_empty');
+
+    // Restart after lease TTL expires: worker2 reconciles via findExistingReceipt without duplicating accept!
+    clock.advanceSeconds(35);
+    const store2 = createFileRpetcRecoveryStore(storePath);
+    const worker2 = createRpetcAsyncRecoveryRunner({
+      store: store2,
+      port,
+      clock: clock.now,
+      workerId: 'worker-accept-crash-2',
+    });
+    const recovered = worker2.acceptTaskEvidence(access, intentKey, { report: null, acceptor });
+    expect(recovered.ok).toBe(true);
+    expect(recovered.code).toBe('EVIDENCE_ACCEPTED');
+    expect(recovered.checkpoint?.state).toBe('accepted');
+    expect(recovered.checkpoint?.acceptanceReceiptId).toBe(originalReceiptId);
+    expect(acceptedCalls).toHaveLength(1);
   });
 });

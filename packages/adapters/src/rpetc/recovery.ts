@@ -837,7 +837,14 @@ export interface RpetcAsyncTransportPort {
 }
 
 export interface RpetcEvidenceAcceptor {
+  /**
+   * Optional idempotent lookup: returns the previously committed receiptId for
+   * this exact `acceptanceIdempotencyKey` if acceptance already succeeded before
+   * a checkpoint write failure or process crash.
+   */
+  findExistingReceipt?(acceptanceIdempotencyKey: string): string | null;
   accept(input: {
+    readonly acceptanceIdempotencyKey: string;
     readonly checkpoint: RpetcRecoveryCheckpoint;
     readonly coverage: RpetcCoverageProjection;
     readonly report: RpetcDownloadReportResponse | null;
@@ -847,6 +854,61 @@ export interface RpetcEvidenceAcceptor {
     | { readonly accepted: false; readonly reason: string };
 }
 
+export function computeAcceptanceIdempotencyKey(
+  checkpoint: Pick<
+    RpetcRecoveryCheckpoint,
+    'intentKey' | 'taskId' | 'reportCutoffAt' | 'downloadedPayloadSha256'
+  >,
+): string {
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify({
+        intentKey: checkpoint.intentKey,
+        taskId: checkpoint.taskId,
+        reportCutoffAt: checkpoint.reportCutoffAt,
+        downloadedPayloadSha256: checkpoint.downloadedPayloadSha256,
+      }),
+      'utf8',
+    )
+    .digest('hex');
+}
+
+/**
+ * Wraps an evidence acceptor with deterministic in-process deduplication keyed
+ * by `acceptanceIdempotencyKey`, ensuring retries after a checkpoint persistence
+ * crash return the exact original receipt without duplicating writes.
+ */
+export function createIdempotentEvidenceAcceptor(
+  inner: RpetcEvidenceAcceptor,
+): RpetcEvidenceAcceptor {
+  const committedReceipts = new Map<string, string>();
+  return {
+    findExistingReceipt(acceptanceIdempotencyKey) {
+      return (
+        committedReceipts.get(acceptanceIdempotencyKey) ??
+        inner.findExistingReceipt?.(acceptanceIdempotencyKey) ??
+        null
+      );
+    },
+    accept(input) {
+      const existing =
+        committedReceipts.get(input.acceptanceIdempotencyKey) ??
+        inner.findExistingReceipt?.(input.acceptanceIdempotencyKey) ??
+        null;
+      if (existing) {
+        committedReceipts.set(input.acceptanceIdempotencyKey, existing);
+        return { accepted: true, receiptId: existing };
+      }
+      const res = inner.accept(input);
+      if (res.accepted) {
+        committedReceipts.set(input.acceptanceIdempotencyKey, res.receiptId);
+      }
+      return res;
+    },
+  };
+}
+
 export interface RpetcSimulatedPortFaults {
   /** Number of initial create calls that return 429 RATE_LIMITED before task creation (`taskMayExist: false`). */
   rateLimitCreateRemaining?: number;
@@ -854,6 +916,8 @@ export interface RpetcSimulatedPortFaults {
   rateLimitStatusRemaining?: number;
   /** Number of initial download calls that return 429 RATE_LIMITED. */
   rateLimitDownloadRemaining?: number;
+  /** Number of initial task-list reconciliation calls that return 429 RATE_LIMITED. */
+  rateLimitListRemaining?: number;
   /** Retry-After header seconds to emit on simulated 429 responses (default 10). */
   rateLimitRetryAfterSeconds?: number;
   /** Force status poll to return HTTP 404 / `task_not_found`. */
@@ -1118,6 +1182,16 @@ export function createSimulatedRpetcAsyncPort(
   if (!faults.disableTaskListing) {
     basePort.listDebtorTasks = (access, taskListGrant, query): RpetcAsyncPortListResult => {
       metrics.listCalls += 1;
+      if ((faults.rateLimitListRemaining ?? 0) > 0) {
+        faults.rateLimitListRemaining = (faults.rateLimitListRemaining ?? 0) - 1;
+        return {
+          ok: false,
+          failureKind: 'rate_limited',
+          message: 'Simulated HTTP 429 Too Many Requests on task listing',
+          retryable: true,
+          retryAfterSeconds: faults.rateLimitRetryAfterSeconds ?? 10,
+        };
+      }
       const now = options.clock();
       const parsedGrant = RpetcTaskListPermissionGrantSchema.safeParse(taskListGrant);
       const parsedAccess = RpetcAccessContextSchema.safeParse(access);
@@ -1469,6 +1543,7 @@ export type RpetcRecoveryHookStage =
   | 'after_download_transport'
   | 'after_download_persisted'
   | 'before_accept_evidence'
+  | 'after_accept_evidence'
   | 'after_accept_persisted';
 
 export interface RpetcRecoveryHooks {
@@ -2237,17 +2312,185 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
         };
       }
 
+      if (now.getTime() - Date.parse(working.reservedAt) > policy.maxTotalWaitMs) {
+        const timedOut = commitUpdate(
+          working,
+          {
+            state: 'halted_timeout',
+            lastFailureCode: 'MAX_TOTAL_WAIT_EXCEEDED',
+            lastFailureMessage: 'Bounded total wait budget exceeded before task-list reconciliation',
+          },
+          now,
+        );
+        return {
+          ok: false,
+          code: 'MAX_TOTAL_WAIT_EXCEEDED',
+          checkpoint: timedOut,
+          explanation: explainIntentState(timedOut, now),
+        };
+      }
+
+      if (
+        working.nextActionNotBeforeAt !== null &&
+        Date.parse(working.nextActionNotBeforeAt) > now.getTime()
+      ) {
+        return {
+          ok: false,
+          code: 'WAITING_BACKOFF',
+          checkpoint: working,
+          explanation: explainIntentState(working, now),
+        };
+      }
+
+      if (working.pollCount >= policy.maxPolls) {
+        const limited = commitUpdate(
+          working,
+          {
+            state: 'halted_poll_limit',
+            lastFailureCode: 'MAX_POLLS_EXCEEDED',
+            lastFailureMessage: `Reached maximum allowed reconciliation attempts (${policy.maxPolls})`,
+          },
+          now,
+        );
+        return {
+          ok: false,
+          code: 'MAX_POLLS_EXCEEDED',
+          checkpoint: limited,
+          explanation: explainIntentState(limited, now),
+        };
+      }
+
       const listRes = port.listDebtorTasks(binding.normalized, reconciliation.taskListGrant!, {
         environment: working.environment,
         debtorRut: working.debtorRut,
         actorRut: working.actorRut,
       });
+      const afterTime = clock();
       if (!listRes.ok) {
+        const nextPollCount = working.pollCount + 1;
+        if (listRes.failureKind === 'rate_limited') {
+          const hits = working.rateLimitHits + 1;
+          if (hits > policy.maxRateLimitHits || nextPollCount >= policy.maxPolls) {
+            const halted = commitUpdate(
+              working,
+              {
+                state: 'halted_poll_limit',
+                pollCount: nextPollCount,
+                rateLimitHits: hits,
+                lastFailureCode: 'RATE_LIMIT_BUDGET_EXCEEDED',
+                lastFailureMessage: listRes.message,
+              },
+              afterTime,
+            );
+            return {
+              ok: false,
+              code: 'RATE_LIMIT_BUDGET_EXCEEDED',
+              checkpoint: halted,
+              explanation: explainIntentState(halted, afterTime),
+            };
+          }
+          const delayMs = computeBoundedBackoffMs(policy, hits - 1, listRes.retryAfterSeconds);
+          if (exceedsMaxTotalWait(working, afterTime, delayMs, policy)) {
+            const timedOut = commitUpdate(
+              working,
+              {
+                state: 'halted_timeout',
+                pollCount: nextPollCount,
+                rateLimitHits: hits,
+                lastFailureCode: 'RETRY_AFTER_EXCEEDS_MAX_WAIT',
+                lastFailureMessage: `Task-list Retry-After (${delayMs}ms) exceeds maxTotalWaitMs budget`,
+              },
+              afterTime,
+            );
+            return {
+              ok: false,
+              code: 'RETRY_AFTER_EXCEEDS_MAX_WAIT',
+              checkpoint: timedOut,
+              explanation: explainIntentState(timedOut, afterTime),
+            };
+          }
+          const nextAt = new Date(afterTime.getTime() + delayMs).toISOString();
+          const waited = commitUpdate(
+            working,
+            {
+              pollCount: nextPollCount,
+              rateLimitHits: hits,
+              nextActionNotBeforeAt: nextAt,
+              lastFailureCode: 'RATE_LIMITED_429',
+              lastFailureMessage: listRes.message,
+            },
+            afterTime,
+          );
+          return {
+            ok: false,
+            code: 'RATE_LIMITED_BACKOFF',
+            checkpoint: waited,
+            explanation: explainIntentState(waited, afterTime),
+          };
+        }
+
+        if (listRes.retryable) {
+          if (nextPollCount >= policy.maxPolls) {
+            const limited = commitUpdate(
+              working,
+              {
+                state: 'halted_poll_limit',
+                pollCount: nextPollCount,
+                lastFailureCode: 'MAX_POLLS_EXCEEDED',
+                lastFailureMessage: listRes.message,
+              },
+              afterTime,
+            );
+            return {
+              ok: false,
+              code: 'MAX_POLLS_EXCEEDED',
+              checkpoint: limited,
+              explanation: explainIntentState(limited, afterTime),
+            };
+          }
+          const delayMs = computeBoundedBackoffMs(policy, nextPollCount - 1, listRes.retryAfterSeconds);
+          if (exceedsMaxTotalWait(working, afterTime, delayMs, policy)) {
+            const timedOut = commitUpdate(
+              working,
+              {
+                state: 'halted_timeout',
+                pollCount: nextPollCount,
+                lastFailureCode: 'MAX_TOTAL_WAIT_EXCEEDED',
+                lastFailureMessage: `Task-list retry delay (${delayMs}ms) exceeds maxTotalWaitMs budget`,
+              },
+              afterTime,
+            );
+            return {
+              ok: false,
+              code: 'MAX_TOTAL_WAIT_EXCEEDED',
+              checkpoint: timedOut,
+              explanation: explainIntentState(timedOut, afterTime),
+            };
+          }
+          const nextAt = new Date(afterTime.getTime() + delayMs).toISOString();
+          const waited = commitUpdate(
+            working,
+            {
+              pollCount: nextPollCount,
+              nextActionNotBeforeAt: nextAt,
+              lastFailureCode: `TASK_LIST_FAILED:${listRes.failureKind.toUpperCase()}`,
+              lastFailureMessage: listRes.message,
+            },
+            afterTime,
+          );
+          return {
+            ok: false,
+            code: `TASK_LIST_FAILED:${listRes.failureKind.toUpperCase()}`,
+            checkpoint: waited,
+            explanation: explainIntentState(waited, afterTime),
+          };
+        }
+
         return {
           ok: false,
           code: `TASK_LIST_FAILED:${listRes.failureKind.toUpperCase()}`,
           checkpoint: working,
-          explanation: explainIntentState(working, now),
+          explanation: explainIntentState(working, afterTime),
         };
       }
 
@@ -3687,31 +3930,43 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
         };
       }
 
-      hook('before_accept_evidence', current);
-      const acceptRes = input.acceptor.accept({
-        checkpoint: current,
-        coverage,
-        report: verifiedReport,
-        acceptedAt: now,
-      });
+      const acceptanceIdempotencyKey = computeAcceptanceIdempotencyKey(current);
+      const existingReceiptId =
+        input.acceptor.findExistingReceipt?.(acceptanceIdempotencyKey) ?? null;
 
-      if (!acceptRes.accepted) {
-        const rejected = commitUpdate(
-          current,
-          {
-            state: 'rejected_evidence',
-            lastFailureCode: 'EVIDENCE_ACCEPTOR_REJECTED',
-            lastFailureMessage: acceptRes.reason,
-          },
-          now,
-        );
-        return {
-          ok: false,
-          code: 'EVIDENCE_ACCEPTOR_REJECTED',
-          checkpoint: rejected,
-          explanation: explainIntentState(rejected, now),
-          data: { coverage },
-        };
+      let finalReceiptId: string;
+      if (existingReceiptId) {
+        finalReceiptId = existingReceiptId;
+      } else {
+        hook('before_accept_evidence', current);
+        const acceptRes = input.acceptor.accept({
+          acceptanceIdempotencyKey,
+          checkpoint: current,
+          coverage,
+          report: verifiedReport,
+          acceptedAt: now,
+        });
+
+        if (!acceptRes.accepted) {
+          const rejected = commitUpdate(
+            current,
+            {
+              state: 'rejected_evidence',
+              lastFailureCode: 'EVIDENCE_ACCEPTOR_REJECTED',
+              lastFailureMessage: acceptRes.reason,
+            },
+            now,
+          );
+          return {
+            ok: false,
+            code: 'EVIDENCE_ACCEPTOR_REJECTED',
+            checkpoint: rejected,
+            explanation: explainIntentState(rejected, now),
+            data: { coverage },
+          };
+        }
+        finalReceiptId = acceptRes.receiptId;
+        hook('after_accept_evidence', current);
       }
 
       const accepted = commitUpdate(
@@ -3719,7 +3974,7 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
         {
           state: 'accepted',
           acceptedAt: now.toISOString(),
-          acceptanceReceiptId: acceptRes.receiptId,
+          acceptanceReceiptId: finalReceiptId,
           lastFailureCode: null,
           lastFailureMessage: null,
         },
@@ -3732,7 +3987,7 @@ export function createRpetcAsyncRecoveryRunner(options: RpetcAsyncRecoveryRunner
         code: 'EVIDENCE_ACCEPTED',
         checkpoint: accepted,
         explanation: explainIntentState(accepted, now),
-        data: { coverage, receiptId: acceptRes.receiptId },
+        data: { coverage, receiptId: finalReceiptId },
       };
     });
   }

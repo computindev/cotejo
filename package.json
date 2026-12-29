@@ -10,6 +10,7 @@
   "scripts": {
     "verify:boundaries": "node scripts/verify-boundaries.mjs",
     "cli": "pnpm --filter @cotejo/cli exec tsx src/bin.ts",
+    "company:create": "pnpm --filter @cotejo/server exec tsx src/create-company.ts",
     "dev:seed": "pnpm --filter @cotejo/server exec tsx ../../scripts/seed-dev.ts",
     "typecheck": "turbo run typecheck",
     "test": "turbo run test",

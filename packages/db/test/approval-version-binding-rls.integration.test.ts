@@ -619,4 +619,120 @@ describe('PostgreSQL 17 Approval Version Binding & Payee Master (017 FORCE RLS)'
     const atomic = await loadExportCandidatesAtomic(runtimePool, scopeA1, [inv.obligationId]);
     expect(atomic.candidates[0]?.latestDecision?.status).not.toBe('active');
   });
+
+  it('blocks approval preview and confirmation on unlinked credit note, ambiguous bank payment, and partial RCV evidence', async () => {
+    // Use isolated entity A2 so fixtures do not pollute entity A1
+    const payeeA2 = await registerPayee(runtimePool, scopeA2, {
+      issuerRut: supplierRut,
+      legalName: 'Proveedor Evidencia Bloqueo Ltda',
+      provenanceSource: 'supplier_onboarding',
+      provenanceRef: 'onb-a2-blockers',
+      createdByActorId: 'analyst-a2',
+    });
+    const accA2 = await proposePayeeAccount(runtimePool, scopeA2, {
+      payeeId: payeeA2.payeeId,
+      bankCode: '001',
+      accountType: 'checking',
+      accountNumber: '00334455667788',
+      provenanceSource: 'bank_confirmation',
+      provenanceRef: 'cert-a2-1',
+      proposedByActorId: 'analyst-a2',
+    });
+    await verifyPayeeAccount(runtimePool, scopeA2, {
+      payeeId: payeeA2.payeeId,
+      accountId: accA2.account.accountId,
+      verifiedByActorId: 'controller-a2',
+      verifierIsHuman: true,
+      verificationChannel: 'known_callback',
+      verificationRef: 'cb-a2-1',
+      validUntil: new Date(Date.now() + 24 * 60 * 60 * 1000),
+    });
+
+    const inv = await seedCleanObligation(scopeA2, `F-BLK-${Date.now()}`, 500_000);
+
+    // 1. Unlinked credit note from same supplier
+    await ingestObligation(runtimePool, scopeA2, {
+      issuerRut: supplierRut,
+      folio: `NC-UNL-${Date.now()}`,
+      documentType: 'dte_61',
+      amountClp: 50_000,
+      issuedAt: new Date(),
+      effectiveAt: new Date(),
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+
+    // 2. Partial RCV snapshot
+    await recordSourceSnapshot(runtimePool, scopeA2, {
+      source: 'sii_rcv',
+      status: 'partial',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 6 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+
+    // 3. Ambiguous unmatched bank outflow matching the invoice amount/supplier
+    const bankSnap = await recordSourceSnapshot(runtimePool, scopeA2, {
+      source: 'bank_feed',
+      status: 'complete',
+      effectiveAt: new Date(),
+      validUntil: new Date(Date.now() + 6 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+    });
+    await withTenantTx(
+      runtimePool,
+      scopeA2,
+      async (client) => {
+        await client.query(
+          `INSERT INTO unmatched_bank_outflows (
+             tenant_id, legal_entity_id, id, source_snapshot_id, fit_id,
+             amount_clp, posted_at, counterparty_rut, description
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, clock_timestamp(), $7, 'Pago ambiguo sintético')`,
+          [
+            scopeA2.tenantId,
+            scopeA2.legalEntityId,
+            crypto.randomUUID(),
+            bankSnap.id,
+            `fit-ambig-${crypto.randomUUID()}`,
+            500_000,
+            supplierRut,
+          ],
+        );
+      },
+      { serializeEntityWrites: true },
+    );
+
+    const preview = await loadApprovalPreview(runtimePool, scopeA2, {
+      obligationId: inv.obligationId,
+    });
+    expect(preview).not.toBeNull();
+    expect(preview!.approvable).toBe(false);
+    expect(preview!.blockers).toEqual(
+      expect.arrayContaining([
+        'UNLINKED_CREDIT_NOTE',
+        'AMBIGUOUS_BANK_PAYMENT',
+        'RCV_SNAPSHOT_PARTIAL',
+      ]),
+    );
+
+    const su = await issueApprovalStepUpChallenge(runtimePool, scopeA2, {
+      actorId: 'cfo-a2',
+      revisionId: preview!.revisionId,
+      authMethod: 'passkey_webauthn',
+    });
+    await expect(
+      confirmBoundApproval(runtimePool, scopeA2, {
+        obligationId: inv.obligationId,
+        expectedAssessmentId: inv.assessmentId,
+        expectedRevisionId: preview!.revisionId,
+        stepUpChallengeId: su.challengeId,
+        actorId: 'cfo-a2',
+        actorRole: 'cfo',
+        actorIsHuman: true,
+        idempotencyKey: `blk-${crypto.randomUUID()}`,
+        rationale: 'Intento de aprobar pese a bloqueos de evidencia',
+      }),
+    ).rejects.toThrow(/UNLINKED_CREDIT_NOTE|AMBIGUOUS_BANK_PAYMENT|RCV_SNAPSHOT_PARTIAL/);
+  });
 });

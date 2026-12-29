@@ -636,6 +636,63 @@ describe('Approval Version Binding & Payee Master API E2E (Issue #12)', () => {
     });
     expect(replayDraft.status).toBe(409);
     expect(((await replayDraft.json()) as { error: string }).error).toBe('DRAFT_ALREADY_USED');
+
+    // Cross-endpoint check A: draft confirmed via /api/approvals/confirm MUST also be seen as used by /api/drafts/decide
+    const crossDecide = await req('/api/drafts/decide', {
+      actor: 'cfo-1',
+      body: { token: validToken, outcome: 'reject', rationale: 'Intento de rechazar borrador ya aprobado' },
+    });
+    expect(crossDecide.status).toBe(409);
+    expect(((await crossDecide.json()) as { error: string }).error).toBe('DRAFT_ALREADY_USED');
+
+    // Cross-endpoint check B: draft rejected via /api/drafts/decide MUST NOT be confirmable via /api/approvals/confirm
+    const inv5 = await seedCleanInvoice(String(700000 + Math.floor(Math.random() * 99999)));
+    const draft5 = await createDecisionDraft(
+      { pool: runtimePool, scope: scopeA1, webBaseUrl: ORIGIN, draftSigningSecret: DRAFT_SECRET },
+      {
+        obligationId: inv5.obligationId,
+        expectedAssessmentId: inv5.assessmentId,
+        proposedAction: 'approve_for_payment',
+        rationale: 'Borrador que será rechazado por /api/drafts/decide',
+        agentLabel: 'SyntheticAgent',
+      },
+    );
+    expect(draft5.ok).toBe(true);
+    const rejectedToken = (draft5 as { ok: true; reviewUrl: string }).reviewUrl.split('#draft=')[1]!;
+    const rejectRes = await req('/api/drafts/decide', {
+      actor: 'cfo-1',
+      body: { token: rejectedToken, outcome: 'reject', rationale: 'Rechazado por revisor humano' },
+    });
+    expect(rejectRes.status).toBe(201);
+
+    const prev5Res = await req('/api/approvals/preview', {
+      actor: 'cfo-1',
+      body: { obligationId: inv5.obligationId },
+    });
+    const prev5 = (await prev5Res.json()) as { revisionId: string };
+    const su5Res = await req('/api/approvals/step-up', {
+      actor: 'cfo-1',
+      body: {
+        revisionId: prev5.revisionId,
+        authMethod: 'passkey_webauthn',
+        reauthProof: signTestStepUpProof('cfo-1', prev5.revisionId, 'passkey_webauthn'),
+      },
+    });
+    const su5 = (await su5Res.json()) as { challengeId: string };
+    const confirmRejected = await req('/api/approvals/confirm', {
+      actor: 'cfo-1',
+      body: {
+        obligationId: inv5.obligationId,
+        expectedAssessmentId: inv5.assessmentId,
+        expectedRevisionId: prev5.revisionId,
+        stepUpChallengeId: su5.challengeId,
+        idempotencyKey: `e2e-rejected-draft-${crypto.randomUUID()}`,
+        rationale: 'Intento de aprobar borrador ya rechazado',
+        draftToken: rejectedToken,
+      },
+    });
+    expect(confirmRejected.status).toBe(409);
+    expect(((await confirmRejected.json()) as { error: string }).error).toBe('DRAFT_ALREADY_USED');
   });
 
   it('blocks payment batch export when account verification expires before C1 TTL without manual revalidation', async () => {

@@ -177,6 +177,9 @@ function mapApprovalError(err: unknown): {
     code === 'CESSION_EVIDENCE_UNASSESSED' ||
     code === 'DUPLICATE_OBLIGATION' ||
     code === 'CLAIM_WINDOW_BLOCKING' ||
+    code === 'UNLINKED_CREDIT_NOTE' ||
+    code === 'AMBIGUOUS_BANK_PAYMENT' ||
+    code === 'RCV_SNAPSHOT_PARTIAL' ||
     code === 'ALREADY_PAID' ||
     code === 'PARTIAL_PAYMENT' ||
     code === 'NO_BALANCE' ||

@@ -78,6 +78,9 @@ export const ApprovalConfirmationBlockerSchema = z.enum([
   'CESSION_EVIDENCE_UNASSESSED',
   'DUPLICATE_OBLIGATION',
   'CLAIM_WINDOW_BLOCKING',
+  'UNLINKED_CREDIT_NOTE',
+  'AMBIGUOUS_BANK_PAYMENT',
+  'RCV_SNAPSHOT_PARTIAL',
   'ALREADY_PAID',
   'PARTIAL_PAYMENT',
   'PAYEE_MISSING',
@@ -166,6 +169,9 @@ export const ApprovalEvidenceSummarySchema = z.object({
   hasUnassessedCessionEvidence: z.boolean(),
   duplicateBlocked: z.boolean(),
   claimWindowBlocked: z.boolean().default(false),
+  unlinkedCreditNoteCount: NonNegIntSchema.default(0),
+  ambiguousBankPaymentCount: NonNegIntSchema.default(0),
+  rcvSnapshotPartial: z.boolean().default(false),
   reconciliationAssessmentId: z.string().uuid().nullable().default(null),
   duplicateAssessmentId: z.string().uuid().nullable().default(null),
   claimWindowAssessmentId: z.string().uuid().nullable().default(null),
@@ -370,6 +376,9 @@ export function computeEvidenceDigest(
     hasUnassessedCessionEvidence: evidence.hasUnassessedCessionEvidence,
     duplicateBlocked: evidence.duplicateBlocked,
     claimWindowBlocked: evidence.claimWindowBlocked ?? false,
+    unlinkedCreditNoteCount: evidence.unlinkedCreditNoteCount ?? 0,
+    ambiguousBankPaymentCount: evidence.ambiguousBankPaymentCount ?? 0,
+    rcvSnapshotPartial: evidence.rcvSnapshotPartial ?? false,
     reconciliationAssessmentId: evidence.reconciliationAssessmentId ?? null,
     duplicateAssessmentId: evidence.duplicateAssessmentId ?? null,
     claimWindowAssessmentId: evidence.claimWindowAssessmentId ?? null,
@@ -570,6 +579,9 @@ export function evaluateApprovalConfirmation(
   if (snap.evidence.hasUnassessedCessionEvidence) blockers.add('CESSION_EVIDENCE_UNASSESSED');
   if (snap.evidence.duplicateBlocked) blockers.add('DUPLICATE_OBLIGATION');
   if (snap.evidence.claimWindowBlocked) blockers.add('CLAIM_WINDOW_BLOCKING');
+  if (snap.evidence.unlinkedCreditNoteCount > 0) blockers.add('UNLINKED_CREDIT_NOTE');
+  if (snap.evidence.ambiguousBankPaymentCount > 0) blockers.add('AMBIGUOUS_BANK_PAYMENT');
+  if (snap.evidence.rcvSnapshotPartial) blockers.add('RCV_SNAPSHOT_PARTIAL');
   if (snap.evidence.matchedBankOutflowClp > 0) {
     blockers.add(
       snap.evidence.matchedBankOutflowClp >= snap.totalNetAmountClp

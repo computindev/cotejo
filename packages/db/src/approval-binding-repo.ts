@@ -1043,6 +1043,9 @@ export async function loadApprovalPreviewInTx(
     hasUnassessedCessionEvidence: facts.hasUnassessedCessionEvidence,
     duplicateBlocked: facts.duplicate?.result === 'exception' || isReconDuplicate || isMarkedDuplicate,
     claimWindowBlocked: facts.claimWindow?.result === 'exception',
+    unlinkedCreditNoteCount: facts.unlinkedCreditNoteCount ?? 0,
+    ambiguousBankPaymentCount: facts.ambiguousBankPaymentCount ?? 0,
+    rcvSnapshotPartial: Boolean(facts.rcvSnapshotPartial),
     reconciliationAssessmentId: facts.reconciliation?.assessmentId ?? null,
     duplicateAssessmentId: facts.duplicate?.assessmentId ?? null,
     claimWindowAssessmentId: facts.claimWindow?.assessmentId ?? null,
@@ -1111,6 +1114,9 @@ export async function loadApprovalPreviewInTx(
   if (evidence.hasUnassessedCessionEvidence) previewBlockers.push('CESSION_EVIDENCE_UNASSESSED');
   if (evidence.duplicateBlocked) previewBlockers.push('DUPLICATE_OBLIGATION');
   if (evidence.claimWindowBlocked) previewBlockers.push('CLAIM_WINDOW_BLOCKING');
+  if (evidence.unlinkedCreditNoteCount > 0) previewBlockers.push('UNLINKED_CREDIT_NOTE');
+  if (evidence.ambiguousBankPaymentCount > 0) previewBlockers.push('AMBIGUOUS_BANK_PAYMENT');
+  if (evidence.rcvSnapshotPartial) previewBlockers.push('RCV_SNAPSHOT_PARTIAL');
   if (evidence.matchedBankOutflowClp > 0) {
     previewBlockers.push(
       evidence.matchedBankOutflowClp >= docSummary.netPayableClp ? 'ALREADY_PAID' : 'PARTIAL_PAYMENT',
@@ -1380,15 +1386,20 @@ export async function confirmBoundApproval(
         throw new Error(`DUPLICATE_IDEMPOTENCY_KEY:${input.idempotencyKey}`);
       }
 
-      // 2. Single-use MCP draft guard
-      if (input.draft) {
+      // 2. Single-use MCP draft guard (shared across approval_bindings AND decisions `draft:<sha256>`)
+      const draftDecisionKey = input.draft ? `draft:${input.draft.tokenSha256}` : null;
+      if (input.draft && draftDecisionKey) {
         const dupDraft = await client.query<{ id: string }>(
           `SELECT id FROM approval_bindings
-            WHERE tenant_id = $1 AND legal_entity_id = $2 AND draft_token_sha256 = $3`,
-          [scope.tenantId, scope.legalEntityId, input.draft.tokenSha256],
+            WHERE tenant_id = $1 AND legal_entity_id = $2 AND draft_token_sha256 = $3
+           UNION ALL
+           SELECT id FROM decisions
+            WHERE tenant_id = $1 AND legal_entity_id = $2 AND idempotency_key = $4
+           LIMIT 1`,
+          [scope.tenantId, scope.legalEntityId, input.draft.tokenSha256, draftDecisionKey],
         );
         if (dupDraft.rows[0]) {
-          throw new Error('DRAFT_ALREADY_USED: draft link was already confirmed');
+          throw new Error('DRAFT_ALREADY_USED: draft link was already consumed');
         }
       }
 
@@ -1508,6 +1519,7 @@ export async function confirmBoundApproval(
       const decisionId = crypto.randomUUID();
       const bindingId = crypto.randomUUID();
 
+      const decisionIdempotencyKey = draftDecisionKey ?? input.idempotencyKey;
       await client.query(
         `INSERT INTO decisions (
            tenant_id, legal_entity_id, id, obligation_id, assessment_id,
@@ -1521,7 +1533,7 @@ export async function confirmBoundApproval(
           input.obligationId,
           input.expectedAssessmentId,
           input.actorId,
-          input.idempotencyKey,
+          decisionIdempotencyKey,
           input.rationale,
           now,
         ],

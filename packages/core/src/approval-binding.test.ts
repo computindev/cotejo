@@ -49,6 +49,9 @@ function makeSnapshot(overrides: Partial<ApprovalRevisionSnapshot> = {}): Approv
     hasUnassessedCessionEvidence: false,
     duplicateBlocked: false,
     claimWindowBlocked: false,
+    unlinkedCreditNoteCount: 0,
+    ambiguousBankPaymentCount: 0,
+    rcvSnapshotPartial: false,
     reconciliationAssessmentId: null,
     duplicateAssessmentId: null,
     claimWindowAssessmentId: null,
@@ -288,6 +291,43 @@ describe('Approval version binding pure engine (@cotejo/core)', () => {
         'STALE_ASSESSMENT_CAS',
         'STALE_REVISION_CONFLICT',
         'DRAFT_TOKEN_EXPIRED',
+      ]),
+    );
+
+    // Preserves existing approval evidence blockers: unlinked credit note, ambiguous payment, partial RCV
+    const blockedEvBase = {
+      ...snap.evidence,
+      unlinkedCreditNoteCount: 1,
+      ambiguousBankPaymentCount: 1,
+      rcvSnapshotPartial: true,
+    };
+    const blockedSnap = makeSnapshot({
+      evidence: {
+        ...blockedEvBase,
+        evidenceDigestSha256: computeEvidenceDigest(blockedEvBase),
+      },
+    });
+    const blockedRev = computeApprovalRevisionId(blockedSnap);
+    expect(blockedRev).not.toBe(rev);
+    const blockedCheck = evaluateApprovalConfirmation(
+      {
+        snapshot: blockedSnap,
+        liveRevisionId: blockedRev,
+        expectedRevisionId: blockedRev,
+        expectedAssessmentId: ASSESSMENT_ID,
+        actorId: 'cfo-1',
+        actorRole: 'cfo',
+        actorIsHuman: true,
+        stepUp: makeStepUp(blockedRev),
+      },
+      NOW,
+    );
+    expect(blockedCheck.allowed).toBe(false);
+    expect(blockedCheck.blockers).toEqual(
+      expect.arrayContaining([
+        'UNLINKED_CREDIT_NOTE',
+        'AMBIGUOUS_BANK_PAYMENT',
+        'RCV_SNAPSHOT_PARTIAL',
       ]),
     );
   });

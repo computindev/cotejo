@@ -1145,5 +1145,51 @@ describe('Omitted Revenue Review & 13-Week Cash-Flow Engine (Issue #29)', () => 
       expect(cfCompleteFirst.ok).toBe(false);
       expect(cfCompleteFirst.errorCode).toBe('INVALID_INPUT');
     });
+
+    it('rejects confirmed bank balances whose asOfDate is after evaluatedAt or recordedAt is after asOfRecordedAt', () => {
+      const fixture = buildEventProductionFixture();
+      const om = evaluateOmittedRevenue({
+        dataset: fixture.dataset,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(om.ok).toBe(true);
+
+      // Future observation date (Nov 6 while evaluatedAt is Nov 3) MUST fail closed
+      const cfFutureAsOfDate = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          confirmedBankBalance: {
+            ...fixture.cashflowRequest.confirmedBankBalance,
+            asOfDate: '2026-11-06',
+          },
+        },
+        omissionEvaluation: om,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(cfFutureAsOfDate.ok).toBe(false);
+      expect(cfFutureAsOfDate.errorCode).toBe('INVALID_INPUT');
+      expect(cfFutureAsOfDate.actionable).toBe(false);
+      expect(cfFutureAsOfDate.confirmedObservedBalance).toBeNull();
+      expect(cfFutureAsOfDate.scenarios).toEqual([]);
+
+      // Future recordedAt (> asOfRecordedAt) MUST also fail closed
+      const cfFutureRecordedAt = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          confirmedBankBalance: {
+            ...fixture.cashflowRequest.confirmedBankBalance,
+            recordedAt: '2026-11-04T12:00:00.000Z',
+          },
+        },
+        omissionEvaluation: om,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(cfFutureRecordedAt.ok).toBe(false);
+      expect(cfFutureRecordedAt.errorCode).toBe('INVALID_INPUT');
+      expect(cfFutureRecordedAt.confirmedObservedBalance).toBeNull();
+    });
   });
 });

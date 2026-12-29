@@ -1447,6 +1447,31 @@ export function project13WeekCashflow(input: {
   const asOfRecordedAtMs = parseIsoUtcMs(req.asOfRecordedAt);
   const evaluatedAtMs = parseIsoUtcMs(req.evaluatedAt);
 
+  if (parseIsoUtcMs(req.confirmedBankBalance.recordedAt) > asOfRecordedAtMs) {
+    return buildErrorCashflowResult({
+      errorCode: 'INVALID_INPUT',
+      errorMessage: `Confirmed bank balance '${req.confirmedBankBalance.balanceId}' recordedAt (${req.confirmedBankBalance.recordedAt}) is after asOfRecordedAt (${req.asOfRecordedAt}).`,
+      tenantId: om.tenantId,
+      legalEntityId: om.legalEntityId,
+      projectIds: om.projectIds,
+      anchorWeekStartDate: req.anchorWeekStartDate,
+      asOfRecordedAt: req.asOfRecordedAt,
+      evaluatedAt: req.evaluatedAt,
+    });
+  }
+  if (parseIsoDateUtcMs(req.confirmedBankBalance.asOfDate) > evaluatedAtMs) {
+    return buildErrorCashflowResult({
+      errorCode: 'INVALID_INPUT',
+      errorMessage: `Confirmed bank balance '${req.confirmedBankBalance.balanceId}' asOfDate (${req.confirmedBankBalance.asOfDate}) is after evaluatedAt (${req.evaluatedAt}).`,
+      tenantId: om.tenantId,
+      legalEntityId: om.legalEntityId,
+      projectIds: om.projectIds,
+      anchorWeekStartDate: req.anchorWeekStartDate,
+      asOfRecordedAt: req.asOfRecordedAt,
+      evaluatedAt: req.evaluatedAt,
+    });
+  }
+
   // 3. Check evidence freshness & completeness -> suspend conclusions if ANY required data is expired/incomplete
   const suspendedReasonSet = new Set<string>(om.suspendedReasons);
   const bankBalanceExpired =
@@ -1456,9 +1481,6 @@ export function project13WeekCashflow(input: {
   }
   if (req.confirmedBankBalance.completeness !== 'complete') {
     suspendedReasonSet.add(`BANK_BALANCE_INCOMPLETE:${req.confirmedBankBalance.snapshotId}`);
-  }
-  if (parseIsoUtcMs(req.confirmedBankBalance.recordedAt) > asOfRecordedAtMs) {
-    suspendedReasonSet.add(`BANK_BALANCE_NOT_VISIBLE_AS_OF:${req.confirmedBankBalance.snapshotId}`);
   }
 
   const visibleSnapshotById = new Map<string, EvidenceLedgerSnapshot>();

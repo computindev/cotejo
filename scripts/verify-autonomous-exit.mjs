@@ -193,6 +193,10 @@ function verifyEgressGuardSelfTest() {
     try { await fetch('https://example.invalid/probe'); } catch (e) { fetchBlocked = e?.code === 'EGRESS_BLOCKED'; }
     let tcpBlocked = false;
     try { net.connect({ host: '198.51.100.1', port: 443 }); } catch (e) { tcpBlocked = e?.code === 'EGRESS_BLOCKED'; }
+    let numericStringPortBlocked = false;
+    try { new net.Socket().connect('443', '198.51.100.1'); } catch (e) { numericStringPortBlocked = e?.code === 'EGRESS_BLOCKED'; }
+    let nonLoopback127Blocked = false;
+    try { new net.Socket().connect('80', '127.0.0.2'); } catch (e) { nonLoopback127Blocked = e?.code === 'EGRESS_BLOCKED'; }
     let resolverMxBlocked = false;
     await new Promise((resolve) => {
       new dns.Resolver().resolveMx('example.invalid', (e) => {
@@ -200,6 +204,15 @@ function verifyEgressGuardSelfTest() {
         resolve();
       });
     });
+    let resolverLocalhostMxBlocked = false;
+    await new Promise((resolve) => {
+      new dns.Resolver().resolveMx('localhost', (e) => {
+        resolverLocalhostMxBlocked = e?.code === 'EGRESS_BLOCKED';
+        resolve();
+      });
+    });
+    let resolverLocalhostReverseBlocked = false;
+    try { await new dns.promises.Resolver().reverse('127.0.0.1'); } catch (e) { resolverLocalhostReverseBlocked = e?.code === 'EGRESS_BLOCKED'; }
     let resolverAnyBlocked = false;
     try { await new dns.promises.Resolver().resolveAny('example.invalid'); } catch (e) { resolverAnyBlocked = e?.code === 'EGRESS_BLOCKED'; }
     let namedLookupBlocked = false;
@@ -224,7 +237,11 @@ function verifyEgressGuardSelfTest() {
     if (
       !fetchBlocked ||
       !tcpBlocked ||
+      !numericStringPortBlocked ||
+      !nonLoopback127Blocked ||
       !resolverMxBlocked ||
+      !resolverLocalhostMxBlocked ||
+      !resolverLocalhostReverseBlocked ||
       !resolverAnyBlocked ||
       !namedLookupBlocked ||
       !namedResolveMxBlocked ||
@@ -234,7 +251,11 @@ function verifyEgressGuardSelfTest() {
       console.error(JSON.stringify({
         fetchBlocked,
         tcpBlocked,
+        numericStringPortBlocked,
+        nonLoopback127Blocked,
         resolverMxBlocked,
+        resolverLocalhostMxBlocked,
+        resolverLocalhostReverseBlocked,
         resolverAnyBlocked,
         namedLookupBlocked,
         namedResolveMxBlocked,

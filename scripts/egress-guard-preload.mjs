@@ -3,8 +3,9 @@
  *
  * Loaded via `node --import ./scripts/egress-guard-preload.mjs` when running the
  * verified Cotejo distribution in offline autonomous mode. Blocks ANY outbound
- * TCP, UDP, DNS (module, promises, and `Resolver` instances), or Fetch attempt
- * targeting a non-loopback host (`127.0.0.1`, `::1`, `localhost`) and logs every
+ * TCP (including numeric-string port signatures), UDP, network-backed DNS
+ * (`resolve*` / `reverse` on module, promises, and `Resolver` instances),
+ * non-loopback `lookup`/`lookupService`, or Fetch attempt, and logs every
  * blocked attempt to `COTEJO_EGRESS_LOG_FILE` (if set).
  */
 import dgram from 'node:dgram';
@@ -33,6 +34,14 @@ function isLoopbackHost(raw) {
   return LOOPBACK_HOSTS.has(host);
 }
 
+function isNumericPortString(raw) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (trimmed === '') return false;
+  const port = Number(trimmed);
+  return Number.isFinite(port) && port >= 0;
+}
+
 function recordBlocked(api, target) {
   const logFile = process.env.COTEJO_EGRESS_LOG_FILE;
   if (logFile) {
@@ -56,6 +65,7 @@ function blockError(api, target) {
 }
 
 // 1. Guard net.Socket.prototype.connect (covers net, tls, http, https, pg, undici sockets)
+//    Normalizes numeric-string ports (e.g. connect('443', '198.51.100.1')) BEFORE classifying IPC.
 const originalConnect = net.Socket.prototype.connect;
 net.Socket.prototype.connect = function guardedConnect(...args) {
   let host = '127.0.0.1';
@@ -65,13 +75,18 @@ net.Socket.prototype.connect = function guardedConnect(...args) {
   if (Array.isArray(first)) {
     const opts = first[0];
     if (opts && typeof opts === 'object') {
-      if (opts.path) isIpc = true;
+      if (typeof opts.path === 'string' && opts.path.length > 0) isIpc = true;
       else if (opts.host !== undefined) host = String(opts.host);
     }
   } else if (typeof first === 'string') {
-    isIpc = true;
+    if (isNumericPortString(first)) {
+      // Node interprets numeric-string first arg as a TCP port, NOT an IPC path.
+      if (typeof args[1] === 'string') host = args[1];
+    } else {
+      isIpc = true;
+    }
   } else if (first && typeof first === 'object') {
-    if (first.path) isIpc = true;
+    if (typeof first.path === 'string' && first.path.length > 0) isIpc = true;
     else if (first.host !== undefined) host = String(first.host);
   } else if (typeof first === 'number') {
     if (typeof args[1] === 'string') host = args[1];
@@ -95,20 +110,25 @@ dgram.Socket.prototype.connect = function guardedDgramConnect(port, address, cal
 
 const originalDgramSend = dgram.Socket.prototype.send;
 dgram.Socket.prototype.send = function guardedDgramSend(...args) {
-  // Signatures:
-  //   send(msg, [offset, length,] [port,] [address,] [callback])
-  const stringArgs = args.slice(1).filter((a) => typeof a === 'string');
-  const host = stringArgs.length > 0 ? stringArgs[0] : '127.0.0.1';
+  // Signatures: send(msg, [offset, length,] [port,] [address,] [callback])
+  // Skip numeric-string port arguments if present, then check any remaining host string.
+  const hostCandidates = args
+    .slice(1)
+    .filter((a) => typeof a === 'string' && !isNumericPortString(a));
+  const host = hostCandidates.length > 0 ? hostCandidates[0] : '127.0.0.1';
   if (!isLoopbackHost(host)) {
     throw blockError('dgram.send', host);
   }
   return originalDgramSend.apply(this, args);
 };
 
-// 3. Guard ALL DNS entry points: module functions, promises, Resolver.prototype, and promises.Resolver.prototype
-const DNS_HOST_METHODS = [
-  'lookup',
-  'lookupService',
+// 3. Guard DNS:
+//    - OS `lookup` / `lookupService` are permitted ONLY for strict loopback hosts (`127.0.0.1`, `::1`, `localhost`).
+//    - Network-backed c-ares resolver operations (`resolve*` and `reverse` on module, promises, and `Resolver`
+//      instances) dispatch real DNS packets to configured nameservers even when querying `localhost`, so they
+//      are ALWAYS blocked in offline egress-guarded mode.
+const DNS_LOOPBACK_ONLY_METHODS = ['lookup', 'lookupService'];
+const DNS_NETWORK_RESOLVER_METHODS = [
   'resolve',
   'resolve4',
   'resolve6',
@@ -125,10 +145,10 @@ const DNS_HOST_METHODS = [
   'reverse',
 ];
 
-function wrapCallbackDnsMethod(targetObj, method, labelPrefix) {
+function wrapLoopbackOnlyCallback(targetObj, method, labelPrefix) {
   if (!targetObj || typeof targetObj[method] !== 'function') return;
   const orig = targetObj[method];
-  targetObj[method] = function guardedDnsCallback(hostOrIp, ...rest) {
+  targetObj[method] = function guardedLookupCallback(hostOrIp, ...rest) {
     if (!isLoopbackHost(hostOrIp)) {
       const err = blockError(`${labelPrefix}.${method}`, String(hostOrIp));
       const cb = rest[rest.length - 1];
@@ -142,10 +162,10 @@ function wrapCallbackDnsMethod(targetObj, method, labelPrefix) {
   };
 }
 
-function wrapPromiseDnsMethod(targetObj, method, labelPrefix) {
+function wrapLoopbackOnlyPromise(targetObj, method, labelPrefix) {
   if (!targetObj || typeof targetObj[method] !== 'function') return;
   const orig = targetObj[method];
-  targetObj[method] = async function guardedDnsPromise(hostOrIp, ...rest) {
+  targetObj[method] = async function guardedLookupPromise(hostOrIp, ...rest) {
     if (!isLoopbackHost(hostOrIp)) {
       throw blockError(`${labelPrefix}.${method}`, String(hostOrIp));
     }
@@ -153,16 +173,47 @@ function wrapPromiseDnsMethod(targetObj, method, labelPrefix) {
   };
 }
 
-for (const method of DNS_HOST_METHODS) {
-  wrapCallbackDnsMethod(dns, method, 'dns');
-  wrapPromiseDnsMethod(dns.promises, method, 'dns.promises');
+function wrapAlwaysBlockCallback(targetObj, method, labelPrefix) {
+  if (!targetObj || typeof targetObj[method] !== 'function') return;
+  targetObj[method] = function blockedResolverCallback(queryTarget, ...rest) {
+    const err = blockError(`${labelPrefix}.${method}`, String(queryTarget ?? ''));
+    const cb = rest[rest.length - 1];
+    if (typeof cb === 'function') {
+      queueMicrotask(() => cb(err));
+      return;
+    }
+    throw err;
+  };
+}
+
+function wrapAlwaysBlockPromise(targetObj, method, labelPrefix) {
+  if (!targetObj || typeof targetObj[method] !== 'function') return;
+  targetObj[method] = async function blockedResolverPromise(queryTarget) {
+    throw blockError(`${labelPrefix}.${method}`, String(queryTarget ?? ''));
+  };
+}
+
+for (const method of DNS_LOOPBACK_ONLY_METHODS) {
+  wrapLoopbackOnlyCallback(dns, method, 'dns');
+  wrapLoopbackOnlyPromise(dns.promises, method, 'dns.promises');
   if (dnsPromises !== dns.promises) {
-    wrapPromiseDnsMethod(dnsPromises, method, 'dns.promises');
+    wrapLoopbackOnlyPromise(dnsPromises, method, 'dns.promises');
   }
-  wrapCallbackDnsMethod(dns.Resolver?.prototype, method, 'dns.Resolver');
-  wrapPromiseDnsMethod(dns.promises?.Resolver?.prototype, method, 'dns.promises.Resolver');
-  if (dnsPromises?.Resolver?.prototype && dnsPromises.Resolver.prototype !== dns.promises?.Resolver?.prototype) {
-    wrapPromiseDnsMethod(dnsPromises.Resolver.prototype, method, 'dns.promises.Resolver');
+}
+
+for (const method of DNS_NETWORK_RESOLVER_METHODS) {
+  wrapAlwaysBlockCallback(dns, method, 'dns');
+  wrapAlwaysBlockPromise(dns.promises, method, 'dns.promises');
+  if (dnsPromises !== dns.promises) {
+    wrapAlwaysBlockPromise(dnsPromises, method, 'dns.promises');
+  }
+  wrapAlwaysBlockCallback(dns.Resolver?.prototype, method, 'dns.Resolver');
+  wrapAlwaysBlockPromise(dns.promises?.Resolver?.prototype, method, 'dns.promises.Resolver');
+  if (
+    dnsPromises?.Resolver?.prototype &&
+    dnsPromises.Resolver.prototype !== dns.promises?.Resolver?.prototype
+  ) {
+    wrapAlwaysBlockPromise(dnsPromises.Resolver.prototype, method, 'dns.promises.Resolver');
   }
 }
 

@@ -338,6 +338,8 @@ export const HomologationDiscrepancyCodeSchema = z.enum([
   'CONTRAST_SCOPE_MISMATCH',
   'CHANNEL_OR_FORMAT_MISMATCH',
   'ENVIRONMENT_PROVENANCE_MISMATCH',
+  'FILTER_MISMATCH',
+  'DOSSIER_SEGMENT_REJECTED',
   'API_TRANSPORT_ERROR',
   'CLASSIFICATION_MISMATCH',
   'COVERAGE_STATUS_MISMATCH',
@@ -510,6 +512,51 @@ function buildRawDownloadFromSyntheticFacts(input: {
   };
 }
 
+function canonicalizeFiltersApplied(filtersApplied: readonly string[]): string[] {
+  const canonical = new Set<string>();
+  for (const raw of filtersApplied) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq < 0) {
+      canonical.add(trimmed.toLowerCase());
+      continue;
+    }
+    const rawKey = trimmed.slice(0, eq).trim().toLowerCase();
+    let val = trimmed.slice(eq + 1).trim();
+    let key = rawKey;
+    if (
+      rawKey === 'cedente' ||
+      rawKey === 'cedentrut' ||
+      rawKey === 'filtrocedente' ||
+      rawKey === 'rutcedente'
+    ) {
+      key = 'cedentRut';
+      if (isValidRut(val)) val = normalizeRut(val);
+    } else if (
+      rawKey === 'cesionario' ||
+      rawKey === 'cessionairerut' ||
+      rawKey === 'filtrocesionario' ||
+      rawKey === 'rutcesionario'
+    ) {
+      key = 'cessionaireRut';
+      if (isValidRut(val)) val = normalizeRut(val);
+    } else if (rawKey === 'folio' || rawKey === 'filtrofolio') {
+      key = 'folio';
+    } else if (
+      rawKey === 'documenttype' ||
+      rawKey === 'tipodoc' ||
+      rawKey === 'filtrotipodoc' ||
+      rawKey === 'tipodte'
+    ) {
+      key = 'documentType';
+      val = val.toLowerCase();
+    }
+    canonical.add(`${key}=${val}`);
+  }
+  return Array.from(canonical).sort();
+}
+
 function compareSegmentsAndVerdicts(
   portalSegments: readonly NormalizedRpetcSegment[],
   apiSegments: readonly NormalizedRpetcSegment[],
@@ -537,6 +584,7 @@ function compareSegmentsAndVerdicts(
     const p = portalSegments[i]!;
     const a = apiSegments[i]!;
     if (
+      p.legalEntityId !== a.legalEntityId ||
       p.debtorRut !== a.debtorRut ||
       p.periodFrom !== a.periodFrom ||
       p.periodTo !== a.periodTo ||
@@ -544,15 +592,17 @@ function compareSegmentsAndVerdicts(
     ) {
       codes.add('CONTRAST_SCOPE_MISMATCH');
     }
+    const pFilters = canonicalizeFiltersApplied(p.filtersApplied);
+    const aFilters = canonicalizeFiltersApplied(a.filtersApplied);
+    if (
+      pFilters.length !== aFilters.length ||
+      pFilters.some((entry, idx) => entry !== aFilters[idx])
+    ) {
+      codes.add('FILTER_MISMATCH');
+    }
     if (p.classification !== a.classification) codes.add('CLASSIFICATION_MISMATCH');
     if (p.coverageStatus !== a.coverageStatus) codes.add('COVERAGE_STATUS_MISMATCH');
     if (p.validUntil !== a.validUntil) codes.add('VALID_UNTIL_MISMATCH');
-    if (
-      p.reasons.includes('MISSING_INSCRIPTION_DATE') !==
-      a.reasons.includes('MISSING_INSCRIPTION_DATE')
-    ) {
-      codes.add('INSCRIPTION_DATE_MISMATCH');
-    }
     if (p.records.length !== a.records.length) {
       codes.add('RECORD_COUNT_MISMATCH');
     } else {
@@ -689,12 +739,14 @@ export function runControlledParallelObservation(input: {
       obsCodes.add('API_TRANSPORT_ERROR');
     }
 
-    // Verify all portal & API downloads match the observation's exact RUT, window, cutoff,
-    // expected channel/format, and evaluated environment provenance.
+    // Verify all portal & API downloads match the observation's exact legalEntityId, RUT,
+    // full window span, cutoff, expected channel/format, and evaluated environment provenance.
     const checkDownloads = (
       downloads: readonly RpetcRawDownloadInput[],
       side: 'portal' | 'api',
     ) => {
+      let minPeriodFrom: string | null = null;
+      let maxPeriodTo: string | null = null;
       for (const dl of downloads) {
         if (side === 'portal') {
           if (dl.metadata.channel !== 'portal_file' || dl.metadata.declaredFormat !== 'portal_txt') {
@@ -715,22 +767,34 @@ export function runControlledParallelObservation(input: {
           }
         }
 
+        if (dl.metadata.legalEntityId !== obs.legalEntityId) {
+          obsCodes.add('CONTRAST_SCOPE_MISMATCH');
+        }
+
         const metaRut = isValidRut(dl.metadata.expectedDebtorRut)
           ? normalizeRut(dl.metadata.expectedDebtorRut)
           : null;
         if (metaRut !== normalizedObsRut) {
           obsCodes.add('CONTRAST_SCOPE_MISMATCH');
         }
-        if (
-          dl.metadata.periodFrom &&
-          dl.metadata.periodFrom < obs.periodFrom
-        ) {
+        if (dl.metadata.periodFrom) {
+          if (dl.metadata.periodFrom < obs.periodFrom) {
+            obsCodes.add('CONTRAST_SCOPE_MISMATCH');
+          }
+          if (minPeriodFrom === null || dl.metadata.periodFrom < minPeriodFrom) {
+            minPeriodFrom = dl.metadata.periodFrom;
+          }
+        } else {
           obsCodes.add('CONTRAST_SCOPE_MISMATCH');
         }
-        if (
-          dl.metadata.periodTo &&
-          dl.metadata.periodTo > obs.periodTo
-        ) {
+        if (dl.metadata.periodTo) {
+          if (dl.metadata.periodTo > obs.periodTo) {
+            obsCodes.add('CONTRAST_SCOPE_MISMATCH');
+          }
+          if (maxPeriodTo === null || dl.metadata.periodTo > maxPeriodTo) {
+            maxPeriodTo = dl.metadata.periodTo;
+          }
+        } else {
           obsCodes.add('CONTRAST_SCOPE_MISMATCH');
         }
         if (
@@ -740,6 +804,12 @@ export function runControlledParallelObservation(input: {
         ) {
           obsCodes.add('CONTRAST_SCOPE_MISMATCH');
         }
+      }
+      if (
+        downloads.length > 0 &&
+        (minPeriodFrom !== obs.periodFrom || maxPeriodTo !== obs.periodTo)
+      ) {
+        obsCodes.add('CONTRAST_SCOPE_MISMATCH');
       }
     };
     checkDownloads(obs.portalDownloads, 'portal');
@@ -771,11 +841,17 @@ export function runControlledParallelObservation(input: {
       validateAndNormalizeRpetcDownload(dl, { formatPolicy }),
     );
     for (const seg of portalSegments) {
+      if (seg.legalEntityId !== obs.legalEntityId) {
+        obsCodes.add('CONTRAST_SCOPE_MISMATCH');
+      }
       if (seg.channel !== 'portal_file' || seg.format !== 'portal_txt') {
         obsCodes.add('CHANNEL_OR_FORMAT_MISMATCH');
       }
     }
     for (const seg of apiSegments) {
+      if (seg.legalEntityId !== obs.legalEntityId) {
+        obsCodes.add('CONTRAST_SCOPE_MISMATCH');
+      }
       if (seg.channel !== 'rpetc_api' || seg.format !== input.apiFormat) {
         obsCodes.add('CHANNEL_OR_FORMAT_MISMATCH');
       }
@@ -796,7 +872,10 @@ export function runControlledParallelObservation(input: {
     for (const seg of portalSegments) {
       const appended = appendSegmentToDossier(portalDossier, seg);
       portalDossier = appended.dossier;
-      if (!appended.ok && appended.contradictions.length > 0) portalContradiction = true;
+      if (!appended.ok) {
+        if (appended.contradictions.length > 0) portalContradiction = true;
+        else obsCodes.add('DOSSIER_SEGMENT_REJECTED');
+      }
     }
 
     let apiDossier = createLocalRpetcDossier({
@@ -809,7 +888,10 @@ export function runControlledParallelObservation(input: {
     for (const seg of apiSegments) {
       const appended = appendSegmentToDossier(apiDossier, seg);
       apiDossier = appended.dossier;
-      if (!appended.ok && appended.contradictions.length > 0) apiContradiction = true;
+      if (!appended.ok) {
+        if (appended.contradictions.length > 0) apiContradiction = true;
+        else obsCodes.add('DOSSIER_SEGMENT_REJECTED');
+      }
     }
 
     const portalVerdicts = evaluateDossierWithSingleEngine({

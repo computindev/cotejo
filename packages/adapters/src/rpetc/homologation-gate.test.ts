@@ -523,4 +523,96 @@ describe('RPETC Homologation Gate, Parallel Observation & Pause/Fallback (Issue 
     expect(revokedCell.automaticEnabled).toBe(false);
     expect(revokedCell.reasons).toContain('HOLDER_AUTHORIZATION_REVOKED');
   });
+
+  it('blocks observations when dossier insertion rejects cross-entity segments, effective filters diverge, or both sides are narrower than the declared observation window', () => {
+    const cleanCertJsonObs = buildSyntheticHomologationContrastObservations({
+      apiFormat: 'api_json',
+      environment: 'certification',
+    });
+
+    // Regression 4: both download lists carrying a different legalEntityId from obs.legalEntityId
+    // MUST fail closed (DOSSIER_SEGMENT_REJECTED + CONTRAST_SCOPE_MISMATCH)
+    const crossEntityObs = cleanCertJsonObs.map((obs) => ({
+      ...obs,
+      portalDownloads: obs.portalDownloads.map((dl) => ({
+        ...dl,
+        metadata: { ...dl.metadata, legalEntityId: 'ent-other-entity-99' },
+      })),
+      apiDownloads: obs.apiDownloads.map((dl) => ({
+        ...dl,
+        metadata: { ...dl.metadata, legalEntityId: 'ent-other-entity-99' },
+      })),
+    }));
+    const crossEntitySummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: crossEntityObs,
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(crossEntitySummary.materialDiscrepancyCount).toBe(crossEntityObs.length);
+    expect(crossEntitySummary.discrepancyCodes).toEqual(
+      expect.arrayContaining(['CONTRAST_SCOPE_MISMATCH', 'DOSSIER_SEGMENT_REJECTED']),
+    );
+    expect(crossEntitySummary.sourceCanBeEnabled).toBe(false);
+
+    // Regression 5: differing effective filters (portal folio=9999 vs API folio=8888, both returning 0 rows)
+    // MUST emit FILTER_MISMATCH and forbid enabling the source
+    const divergentFilterObs = cleanCertJsonObs.map((obs) => {
+      if (obs.dimension !== 'filters') return obs;
+      return {
+        ...obs,
+        apiDownloads: obs.apiDownloads.map((dl) => ({
+          ...dl,
+          metadata: {
+            ...dl.metadata,
+            filters: { ...dl.metadata.filters, folio: '8888' },
+          },
+          payload:
+            typeof dl.payload === 'string'
+              ? dl.payload.replace(/9999/g, '8888')
+              : Buffer.from(Buffer.from(dl.payload).toString('utf8').replace(/9999/g, '8888'), 'utf8'),
+        })),
+      };
+    });
+    const divergentFilterSummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: divergentFilterObs,
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(divergentFilterSummary.materialDiscrepancyCount).toBe(1);
+    expect(divergentFilterSummary.discrepancyCodes).toContain('FILTER_MISMATCH');
+    expect(divergentFilterSummary.sourceCanBeEnabled).toBe(false);
+
+    // Regression 6 (PR Lens): both sides narrower than obs.periodFrom..obs.periodTo MUST flag CONTRAST_SCOPE_MISMATCH
+    const narrowerBothSidesObs = cleanCertJsonObs.map((obs, idx) => {
+      if (idx !== 0) return obs;
+      return {
+        ...obs,
+        portalDownloads: obs.portalDownloads.map((dl) => ({
+          ...dl,
+          metadata: { ...dl.metadata, periodFrom: '2026-11-05', periodTo: '2026-11-15' },
+        })),
+        apiDownloads: obs.apiDownloads.map((dl) => ({
+          ...dl,
+          metadata: { ...dl.metadata, periodFrom: '2026-11-05', periodTo: '2026-11-15' },
+        })),
+      };
+    });
+    const narrowerSummary = runControlledParallelObservation({
+      environmentProfile: makeFullyConfirmedProfile('certification'),
+      holderAuthorization: makeValidHolderAuth('certification'),
+      apiFormat: 'api_json',
+      baselinePayrollDecisions: [],
+      observations: narrowerBothSidesObs,
+      evaluatedAt: EVALUATED_AT,
+    });
+    expect(narrowerSummary.materialDiscrepancyCount).toBeGreaterThan(0);
+    expect(narrowerSummary.discrepancyCodes).toContain('CONTRAST_SCOPE_MISMATCH');
+    expect(narrowerSummary.sourceCanBeEnabled).toBe(false);
+  });
 });

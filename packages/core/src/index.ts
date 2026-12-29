@@ -16,4 +16,5 @@ export * from './privacy-outputs.js';
 export * from './approval-binding.js';
 export * from './resumable-investigation.js';
 export * from './batch-revalidation.js';
+export * from './review-receipt.js';
 export * from './pilot-readiness-gate.js';

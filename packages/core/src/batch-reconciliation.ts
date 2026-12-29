@@ -341,6 +341,8 @@ export interface MatchBatchMovementsInput {
   exportedBatches: readonly ExportedBatchForReconciliation[];
   existingAllocations: readonly PersistedAllocationRecord[];
   newMovements: readonly StatementMovementRecord[];
+  /** Optional map of movementId -> postedAt for historical movements referenced by `existingAllocations`. */
+  movementPostedAtById?: ReadonlyMap<string, Date>;
   toleranceClp?: number;
 }
 
@@ -364,9 +366,26 @@ export function matchStatementMovementsToBatchesAndObligations(
     cnByObl.set(cn.obligationId, (cnByObl.get(cn.obligationId) ?? 0) + cn.amountClp);
   }
 
-  // Compute already-allocated net paid per obligation & already-allocated movement IDs
-  const paidByObl = new Map<string, number>();
-  const refundedByObl = new Map<string, number>();
+  // Build movement postedAt chronology map combining historical movements + new movements
+  const postedAtById = new Map<string, Date>(input.movementPostedAtById ?? []);
+  for (const mov of input.newMovements) {
+    postedAtById.set(mov.id, mov.postedAt);
+  }
+
+  type RunningAlloc = Pick<
+    PersistedAllocationRecord,
+    | 'id'
+    | 'movementId'
+    | 'batchId'
+    | 'allocationKind'
+    | 'resolutionType'
+    | 'allocatedAmountClp'
+    | 'recordedAt'
+  > & { effectiveAt?: Date | undefined };
+
+  // Track attempt- and chronology-aware running allocations per obligation,
+  // plus already-allocated movement & grouped-batch IDs.
+  const runningAllocsByObl = new Map<string, RunningAlloc[]>();
   const allocatedMovementIds = new Set<string>();
   const allocatedBatchIds = new Set<string>();
 
@@ -376,43 +395,54 @@ export function matchStatementMovementsToBatchesAndObligations(
       allocatedBatchIds.add(alloc.batchId);
     }
     if (!alloc.obligationId) continue;
-    if (
-      alloc.allocationKind === 'payment_match' ||
-      alloc.allocationKind === 'grouped_payment_split' ||
-      (alloc.allocationKind === 'human_resolution' && alloc.resolutionType === 'assign_obligations')
-    ) {
-      paidByObl.set(
-        alloc.obligationId,
-        (paidByObl.get(alloc.obligationId) ?? 0) + alloc.allocatedAmountClp,
-      );
-    } else if (
-      alloc.allocationKind === 'refund_return' ||
-      alloc.allocationKind === 'confirmed_rejection' ||
-      (alloc.allocationKind === 'human_resolution' &&
-        (alloc.resolutionType === 'assign_refund' || alloc.resolutionType === 'confirm_rejection'))
-    ) {
-      refundedByObl.set(
-        alloc.obligationId,
-        (refundedByObl.get(alloc.obligationId) ?? 0) + alloc.allocatedAmountClp,
-      );
-    }
+    const list = runningAllocsByObl.get(alloc.obligationId) ?? [];
+    list.push(alloc);
+    runningAllocsByObl.set(alloc.obligationId, list);
   }
 
   const oblIndex = payableObligations.map((obl) => {
     const cn = cnByObl.get(obl.id) ?? 0;
     const netPayableClp = Math.max(0, obl.amountClp - cn);
-    const paid = paidByObl.get(obl.id) ?? 0;
-    const refunded = refundedByObl.get(obl.id) ?? 0;
+    const eff = computeEffectiveAllocationTotals(
+      runningAllocsByObl.get(obl.id) ?? [],
+      postedAtById,
+    );
     return {
       obligation: obl,
       rut: normalizeRutPure(obl.issuerRut),
       folio: normalizeFolioPure(obl.folio),
       netPayableClp,
-      netPaidClp: Math.max(0, paid - refunded),
-      remainingClp: Math.max(0, netPayableClp - Math.max(0, paid - refunded)),
+      netPaidClp: eff.netPaidClp,
+      remainingClp: Math.max(0, netPayableClp - eff.netPaidClp),
     };
   });
   const oblById = new Map(oblIndex.map((x) => [x.obligation.id, x]));
+
+  let syntheticAllocSeq = 0;
+  const applyProposalToOblIndex = (
+    prop: ProposedStatementAllocation,
+    mov: StatementMovementRecord,
+  ): void => {
+    if (!prop.obligationId) return;
+    const target = oblById.get(prop.obligationId);
+    if (!target) return;
+    syntheticAllocSeq += 1;
+    const list = runningAllocsByObl.get(prop.obligationId) ?? [];
+    list.push({
+      id: `proposal:${syntheticAllocSeq}:${mov.id}`,
+      movementId: prop.movementId,
+      batchId: prop.batchId,
+      allocationKind: prop.allocationKind,
+      resolutionType: null,
+      allocatedAmountClp: prop.allocatedAmountClp,
+      recordedAt: mov.recordedAt,
+      effectiveAt: mov.postedAt,
+    });
+    runningAllocsByObl.set(prop.obligationId, list);
+    const eff = computeEffectiveAllocationTotals(list, postedAtById);
+    target.netPaidClp = eff.netPaidClp;
+    target.remainingClp = Math.max(0, target.netPayableClp - eff.netPaidClp);
+  };
 
   // Map obligation -> all exported batches containing it (sorted newest-first)
   const batchesByObl = new Map<string, Array<{ batchId: string; recordedAt: Date }>>();
@@ -533,7 +563,7 @@ export function matchStatementMovementsToBatchesAndObligations(
 
       if (candidates.length === 1 && batchReturnCandidates.length === 0) {
         const target = candidates[0]!;
-        proposals.push({
+        const prop: ProposedStatementAllocation = {
           movementId: mov.id,
           obligationId: target.obligation.id,
           batchId: resolveBatchIdForMovement(target.obligation.id, mov.postedAt),
@@ -543,9 +573,9 @@ export function matchStatementMovementsToBatchesAndObligations(
           candidateObligationIds: [target.obligation.id],
           ambiguityReason: null,
           causeCode: isExplicitRejection ? 'BANK_REJECTION_CONFIRMED' : 'BANK_REFUND_RETURN_MATCHED',
-        });
-        target.netPaidClp = Math.max(0, target.netPaidClp - mov.amountClp);
-        target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
+        };
+        proposals.push(prop);
+        applyProposalToOblIndex(prop, mov);
       } else if (
         candidates.length === 0 &&
         batchReturnCandidates.length === 1 &&
@@ -553,7 +583,7 @@ export function matchStatementMovementsToBatchesAndObligations(
       ) {
         const batch = batchReturnCandidates[0]!;
         for (const item of batch.items) {
-          proposals.push({
+          const prop: ProposedStatementAllocation = {
             movementId: mov.id,
             obligationId: item.obligationId,
             batchId: batch.batchId,
@@ -565,12 +595,9 @@ export function matchStatementMovementsToBatchesAndObligations(
             causeCode: isExplicitRejection
               ? 'GROUPED_BATCH_REJECTION_CONFIRMED'
               : 'GROUPED_BATCH_REFUND_RETURN_MATCHED',
-          });
-          const target = oblById.get(item.obligationId);
-          if (target) {
-            target.netPaidClp = Math.max(0, target.netPaidClp - item.netAmountClp);
-            target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
-          }
+          };
+          proposals.push(prop);
+          applyProposalToOblIndex(prop, mov);
         }
       } else if (totalReturnInterpretations >= 1) {
         const allCandIds = Array.from(
@@ -648,7 +675,7 @@ export function matchStatementMovementsToBatchesAndObligations(
       const folioCandidates = oblIndex.filter((o) => o.rut === txRut && o.folio === txFolio);
       if (folioCandidates.length === 1) {
         const target = folioCandidates[0]!;
-        proposals.push({
+        const prop: ProposedStatementAllocation = {
           movementId: mov.id,
           obligationId: target.obligation.id,
           batchId: resolveBatchIdForMovement(target.obligation.id, mov.postedAt),
@@ -658,9 +685,9 @@ export function matchStatementMovementsToBatchesAndObligations(
           candidateObligationIds: [target.obligation.id],
           ambiguityReason: null,
           causeCode: 'MATCHED_BY_UNIQUE_FOLIO_AND_RUT',
-        });
-        target.netPaidClp += mov.amountClp;
-        target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
+        };
+        proposals.push(prop);
+        applyProposalToOblIndex(prop, mov);
         continue;
       }
       if (folioCandidates.length > 1) {
@@ -816,7 +843,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         const batch = batchCandidates[0]!;
         allocatedBatchIds.add(batch.batchId);
         for (const item of batch.items) {
-          proposals.push({
+          const prop: ProposedStatementAllocation = {
             movementId: mov.id,
             obligationId: item.obligationId,
             batchId: batch.batchId,
@@ -826,12 +853,9 @@ export function matchStatementMovementsToBatchesAndObligations(
             candidateObligationIds: batch.items.map((i) => i.obligationId),
             ambiguityReason: null,
             causeCode: 'MATCHED_BY_UNIQUE_GROUPED_BATCH_TOTAL',
-          });
-          const target = oblById.get(item.obligationId);
-          if (target) {
-            target.netPaidClp += item.netAmountClp;
-            target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
-          }
+          };
+          proposals.push(prop);
+          applyProposalToOblIndex(prop, mov);
         }
         continue;
       }
@@ -914,7 +938,7 @@ export function matchStatementMovementsToBatchesAndObligations(
             continue;
           }
         }
-        proposals.push({
+        const prop: ProposedStatementAllocation = {
           movementId: mov.id,
           obligationId: target.obligation.id,
           batchId: resolveBatchIdForMovement(target.obligation.id, mov.postedAt),
@@ -924,9 +948,9 @@ export function matchStatementMovementsToBatchesAndObligations(
           candidateObligationIds: [target.obligation.id],
           ambiguityReason: null,
           causeCode: 'MATCHED_BY_UNIQUE_NET_AMOUNT_AND_RUT',
-        });
-        target.netPaidClp += mov.amountClp;
-        target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
+        };
+        proposals.push(prop);
+        applyProposalToOblIndex(prop, mov);
         continue;
       }
       if (exactAmountCandidates.length > 1) {
@@ -954,7 +978,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         if (!subsetResult.searchTruncated && subsetResult.subsets.length === 1) {
           const subset = subsetResult.subsets[0]!;
           for (const item of subset) {
-            proposals.push({
+            const prop: ProposedStatementAllocation = {
               movementId: mov.id,
               obligationId: item.obligationId,
               batchId: resolveBatchIdForMovement(item.obligationId, mov.postedAt),
@@ -964,12 +988,9 @@ export function matchStatementMovementsToBatchesAndObligations(
               candidateObligationIds: subset.map((s) => s.obligationId),
               ambiguityReason: null,
               causeCode: 'MATCHED_BY_UNIQUE_SUPPLIER_GROUPED_SUM',
-            });
-            const target = oblById.get(item.obligationId);
-            if (target) {
-              target.netPaidClp += item.remainingClp;
-              target.remainingClp = Math.max(0, target.netPayableClp - target.netPaidClp);
-            }
+            };
+            proposals.push(prop);
+            applyProposalToOblIndex(prop, mov);
           }
           continue;
         }
@@ -1085,11 +1106,16 @@ export interface EffectiveAllocationTotals {
   paymentMovementIds: string[];
   refundMovementIds: string[];
   rejectionMovementIds: string[];
+  /**
+   * Reversed/offset CLP attributed to each specific payment allocation `id`
+   * (preserving exact movement/attempt reversal attribution regardless of import order).
+   */
+  reversedAmountByAllocationId: Record<string, number>;
 }
 
 /**
  * Computes effective gross paid, refunded/reversed, and net paid amounts across an
- * obligation's append-only allocation history.
+ * obligation's append-only allocation history, along with per-payment reversal attribution.
  *
  * Guarantees:
  * - Orders events by movement chronology (`movementPostedAtById` when available, falling back to
@@ -1100,6 +1126,9 @@ export interface EffectiveAllocationTotals {
  * - A rejection or refund NEVER offsets a future payment posted at a later timestamp.
  * - A rejection/refund tied to a specific `batchId` offsets payments from that same batch
  *   (or prior unbatched payments) and NEVER consumes a different batch.
+ * - When attributing a reversal to eligible prior payments, prefers an exact-amount match
+ *   before falling back to chronological FIFO so out-of-order imports reverse the actual
+ *   debited transfer rather than nibbling an unrelated installment.
  */
 export function computeEffectiveAllocationTotals(
   allocations: ReadonlyArray<
@@ -1142,18 +1171,56 @@ export function computeEffectiveAllocationTotals(
 
   let grossPaidClp = 0;
   let refundedClp = 0;
-  let totalAvailableClp = 0;
-  const availableByBatch = new Map<string, number>();
+  const observedPayments: Array<{
+    id: string;
+    batchId: string | null;
+    remainingClp: number;
+  }> = [];
+  const reversedAmountByAllocationId: Record<string, number> = {};
   const paymentMovIds = new Set<string>();
   const refundMovIds = new Set<string>();
   const rejectionMovIds = new Set<string>();
 
+  const consumeFromPool = (
+    pool: Array<{ id: string; batchId: string | null; remainingClp: number }>,
+    amountClp: number,
+  ): number => {
+    let remaining = amountClp;
+    if (remaining <= 0) return 0;
+
+    // Prefer an exact-amount match among eligible prior payments before FIFO consumption
+    const exact = pool.find((p) => p.remainingClp === remaining);
+    if (exact) {
+      exact.remainingClp = 0;
+      refundedClp += remaining;
+      reversedAmountByAllocationId[exact.id] =
+        (reversedAmountByAllocationId[exact.id] ?? 0) + remaining;
+      return remaining;
+    }
+
+    let consumed = 0;
+    for (const p of pool) {
+      if (remaining <= 0) break;
+      if (p.remainingClp <= 0) continue;
+      const take = Math.min(p.remainingClp, remaining);
+      p.remainingClp -= take;
+      remaining -= take;
+      consumed += take;
+      refundedClp += take;
+      reversedAmountByAllocationId[p.id] =
+        (reversedAmountByAllocationId[p.id] ?? 0) + take;
+    }
+    return consumed;
+  };
+
   for (const alloc of ordered) {
     if (isPayment(alloc)) {
       grossPaidClp += alloc.allocatedAmountClp;
-      totalAvailableClp += alloc.allocatedAmountClp;
-      const bKey = alloc.batchId ?? '__unbatched__';
-      availableByBatch.set(bKey, (availableByBatch.get(bKey) ?? 0) + alloc.allocatedAmountClp);
+      observedPayments.push({
+        id: alloc.id,
+        batchId: alloc.batchId,
+        remainingClp: alloc.allocatedAmountClp,
+      });
       if (alloc.movementId) paymentMovIds.add(alloc.movementId);
     } else if (isRefundOrRejection(alloc)) {
       if (
@@ -1167,38 +1234,22 @@ export function computeEffectiveAllocationTotals(
 
       if (alloc.batchId) {
         let remainingToOffset = alloc.allocatedAmountClp;
-        const batchAvail = availableByBatch.get(alloc.batchId) ?? 0;
-        const batchOffset = Math.min(remainingToOffset, batchAvail);
-        if (batchOffset > 0) {
-          refundedClp += batchOffset;
-          totalAvailableClp = Math.max(0, totalAvailableClp - batchOffset);
-          availableByBatch.set(alloc.batchId, batchAvail - batchOffset);
-          remainingToOffset -= batchOffset;
-        }
+        const sameBatchPool = observedPayments.filter(
+          (p) => p.batchId === alloc.batchId && p.remainingClp > 0,
+        );
+        remainingToOffset -= consumeFromPool(sameBatchPool, remainingToOffset);
+
         // Also allow offsetting prior unbatched/human-assigned payments (never a different batch!)
         if (remainingToOffset > 0) {
-          const unbatchedAvail = availableByBatch.get('__unbatched__') ?? 0;
-          const unbatchedOffset = Math.min(remainingToOffset, unbatchedAvail);
-          if (unbatchedOffset > 0) {
-            refundedClp += unbatchedOffset;
-            totalAvailableClp = Math.max(0, totalAvailableClp - unbatchedOffset);
-            availableByBatch.set('__unbatched__', unbatchedAvail - unbatchedOffset);
-          }
+          const unbatchedPool = observedPayments.filter(
+            (p) => p.batchId === null && p.remainingClp > 0,
+          );
+          consumeFromPool(unbatchedPool, remainingToOffset);
         }
       } else {
         // Human-resolved or unbatched refund/rejection: offset against observed payments up to this timestamp only
-        let remainingToOffset = Math.min(alloc.allocatedAmountClp, totalAvailableClp);
-        if (remainingToOffset > 0) {
-          refundedClp += remainingToOffset;
-          totalAvailableClp = Math.max(0, totalAvailableClp - remainingToOffset);
-          for (const [bKey, avail] of availableByBatch.entries()) {
-            if (remainingToOffset <= 0) break;
-            if (avail <= 0) continue;
-            const take = Math.min(avail, remainingToOffset);
-            availableByBatch.set(bKey, avail - take);
-            remainingToOffset -= take;
-          }
-        }
+        const eligiblePool = observedPayments.filter((p) => p.remainingClp > 0);
+        consumeFromPool(eligiblePool, alloc.allocatedAmountClp);
       }
     }
   }
@@ -1210,6 +1261,7 @@ export function computeEffectiveAllocationTotals(
     paymentMovementIds: [...paymentMovIds].sort(),
     refundMovementIds: [...refundMovIds].sort(),
     rejectionMovementIds: [...rejectionMovIds].sort(),
+    reversedAmountByAllocationId,
   };
 }
 

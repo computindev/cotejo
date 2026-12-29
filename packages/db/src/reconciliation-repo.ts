@@ -299,21 +299,32 @@ function mapCreditNoteRow(row: CreditNoteLinkRow): CreditNoteAdjustment {
   };
 }
 
+export interface EffectiveRefundAttribution {
+  /** Total effective confirmed refund/rejection offset per obligation. */
+  refundedByObligation: Map<string, number>;
+  /** Movement-specific reversed CLP attributed to each `evidence.id` (`kind = 'bank_tx'`). */
+  reversedAmountByEvidenceId: Map<string, number>;
+}
+
 /**
- * Loads effective confirmed refund/rejection offsets per obligation inside an active
- * tenant-scoped transaction, combining `reconciliation_allocations` (ordered by movement
- * `posted_at` chronology) WITH any legacy-only `evidence` (`kind = 'bank_tx'`) debits that
- * were imported solely through `/api/ingest/bank-statement` (without a payment allocation row),
- * so refunds/returns reverse legacy debits cleanly across readiness and Control #2.
+ * Loads effective confirmed refund/rejection offsets AND movement-specific reversal
+ * attribution per `evidence.id` inside an active tenant-scoped transaction, combining
+ * `reconciliation_allocations` (ordered by movement `posted_at` chronology) WITH any
+ * legacy-only `evidence` (`kind = 'bank_tx'`) debits imported solely through
+ * `/api/ingest/bank-statement`.
  */
-export async function loadEffectiveRefundOffsetsInTx(
+export async function loadEffectiveRefundAttributionInTx(
   client: pg.PoolClient,
   options: { cutoff?: Date | undefined; obligationIds?: readonly string[] | undefined } = {},
-): Promise<Map<string, number>> {
+): Promise<EffectiveRefundAttribution> {
+  const empty = (): EffectiveRefundAttribution => ({
+    refundedByObligation: new Map(),
+    reversedAmountByEvidenceId: new Map(),
+  });
   const filterIds =
     options.obligationIds !== undefined ? Array.from(new Set(options.obligationIds)) : null;
   if (filterIds !== null && filterIds.length === 0) {
-    return new Map();
+    return empty();
   }
 
   const allocParams: unknown[] = [];
@@ -337,6 +348,7 @@ export async function loadEffectiveRefundOffsetsInTx(
     allocated_amount_clp: string;
     recorded_at: Date;
     effective_at: Date;
+    mov_account_key: string | null;
     mov_fit_id: string | null;
     mov_raw_hash: string | null;
     mov_occurrence_index: number | null;
@@ -344,39 +356,26 @@ export async function loadEffectiveRefundOffsetsInTx(
     `SELECT ra.id, ra.movement_id, ra.obligation_id, ra.batch_id,
             ra.allocation_kind, ra.resolution_type, ra.allocated_amount_clp,
             ra.recorded_at, COALESCE(m.posted_at, ra.recorded_at) AS effective_at,
-            m.fit_id AS mov_fit_id, m.raw_hash AS mov_raw_hash,
-            m.occurrence_index AS mov_occurrence_index
+            m.account_key AS mov_account_key, m.fit_id AS mov_fit_id,
+            m.raw_hash AS mov_raw_hash, m.occurrence_index AS mov_occurrence_index
        FROM reconciliation_allocations ra
        LEFT JOIN bank_statement_movements m
          ON m.tenant_id = ra.tenant_id
         AND m.legal_entity_id = ra.legal_entity_id
         AND m.id = ra.movement_id
       WHERE ${allocWhere.join(' AND ')}
-      ORDER BY ra.recorded_at ASC, ra.id ASC`,
+      ORDER BY COALESCE(m.posted_at, ra.recorded_at) ASC, ra.recorded_at ASC, ra.id ASC`,
     allocParams,
   );
 
   if (allocRes.rows.length === 0) {
-    return new Map();
+    return empty();
   }
 
   // Only obligations that actually have at least one refund/rejection allocation can produce a refund offset
   const oblsWithRefunds = new Set<string>();
-  const allocsByObl = new Map<
-    string,
-    Array<{
-      id: string;
-      movementId: string | null;
-      batchId: string | null;
-      allocationKind: ReconciliationAllocationKind;
-      resolutionType: ReconciliationResolutionType | null;
-      allocatedAmountClp: number;
-      recordedAt: Date;
-      effectiveAt: Date;
-    }>
-  >();
-  const allocatedFitIdsByObl = new Map<string, Set<string>>();
-  const allocatedOccKeysByObl = new Map<string, Set<string>>();
+  type AllocRowWithMov = (typeof allocRes.rows)[number];
+  const allocRowsByObl = new Map<string, AllocRowWithMov[]>();
 
   for (const r of allocRes.rows) {
     const isRef =
@@ -386,43 +385,18 @@ export async function loadEffectiveRefundOffsetsInTx(
         (r.resolution_type === 'assign_refund' || r.resolution_type === 'confirm_rejection'));
     if (isRef) oblsWithRefunds.add(r.obligation_id);
 
-    const isPay =
-      r.allocation_kind === 'payment_match' ||
-      r.allocation_kind === 'grouped_payment_split' ||
-      (r.allocation_kind === 'human_resolution' && r.resolution_type === 'assign_obligations');
-    if (isPay) {
-      if (r.mov_fit_id) {
-        const s = allocatedFitIdsByObl.get(r.obligation_id) ?? new Set<string>();
-        s.add(r.mov_fit_id);
-        allocatedFitIdsByObl.set(r.obligation_id, s);
-      }
-      if (r.mov_raw_hash && r.mov_occurrence_index !== null) {
-        const s = allocatedOccKeysByObl.get(r.obligation_id) ?? new Set<string>();
-        s.add(`${r.mov_raw_hash}#${r.mov_occurrence_index}`);
-        allocatedOccKeysByObl.set(r.obligation_id, s);
-      }
-    }
-
-    const list = allocsByObl.get(r.obligation_id) ?? [];
-    list.push({
-      id: r.id,
-      movementId: r.movement_id,
-      batchId: r.batch_id,
-      allocationKind: r.allocation_kind,
-      resolutionType: r.resolution_type,
-      allocatedAmountClp: Number(r.allocated_amount_clp),
-      recordedAt: r.recorded_at,
-      effectiveAt: r.effective_at,
-    });
-    allocsByObl.set(r.obligation_id, list);
+    const list = allocRowsByObl.get(r.obligation_id) ?? [];
+    list.push(r);
+    allocRowsByObl.set(r.obligation_id, list);
   }
 
   if (oblsWithRefunds.size === 0) {
-    return new Map();
+    return empty();
   }
 
-  // Include legacy-only `evidence` (`kind = 'bank_tx'`) debits for obligations with refunds
-  // so payments imported solely via `/api/ingest/bank-statement` can be cleanly reversed.
+  // Load ALL non-reversed `evidence` (`kind = 'bank_tx'`) outflows for obligations with refunds
+  // so we can (a) link each payment allocation to its mirrored `evidence.id`, and
+  // (b) include legacy-only `/api/ingest/bank-statement` debits cleanly.
   const evParams: unknown[] = [[...oblsWithRefunds]];
   const evWhere = [
     `kind = 'bank_tx'`,
@@ -449,45 +423,139 @@ export async function loadEffectiveRefundOffsetsInTx(
     evParams,
   );
 
+  const evRowsByObl = new Map<string, typeof evRes.rows>();
   for (const ev of evRes.rows) {
-    const fitId = (ev.payload.fitId || ev.payload.txId || '').trim();
-    const rawHash = ev.payload.rawHash?.trim() || null;
-    const occIdx = ev.payload.occurrenceIndex ?? null;
-    const alreadyAllocatedByFit =
-      fitId.length > 0 && (allocatedFitIdsByObl.get(ev.obligation_id)?.has(fitId) ?? false);
-    const alreadyAllocatedByOcc =
-      rawHash !== null &&
-      occIdx !== null &&
-      (allocatedOccKeysByObl.get(ev.obligation_id)?.has(`${rawHash}#${occIdx}`) ?? false);
-    if (alreadyAllocatedByFit || alreadyAllocatedByOcc) continue;
-
-    const postedAt =
-      ev.payload.postedAt && !Number.isNaN(Date.parse(ev.payload.postedAt))
-        ? new Date(ev.payload.postedAt)
-        : ev.effective_at;
-    const list = allocsByObl.get(ev.obligation_id) ?? [];
-    list.push({
-      id: `legacy-ev:${ev.id}`,
-      movementId: null,
-      batchId: null,
-      allocationKind: 'payment_match',
-      resolutionType: null,
-      allocatedAmountClp: Number(ev.payload.amountClp),
-      recordedAt: ev.recorded_at,
-      effectiveAt: postedAt,
-    });
-    allocsByObl.set(ev.obligation_id, list);
+    const list = evRowsByObl.get(ev.obligation_id) ?? [];
+    list.push(ev);
+    evRowsByObl.set(ev.obligation_id, list);
   }
 
-  const refunds = new Map<string, number>();
+  const refundedByObligation = new Map<string, number>();
+  const reversedAmountByEvidenceId = new Map<string, number>();
+
   for (const oblId of oblsWithRefunds) {
-    const oblAllocs = allocsByObl.get(oblId) ?? [];
+    const oblAllocRows = allocRowsByObl.get(oblId) ?? [];
+    const oblEvRows = evRowsByObl.get(oblId) ?? [];
+    const linkedEvidenceIds = new Set<string>();
+    const evidenceIdByAllocId = new Map<string, string>();
+
+    const oblAllocs: Array<{
+      id: string;
+      movementId: string | null;
+      batchId: string | null;
+      allocationKind: ReconciliationAllocationKind;
+      resolutionType: ReconciliationResolutionType | null;
+      allocatedAmountClp: number;
+      recordedAt: Date;
+      effectiveAt: Date;
+    }> = [];
+
+    for (const r of oblAllocRows) {
+      const isPay =
+        r.allocation_kind === 'payment_match' ||
+        r.allocation_kind === 'grouped_payment_split' ||
+        (r.allocation_kind === 'human_resolution' && r.resolution_type === 'assign_obligations');
+
+      if (isPay) {
+        const movFit = r.mov_fit_id?.trim() ?? '';
+        const movAcct = r.mov_account_key?.trim() || null;
+        const movHash = r.mov_raw_hash?.trim() || null;
+        const movOcc = r.mov_occurrence_index;
+        const synthetic = isSyntheticFitId(movFit);
+
+        const matchesIdentity = (ev: (typeof oblEvRows)[number]): boolean => {
+          if (linkedEvidenceIds.has(ev.id)) return false;
+          const evAcct = ev.payload.accountKey?.trim() || null;
+          if (evAcct && movAcct && evAcct !== movAcct) return false;
+          if (synthetic && movHash && movOcc !== null) {
+            return (
+              (ev.payload.rawHash?.trim() || null) === movHash &&
+              (ev.payload.occurrenceIndex ?? 0) === movOcc
+            );
+          }
+          if (movFit.length > 0) {
+            return (ev.payload.fitId || ev.payload.txId || '').trim() === movFit;
+          }
+          return false;
+        };
+
+        // Prefer exact accountKey match before legacy (null accountKey) match
+        const matchedEv =
+          oblEvRows.find(
+            (ev) =>
+              matchesIdentity(ev) &&
+              movAcct !== null &&
+              (ev.payload.accountKey?.trim() || null) === movAcct,
+          ) ?? oblEvRows.find(matchesIdentity);
+
+        if (matchedEv) {
+          linkedEvidenceIds.add(matchedEv.id);
+          evidenceIdByAllocId.set(r.id, matchedEv.id);
+        }
+      }
+
+      oblAllocs.push({
+        id: r.id,
+        movementId: r.movement_id,
+        batchId: r.batch_id,
+        allocationKind: r.allocation_kind,
+        resolutionType: r.resolution_type,
+        allocatedAmountClp: Number(r.allocated_amount_clp),
+        recordedAt: r.recorded_at,
+        effectiveAt: r.effective_at,
+      });
+    }
+
+    // Append legacy-only `evidence` debits not backed by any payment allocation row
+    for (const ev of oblEvRows) {
+      if (linkedEvidenceIds.has(ev.id)) continue;
+      const postedAt =
+        ev.payload.postedAt && !Number.isNaN(Date.parse(ev.payload.postedAt))
+          ? new Date(ev.payload.postedAt)
+          : ev.effective_at;
+      const legacyAllocId = `legacy-ev:${ev.id}`;
+      evidenceIdByAllocId.set(legacyAllocId, ev.id);
+      oblAllocs.push({
+        id: legacyAllocId,
+        movementId: null,
+        batchId: null,
+        allocationKind: 'payment_match',
+        resolutionType: null,
+        allocatedAmountClp: Number(ev.payload.amountClp),
+        recordedAt: ev.recorded_at,
+        effectiveAt: postedAt,
+      });
+    }
+
     const eff = computeEffectiveAllocationTotals(oblAllocs);
     if (eff.refundedClp > 0) {
-      refunds.set(oblId, eff.refundedClp);
+      refundedByObligation.set(oblId, eff.refundedClp);
+    }
+    for (const [allocId, reversedClp] of Object.entries(eff.reversedAmountByAllocationId)) {
+      if (reversedClp <= 0) continue;
+      const evId = evidenceIdByAllocId.get(allocId);
+      if (evId) {
+        reversedAmountByEvidenceId.set(
+          evId,
+          (reversedAmountByEvidenceId.get(evId) ?? 0) + reversedClp,
+        );
+      }
     }
   }
-  return refunds;
+
+  return { refundedByObligation, reversedAmountByEvidenceId };
+}
+
+/**
+ * Loads effective confirmed refund/rejection offsets per obligation inside an active
+ * tenant-scoped transaction (delegates to `loadEffectiveRefundAttributionInTx`).
+ */
+export async function loadEffectiveRefundOffsetsInTx(
+  client: pg.PoolClient,
+  options: { cutoff?: Date | undefined; obligationIds?: readonly string[] | undefined } = {},
+): Promise<Map<string, number>> {
+  const { refundedByObligation } = await loadEffectiveRefundAttributionInTx(client, options);
+  return refundedByObligation;
 }
 
 /**
@@ -626,31 +694,59 @@ export function coalesceVerifiedInstallmentOutflows(
 }
 
 /**
- * Applies effective confirmed refund/rejection offsets (from `reconciliation_allocations`)
- * onto immutable `bank_tx` evidence inputs in-memory without mutating the ledger, so EVERY
- * Control #2 evaluation path (`reconciliation-repo.ts` and `batch-reconciliation-repo.ts`)
- * excludes returned/refunded outflows identically and never raises phantom `DUPLICATE_PAYMENT_DETECTED`
- * after a valid refund-and-retry sequence.
+ * Applies movement-specific confirmed refund/rejection attribution (from
+ * `loadEffectiveRefundAttributionInTx`) onto immutable `bank_tx` evidence inputs in-memory
+ * without mutating the ledger.
+ *
+ * When given `{ reversedAmountByEvidenceId }`, reverses ONLY the exact `evidence.id` debits
+ * attributed to the refund/rejection (preserving legitimate later installments regardless of
+ * statement import order). When given a fallback obligation-level `ReadonlyMap<string, number>`,
+ * consumes outflows in chronological `postedAt ASC, id ASC` order rather than import order.
  */
 export function applyConfirmedRefundOffsetsToBankTxInputs(
   inputs: readonly BankTransactionInput[],
-  refundedByObligation: ReadonlyMap<string, number>,
+  refundAttribution:
+    | Pick<EffectiveRefundAttribution, 'reversedAmountByEvidenceId'>
+    | ReadonlyMap<string, number>,
 ): BankTransactionInput[] {
-  if (refundedByObligation.size === 0) return [...inputs];
-  const remainingRefundByObl = new Map(refundedByObligation);
-  return inputs.map((tx) => {
-    if (tx.direction !== 'outflow' || tx.reversed || !tx.matchedObligationId) {
-      return tx;
-    }
-    const refAvail = remainingRefundByObl.get(tx.matchedObligationId) ?? 0;
-    if (refAvail <= 0) return tx;
+  if ('reversedAmountByEvidenceId' in refundAttribution) {
+    const { reversedAmountByEvidenceId } = refundAttribution;
+    if (reversedAmountByEvidenceId.size === 0) return [...inputs];
+    return inputs.map((tx) => {
+      if (tx.direction !== 'outflow' || tx.reversed) return tx;
+      const rev = reversedAmountByEvidenceId.get(tx.id) ?? 0;
+      if (rev <= 0) return tx;
+      if (rev >= tx.amountClp) return { ...tx, reversed: true };
+      return { ...tx, amountClp: tx.amountClp - rev };
+    });
+  }
+
+  if (refundAttribution.size === 0) return [...inputs];
+  const remainingRefundByObl = new Map(refundAttribution);
+  const result = [...inputs];
+  const orderedIndices = inputs
+    .map((tx, idx) => ({ tx, idx }))
+    .filter(
+      ({ tx }) => tx.direction === 'outflow' && !tx.reversed && Boolean(tx.matchedObligationId),
+    )
+    .sort(
+      (a, b) =>
+        a.tx.postedAt.getTime() - b.tx.postedAt.getTime() || a.tx.id.localeCompare(b.tx.id),
+    );
+
+  for (const { tx, idx } of orderedIndices) {
+    const oblId = tx.matchedObligationId!;
+    const refAvail = remainingRefundByObl.get(oblId) ?? 0;
+    if (refAvail <= 0) continue;
     if (refAvail >= tx.amountClp) {
-      remainingRefundByObl.set(tx.matchedObligationId, refAvail - tx.amountClp);
-      return { ...tx, reversed: true };
+      remainingRefundByObl.set(oblId, refAvail - tx.amountClp);
+      result[idx] = { ...tx, reversed: true };
+    } else {
+      remainingRefundByObl.set(oblId, 0);
+      result[idx] = { ...tx, amountClp: tx.amountClp - refAvail };
     }
-    remainingRefundByObl.set(tx.matchedObligationId, 0);
-    return { ...tx, amountClp: tx.amountClp - refAvail };
-  });
+  }
+  return result;
 }
 
 function mapBankTxEvidenceToInput(row: BankTxEvidenceRow): BankTransactionInput {
@@ -813,7 +909,8 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
       ORDER BY d.id, de.recorded_at DESC`,
     [cutoff],
   );
-  const confirmedRefundsByObl = await loadEffectiveRefundOffsetsInTx(client, { cutoff });
+  const refundAttribution = await loadEffectiveRefundAttributionInTx(client, { cutoff });
+  const confirmedRefundsByObl = refundAttribution.refundedByObligation;
   const installmentBackedOblIds = await loadInstallmentBackedObligationIdsInTx(client, { cutoff });
 
   const priorDecisionsByObligation = new Map<string, PriorDecision[]>();
@@ -873,7 +970,7 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
   const effectiveBankTxInputs = coalesceVerifiedInstallmentOutflows(
     applyConfirmedRefundOffsetsToBankTxInputs(
       bankEvidenceRows.map(mapBankTxEvidenceToInput),
-      confirmedRefundsByObl,
+      refundAttribution,
     ),
     netPayableByObl,
     installmentBackedOblIds,

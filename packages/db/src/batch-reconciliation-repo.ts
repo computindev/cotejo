@@ -32,6 +32,7 @@ import {
   BANK_RECONCILIATION_CONTROL_KEY,
   coalesceVerifiedInstallmentOutflows,
   isSyntheticFitId,
+  loadEffectiveRefundAttributionInTx,
   loadEffectiveRefundOffsetsInTx,
   loadInstallmentBackedObligationIdsInTx,
   type BankTxEvidencePayload,
@@ -494,7 +495,7 @@ async function reevaluateAffectedControl2InTx(
        FROM evidence
       WHERE kind = 'bank_tx'
         AND obligation_id = ANY($1::uuid[])
-      ORDER BY recorded_at ASC, id ASC`,
+      ORDER BY effective_at ASC, recorded_at ASC, id ASC`,
     [uniqueIds],
   );
   const decRes = await client.query<{
@@ -526,7 +527,7 @@ async function reevaluateAffectedControl2InTx(
       WHERE d.obligation_id = ANY($1::uuid[])`,
     [uniqueIds],
   );
-  const confirmedRefundsByObl = await loadEffectiveRefundOffsetsInTx(client, {
+  const refundAttribution = await loadEffectiveRefundAttributionInTx(client, {
     obligationIds: uniqueIds,
   });
   const installmentBackedOblIds = await loadInstallmentBackedObligationIdsInTx(client, {
@@ -603,7 +604,7 @@ async function reevaluateAffectedControl2InTx(
   }
 
   const bankTxInputs = coalesceVerifiedInstallmentOutflows(
-    applyConfirmedRefundOffsetsToBankTxInputs(rawBankTxInputs, confirmedRefundsByObl),
+    applyConfirmedRefundOffsetsToBankTxInputs(rawBankTxInputs, refundAttribution),
     netPayableByObl,
     installmentBackedOblIds,
   );
@@ -934,6 +935,7 @@ export async function importStatementForBatchReconciliation(
         exportedBatches: ledgerBefore.exportedBatches,
         existingAllocations: ledgerBefore.allocations,
         newMovements: ledgerBefore.movements,
+        movementPostedAtById: new Map(ledgerBefore.movements.map((m) => [m.id, m.postedAt])),
       });
 
       const movById = new Map(ledgerBefore.movements.map((m) => [m.id, m]));

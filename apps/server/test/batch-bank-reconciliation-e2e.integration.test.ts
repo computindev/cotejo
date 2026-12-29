@@ -1201,5 +1201,124 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     expect(dHist.allocationHistory[0]!.batchId).toBe(batchOldId); // bound to OLD attempt, NEVER batchNewId!
     expect(dHist.status).toBe('unknown'); // newer retry batchNewId still unconfirmed!
     expect(dHist.mayRepeatPayment).toBe(false);
+
+    // Regression (Codex P1): out-of-order import of historical 40k debit + 40k refund AFTER
+    // legitimate 80k + 20k installments (all within 7 days) MUST attribute the reversal to the
+    // original 40k debit, NOT reduce the 80k installment to 40k -> zero phantom DUPLICATE_PAYMENT_DETECTED!
+    const rcv9104 = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_C_RUT};Proveedor Gamma Sintetico S.A.;9104;${earlierIssueDateStr};100000`,
+        ].join('\n'),
+      }),
+    });
+    expect(rcv9104.status).toBe(200);
+    const obl9104 = (
+      (await rcv9104.json()) as { results: Array<{ obligationId: string; folio: string }> }
+    ).results[0]!.obligationId;
+
+    const dMinus5 = fmtClDate(new Date(now.getTime() - 5 * 24 * 60 * 60 * 1000));
+    const dMinus4 = fmtClDate(new Date(now.getTime() - 4 * 24 * 60 * 60 * 1000));
+    const dMinus2 = fmtClDate(new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000));
+    const dMinus1 = fmtClDate(new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000));
+
+    // Step 1: Import legitimate 80k + 20k installments FIRST (earlier recorded_at!)
+    const impInstFirst = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${dMinus2};TEF Factura 9104 abono 1;80000;0;OP-9104-INST-80;${SUPPLIER_C_RUT}`,
+          `${dMinus1};TEF Factura 9104 abono 2;20000;0;OP-9104-INST-20;${SUPPLIER_C_RUT}`,
+        ].join('\n'),
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(impInstFirst.status).toBe(200);
+
+    // Step 2: Import historical 40k debit (now-5d) + 40k refund (now-4d) LATER (later recorded_at!)
+    const impHistLater = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${dMinus5};TEF Factura 9104 intento inicial;40000;0;OP-9104-OLD-40;${SUPPLIER_C_RUT}`,
+          `${dMinus4};Devolucion TEF Factura 9104;0;40000;OP-9104-REF-40;${SUPPLIER_C_RUT}`,
+        ].join('\n'),
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(impHistLater.status).toBe(200);
+
+    // Dossier MUST show paid (140k gross - 40k refunded = 100k net, remaining 0)
+    const dossier9104Res = await app.request(`/api/obligations/${obl9104}/reconciliation-dossier`, {
+      headers: { authorization: 'Bearer cfo-a' },
+    });
+    expect(dossier9104Res.status).toBe(200);
+    const dossier9104 = (await dossier9104Res.json()) as {
+      status: string;
+      grossPaidClp: number;
+      refundedClp: number;
+      netPaidClp: number;
+      remainingBalanceClp: number;
+    };
+    expect(dossier9104.status).toBe('paid');
+    expect(dossier9104.grossPaidClp).toBe(140_000);
+    expect(dossier9104.refundedClp).toBe(40_000);
+    expect(dossier9104.netPaidClp).toBe(100_000);
+    expect(dossier9104.remainingBalanceClp).toBe(0);
+
+    // Control #2 via batch-reconciliation-repo MUST be `clean` (NOT DUPLICATE_PAYMENT_DETECTED!)
+    const reconAfterHist = (await (
+      await app.request('/api/reconciliation', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{
+        obligationId: string;
+        latestAssessment: { result: string; reasonCode: string } | null;
+      }>;
+    };
+    const recon9104 = reconAfterHist.items.find((i) => i.obligationId === obl9104)!;
+    expect(recon9104.latestAssessment?.result).toBe('clean');
+    expect(recon9104.latestAssessment?.reasonCode).not.toBe('DUPLICATE_PAYMENT_DETECTED');
+
+    // Control #2 via `/api/ingest/bank-statement` (`reconciliation-repo.ts` -> `loadReconciliationContextInTx`)
+    // MUST ALSO evaluate 9104 as `clean` (not `DUPLICATE_PAYMENT_DETECTED`)!
+    const rerunRes = await app.request('/api/ingest/bank-statement', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${dMinus1};Comision bancaria menor;100;0;OP-9104-PING;`,
+        ].join('\n'),
+        status: 'complete',
+        validForHours: 48,
+      }),
+    });
+    expect(rerunRes.status).toBe(200);
+    const reconAfterRun = (await (
+      await app.request('/api/reconciliation', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{
+        obligationId: string;
+        latestAssessment: { result: string; reasonCode: string } | null;
+      }>;
+    };
+    const recon9104Run = reconAfterRun.items.find((i) => i.obligationId === obl9104)!;
+    expect(recon9104Run.latestAssessment?.result).toBe('clean');
+    expect(recon9104Run.latestAssessment?.reasonCode).not.toBe('DUPLICATE_PAYMENT_DETECTED');
   });
 });

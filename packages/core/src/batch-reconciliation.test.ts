@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   classifyBankMovementKind,
+  computeEffectiveAllocationTotals,
   evaluateBatchReconciliationDossiers,
   matchStatementMovementsToBatchesAndObligations,
   type ExportedBatchForReconciliation,
@@ -1427,5 +1428,149 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
 
     expect(res.dossiers[0]!.status).toBe('unknown');
     expect(res.dossiers[0]!.mayRepeatPayment).toBe(false);
+  });
+
+  it('uses attempt- and chronology-aware effective balances in the matcher so an old no-debit rejection does not hide a competing A+B grouped subset', () => {
+    // Regression for Codex P1: Invoice A = 100 CLP had an old attempt rejected (100 CLP, no debit),
+    // then a retry paid 50 CLP (so A's true remaining balance is 50 CLP). Invoice B = 50 CLP.
+    // A new 100-CLP outflow without folio naming the supplier MUST be held as `ambiguous_hold`
+    // because A (remaining 50) + B (remaining 50) = 100 competes with A's gross 100!
+    const oblA = makeObligation({ id: 'obl-att-a', folio: '9941', issuerRut: '76111222-8', amountClp: 100_000 });
+    const oblB = makeObligation({ id: 'obl-att-b', folio: '9942', issuerRut: '76111222-8', amountClp: 50_000 });
+    const batch1: ExportedBatchForReconciliation = {
+      batchId: 'batch-att-1',
+      totalAmountClp: 100_000,
+      recordedAt: T0,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-att-a', netAmountClp: 100_000 }],
+    };
+    const batch2: ExportedBatchForReconciliation = {
+      batchId: 'batch-att-2',
+      totalAmountClp: 100_000,
+      recordedAt: T2,
+      currency: 'CLP',
+      items: [{ obligationId: 'obl-att-a', netAmountClp: 100_000 }],
+    };
+
+    const existingAllocs: PersistedAllocationRecord[] = [
+      {
+        id: 'alloc-att-rej',
+        movementId: 'mov-att-rej',
+        obligationId: 'obl-att-a',
+        batchId: 'batch-att-1',
+        allocationKind: 'confirmed_rejection',
+        matchRule: 'unique_confirmed_rejection',
+        allocatedAmountClp: 100_000,
+        candidateObligationIds: ['obl-att-a'],
+        ambiguityReason: null,
+        resolutionType: null,
+        causeCode: 'BANK_REJECTION_CONFIRMED',
+        rationale: null,
+        actorId: 'system',
+        supersedesAllocationId: null,
+        recordedAt: T3, // imported LATER than the retry payment!
+      },
+      {
+        id: 'alloc-att-pay50',
+        movementId: 'mov-att-pay50',
+        obligationId: 'obl-att-a',
+        batchId: 'batch-att-2',
+        allocationKind: 'payment_match',
+        matchRule: 'unique_folio_and_rut',
+        allocatedAmountClp: 50_000,
+        candidateObligationIds: ['obl-att-a'],
+        ambiguityReason: null,
+        resolutionType: null,
+        causeCode: 'MATCHED_BY_UNIQUE_FOLIO_AND_RUT',
+        rationale: null,
+        actorId: 'system',
+        supersedesAllocationId: null,
+        recordedAt: T2,
+      },
+    ];
+    const movNew100 = makeMovement({
+      id: 'mov-att-new100',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia proveedor sin folio',
+      postedAt: T3,
+      recordedAt: T3,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblA, oblB],
+      creditNotes: [],
+      exportedBatches: [batch1, batch2],
+      existingAllocations: existingAllocs,
+      newMovements: [movNew100],
+      movementPostedAtById: new Map([
+        ['mov-att-rej', T1],
+        ['mov-att-pay50', T2],
+      ]),
+    });
+
+    expect(props).toHaveLength(1);
+    expect(props[0]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[0]!.ambiguityReason).toBe('MULTIPLE_SUPPLIER_SUBSETS_MATCH_GROUPED_AMOUNT');
+    expect(props[0]!.candidateObligationIds).toEqual(['obl-att-a', 'obl-att-b']);
+  });
+
+  it('attributes reversals to the exact prior payment allocation in movement chronology even when installments were imported first', () => {
+    const tOldPay = new Date('2026-06-01T10:00:00Z');
+    const tOldRef = new Date('2026-06-02T10:00:00Z');
+    const tInst1 = new Date('2026-06-05T10:00:00Z');
+    const tInst2 = new Date('2026-06-06T10:00:00Z');
+    const tImportedFirst = new Date('2026-06-07T10:00:00Z');
+    const tImportedSecond = new Date('2026-06-10T10:00:00Z');
+
+    const eff = computeEffectiveAllocationTotals([
+      // Legitimate installments imported FIRST
+      {
+        id: 'alloc-inst-80',
+        movementId: 'mov-inst-80',
+        batchId: null,
+        allocationKind: 'payment_match',
+        resolutionType: null,
+        allocatedAmountClp: 80_000,
+        recordedAt: tImportedFirst,
+        effectiveAt: tInst1,
+      },
+      {
+        id: 'alloc-inst-20',
+        movementId: 'mov-inst-20',
+        batchId: null,
+        allocationKind: 'payment_match',
+        resolutionType: null,
+        allocatedAmountClp: 20_000,
+        recordedAt: tImportedFirst,
+        effectiveAt: tInst2,
+      },
+      // Historical 40k debit + 40k refund imported LATER
+      {
+        id: 'alloc-old-40',
+        movementId: 'mov-old-40',
+        batchId: null,
+        allocationKind: 'payment_match',
+        resolutionType: null,
+        allocatedAmountClp: 40_000,
+        recordedAt: tImportedSecond,
+        effectiveAt: tOldPay,
+      },
+      {
+        id: 'alloc-old-ref-40',
+        movementId: 'mov-old-ref-40',
+        batchId: null,
+        allocationKind: 'refund_return',
+        resolutionType: null,
+        allocatedAmountClp: 40_000,
+        recordedAt: tImportedSecond,
+        effectiveAt: tOldRef,
+      },
+    ]);
+
+    expect(eff.grossPaidClp).toBe(140_000);
+    expect(eff.refundedClp).toBe(40_000);
+    expect(eff.netPaidClp).toBe(100_000);
+    expect(eff.reversedAmountByAllocationId).toEqual({ 'alloc-old-40': 40_000 });
   });
 });

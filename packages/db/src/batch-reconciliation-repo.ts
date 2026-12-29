@@ -429,7 +429,7 @@ async function loadLedgerStateInTx(
       (a.allocationKind === 'human_resolution' && a.resolutionType === 'assign_obligations');
     if (!isPay) continue;
     const mov = movByIdForDedup.get(a.movementId);
-    if (!mov) continue;
+    if (!mov || (mov.currency || 'CLP').toUpperCase() !== 'CLP') continue;
     const oblEvs = legacyEvByObl.get(a.obligationId);
     if (!oblEvs || oblEvs.length === 0) continue;
 
@@ -1104,7 +1104,13 @@ async function reconcileUnallocatedAndHeldMovementsInTx(
 
   if (ledgerBefore.legacyUnrepresentedEvidence.length > 0) {
     for (const mov of ledgerBefore.movements) {
-      if (mov.direction !== 'outflow' || alreadyAllocatedMovIds.has(mov.id)) continue;
+      if (
+        mov.direction !== 'outflow' ||
+        (mov.currency || 'CLP').toUpperCase() !== 'CLP' ||
+        alreadyAllocatedMovIds.has(mov.id)
+      ) {
+        continue;
+      }
       const meta = ledgerBefore.movementMetaById.get(mov.id);
       const movFit = mov.fitId.trim();
       const movAcct = mov.accountKey.trim() || null;
@@ -1116,6 +1122,7 @@ async function reconcileUnallocatedAndHeldMovementsInTx(
         ev: (typeof ledgerBefore.legacyUnrepresentedEvidence)[number],
       ): boolean => {
         if (consumedLegacyEvIds.has(ev.evidenceId)) return false;
+        if (ev.amountClp !== mov.amountClp) return false;
         if (ev.accountKey && movAcct && ev.accountKey !== movAcct) return false;
         if (synthetic && movHash && movOcc !== null) {
           return ev.rawHash === movHash && (ev.occurrenceIndex ?? 0) === movOcc;

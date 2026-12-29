@@ -2084,5 +2084,87 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
       expect(semAmb.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
       expect(semAmb.readiness.exportable).toBe(false);
     }
+
+    // Regression (Codex P2): A foreign-currency (USD) debit sharing the same FITID as a legacy
+    // CLP payment MUST NEVER link to the CLP obligation or override its payment chronology!
+    const rcvFxFit = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_H_RUT};Proveedor Theta Sintetico S.A.;9304;${etaDateA};100000`,
+        ].join('\n'),
+      }),
+    });
+    expect(rcvFxFit.status).toBe(200);
+    const obl9304 = (
+      (await rcvFxFit.json()) as { results: Array<{ obligationId: string; folio: string }> }
+    ).results.find((r) => r.folio === '9304')!.obligationId;
+
+    // 1. Legacy CLP payment on 9304 dated `etaDateB` with FITID `OP-SHARED-FX-CLP`
+    expect(
+      (
+        await app.request('/api/ingest/bank-statement', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            format: 'csv',
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${etaDateB};TEF Factura 9304 pago legacy;100000;0;OP-SHARED-FX-CLP;${SUPPLIER_H_RUT}`,
+            ].join('\n'),
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 2. CLP refund on 9304 dated `etaDateC` (reverses the `etaDateB` legacy payment!)
+    expect(
+      (
+        await app.request('/api/reconciliation/statements/import', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            content: [
+              'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+              `${etaDateC};Devolucion Factura 9304;0;100000;OP-REF-9304;${SUPPLIER_H_RUT}`,
+            ].join('\n'),
+            accountKey: 'cta-clp-01',
+            currency: 'CLP',
+            windowStart,
+            windowEnd,
+            status: 'complete',
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // 3. Later USD debit dated `todayDateStr` sharing FITID `OP-SHARED-FX-CLP` -> MUST NOT link!
+    const usdSameFitRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${todayDateStr};USD wire unrelated same fitId;100000;0;OP-SHARED-FX-CLP;`,
+        ].join('\n'),
+        accountKey: 'cta-usd-02',
+        currency: 'USD',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(usdSameFitRes.status).toBe(200);
+    const usdSameFitJson = (await usdSameFitRes.json()) as {
+      autoAllocationsCount: number;
+      dossiers: Array<{ obligationId: string; status: string; netPaidClp: number }>;
+    };
+    expect(usdSameFitJson.autoAllocationsCount).toBe(0);
+    const d9304 = usdSameFitJson.dossiers.find((d) => d.obligationId === obl9304)!;
+    expect(d9304.netPaidClp).toBe(0);
+    expect(d9304.status).not.toBe('paid');
   });
 });

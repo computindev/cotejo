@@ -85,6 +85,9 @@ jobs:
       - name: Real-Browser Playwright E2E Suite (Single-Origin Server)
         run: pnpm test:browser
 
+      - name: Clean Offline Autonomous Cycle, Crash Recovery & Incident Drill
+        run: pnpm verify:autonomous-exit
+
       # Last step: only this job's disposable PostgreSQL service.
       - name: Verify startup and effective SQL privileges of both distributions
         run: |

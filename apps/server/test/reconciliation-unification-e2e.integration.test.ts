@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import pg from 'pg';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { assertRuntimeRole, createPool } from '@cotejo/db';
+import { assertRuntimeRole, createPool, recordSourceSnapshot, withTenantTx } from '@cotejo/db';
 import { createCotejoMcpServer } from '@cotejo/mcp';
 import { createCotejoApp } from '../src/app.js';
 import { siiCessionsTxt } from './sii-fixtures.js';
@@ -334,10 +334,57 @@ describe('Track C E2E: Unified Bank Payment Reviews, Empty-Month Purchases, Uplo
     expect(dismissOk.json.recordedAt).toBeTruthy();
   });
 
-  it('blocks CSV payment batch export with 0 bytes on PURCHASES_INCOMPLETE and strips UI-only fields on MCP get_semaforo', async () => {
-    const { scope, post, get, makeFile, commitFile } = await setupCompany();
+  it('enforces PG17 FORCE RLS, enforces purchases/bank coverage gates across approval, MCP drafts, and CSV export, blocks on PURCHASES_INCOMPLETE, and strips UI-only fields on MCP get_semaforo', async () => {
+    const { tenantId, legalEntityId, scope, post, get, makeFile, commitFile } = await setupCompany();
 
-    // Upload valid RCV + RPETC and approve invoice 8101
+    // Hard Invariant #3: verify PostgreSQL 17, active tenant/entity GUCs, and effective FORCE RLS inside withTenantTx
+    const rlsCheck = await withTenantTx(runtimePool, scope, async (client) => {
+      const envRes = await client.query<{
+        ver_num: string;
+        tenant_guc: string;
+        entity_guc: string;
+        usr: string;
+      }>(
+        `SELECT current_setting('server_version_num') AS ver_num,
+                current_setting('app.tenant_id', true) AS tenant_guc,
+                current_setting('app.legal_entity_id', true) AS entity_guc,
+                current_user AS usr`,
+      );
+      const clsRes = await client.query<{
+        relname: string;
+        relrowsecurity: boolean;
+        relforcerowsecurity: boolean;
+      }>(
+        `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public'
+            AND c.relname = ANY($1::text[])
+          ORDER BY c.relname`,
+        [
+          [
+            'bank_payment_dismissals',
+            'bank_payment_reviews',
+            'bank_statement_movements',
+            'reconciliation_allocations',
+            'source_snapshots',
+          ],
+        ],
+      );
+      return { env: envRes.rows[0]!, tables: clsRes.rows };
+    });
+    expect(Number(rlsCheck.env.ver_num)).toBeGreaterThanOrEqual(170000);
+    expect(Number(rlsCheck.env.ver_num)).toBeLessThan(180000);
+    expect(rlsCheck.env.usr).toBe('app_runtime');
+    expect(rlsCheck.env.tenant_guc).toBe(tenantId);
+    expect(rlsCheck.env.entity_guc).toBe(legalEntityId);
+    expect(rlsCheck.tables).toHaveLength(5);
+    for (const tbl of rlsCheck.tables) {
+      expect(tbl.relrowsecurity).toBe(true);
+      expect(tbl.relforcerowsecurity).toBe(true);
+    }
+
+    // Upload valid RCV for 202611 (missing current month 202612) + fresh RPETC
     const rcvClean = makeFile('RCV_COMPRA_REGISTRO_76111222-8_202611.csv', [
       RCV_HEADER,
       '33;76.086.428-5;Logistica Austral SpA;8101;01/11/2026;01/11/2026;600000',
@@ -356,9 +403,37 @@ describe('Track C E2E: Unified Bank Payment Reviews, Empty-Month Purchases, Uplo
       ).commit.status,
     ).toBe(200);
 
+    // Codex P1 regression: with rcv_reading present for 202611 and missing 202612,
+    // invoice MUST be blocked across Semáforo, /api/decisions, MCP propose_decision_draft, and batch export!
+    const semMissingPurchases = await get('/api/semaforo');
+    const itemMissingPurchases = semMissingPurchases.json.items[0];
+    expect(itemMissingPurchases.cessionAssessmentId).toBeTruthy();
+    expect(itemMissingPurchases.readiness.state).toBe('sin_verificar');
+    expect(itemMissingPurchases.readiness.exportable).toBe(false);
+    expect(itemMissingPurchases.readiness.purchasesCoverage?.covered).toBe(false);
+
+    const blockedApprovalByPurchases = await post('/api/decisions', {
+      obligationId: itemMissingPurchases.obligationId,
+      expectedAssessmentId: itemMissingPurchases.cessionAssessmentId,
+      action: 'approve_for_payment',
+      idempotencyKey: `blocked-purchases-${crypto.randomUUID()}`,
+      rationale: 'Debe rechazarse mientras falte el mes actual de compras',
+    });
+    expect(blockedApprovalByPurchases.status).toBe(409);
+    expect(blockedApprovalByPurchases.json.error).toBe('APPROVAL_REQUIRES_PURCHASES');
+
+    // Declare 202612 empty -> purchases coverage becomes covered, invoice becomes por_aprobar, approval succeeds!
+    const declareDecEmpty = await post('/api/purchases-months/none', {
+      month: '202612',
+      expectedTenantId: tenantId,
+      expectedLegalEntityId: legalEntityId,
+    });
+    expect(declareDecEmpty.status).toBe(200);
+
     const semBeforeHold = await get('/api/semaforo');
     const item = semBeforeHold.json.items[0];
-    expect(item.cessionAssessmentId).toBeTruthy();
+    expect(item.readiness.state).toBe('por_aprobar');
+    expect(item.readiness.purchasesCoverage?.covered).toBe(true);
 
     const dec = await post('/api/decisions', {
       obligationId: item.obligationId,
@@ -368,6 +443,31 @@ describe('Track C E2E: Unified Bank Payment Reviews, Empty-Month Purchases, Uplo
       rationale: 'Aprobada con evidencia completa',
     });
     expect(dec.status).toBe(201);
+
+    // Codex P1 regression: once a period-scoped bank statement exists and has EXPIRED,
+    // invoice MUST NOT stay lista/exportable and batch export MUST return 409 (0 bytes)!
+    const expiredAt = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    await recordSourceSnapshot(runtimePool, scope, {
+      source: 'bank_feed',
+      status: 'complete',
+      effectiveAt: new Date(Date.now() - 26 * 60 * 60 * 1000),
+      validUntil: expiredAt,
+      payloadSha256: 'e'.repeat(64),
+      windowStart: new Date('2026-10-20T00:00:00Z'),
+      windowEnd: new Date('2026-12-28T00:00:00Z'),
+      accountKey: '',
+    });
+    const semExpiredBank = await get('/api/semaforo');
+    expect(semExpiredBank.json.items[0].readiness.state).toBe('sin_verificar');
+    expect(semExpiredBank.json.items[0].readiness.exportable).toBe(false);
+    expect(semExpiredBank.json.items[0].readiness.bankCoverage?.covered).toBe(false);
+
+    const blockedExportByExpiredBank = await post('/api/export/payment-batch', {
+      obligationIds: [item.obligationId],
+      bankFormat: 'bci_cl',
+      idempotencyKey: `batch-expired-bank-${crypto.randomUUID()}`,
+    });
+    expect(blockedExportByExpiredBank.status).toBe(409);
 
     // Now upload a purchases file with an unread/corrupted row WITHOUT answering notReadAreNotCreditNotes
     const rcvWithUnread = makeFile('RCV_COMPRA_REGISTRO_76111222-8_202612.csv', [
@@ -397,7 +497,7 @@ describe('Track C E2E: Unified Bank Payment Reviews, Empty-Month Purchases, Uplo
       scope,
       webBaseUrl: ORIGIN,
       draftSigningSecret: SECRET,
-      scopes: ['mcp:read'],
+      scopes: ['mcp:read', 'mcp:draft'],
     });
     const client = new Client({ name: 'track-c-mcp-test', version: '0.0.1' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -417,6 +517,18 @@ describe('Track C E2E: Unified Bank Payment Reviews, Empty-Month Purchases, Uplo
       expect(payload.companyRut).toBeUndefined();
       expect(payload.suppliers).toBeUndefined();
       expect(payload.paymentTargets).toBeUndefined();
+
+      // MCP propose_decision_draft MUST refuse approve_for_payment while coverage/hold blocks readiness
+      const draftRes = await client.callTool({
+        name: 'propose_decision_draft',
+        arguments: {
+          obligationId: item.obligationId,
+          expectedAssessmentId: item.cessionAssessmentId,
+          proposedAction: 'approve_for_payment',
+          rationale: 'Debe fallar mientras existan bloqueos de cobertura o compras incompletas',
+        },
+      });
+      expect(draftRes.isError).toBe(true);
 
       // check_claim_window includes live status
       const cwRes = await client.callTool({

@@ -1032,7 +1032,7 @@ export async function loadCoverageSnapshotsInTx(
     validUntil: s.valid_until,
     windowStart: s.window_start,
     windowEnd: s.window_end,
-    accountKey: s.account_key,
+    accountKey: isBank && s.account_key === 'default' ? '' : s.account_key,
   }));
 }
 
@@ -1048,22 +1048,28 @@ export async function loadBankStatementsInTx(
 ): Promise<BankStatements> {
   const snapshots = await loadCoverageSnapshotsInTx(client, 'bank_feed', asOf);
   const { rows } = await client.query<{ account_key: string }>(
-    `SELECT account_key
+    `SELECT CASE WHEN account_key = 'default' THEN '' ELSE account_key END AS account_key
        FROM source_snapshots
       WHERE source = 'bank_feed' AND currency = 'CLP' AND account_key IS NOT NULL AND recorded_at <= $1
      UNION
-     SELECT account_key
+     SELECT CASE WHEN account_key = 'default' THEN '' ELSE account_key END AS account_key
        FROM bank_statement_movements
       WHERE currency = 'CLP' AND recorded_at <= $1
      UNION
-     SELECT payload->>'accountKey' AS account_key
+     SELECT CASE WHEN payload->>'accountKey' = 'default' THEN '' ELSE payload->>'accountKey' END AS account_key
        FROM evidence
       WHERE kind = 'bank_tx' AND payload ? 'accountKey' AND recorded_at <= $1`,
     [asOf],
   );
   return {
     snapshots,
-    accounts: [...new Set(rows.flatMap((r) => r.account_key.split(',')))],
+    accounts: [
+      ...new Set(
+        rows.flatMap((r) =>
+          r.account_key.split(',').map((k) => (k === 'default' ? '' : k)),
+        ),
+      ),
+    ],
   };
 }
 
@@ -1359,6 +1365,16 @@ export async function recordDecision(
           }
           if (facts.purchasesHold) {
             throw new Error(`PURCHASES_INCOMPLETE: ${facts.purchasesHold}`);
+          }
+          if (facts.bankCoverage && !facts.bankCoverage.covered) {
+            throw new Error(
+              `APPROVAL_REQUIRES_BANK_STATEMENT: ${facts.bankCoverage.gap}`,
+            );
+          }
+          if (facts.purchasesCoverage && !facts.purchasesCoverage.covered) {
+            throw new Error(
+              `APPROVAL_REQUIRES_PURCHASES: ${facts.purchasesCoverage.months.join(',')}`,
+            );
           }
           if ((facts.unlinkedCreditNoteCount ?? 0) > 0 || facts.hasUnlinkedCreditNote) {
             throw new Error(

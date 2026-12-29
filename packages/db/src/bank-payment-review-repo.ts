@@ -13,6 +13,7 @@ import {
   type Obligation,
   type PriorDecision,
   type ReconciliationResolutionType,
+  type ReviewablePayment,
   type SourceSnapshot,
 } from '@cotejo/core';
 import { invalidateActiveApprovalBindingsInTx } from './approval-binding-repo.js';
@@ -317,6 +318,7 @@ export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date
   const bankTransactions: BankTransactionInput[] = [];
   const seenMovementIds = new Set<string>();
   const seenFitIds = new Set<string>();
+  const groupedMovementFullAmount = new Map<string, number>();
 
   for (const m of movRes.rows) {
     seenMovementIds.add(m.id);
@@ -344,6 +346,7 @@ export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date
 
     const activeAllocs = autoAllocsByMovId.get(m.id);
     if (!reviews.has(m.id) && activeAllocs && activeAllocs.length > 1) {
+      groupedMovementFullAmount.set(m.id, Number(m.amount_clp));
       for (const alloc of activeAllocs) {
         bankTransactions.push({
           ...baseTx,
@@ -411,13 +414,56 @@ export async function ambiguousBankPaymentsInTx(client: pg.PoolClient, now: Date
     dismissedMovements.set(obligation_id, set);
   }
 
-  return findBankPaymentHolds({
+  const result = findBankPaymentHolds({
     ...targets,
     reviews,
     dismissedMovements,
     bankTransactions,
     asOfRecordedAt: now,
   });
+
+  if (groupedMovementFullAmount.size === 0) {
+    return result;
+  }
+
+  // Coalesce unreviewed grouped multi-allocation movements into a single ReviewablePayment
+  // carrying the original full movement amount and all split allocations so human correction
+  // (`reviewBankPayments`) matches `payments.length === ids.size`.
+  const mergedGrouped = new Map<string, ReviewablePayment>();
+  const paymentReviews: ReviewablePayment[] = [];
+  const automaticPayments: ReviewablePayment[] = [];
+  const collectGrouped = (entry: ReviewablePayment): boolean => {
+    const fullAmount = groupedMovementFullAmount.get(entry.id);
+    if (fullAmount === undefined) return false;
+    const existing = mergedGrouped.get(entry.id);
+    if (!existing) {
+      const merged: ReviewablePayment = {
+        ...entry,
+        amountClp: fullAmount,
+        allocatedFolio: null,
+        proposedObligationId: null,
+        allocations: [...entry.allocations],
+      };
+      mergedGrouped.set(entry.id, merged);
+      paymentReviews.push(merged);
+    } else {
+      existing.allocations = [...existing.allocations, ...entry.allocations];
+      existing.reopened = existing.reopened || entry.reopened;
+    }
+    return true;
+  };
+  for (const entry of result.paymentReviews) {
+    if (!collectGrouped(entry)) paymentReviews.push(entry);
+  }
+  for (const entry of result.automaticPayments) {
+    if (!collectGrouped(entry)) automaticPayments.push(entry);
+  }
+
+  return {
+    ...result,
+    paymentReviews,
+    automaticPayments,
+  };
 }
 
 async function supersedeApprovalsAndBindingsInTx(

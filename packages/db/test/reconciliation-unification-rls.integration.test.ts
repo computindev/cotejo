@@ -70,9 +70,57 @@ describe('PostgreSQL 17 Unified Bank Payment Reviews, Dismissals, RCV Reading & 
     return { tenantId, legalEntityId };
   }
 
-  it('enforces FORCE RLS cross-tenant isolation and append-only immutability (zero UPDATE/DELETE) on bank_payment_reviews and bank_payment_dismissals', async () => {
+  it('enforces PG17 FORCE RLS cross-tenant isolation, active GUCs, and append-only immutability (zero UPDATE/DELETE) on bank_payment_reviews and bank_payment_dismissals', async () => {
     const scopeA = await seedEntity();
     const scopeB = await seedEntity('Otra Empresa Aislada SpA', '77429999-0');
+
+    // Hard Invariant #3: verify PG 17, active tenant/entity GUCs, and effective FORCE RLS inside withTenantTx under app_runtime
+    const rlsProof = await withTenantTx(runtimePool, scopeA, async (client) => {
+      const envRes = await client.query<{
+        ver_num: string;
+        tenant_guc: string;
+        entity_guc: string;
+        current_usr: string;
+      }>(
+        `SELECT current_setting('server_version_num') AS ver_num,
+                current_setting('app.tenant_id', true) AS tenant_guc,
+                current_setting('app.legal_entity_id', true) AS entity_guc,
+                current_user AS current_usr`,
+      );
+      const clsRes = await client.query<{
+        relname: string;
+        relrowsecurity: boolean;
+        relforcerowsecurity: boolean;
+      }>(
+        `SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity
+           FROM pg_class c
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+          WHERE n.nspname = 'public'
+            AND c.relname = ANY($1::text[])
+          ORDER BY c.relname`,
+        [
+          [
+            'bank_payment_dismissals',
+            'bank_payment_reviews',
+            'bank_statement_movements',
+            'reconciliation_allocations',
+            'source_snapshots',
+          ],
+        ],
+      );
+      return { env: envRes.rows[0]!, tables: clsRes.rows };
+    });
+    const pgVersionNum = Number(rlsProof.env.ver_num);
+    expect(pgVersionNum).toBeGreaterThanOrEqual(170000);
+    expect(pgVersionNum).toBeLessThan(180000);
+    expect(rlsProof.env.current_usr).toBe('app_runtime');
+    expect(rlsProof.env.tenant_guc).toBe(scopeA.tenantId);
+    expect(rlsProof.env.entity_guc).toBe(scopeA.legalEntityId);
+    expect(rlsProof.tables).toHaveLength(5);
+    for (const tbl of rlsProof.tables) {
+      expect(tbl.relrowsecurity).toBe(true);
+      expect(tbl.relforcerowsecurity).toBe(true);
+    }
 
     const now = new Date();
     const issuedAt = new Date(now.getTime() - 10 * 86_400_000);
@@ -478,7 +526,125 @@ describe('PostgreSQL 17 Unified Bank Payment Reviews, Dismissals, RCV Reading & 
     expect(unifiedCounts.byType.assign_supplier_unidentified).toBe(2);
     expect(unifiedCounts.byType.assign_advance).toBe(1);
     expect(unifiedCounts.humanRuns).toBeGreaterThanOrEqual(4);
-    expect(oblB1.obligationId).toBeTruthy();
+
+    // Supplier B's invoice oblB1 must remain untouched and open after the advance was routed to unlistedRut
+    const semAfterReviews = await loadSemaforo(runtimePool, scope);
+    const itemB1 = semAfterReviews.items.find((i) => i.obligationId === oblB1.obligationId);
+    expect(itemB1).toBeDefined();
+    expect(itemB1!.readiness.paidClp).toBe(0);
+    expect(itemB1!.readiness.outstandingClp).toBe(250_000);
+  });
+
+  it('coalesces grouped multi-allocation movements into one reviewable payment and normalizes unnumbered default account keys for bank coverage', async () => {
+    const scope = await seedEntity('Agrupada Sin Cuenta Sintetica SpA', companyRut);
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 10 * 86_400_000);
+    const postedAt = new Date(now.getTime() - 2 * 86_400_000);
+
+    const g1 = await ingestObligation(runtimePool, scope, {
+      issuerRut: supplierARut,
+      folio: '9501',
+      documentType: 'dte_33',
+      amountClp: 300_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      siiReceivedAt: issuedAt,
+      source: 'sii_rcv',
+      rawHash: '7'.repeat(64),
+      issuerName: 'Proveedor Agrupado SpA',
+    });
+    const g2 = await ingestObligation(runtimePool, scope, {
+      issuerRut: supplierARut,
+      folio: '9502',
+      documentType: 'dte_33',
+      amountClp: 200_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      siiReceivedAt: issuedAt,
+      source: 'sii_rcv',
+      rawHash: '8'.repeat(64),
+      issuerName: 'Proveedor Agrupado SpA',
+    });
+
+    // Upload an unnumbered bank statement (accountKey: null) covering issuedAt - 7d .. today.
+    // Movements are persisted with account_key = 'default'; loadBankStatementsInTx MUST normalize
+    // 'default' -> '' so bankCoverage is covered with no phantom 'default' account!
+    await ingestBankStatementAndReconcile(runtimePool, scope, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 12 * 3_600_000),
+      payloadSha256: '9'.repeat(64),
+      windowStart: new Date(now.getTime() - 30 * 86_400_000),
+      windowEnd: now,
+      accountKey: null,
+      recordedBy: 'cfo@agrupada.test',
+      transactions: [
+        {
+          id: 'mov-grouped-unnumbered',
+          direction: 'outflow',
+          amountClp: 500_000,
+          postedAt,
+          counterpartyRut: supplierARut,
+          counterpartyName: 'Proveedor Agrupado SpA',
+          description: 'Pago agrupado proveedor sintetico',
+          ruts: [{ rut: supplierARut, source: 'column' }],
+        },
+      ],
+    });
+
+    // Persist two active grouped_payment_split allocations for the single movement
+    const groupedMovId = await withTenantTx(
+      runtimePool,
+      scope,
+      async (client) => {
+        const movRow = await client.query<{ id: string }>(
+          `SELECT id FROM bank_statement_movements WHERE fit_id = 'mov-grouped-unnumbered'`,
+        );
+        const movId = movRow.rows[0]!.id;
+        for (const [oblId, amt] of [
+          [g1.obligationId, 300_000],
+          [g2.obligationId, 200_000],
+        ] as const) {
+          await client.query(
+            `INSERT INTO reconciliation_allocations
+              (tenant_id, legal_entity_id, id, movement_id, obligation_id, batch_id,
+               allocation_kind, match_rule, allocated_amount_clp, candidate_obligation_ids,
+               ambiguity_reason, resolution_type, cause_code, rationale, actor_id,
+               supersedes_allocation_id, recorded_at)
+             VALUES ($1, $2, $3, $4, $5, NULL, 'grouped_payment_split', 'batch_grouped_split',
+                     $6, ARRAY[$5]::uuid[], NULL, NULL, 'GROUPED_PAYMENT_MATCH', NULL, 'system', NULL, $7)`,
+            [scope.tenantId, scope.legalEntityId, crypto.randomUUID(), movId, oblId, amt, now],
+          );
+        }
+        return movId;
+      },
+      { serializeEntityWrites: true },
+    );
+
+    const semBefore = await loadSemaforo(runtimePool, scope);
+    // Codex P2 regression (#4): unnumbered statement covers bankCoverage with no phantom 'default' account
+    expect(semBefore.bankCoverage.covered).toBe(true);
+    // Codex P2 regression (#3): grouped movement appears ONCE with full amount (500k) and both split allocations
+    const groupedEntries = [...semBefore.paymentReviews, ...semBefore.automaticPayments].filter(
+      (p) => p.id === groupedMovId,
+    );
+    expect(groupedEntries).toHaveLength(1);
+    expect(groupedEntries[0]!.amountClp).toBe(500_000);
+    expect(groupedEntries[0]!.allocations).toHaveLength(2);
+
+    // Correcting the grouped payment via reviewBankPayments MUST succeed (never BANK_REVIEW_CONFLICT)
+    const corrected = await reviewBankPayments(runtimePool, scope, {
+      movementIds: [groupedMovId],
+      supplierRut: null,
+      actorId: 'cfo@agrupada.test',
+      reason: 'Correccion de pago agrupado a gasto no facturable',
+      idempotencyKey: crypto.randomUUID(),
+    });
+    expect(corrected).not.toBeNull();
+
+    const semAfter = await loadSemaforo(runtimePool, scope);
+    expect(semAfter.items.find((i) => i.obligationId === g1.obligationId)?.readiness.paidClp).toBe(0);
+    expect(semAfter.items.find((i) => i.obligationId === g2.obligationId)?.readiness.paidClp).toBe(0);
   });
 
   it('enforces purchasesHold from rcv_reading on recordDecision and round-trips v1.2 portable export with sequence-safe review_seq remapping', async () => {

@@ -462,6 +462,11 @@ export async function commitBankStatement(
     }
   }
 
+  const hasBankConfirmation =
+    input.periodFrom !== undefined ||
+    input.periodTo !== undefined ||
+    input.confirmedReading !== undefined ||
+    input.account !== undefined;
   const ownPeriod = parsed.period;
   const from = input.periodFrom ?? ownPeriod?.from;
   const to = input.periodTo ?? ownPeriod?.to;
@@ -514,8 +519,8 @@ export async function commitBankStatement(
     validUntil: input.validUntil,
     payloadSha256: parsed.payloadSha256,
     effectiveAt: input.effectiveAt,
-    windowStart: from ? new Date(`${from}T00:00:00.000Z`) : null,
-    windowEnd: to ? new Date(`${to}T23:59:59.999Z`) : null,
+    windowStart: hasBankConfirmation && from ? new Date(`${from}T00:00:00.000Z`) : null,
+    windowEnd: hasBankConfirmation && to ? new Date(`${to}T23:59:59.999Z`) : null,
     accountKey: resolvedAccountKey,
     recordedBy: input.recordedBy,
   });

@@ -756,6 +756,37 @@ export async function loadReadinessFactsInTx(
   const reviewedMovementIds = new Set(
     holds.paymentReviews.filter((p) => p.review !== null).map((p) => p.id),
   );
+  // Enforce bank/purchases coverage gates whenever explicitly requested OR whenever the entity
+  // has adopted period-scoped bank statements (outside 019 batch-reconciliation statement imports,
+  // which already enforce their own dossier gate) / monthly RCV readings, so no invoice can ever
+  // appear `lista`/exportable while its coverage is expired or incomplete.
+  const hasWindowedBankSnapshot = bankStatements.snapshots.some(
+    (s) => s.windowStart != null && s.windowEnd != null,
+  );
+  let batchStatementSnapshotIds = new Set<string>();
+  if (hasWindowedBankSnapshot && !options.enforceCoverageGates) {
+    const batchSnapRes = await client.query<{ source_snapshot_id: string }>(
+      `SELECT DISTINCT source_snapshot_id
+         FROM reconciliation_runs
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND trigger_kind = 'statement_import'
+          AND source_snapshot_id IS NOT NULL
+          AND recorded_at <= $3`,
+      [scope.tenantId, scope.legalEntityId, evaluatedAt],
+    );
+    batchStatementSnapshotIds = new Set(batchSnapRes.rows.map((r) => r.source_snapshot_id));
+  }
+  const enforceBankCoverage =
+    Boolean(options.enforceCoverageGates) ||
+    bankStatements.snapshots.some(
+      (s) =>
+        s.windowStart != null &&
+        s.windowEnd != null &&
+        !batchStatementSnapshotIds.has(s.id),
+    );
+  const enforcePurchasesCoverage =
+    Boolean(options.enforceCoverageGates) || purchases.readings.length > 0;
   const items: LoadedReadinessItem[] = oblRes.rows.map((row) => {
     const assessed = toControlFact(assByKey.get(`${row.id}|${READINESS_CONTROL_KEYS.cession}`));
     const cessionSources = assessed ? (sourcesByAssessment.get(assessed.assessmentId) ?? []) : [];
@@ -848,13 +879,17 @@ export async function loadReadinessFactsInTx(
       ambiguousBankPayments,
       hasUnlinkedCreditNote,
       purchasesHold: row.document_type === 'dte_61' ? null : purchases.hold,
-      ...(options.enforceCoverageGates
+      ...(enforceBankCoverage
         ? {
             bankCoverage: resolveBankCoverage({
               issuedAt: row.issued_at,
               ...bankStatements,
               evaluatedAt,
             }),
+          }
+        : {}),
+      ...(enforcePurchasesCoverage
+        ? {
             purchasesCoverage: resolvePurchasesCoverage({
               issuedAt: row.issued_at,
               readings: purchases.readings,
@@ -898,39 +933,11 @@ export async function loadReadinessFactsInTx(
 
 /** Evaluates loaded facts into Semáforo items (pure; no I/O). */
 export function evaluateLoadedReadiness(loaded: LoadedReadinessFacts): SemaforoItem[] {
-  const bankByIssueTime = new Map<number, BankCoverage>();
-  const bankCoverageFor = (issuedAt: Date): BankCoverage => {
-    const known = bankByIssueTime.get(issuedAt.getTime());
-    if (known) return known;
-    const cov = resolveBankCoverage({
-      issuedAt,
-      ...loaded.bankStatements,
-      evaluatedAt: loaded.evaluatedAt,
-    });
-    bankByIssueTime.set(issuedAt.getTime(), cov);
-    return cov;
-  };
-  const purchasesByMonth = new Map<string, PurchasesCoverage>();
-  const purchasesCoverageFor = (issuedAt: Date): PurchasesCoverage => {
-    const key = issuedAt.toISOString().slice(0, 7);
-    const known = purchasesByMonth.get(key);
-    if (known) return known;
-    const cov = resolvePurchasesCoverage({
-      issuedAt,
-      readings: loaded.purchasesReadings,
-      evaluatedAt: loaded.evaluatedAt,
-    });
-    purchasesByMonth.set(key, cov);
-    return cov;
-  };
-
   return loaded.items.map((item) => {
-    const evaluated = evaluatePaymentReadiness(item.facts, loaded.evaluatedAt);
-    const readiness: PaymentReadinessResult = {
-      ...evaluated,
-      bankCoverage: evaluated.bankCoverage ?? bankCoverageFor(item.issuedAt),
-      purchasesCoverage: evaluated.purchasesCoverage ?? purchasesCoverageFor(item.issuedAt),
-    };
+    const readiness: PaymentReadinessResult = evaluatePaymentReadiness(
+      item.facts,
+      loaded.evaluatedAt,
+    );
     return {
       obligationId: item.obligationId,
       issuerRut: item.issuerRut,

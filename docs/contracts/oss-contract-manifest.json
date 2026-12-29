@@ -1,0 +1,247 @@
+{
+  "contractDigests": {
+    "capabilityCatalog": "79e098200c6adce9eb0c1edb40cedcf183f95a294e3573669d64b57d038d88d2",
+    "multicompanyIsolation": "12b4033cae641af73a9c4c5914d936dbd6c5a18243bda5870586bfe6c7136ff8",
+    "openErpSdk": "7ec05f5edb1a8985bc1e49a9b4947bea923e121b8748c302cde6acca8171a384",
+    "openSync": "4e0167c55c4c7c8ba5c055fa07af99a23b15846a14ef89254b0e367168e9fd52",
+    "piRoamEvaluation": "be0de520f13acba2cce0cb7702d49901636cfa867f5f9a864d5dd016341d57ce",
+    "portableExport": "33bc9be4f285b3adfa8dfa027eff7a314d7e360208bd6e4dac909e1773ea8855",
+    "resumableInvestigation": "b8913551b94c569d4fe3342ef5742a5980bb0ec912fbb4f5f58161ae13774187",
+    "reviewReceipt": "270e6d08e0fe841ba66681455db378e6eb12b898667a5916b43e03be8637c736",
+    "rpetcDebtorContract": "39ec19045e8c00ed146bd0fd0772db83feb02f13775e91c186ab030edad4a96f",
+    "syncStatus": "addadd7b123686758e08252965b75a58436b69bd70717b70bbca54e9d795e5ad",
+    "typedTemplate": "84b44f1c39a9883483c4dfd9d04cda10c99420934dca0e92f7b0978c1a935866"
+  },
+  "contracts": {
+    "capabilityCatalog": {
+      "descriptor": {
+        "catalogDigest": "1f8ed381abed57a84889200a946a92d6adf00191cbc69b2bec227ca43f490f01",
+        "catalogVersion": "1.0.0",
+        "governanceReviewFields": [
+          "accessMode",
+          "availabilityStatus",
+          "destinations",
+          "effects",
+          "officialSource",
+          "permissions"
+        ],
+        "operationIds": [
+          "bank.banco_chile.pull_adapter",
+          "bank.cartola.file_import",
+          "sii.rcv.file_import",
+          "sii.rcv.pull_adapter",
+          "sii.rpetc.debtor.api_evaluation",
+          "sii.rpetc.debtor.contract_simulator",
+          "sii.rpetc.debtor.file_import"
+        ],
+        "publishedOn": "2026-12-28",
+        "reviewRequiredDigest": "dbfa69847f33a0d424e786feb7570e12d5a75cf694e3c3bc255031a37d32a0e0",
+        "schemaVersion": "cotejo.capability_catalog.v1",
+        "totalOperations": 7
+      },
+      "digestSha256": "79e098200c6adce9eb0c1edb40cedcf183f95a294e3573669d64b57d038d88d2",
+      "sourcePackage": "@cotejo/adapters"
+    },
+    "multicompanyIsolation": {
+      "descriptor": {
+        "accessCapabilities": [
+          "approve",
+          "contribute_documents",
+          "read",
+          "review"
+        ],
+        "externalNoticeSchemaVersion": "cotejo.external_notice.v1",
+        "invitationRoles": [
+          "admin",
+          "analyst",
+          "cfo",
+          "controller",
+          "document_contributor",
+          "owner",
+          "viewer"
+        ],
+        "multicompanySchemaVersion": "cotejo.multicompany_mobile_summary.v1",
+        "routineTemplateSchemaVersion": "cotejo.routine_template.v1"
+      },
+      "digestSha256": "12b4033cae641af73a9c4c5914d936dbd6c5a18243bda5870586bfe6c7136ff8",
+      "sourcePackage": "@cotejo/core"
+    },
+    "openErpSdk": {
+      "descriptor": {
+        "capabilityBoundaries": {
+          "allowsBankAccountChanges": false,
+          "allowsBindingDecisions": false,
+          "allowsDeclarativeTemplates": true,
+          "allowsDraftProposals": true,
+          "allowsReadControls": true,
+          "allowsReceiptVerification": true,
+          "allowsTransfers": false,
+          "requiresThirdPartyCredentials": false,
+          "schemaVersion": "cotejo.open_erp_sdk.v1"
+        },
+        "draftProposalVersion": "cotejo.open_draft_proposal.v1",
+        "operatorAuthVersion": "cotejo.operator_authorization.v1",
+        "schemaVersion": "cotejo.open_erp_sdk.v1"
+      },
+      "digestSha256": "7ec05f5edb1a8985bc1e49a9b4947bea923e121b8748c302cde6acca8171a384",
+      "sourcePackage": "@cotejo/adapters"
+    },
+    "openSync": {
+      "descriptor": {
+        "disclosureVersion": "cotejo.open_sync_disclosure.v1",
+        "maxClockSkewMs": 60000,
+        "maxConfirmationAgeMs": 600000,
+        "maxMessageBytes": 4096,
+        "maxMessageTtlMs": 900000,
+        "maxSupportTtlMs": 14400000,
+        "protocolVersion": "cotejo.open_sync.v1"
+      },
+      "digestSha256": "4e0167c55c4c7c8ba5c055fa07af99a23b15846a14ef89254b0e367168e9fd52",
+      "sourcePackage": "@cotejo/adapters"
+    },
+    "piRoamEvaluation": {
+      "descriptor": {
+        "integrationEnabled": false,
+        "remoteApprovalEnabled": false,
+        "schemaVersion": "cotejo.pi_roam_evaluation.v1"
+      },
+      "digestSha256": "be0de520f13acba2cce0cb7702d49901636cfa867f5f9a864d5dd016341d57ce",
+      "sourcePackage": "@cotejo/core"
+    },
+    "portableExport": {
+      "descriptor": {
+        "excludedCategories": [
+          "auth_identities_and_sessions",
+          "mcp_api_keys",
+          "open_sync_device_keys_and_bindings",
+          "scoped_permissions_and_deliveries",
+          "step_up_and_pending_review_drafts",
+          "vault_credentials_and_secrets"
+        ],
+        "formatMajor": 1,
+        "formatMinor": 1,
+        "maxBytes": 8388608,
+        "schemaId": "cotejo.portable_export.v1",
+        "sectionKeys": [
+          "assessmentEvidence",
+          "assessments",
+          "bankStatementMovements",
+          "decisionEvents",
+          "decisions",
+          "evidence",
+          "obligationIngestions",
+          "obligationLinks",
+          "obligations",
+          "payeeAccountEvents",
+          "payeeAccounts",
+          "payees",
+          "paymentBatchItems",
+          "paymentBatchLifecycleEvents",
+          "paymentBatchReceipts",
+          "paymentBatches",
+          "reconciliationAllocations",
+          "reconciliationRuns",
+          "routineTemplates",
+          "ruleEvents",
+          "ruleVersions",
+          "sourceSnapshots",
+          "taxIdentifiers",
+          "unmatchedBankOutflows",
+          "unmatchedCessions"
+        ]
+      },
+      "digestSha256": "33bc9be4f285b3adfa8dfa027eff7a314d7e360208bd6e4dac909e1773ea8855",
+      "sourcePackage": "@cotejo/core"
+    },
+    "resumableInvestigation": {
+      "descriptor": {
+        "allowedAgentMcpTools": [
+          "check_cession",
+          "check_claim_window",
+          "check_duplicates",
+          "check_reconciliation",
+          "get_audit_pack",
+          "get_claim_window_queue",
+          "get_duplicate_queue",
+          "get_exception_queue",
+          "get_reconciliation_queue",
+          "get_semaforo",
+          "list_policies",
+          "propose_decision_draft"
+        ],
+        "schemaVersion": "cotejo.investigation_memory.v1"
+      },
+      "digestSha256": "b8913551b94c569d4fe3342ef5742a5980bb0ec912fbb4f5f58161ae13774187",
+      "sourcePackage": "@cotejo/core"
+    },
+    "reviewReceipt": {
+      "descriptor": {
+        "issuerTrustStoreSchemaVersion": "cotejo.issuer_trust_store.v1",
+        "jwsAlg": "EdDSA",
+        "jwsTyp": "cotejo.review_receipt.v1+jws",
+        "purpose": "verification_only",
+        "schemaVersion": "cotejo.review_receipt.v1",
+        "statusSchemaVersion": "cotejo.review_receipt_status.v1"
+      },
+      "digestSha256": "270e6d08e0fe841ba66681455db378e6eb12b898667a5916b43e03be8637c736",
+      "sourcePackage": "@cotejo/core"
+    },
+    "rpetcDebtorContract": {
+      "descriptor": {
+        "contractVersion": "1.0.0",
+        "evidenceParitySchemaId": "cotejo.rpetc_evidence_parity.v1",
+        "homologationSchemaId": "cotejo.rpetc_homologation_matrix.v1",
+        "maxReportWindowDays": 31,
+        "recoverySchemaVersion": "cotejo.rpetc_async_recovery.v1",
+        "schemaId": "cotejo.sii_rpetc_debtor_contract.v1",
+        "updatedOn": "2026-12-28"
+      },
+      "digestSha256": "39ec19045e8c00ed146bd0fd0772db83feb02f13775e91c186ab030edad4a96f",
+      "sourcePackage": "@cotejo/adapters"
+    },
+    "syncStatus": {
+      "descriptor": {
+        "allowedStates": [
+          "held",
+          "ready"
+        ],
+        "fields": [
+          "caseId",
+          "revision",
+          "state",
+          "validUntil",
+          "version"
+        ],
+        "schemaVersion": 1
+      },
+      "digestSha256": "addadd7b123686758e08252965b75a58436b69bd70717b70bbca54e9d795e5ad",
+      "sourcePackage": "@cotejo/core"
+    },
+    "typedTemplate": {
+      "descriptor": {
+        "allowedPermissions": [
+          "emit_advisory_alert",
+          "propose_review_draft",
+          "read_observed_bank_balance",
+          "read_projected_receivables",
+          "read_scheduled_payables"
+        ],
+        "forbiddenPermissions": [
+          "approve_for_payment",
+          "change_bank_account",
+          "execute_arbitrary_code",
+          "execute_transfer",
+          "export_payment_batch",
+          "read_raw_credentials"
+        ],
+        "schemaVersion": "cotejo.typed_template.v1"
+      },
+      "digestSha256": "84b44f1c39a9883483c4dfd9d04cda10c99420934dca0e92f7b0978c1a935866",
+      "sourcePackage": "@cotejo/adapters"
+    }
+  },
+  "manifestSha256": "12f1f590e874f62f45363efca0eb2b1903f78d90344c1c8bed213565a312491d",
+  "manifestVersion": "1.0.0",
+  "schemaVersion": "cotejo.oss_contract_manifest.v1",
+  "syntheticOnly": true
+}

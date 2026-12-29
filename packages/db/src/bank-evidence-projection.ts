@@ -452,6 +452,36 @@ export function mapBankTxEvidenceToInput(row: BankTxEvidenceRow): BankTransactio
 }
 
 /**
+ * Retires a pre-migration legacy unkeyed (`account_key === null`) complete CLP bank snapshot
+ * once strictly newer named-account snapshots exist for the entity, preventing permanent
+ * `BANK_STATEMENT_EXPIRED` lockouts after upgrading from unkeyed to account-keyed uploads.
+ *
+ * Fail-closed guarantees preserved:
+ * - Named accounts NEVER retire other named accounts.
+ * - Any `partial` or `failed` unkeyed snapshot is NEVER retired.
+ * - An unkeyed snapshot uploaded AFTER a named-account snapshot is NEVER retired.
+ */
+export function selectActiveClpBankAccountSnapshots<
+  T extends { account_key: string | null; status: SourceCoverageStatus; recorded_at: Date },
+>(latestPerAccount: ReadonlyMap<string, T>): T[] {
+  const defaultRow = latestPerAccount.get('default');
+  const namedRows: T[] = [];
+  for (const [acct, row] of latestPerAccount.entries()) {
+    if (acct !== 'default') namedRows.push(row);
+  }
+  if (
+    defaultRow &&
+    namedRows.length > 0 &&
+    defaultRow.account_key === null &&
+    defaultRow.status === 'complete' &&
+    namedRows.every((r) => r.recorded_at.getTime() > defaultRow.recorded_at.getTime())
+  ) {
+    return namedRows;
+  }
+  return Array.from(latestPerAccount.values());
+}
+
+/**
  * Aggregates CLP `bank_feed` snapshots per bank account so a `complete` upload for
  * CLP account B NEVER clears an incomplete/partial/expired statement on CLP account A.
  */
@@ -472,7 +502,7 @@ export function aggregateClpBankSnapshots(
       latestPerClpAccount.set(acct, s);
     }
   }
-  const latestAccountRows = Array.from(latestPerClpAccount.values());
+  const latestAccountRows = selectActiveClpBankAccountSnapshots(latestPerClpAccount);
   const aggregatedStatus: SourceCoverageStatus = latestAccountRows.some((r) => r.status === 'failed')
     ? 'failed'
     : latestAccountRows.some((r) => r.status === 'partial')

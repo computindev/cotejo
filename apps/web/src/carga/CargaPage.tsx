@@ -128,6 +128,37 @@ function PeriodList({ periods }: { periods: readonly RpetcPeriod[] }) {
   );
 }
 
+export function buildUploadCommitPayload(input: {
+  filename: string;
+  contentBase64: string;
+  preview: {
+    tenantId: string;
+    legalEntityId: string;
+    requiresAttestation: boolean;
+    file: { payloadSha256: string; kind: string };
+  };
+  downloadedAt: string;
+  attestComplete: boolean;
+  attestFreshOther: boolean;
+}): Parameters<typeof commitUpload>[0] {
+  return {
+    filename: input.filename,
+    contentBase64: input.contentBase64,
+    expectedSha256: input.preview.file.payloadSha256,
+    expectedKind: input.preview.file.kind,
+    expectedTenantId: input.preview.tenantId,
+    expectedLegalEntityId: input.preview.legalEntityId,
+    ...(input.preview.requiresAttestation
+      ? {
+          downloadedAt: new Date(input.downloadedAt).toISOString(),
+          attestComplete: input.attestComplete,
+        }
+      : input.attestFreshOther
+        ? { attestFreshDownload: true }
+        : {}),
+  };
+}
+
 export function CargaPage({ onDone }: { onDone: () => void }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const nextId = useRef(0);
@@ -135,6 +166,7 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
   const [files, setFiles] = useState<UploadEntry[]>([]);
   const [dragging, setDragging] = useState(false);
   const [attested, setAttested] = useState(false);
+  const [attestFreshOther, setAttestFreshOther] = useState(false);
 
   const patchFile = (id: string, patch: Partial<UploadEntry>) =>
     setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, ...patch } : f)));
@@ -162,6 +194,7 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
       Number(b.preview.file.kind === 'sii_rcv_csv') - Number(a.preview.file.kind === 'sii_rcv_csv'),
   );
   const readyCessions = ready.filter(({ preview }) => preview.requiresAttestation);
+  const readyNonCessions = ready.filter(({ preview }) => !preview.requiresAttestation);
   const checking = previews.some((p) => p.isLoading);
 
   const loadAll = useMutation({
@@ -169,20 +202,16 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
       // One at a time, and one bad file does not stop the others.
       for (const { entry, contentBase64, preview } of ready) {
         try {
-          const committed = await commitUpload({
-            filename: entry.file.name,
-            contentBase64,
-            expectedSha256: preview.file.payloadSha256,
-            expectedKind: preview.file.kind,
-            expectedTenantId: preview.tenantId,
-            expectedLegalEntityId: preview.legalEntityId,
-            ...(preview.requiresAttestation
-              ? {
-                  downloadedAt: new Date(entry.downloadedAt).toISOString(),
-                  attestComplete: attested,
-                }
-              : {}),
-          });
+          const committed = await commitUpload(
+            buildUploadCommitPayload({
+              filename: entry.file.name,
+              contentBase64,
+              preview,
+              downloadedAt: entry.downloadedAt,
+              attestComplete: attested,
+              attestFreshOther,
+            }),
+          );
           patchFile(entry.id, { committed, error: undefined });
         } catch (error) {
           patchFile(entry.id, { error });
@@ -191,6 +220,7 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
     },
     onSettled: () => {
       setAttested(false);
+      setAttestFreshOther(false);
       return queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'uploadPreview' });
     },
   });
@@ -212,6 +242,7 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
     });
     // The confirmation covers the files on screen, not the ones added later.
     setAttested(false);
+    setAttestFreshOther(false);
     setFiles((prev) => [...added, ...prev]);
   };
 
@@ -295,6 +326,13 @@ export function CargaPage({ onDone }: { onDone: () => void }) {
                 </p>
               )}
             </>
+          )}
+          {readyNonCessions.length > 0 && (
+            <UiCheckbox
+              checked={attestFreshOther}
+              onCheckedChange={setAttestFreshOther}
+              label="Confirmo que descargué recientemente estos archivos de compras o cartolas desde el SII o el banco (necesario solo para renovar un archivo idéntico ya vencido)"
+            />
           )}
           <button
             type="button"

@@ -4,6 +4,7 @@ import {
   computeRcvMonthWindow,
   evaluateSourceSnapshotFreshness,
   formatCoveredPeriodFromWindow,
+  isClosedRcvMonthSnapshot,
   resolveSourceDownloadTime,
   SOURCE_FRESHNESS_POLICIES,
   SOURCE_SNAPSHOT_TTL_MS,
@@ -296,6 +297,27 @@ describe('Source Freshness & Validity Policy (Issue #79)', () => {
       });
       expect(rcvClosed.usable).toBe(true);
       expect(rcvClosed.reasonCode).toBe('FRESH_COMPLETE');
+
+      // Direct helper check for runtime readiness closed-month detection
+      expect(
+        isClosedRcvMonthSnapshot({
+          effectiveAt: beforeDay9Chile,
+          ...rcvWindow,
+        }),
+      ).toBe(false);
+      expect(
+        isClosedRcvMonthSnapshot({
+          effectiveAt: afterDay9Chile,
+          ...rcvWindow,
+        }),
+      ).toBe(true);
+      expect(
+        isClosedRcvMonthSnapshot({
+          effectiveAt: afterDay9Chile,
+          windowStart: null,
+          windowEnd: null,
+        }),
+      ).toBe(false);
     });
 
     it('6. Missing gap/range fails closed across RPETC, Bank, and RCV coverage resolvers', () => {

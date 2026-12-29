@@ -4,6 +4,7 @@ import {
   CEDIBLE_DOCUMENT_TYPES,
   evaluatePaymentReadiness,
   formatCoveredPeriodFromWindow,
+  isClosedRcvMonthSnapshot,
   matchBankTransactionsToObligations,
   planRpetcPeriods,
   purchasesCoverageGap,
@@ -40,6 +41,7 @@ import {
   countUnresolvedBatchAmbiguitiesByObligationInTx,
   loadConfirmedRefundsByObligationInTx,
 } from './batch-reconciliation-repo.js';
+import { selectActiveClpBankAccountSnapshots } from './bank-evidence-projection.js';
 import { loadPendingBankOutflowsInTx } from './reconciliation-repo.js';
 
 /**
@@ -260,6 +262,7 @@ export async function loadReadinessFactsInTx(
   const bankByAccountRes = await client.query<{
     id: string;
     status: SourceCoverageStatus;
+    account_key: string | null;
     effective_at: Date;
     recorded_at: Date;
     valid_until: Date;
@@ -268,7 +271,7 @@ export async function loadReadinessFactsInTx(
     recorded_by: string | null;
   }>(
     `SELECT DISTINCT ON (COALESCE(NULLIF(btrim(account_key), ''), 'default'))
-        id, status, effective_at, recorded_at, valid_until, window_start, window_end, recorded_by
+        id, status, account_key, effective_at, recorded_at, valid_until, window_start, window_end, recorded_by
        FROM source_snapshots
       WHERE tenant_id = $1
         AND legal_entity_id = $2
@@ -279,6 +282,14 @@ export async function loadReadinessFactsInTx(
   );
   const coverage: SourceCoverageSummary = { sii_rcv: null, sii_rpetc: null, bank_feed: null };
   for (const row of snapRes.rows) {
+    const rcvClosedMonth =
+      row.source === 'sii_rcv' &&
+      row.status === 'complete' &&
+      isClosedRcvMonthSnapshot({
+        effectiveAt: row.effective_at,
+        windowStart: row.window_start,
+        windowEnd: row.window_end,
+      });
     coverage[row.source] = {
       snapshotId: row.id,
       status: row.status,
@@ -286,7 +297,9 @@ export async function loadReadinessFactsInTx(
       recordedAt: row.recorded_at,
       validUntil: row.valid_until,
       recordedBy: row.recorded_by,
-      fresh: row.status === 'complete' && row.valid_until.getTime() > evaluatedAt.getTime(),
+      fresh:
+        row.status === 'complete' &&
+        (row.valid_until.getTime() > evaluatedAt.getTime() || rcvClosedMonth),
       coveredPeriod: formatCoveredPeriodFromWindow(row.source, {
         effectiveAt: row.effective_at,
         windowStart: row.window_start,
@@ -295,7 +308,13 @@ export async function loadReadinessFactsInTx(
     };
   }
   if (bankByAccountRes.rows.length > 0) {
-    const bankRows = [...bankByAccountRes.rows].sort(
+    const latestByAccount = new Map<string, (typeof bankByAccountRes.rows)[number]>();
+    for (const row of bankByAccountRes.rows) {
+      const key = row.account_key?.trim() ? row.account_key.trim() : 'default';
+      if (!latestByAccount.has(key)) latestByAccount.set(key, row);
+    }
+    const activeBankRows = selectActiveClpBankAccountSnapshots(latestByAccount);
+    const bankRows = [...activeBankRows].sort(
       (a, b) => b.recorded_at.getTime() - a.recorded_at.getTime() || b.id.localeCompare(a.id),
     );
     const latest = bankRows[0]!;

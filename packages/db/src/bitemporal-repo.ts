@@ -3,6 +3,7 @@ import type pg from 'pg';
 import {
   DEFAULT_MAX_SNAPSHOT_AGE_MS,
   evaluateCessionControl,
+  isClosedRcvMonthSnapshot,
   type CessionAssessment,
   type CessionEvidence,
   type DocumentType,
@@ -2276,8 +2277,13 @@ export async function ingestObligationsBatchAtomic(
         rcvValidUntil = input.rcvSnapshot.validUntil;
 
         if (!input.rcvSnapshot.attestFreshDownload) {
-          const priorRes = await client.query<{ effective_at: Date; valid_until: Date }>(
-            `SELECT effective_at, valid_until
+          const priorRes = await client.query<{
+            effective_at: Date;
+            valid_until: Date;
+            window_start: Date | null;
+            window_end: Date | null;
+          }>(
+            `SELECT effective_at, valid_until, window_start, window_end
                FROM source_snapshots
               WHERE source = 'sii_rcv'
                 AND payload_sha256 = $1
@@ -2291,14 +2297,20 @@ export async function ingestObligationsBatchAtomic(
             ],
           );
           if (priorRes.rows[0]) {
-            if (priorRes.rows[0].effective_at.getTime() < rcvEffectiveAt.getTime()) {
-              rcvEffectiveAt = priorRes.rows[0].effective_at;
+            const prior = priorRes.rows[0];
+            if (prior.effective_at.getTime() < rcvEffectiveAt.getTime()) {
+              rcvEffectiveAt = prior.effective_at;
             }
-            if (priorRes.rows[0].valid_until.getTime() < rcvValidUntil.getTime()) {
-              rcvValidUntil = priorRes.rows[0].valid_until;
+            if (prior.valid_until.getTime() < rcvValidUntil.getTime()) {
+              rcvValidUntil = prior.valid_until;
             }
-            if (priorRes.rows[0].valid_until.getTime() <= recordedAt.getTime()) {
-              rcvReimportedFromEffectiveAt = priorRes.rows[0].effective_at;
+            const priorClosedMonth = isClosedRcvMonthSnapshot({
+              effectiveAt: prior.effective_at,
+              windowStart: prior.window_start,
+              windowEnd: prior.window_end,
+            });
+            if (!priorClosedMonth && prior.valid_until.getTime() <= recordedAt.getTime()) {
+              rcvReimportedFromEffectiveAt = prior.effective_at;
               if (rcvEffectiveStatus === 'complete') {
                 rcvEffectiveStatus = 'partial';
               }

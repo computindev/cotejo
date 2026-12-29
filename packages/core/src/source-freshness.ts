@@ -224,6 +224,34 @@ export function computeDayRangeWindow(
 }
 
 /**
+ * Returns true when an `sii_rcv` full-month `REGISTRO` snapshot (covering an exact calendar
+ * month `[YYYY-MM-01T00:00:00Z, nextMonth-01T00:00:00Z)`) was downloaded on or after day 9 of
+ * the following Chilean calendar month (`America/Santiago`), placing the month outside the
+ * 8-day Ley 19.983 claim window.
+ */
+export function isClosedRcvMonthSnapshot(snapshot: {
+  effectiveAt: Date;
+  windowStart: Date | null;
+  windowEnd: Date | null;
+}): boolean {
+  if (!snapshot.windowStart || !snapshot.windowEnd) return false;
+  const start = snapshot.windowStart;
+  const end = snapshot.windowEnd;
+  if (
+    start.getUTCHours() !== 0 ||
+    start.getUTCMinutes() !== 0 ||
+    start.getUTCSeconds() !== 0 ||
+    start.getUTCMilliseconds() !== 0 ||
+    start.getUTCDate() !== 1
+  ) {
+    return false;
+  }
+  const expectedNextMonthMs = Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1);
+  if (end.getTime() !== expectedNextMonthMs) return false;
+  return chileDayMs(snapshot.effectiveAt) >= expectedNextMonthMs + 8 * DAY_MS;
+}
+
+/**
  * Formats an inclusive `{ from, to }` covered period from stored half-open `[windowStart, windowEnd)`.
  * For `sii_rpetc` and `bank_feed`, clamps the upper bound to the Chile calendar day (`America/Santiago`)
  * of `effectiveAt` so a file never claims to prove days after it was downloaded.

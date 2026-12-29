@@ -202,7 +202,36 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
   beforeAll(async () => {
     adminPool = createPool(ADMIN_URL);
     runtimePool = createPool(RUNTIME_URL);
-    await assertRuntimeRole(runtimePool);
+    const verifiedRole = await assertRuntimeRole(runtimePool, 'app_runtime');
+    expect(verifiedRole.currentUser).toBe('app_runtime');
+    expect(verifiedRole.sessionUser).toBe('app_runtime');
+
+    // AGENTS.md Hard Invariant #3: verify PostgreSQL 17+, non-superuser/non-BYPASSRLS role, and FORCE RLS
+    const roleFlags = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
+      `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'app_runtime'`,
+    );
+    expect(roleFlags.rows[0]).toEqual({ rolsuper: false, rolbypassrls: false });
+    const verRes = await adminPool.query<{ v: number }>(
+      `SELECT current_setting('server_version_num')::int AS v`,
+    );
+    expect(verRes.rows[0]!.v).toBeGreaterThanOrEqual(170000);
+
+    const rlsRes = await adminPool.query<{
+      relname: string;
+      relrowsecurity: boolean;
+      relforcerowsecurity: boolean;
+    }>(
+      `SELECT relname, relrowsecurity, relforcerowsecurity
+         FROM pg_class
+        WHERE relname = ANY($1::text[])
+          AND relnamespace = 'public'::regnamespace`,
+      [['source_snapshots', 'obligations', 'assessments', 'decisions', 'payment_batches']],
+    );
+    expect(rlsRes.rows).toHaveLength(5);
+    for (const row of rlsRes.rows) {
+      expect(row.relrowsecurity).toBe(true);
+      expect(row.relforcerowsecurity).toBe(true);
+    }
 
     await adminPool.query(
       `INSERT INTO tenants (id, name) VALUES ($1, 'Source Freshness Parity Org')`,
@@ -664,5 +693,123 @@ describe('Source Freshness Policy, Non-Renewal Regression & Guided-vs-API Parity
     });
     expect(blockedRcvExport.status).toBe(409);
     expect(blockedRcvExport.headers.get('content-disposition')).toBeNull();
+  });
+
+  it('enforces PG17 FORCE RLS inside withTenantTx, reconciles legacy account_key=NULL expired bank snapshots, and honors closed-month vs open-month RCV freshness in runtime readiness', async () => {
+    const now = new Date();
+    const issuedRecent = new Date(now.getTime() - 3 * DAY_MS);
+    const fromDate = new Date(now.getTime() - 10 * DAY_MS);
+    const toDate = new Date(now.getTime() + 1 * DAY_MS);
+    const freshNow = now.toISOString();
+
+    // 1. Legacy account_key=NULL expired complete bank snapshot is cleanly superseded once a fresh
+    //    named-account bank statement is uploaded (preventing permanent BANK_STATEMENT_EXPIRED lockout)
+    const legacyCo = await createSyntheticCompany('Legacy Bank Null Key SpA', '77.520.006-5');
+    const otherCo = await createSyntheticCompany('RLS Isolation Peer SpA', '77.520.007-3');
+    const rcvCsv = buildRcvCsv('7940', 700_000, issuedRecent);
+    const rpetcTxt = buildRpetcTxt({ holderRut: '77520006-5', from: fromDate, to: toDate });
+
+    await legacyCo.req('/api/ingest/rcv', { body: { csv: rcvCsv, downloadedAt: freshNow } });
+    await legacyCo.req('/api/ingest/rpetc', {
+      body: { format: 'csv', content: rpetcTxt, status: 'complete', downloadedAt: freshNow },
+    });
+    const oblId = await legacyCo.approveFolio('7940');
+
+    // Verify withTenantTx sets app.tenant_id + app.legal_entity_id and FORCE RLS isolates otherCo
+    const rlsCheck = await withTenantTx(runtimePool, otherCo.scope, async (client) => {
+      const cfg = await client.query<{ t: string; e: string }>(
+        `SELECT current_setting('app.tenant_id', true) AS t, current_setting('app.legal_entity_id', true) AS e`,
+      );
+      const visible = await client.query<{ c: string }>(
+        'SELECT count(*)::text AS c FROM source_snapshots',
+      );
+      return { cfg: cfg.rows[0]!, visibleCount: Number(visible.rows[0]!.c) };
+    });
+    expect(rlsCheck.cfg.t).toBe(otherCo.scope.tenantId);
+    expect(rlsCheck.cfg.e).toBe(otherCo.scope.legalEntityId);
+    expect(rlsCheck.visibleCount).toBe(0);
+
+    // Insert a pre-upgrade legacy complete bank_feed snapshot with account_key = NULL that expired 2h ago
+    const legacyEffective = new Date(now.getTime() - 26 * HOUR_MS);
+    const legacyValidUntil = new Date(now.getTime() - 2 * HOUR_MS);
+    await adminPool.query(
+      `INSERT INTO source_snapshots
+        (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, account_key, currency)
+       VALUES ($1, $2, $3, 'bank_feed', 'complete', $4, $4, $5, $6, NULL, 'CLP')`,
+      [
+        legacyCo.scope.tenantId,
+        legacyCo.scope.legalEntityId,
+        crypto.randomUUID(),
+        legacyEffective,
+        legacyValidUntil,
+        crypto.createHash('sha256').update('legacy-null-account-bank').digest('hex'),
+      ],
+    );
+
+    const semBeforeUpgrade = await legacyCo.semaforo();
+    expect(semBeforeUpgrade.coverage.bank_feed?.fresh).toBe(false);
+    expect(semBeforeUpgrade.items[0]!.readiness.blockers).toContain('BANK_STATEMENT_EXPIRED');
+
+    // Upload a fresh named-account bank statement (preamble declares account number -> non-null account_key)
+    const namedBankCsv = [
+      'Banco de Chile - Cuenta Corriente N° 00-123-45678-90',
+      BANK_HEADER,
+      `${toDdSlashMmSlashYyyy(new Date(now.getTime() - 2 * DAY_MS))};Abono Cliente;;3.000.000;;REF-L;OP-LEG-01`,
+      `${toDdSlashMmSlashYyyy(new Date(now.getTime() - 1 * DAY_MS))};Comision;12.000;;;REF-M;OP-LEG-02`,
+    ].join('\r\n');
+    const namedBankRes = await legacyCo.guidedUpload('cartola-cta.csv', namedBankCsv, {
+      downloadedAt: freshNow,
+    });
+    expect(namedBankRes.status).toBe(200);
+    expect(namedBankRes.json.status).toBe('complete');
+
+    const semAfterUpgrade = await legacyCo.semaforo();
+    expect(semAfterUpgrade.coverage.bank_feed?.fresh).toBe(true);
+    expect(semAfterUpgrade.items[0]!.readiness.exportable).toBe(true);
+    const expAfterUpgrade = await legacyCo.req('/api/export/payment-batch', {
+      body: { obligationIds: [oblId] },
+    });
+    expect(expAfterUpgrade.status).toBe(200);
+    expect(expAfterUpgrade.headers.get('content-type')).toContain('text/csv');
+
+    // 2. Closed historical RCV month (downloaded >= day 9 of next Chilean month, > 24h ago) stays fresh & exportable,
+    //    while open current-month RCV (> 24h ago) expires and blocks export!
+    const closedRcvCo = await createSyntheticCompany('Closed Month RCV SpA', '77.520.008-1');
+    // Pick a calendar month 2 months before `now` so `now - 48h` is guaranteed >= day 9 of the following month!
+    const closedMonthDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 2, 10));
+    const closedYyyyMm = closedMonthDate.toISOString().slice(0, 7).replace('-', '');
+    const closedFilename = `RCV_COMPRA_REGISTRO_77520008-1_${closedYyyyMm}.csv`;
+    const closedRcvCsv = buildRcvCsv('7950', 450_000, closedMonthDate);
+    const downloaded48hAgo = new Date(now.getTime() - 48 * HOUR_MS).toISOString();
+
+    const closedRcvUpload = await closedRcvCo.guidedUpload(closedFilename, closedRcvCsv, {
+      downloadedAt: downloaded48hAgo,
+    });
+    expect(closedRcvUpload.status).toBe(200);
+    expect(closedRcvUpload.json.status).toBe('complete');
+
+    // Provide contiguous fresh RPETC covering from closedMonthDate through today (split by month if needed)
+    let cursor = new Date(Date.UTC(closedMonthDate.getUTCFullYear(), closedMonthDate.getUTCMonth(), 1));
+    while (cursor.getTime() <= now.getTime()) {
+      const monthEnd = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 0));
+      const chunkTo = monthEnd.getTime() < toDate.getTime() ? monthEnd : toDate;
+      const chunkTxt = buildRpetcTxt({ holderRut: '77520008-1', from: cursor, to: chunkTo });
+      const res = await closedRcvCo.guidedUpload(`cesiones-${cursor.toISOString().slice(0, 7)}.txt`, chunkTxt, {
+        downloadedAt: freshNow,
+        attestComplete: true,
+      });
+      expect(res.status).toBe(200);
+      cursor = new Date(Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() + 1, 1));
+    }
+
+    const semClosed = await closedRcvCo.semaforo();
+    expect(semClosed.coverage.sii_rcv?.fresh).toBe(true);
+    expect(semClosed.items[0]!.readiness.state).toBe('por_aprobar');
+    const closedOblId = await closedRcvCo.approveFolio('7950');
+    const closedExport = await closedRcvCo.req('/api/export/payment-batch', {
+      body: { obligationIds: [closedOblId] },
+    });
+    expect(closedExport.status).toBe(200);
+    expect(closedExport.headers.get('content-type')).toContain('text/csv');
   });
 });

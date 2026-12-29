@@ -519,6 +519,7 @@ export function commitUpload(
     expectedLegalEntityId: string;
     downloadedAt?: string;
     attestComplete?: boolean;
+    attestFreshDownload?: boolean;
   },
 ): Promise<UploadCommit> {
   return postJson('/api/uploads/commit', input, UploadCommitSchema);

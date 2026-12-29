@@ -98,7 +98,9 @@ export async function commitRcv(
   const requestedStatus: 'complete' | 'partial' =
     input.forcePartial || parsed.warnings.length > 0 ? 'partial' : 'complete';
   const monthWindow =
-    parsed.scope?.section === 'REGISTRO' ? computeRcvMonthWindow(parsed.scope.month) : null;
+    parsed.scope?.section === 'REGISTRO' && parsed.scope.documentType === null
+      ? computeRcvMonthWindow(parsed.scope.month)
+      : null;
 
   const batch = await ingestObligationsBatchAtomic(pool, scope, {
     source,

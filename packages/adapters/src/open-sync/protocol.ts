@@ -180,6 +180,11 @@ export const OPEN_SYNC_DISCLOSURE_CONTRACT: OpenSyncDisclosureContract = Object.
     .digest('hex'),
 });
 
+export const OPEN_SYNC_PROJECTION_RETENTION_MS =
+  OPEN_SYNC_DISCLOSURE_CONTRACT.retention.syncedStatusProjectionMaxDays * 24 * 60 * 60 * 1000;
+export const OPEN_SYNC_AUDIT_RETENTION_MS =
+  OPEN_SYNC_DISCLOSURE_CONTRACT.retention.technicalAuditMetadataMaxDays * 24 * 60 * 60 * 1000;
+
 export interface PreSyncDisclosureView {
   readonly title: string;
   readonly summary: string;
@@ -951,6 +956,12 @@ export interface OpenSyncSimulatedReceiver {
   }): { readonly ok: boolean };
   exportBackupSnapshot(localDossierIds: readonly string[]): RecoverableBackupSnapshot;
   recoverFromBackupSnapshot(snapshot: RecoverableBackupSnapshot): RecoveryReport;
+  pruneExpiredRetention(): {
+    readonly purgedProjectionCount: number;
+    readonly purgedAuditEventCount: number;
+    readonly tombstonesPreserved: true;
+    readonly watermarksPreserved: true;
+  };
   listProjections(tenantId: string, legalEntityId: string): readonly SyncedStatusProjection[];
   getDeviceBinding(tenantId: string, legalEntityId: string, deviceId: string): DeviceBinding | null;
   getTombstones(): readonly RevocationTombstone[];
@@ -1058,11 +1069,51 @@ export function createOpenSyncSimulatedReceiver(
 
   const nowIso = () => clock().toISOString();
 
+  const purgeExpiredRetention = (): {
+    readonly purgedProjectionCount: number;
+    readonly purgedAuditEventCount: number;
+    readonly tombstonesPreserved: true;
+    readonly watermarksPreserved: true;
+  } => {
+    const nowMs = clock().getTime();
+    let purgedProjectionCount = 0;
+    for (const [ck, proj] of projectionsByCase.entries()) {
+      if (nowMs - Date.parse(proj.acceptedAt) >= OPEN_SYNC_PROJECTION_RETENTION_MS) {
+        projectionsByCase.delete(ck);
+        purgedProjectionCount += 1;
+      }
+    }
+
+    let purgedAuditEventCount = 0;
+    if (auditEvents.length > 0) {
+      let writeIdx = 0;
+      for (let readIdx = 0; readIdx < auditEvents.length; readIdx += 1) {
+        const ev = auditEvents[readIdx]!;
+        if (nowMs - Date.parse(ev.at) >= OPEN_SYNC_AUDIT_RETENTION_MS) {
+          purgedAuditEventCount += 1;
+        } else {
+          auditEvents[writeIdx] = ev;
+          writeIdx += 1;
+        }
+      }
+      auditEvents.length = writeIdx;
+    }
+
+    // Revocation tombstones and replay/revision watermarks are NEVER purged by retention.
+    return {
+      purgedProjectionCount,
+      purgedAuditEventCount,
+      tombstonesPreserved: true,
+      watermarksPreserved: true,
+    };
+  };
+
   const recordAudit = (
     kind: OpenSyncAuditEvent['kind'],
     code: string,
     ctx: { tenantId?: string | null; legalEntityId?: string | null; deviceId?: string | null } = {},
   ) => {
+    purgeExpiredRetention();
     auditEvents.push({
       at: nowIso(),
       kind,
@@ -1641,6 +1692,7 @@ export function createOpenSyncSimulatedReceiver(
     },
 
     deleteSyncedProjections(input) {
+      purgeExpiredRetention();
       let deletedCount = 0;
       for (const [ck, proj] of projectionsByCase.entries()) {
         if (proj.tenantId !== input.tenantId || proj.legalEntityId !== input.legalEntityId) continue;
@@ -1881,6 +1933,7 @@ export function createOpenSyncSimulatedReceiver(
     },
 
     exportBackupSnapshot(localDossierIds: readonly string[]): RecoverableBackupSnapshot {
+      purgeExpiredRetention();
       return {
         snapshotAt: nowIso(),
         localDossierIds: [...localDossierIds],
@@ -1890,6 +1943,7 @@ export function createOpenSyncSimulatedReceiver(
     },
 
     recoverFromBackupSnapshot(snapshot: RecoverableBackupSnapshot): RecoveryReport {
+      purgeExpiredRetention();
       const activeBindingsRestored: string[] = [];
       const blockedRevivalDeviceIds: string[] = [];
       const blockedRevivalSupportGrantIds: string[] = [];
@@ -1903,10 +1957,37 @@ export function createOpenSyncSimulatedReceiver(
           continue;
         }
         const dk = deviceKey(b.tenantId, b.legalEntityId, b.deviceId);
+        const existingDeviceOwner = ownerByDeviceId.get(b.deviceId);
+        if (
+          existingDeviceOwner &&
+          (existingDeviceOwner.tenantId !== b.tenantId ||
+            existingDeviceOwner.legalEntityId !== b.legalEntityId)
+        ) {
+          blockedRevivalDeviceIds.push(b.deviceId);
+          continue;
+        }
+        const existingKeyOwner = ownerByThumbprint.get(b.keyThumbprint);
+        if (
+          existingKeyOwner &&
+          (existingKeyOwner.tenantId !== b.tenantId ||
+            existingKeyOwner.legalEntityId !== b.legalEntityId ||
+            existingKeyOwner.deviceId !== b.deviceId)
+        ) {
+          blockedRevivalDeviceIds.push(b.deviceId);
+          continue;
+        }
         const tombstone =
           tombstonesByDeviceKey.get(dk) ?? tombstonesByThumbprint.get(b.keyThumbprint);
         if (tombstone || b.status === 'revoked' || b.status === 'retired' || b.status === 'wiped') {
           blockedRevivalDeviceIds.push(b.deviceId);
+          if (
+            tombstone &&
+            (tombstone.tenantId !== b.tenantId ||
+              tombstone.legalEntityId !== b.legalEntityId ||
+              tombstone.deviceId !== b.deviceId)
+          ) {
+            continue;
+          }
           const effectiveTombstone: RevocationTombstone = tombstone ?? {
             tenantId: b.tenantId,
             legalEntityId: b.legalEntityId,
@@ -1927,9 +2008,9 @@ export function createOpenSyncSimulatedReceiver(
           });
           continue;
         }
-        // Never overwrite a live disconnected binding back to active during backup recovery
+        // Never overwrite a live disconnected binding back to active or swap keys on a live device
         const live = bindingsByKey.get(dk);
-        if (live && live.status === 'disconnected') {
+        if (live && (live.status === 'disconnected' || live.keyThumbprint !== b.keyThumbprint)) {
           blockedRevivalDeviceIds.push(b.deviceId);
           continue;
         }
@@ -1947,7 +2028,9 @@ export function createOpenSyncSimulatedReceiver(
         if (
           !confirmOk ||
           b.disclosureAcknowledgement.contractDigestSha256 !==
-            OPEN_SYNC_DISCLOSURE_CONTRACT.contractDigestSha256
+            OPEN_SYNC_DISCLOSURE_CONTRACT.contractDigestSha256 ||
+          b.disclosureAcknowledgement.acknowledgedByActorId !== b.actorId ||
+          Date.parse(b.disclosureAcknowledgement.acknowledgedAt) > Date.parse(b.boundAt)
         ) {
           blockedRevivalDeviceIds.push(b.deviceId);
           continue;
@@ -1959,20 +2042,61 @@ export function createOpenSyncSimulatedReceiver(
           legalEntityId: b.legalEntityId,
           deviceId: b.deviceId,
         });
-        activeBindingsRestored.push(b.deviceId);
+        if (b.status === 'active') {
+          activeBindingsRestored.push(b.deviceId);
+        }
       }
 
+      const nowMs = clock().getTime();
       for (const rawG of snapshot.supportGrants) {
         const parsedG = SupportAccessGrantSchema.safeParse(rawG);
         if (!parsedG.success) continue;
         const g = parsedG.data;
-        if (revokedSupportGrantIds.has(g.grantId) || g.status === 'revoked') {
+        if (revokedSupportGrantIds.has(g.grantId) || g.status === 'revoked' || g.revokedAt !== null) {
           revokedSupportGrantIds.add(g.grantId);
           blockedRevivalSupportGrantIds.push(g.grantId);
           continue;
         }
-        const ttl = Date.parse(g.validUntil) - Date.parse(g.validFrom);
+        const existingGrant = supportGrantsById.get(g.grantId);
+        if (
+          existingGrant &&
+          (existingGrant.tenantId !== g.tenantId ||
+            existingGrant.legalEntityId !== g.legalEntityId ||
+            existingGrant.supportActorId !== g.supportActorId)
+        ) {
+          blockedRevivalSupportGrantIds.push(g.grantId);
+          continue;
+        }
+        const fromMs = Date.parse(g.validFrom);
+        const untilMs = Date.parse(g.validUntil);
+        const ttl = untilMs - fromMs;
         if (ttl <= 0 || ttl > OPEN_SYNC_MAX_SUPPORT_TTL_MS) {
+          blockedRevivalSupportGrantIds.push(g.grantId);
+          continue;
+        }
+        // Verify original owner strong confirmation binding before restoring support grant
+        const scopeRef = [...g.scopes].sort().join(',');
+        const expectedSupportDigest = computeStrongConfirmationDigest({
+          action: 'grant_support',
+          tenantId: g.tenantId,
+          legalEntityId: g.legalEntityId,
+          targetId: g.supportActorId,
+          keyOrScopeRef: `${g.grantId}:${scopeRef}`,
+          method: g.strongConfirmation.method,
+          challengeHash: g.strongConfirmation.challengeHash,
+          confirmedByActorId: g.strongConfirmation.confirmedByActorId,
+          confirmedAt: g.strongConfirmation.confirmedAt,
+        });
+        const digestA = Buffer.from(expectedSupportDigest, 'utf8');
+        const digestB = Buffer.from(g.strongConfirmation.confirmationDigest, 'utf8');
+        const confirmedMs = Date.parse(g.strongConfirmation.confirmedAt);
+        const supportConfirmValid =
+          g.strongConfirmation.confirmedByActorId === g.grantedByActorId &&
+          digestA.length === digestB.length &&
+          crypto.timingSafeEqual(digestA, digestB) &&
+          confirmedMs <= untilMs &&
+          confirmedMs <= nowMs + OPEN_SYNC_MAX_CLOCK_SKEW_MS;
+        if (!supportConfirmValid) {
           blockedRevivalSupportGrantIds.push(g.grantId);
           continue;
         }
@@ -1990,7 +2114,12 @@ export function createOpenSyncSimulatedReceiver(
       };
     },
 
+    pruneExpiredRetention() {
+      return purgeExpiredRetention();
+    },
+
     listProjections(tenantId: string, legalEntityId: string) {
+      purgeExpiredRetention();
       return [...projectionsByCase.values()].filter(
         (p) => p.tenantId === tenantId && p.legalEntityId === legalEntityId,
       );
@@ -2005,6 +2134,7 @@ export function createOpenSyncSimulatedReceiver(
     },
 
     getAuditEvents() {
+      purgeExpiredRetention();
       return [...auditEvents];
     },
 

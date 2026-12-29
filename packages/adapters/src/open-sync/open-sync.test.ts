@@ -735,6 +735,189 @@ describe('device lifecycle, queued revocation, disconnect, retire, wipe, deletio
       }),
     ).toEqual({ allowed: false, code: 'SUPPORT_ACCESS_REVOKED' });
   });
+
+  it('rejects tampered support grant confirmation and device/key ownership conflicts during backup recovery', () => {
+    const now = new Date('2026-04-01T12:00:00.000Z');
+    const receiver = createOpenSyncSimulatedReceiver({ clock: () => now });
+
+    const devA1 = makeDeviceFixture({
+      bindingId: 'aaaa0001-0000-4000-8000-000000000001',
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      deviceId: 'dev-alpha-01',
+      deviceLabel: 'Alpha Phone',
+      actorId: 'owner-alpha@synthetic.example',
+    });
+    expect(receiver.bindDevice(devA1.binding).ok).toBe(true);
+
+    // 1. Conflicting backup binding reusing existing deviceId in another company
+    const crossEntitySameDevice = makeDeviceFixture({
+      bindingId: 'bbbb0001-0000-4000-8000-000000000001',
+      tenantId: TENANT_BETA,
+      legalEntityId: ENTITY_BETA,
+      deviceId: 'dev-alpha-01',
+      deviceLabel: 'Beta Impostor Same DeviceId',
+      actorId: 'owner-beta@synthetic.example',
+    });
+
+    // 2. Conflicting backup binding reusing devA1's Ed25519 key in another company/device
+    const reusedKeyConfirm = createStrongConfirmationProof({
+      action: 'bind_device',
+      tenantId: TENANT_BETA,
+      legalEntityId: ENTITY_BETA,
+      targetId: 'dev-beta-reused-key',
+      keyOrScopeRef: devA1.binding.keyThumbprint,
+      method: 'passkey_webauthn',
+      challengeHash: sha256('challenge:backup-reused-key'),
+      confirmedByActorId: 'owner-beta@synthetic.example',
+      confirmedAt: '2026-04-01T09:58:00.000Z',
+    });
+    const crossEntityReusedKey: DeviceBinding = {
+      ...devA1.binding,
+      bindingId: 'bbbb0002-0000-4000-8000-000000000002',
+      tenantId: TENANT_BETA,
+      legalEntityId: ENTITY_BETA,
+      deviceId: 'dev-beta-reused-key',
+      actorId: 'owner-beta@synthetic.example',
+      strongConfirmation: reusedKeyConfirm,
+      disclosureAcknowledgement: createDisclosureAcknowledgement({
+        acknowledgedByActorId: 'owner-beta@synthetic.example',
+        acknowledgedAt: '2026-04-01T09:57:00.000Z',
+      }),
+    };
+
+    // 3. Tampered support grant with mismatched owner confirmation digest
+    const tamperedGrantId = 'f9000001-0000-4000-8000-000000000001';
+    const tamperedSupportGrant: SupportAccessGrant = {
+      grantId: tamperedGrantId,
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      supportActorId: 'support-tampered@synthetic.example',
+      grantedByActorId: 'owner-alpha@synthetic.example',
+      ticketRef: 'INC-TAMPERED-01',
+      scopes: ['read_sync_audit_metadata'],
+      validFrom: '2026-04-01T12:00:00.000Z',
+      validUntil: '2026-04-01T13:00:00.000Z',
+      strongConfirmation: {
+        method: 'passkey_webauthn',
+        challengeHash: sha256('tampered'),
+        confirmedByActorId: 'owner-alpha@synthetic.example',
+        confirmedAt: '2026-04-01T11:59:00.000Z',
+        confirmationDigest: 'a'.repeat(64),
+      },
+      status: 'active',
+      revokedAt: null,
+    };
+
+    const recovery = receiver.recoverFromBackupSnapshot({
+      snapshotAt: '2026-04-01T12:00:00.000Z',
+      localDossierIds: ['dossier-local-01'],
+      bindings: [crossEntitySameDevice.binding, crossEntityReusedKey],
+      supportGrants: [tamperedSupportGrant],
+    });
+
+    expect(recovery.activeBindingsRestored).toEqual([]);
+    expect(recovery.blockedRevivalDeviceIds).toEqual(
+      expect.arrayContaining(['dev-alpha-01', 'dev-beta-reused-key']),
+    );
+    expect(recovery.blockedRevivalSupportGrantIds).toContain(tamperedGrantId);
+
+    // Original entity-alpha binding remains intact; neither conflicting beta binding exists
+    expect(receiver.getDeviceBinding(TENANT_ALPHA, ENTITY_ALPHA, 'dev-alpha-01')).not.toBeNull();
+    expect(receiver.getDeviceBinding(TENANT_BETA, ENTITY_BETA, 'dev-alpha-01')).toBeNull();
+    expect(receiver.getDeviceBinding(TENANT_BETA, ENTITY_BETA, 'dev-beta-reused-key')).toBeNull();
+
+    // Tampered support grant was NOT restored
+    expect(
+      receiver.evaluateSupportAccess({
+        grantId: tamperedGrantId,
+        tenantId: TENANT_ALPHA,
+        legalEntityId: ENTITY_ALPHA,
+        supportActorId: 'support-tampered@synthetic.example',
+        requestedScope: 'read_sync_audit_metadata',
+      }),
+    ).toEqual({ allowed: false, code: 'SUPPORT_GRANT_NOT_FOUND' });
+  });
+
+  it('enforces disclosed 7-day projection and 30-day audit retention while permanently preserving tombstones and watermarks', () => {
+    let now = new Date('2026-04-01T12:00:00.000Z');
+    const receiver = createOpenSyncSimulatedReceiver({ clock: () => now });
+
+    const devA1 = makeDeviceFixture({
+      bindingId: 'aaaa0001-0000-4000-8000-000000000001',
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      deviceId: 'dev-alpha-01',
+      deviceLabel: 'Alpha Phone 1',
+      actorId: 'owner-alpha@synthetic.example',
+    });
+    const devA2 = makeDeviceFixture({
+      bindingId: 'aaaa0002-0000-4000-8000-000000000002',
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      deviceId: 'dev-alpha-02',
+      deviceLabel: 'Alpha Phone 2',
+      actorId: 'owner-alpha@synthetic.example',
+    });
+    expect(receiver.bindDevice(devA1.binding).ok).toBe(true);
+    expect(receiver.bindDevice(devA2.binding).ok).toBe(true);
+
+    const caseId = '99990001-0000-4000-8000-000000000001';
+    const env1 = makeSignedEnvelope(devA1, {
+      messageId: 'a1000001-0000-4000-8000-000000000001',
+      sequence: 1,
+      caseId,
+      state: 'held',
+      revision: 3,
+    });
+    expect(receiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(env1)).ok).toBe(true);
+    expect(
+      receiver.revokeDevice({
+        tenantId: TENANT_ALPHA,
+        legalEntityId: ENTITY_ALPHA,
+        deviceId: 'dev-alpha-01',
+        actorId: 'owner-alpha@synthetic.example',
+        reason: 'retention_test_revocation',
+      }).ok,
+    ).toBe(true);
+
+    // At +6d 23h: projection and audit events still present
+    now = new Date('2026-04-08T11:00:00.000Z');
+    expect(receiver.listProjections(TENANT_ALPHA, ENTITY_ALPHA)).toHaveLength(1);
+    expect(receiver.getAuditEvents().length).toBeGreaterThan(0);
+
+    // At +7 days: projection automatically purged, audit events & tombstones retained
+    now = new Date('2026-04-08T12:00:00.000Z');
+    expect(receiver.listProjections(TENANT_ALPHA, ENTITY_ALPHA)).toHaveLength(0);
+    expect(receiver.getAuditEvents().length).toBeGreaterThan(0);
+    expect(receiver.getTombstones()).toHaveLength(1);
+
+    // At +30 days: old audit events automatically purged, tombstones & revision watermarks preserved permanently!
+    now = new Date('2026-05-01T12:00:00.000Z');
+    expect(receiver.getAuditEvents()).toHaveLength(0);
+    expect(receiver.getTombstones()).toHaveLength(1);
+
+    // Revoked device dev-alpha-01 STILL cannot be revived after 30-day audit purge
+    expect(receiver.bindDevice(devA1.binding)).toMatchObject({
+      ok: false,
+      code: 'REVOKED_PERMISSION_CANNOT_BE_REVIVED',
+    });
+
+    // Active device dev-alpha-02 STILL cannot replay stale revision 2 after 7-day projection purge
+    const staleAfterRetention = makeSignedEnvelope(devA2, {
+      messageId: 'a1000002-0000-4000-8000-000000000002',
+      sequence: 1,
+      caseId,
+      state: 'held',
+      revision: 2,
+      sentAt: '2026-05-01T11:59:00.000Z',
+      expiresAt: '2026-05-01T12:09:00.000Z',
+      validUntil: '2026-05-01T18:00:00.000Z',
+    });
+    expect(
+      receiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(staleAfterRetention)),
+    ).toMatchObject({ ok: false, code: 'STALE_REVISION_REJECTED' });
+  });
 });
 
 describe('temporary authorized support access & emergency pause mechanism', () => {

@@ -13,18 +13,20 @@
  * 3. packages/mcp/src/** (excluding *.test.ts):
  *    - FORBID registering MCP tool names matching /approve|execute|mutate|pay|delete/i
  *    - FORBID importing vault/live egress subpaths: @cotejo/db/vault, @cotejo/adapters/live, @cotejo/adapters/broker, or any vault-repo path
- * 4. Weak-test audit across all *.test.ts / *.test.tsx files:
+ * 4. Operator-only company creation (holds the database admin role):
+ *    - FORBID importing create-company from any source file, so HTTP, MCP and the CLI cannot reach it
+ * 5. Weak-test audit across all *.test.ts / *.test.tsx files:
  *    - FORBID .skip( and .only(
  *    - Flag any test file with zero expect( calls
- * 5. SQL migration filename & numeric prefix guard over packages/db/sql/*.sql:
+ * 6. SQL migration filename & numeric prefix guard over packages/db/sql/*.sql:
  *    - REQUIRE every .sql file matches /^(\d{3}|\d{14})_[a-z0-9][a-z0-9_]*\.sql$/ (legacy 001_..099_ or UTC YYYYMMDDHHMMSS_slug.sql)
  *    - FORBID duplicate numeric/timestamp prefixes (e.g. 020_a.sql + 020_b.sql or identical 14-digit timestamps)
- * 6. packages/adapters/src/** (excluding live/**, broker/**, and *.test.ts):
+ * 7. packages/adapters/src/** (excluding live/**, broker/**, and *.test.ts):
  *    - FORBID importing: http, https, net, tls, node:http, node:https, node:net, node:tls
  *    - FORBID calling fetch(...)
- * 7. packages/adapters/src/{catalog,cycles,open-sync,revenue-cashflow,rpetc,sdk,shared}/** (excluding *.test.ts):
+ * 8. packages/adapters/src/{catalog,cycles,open-sync,revenue-cashflow,rpetc,sdk,shared}/** (excluding *.test.ts):
  *    - FORBID non-deterministic wall-clock calls: Date.now() and new Date() with empty args
- * 8. Informational soft-cap monolith audit (non-blocking):
+ * 9. Informational soft-cap monolith audit (non-blocking):
  *    - Reports non-test runtime .ts/.tsx files under packages/ and apps/ exceeding 1,000 LOC
  */
 
@@ -434,7 +436,26 @@ function runBoundaryVerification() {
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Weak-test audit across all *.test.ts / *.test.tsx files
+  // 4. Operator-only company creation
+  // ---------------------------------------------------------------------------
+  for (const file of [
+    ...walkFiles(path.join(REPO_ROOT, 'packages'), (_full, name) => /\.(?:ts|tsx|js|mjs)$/.test(name)),
+    ...walkFiles(path.join(REPO_ROOT, 'apps'), (_full, name) => /\.(?:ts|tsx|js|mjs)$/.test(name)),
+  ]) {
+    for (const imp of extractImports(stripComments(fs.readFileSync(file, 'utf8')))) {
+      if (/(?:^|\/)create-company(?:\.[a-z]+)?$/.test(imp.specifier)) {
+        report(
+          file,
+          imp.line,
+          'OPERATOR_COMMAND_IMPORTED',
+          'create-company holds the admin role and runs only from a terminal.',
+        );
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. Weak-test audit across all *.test.ts / *.test.tsx files
   // ---------------------------------------------------------------------------
   const testFiles = [
     ...walkFiles(path.join(REPO_ROOT, 'packages'), (_full, name) => /\.test\.tsx?$/.test(name)),
@@ -475,7 +496,7 @@ function runBoundaryVerification() {
   }
 
   // ---------------------------------------------------------------------------
-  // 5. SQL migration filename & numeric prefix guard (packages/db/sql/*.sql)
+  // 6. SQL migration filename & numeric prefix guard (packages/db/sql/*.sql)
   // ---------------------------------------------------------------------------
   const sqlDir = path.join(REPO_ROOT, 'packages/db/sql');
   const sqlCheck = validateSqlMigrationsDir(sqlDir);
@@ -485,7 +506,7 @@ function runBoundaryVerification() {
   }
 
   // ---------------------------------------------------------------------------
-  // 6. Adapter network isolation: packages/adapters/src/**
+  // 7. Adapter network isolation: packages/adapters/src/**
   //    (excluding live/**, broker/**, and *.test.*)
   // ---------------------------------------------------------------------------
   const ADAPTER_FORBIDDEN_NETWORK_IMPORTS = [
@@ -535,7 +556,7 @@ function runBoundaryVerification() {
   }
 
   // ---------------------------------------------------------------------------
-  // 7. Deterministic adapter wall-clock isolation:
+  // 8. Deterministic adapter wall-clock isolation:
   //    packages/adapters/src/{catalog,cycles,open-sync,revenue-cashflow,rpetc,sdk,shared}/**
   //    (excluding *.test.*)
   // ---------------------------------------------------------------------------
@@ -579,7 +600,7 @@ function runBoundaryVerification() {
   }
 
   // ---------------------------------------------------------------------------
-  // 8. Informational soft-cap monolith audit (non-blocking)
+  // 9. Informational soft-cap monolith audit (non-blocking)
   // ---------------------------------------------------------------------------
   const MONOLITH_SOFT_CAP_LINES = 1000;
   const runtimeTsFiles = [

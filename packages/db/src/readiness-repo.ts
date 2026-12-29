@@ -4,10 +4,13 @@ import {
   evaluatePaymentReadiness,
   matchBankTransactionsToObligations,
   planRpetcPeriods,
+  resolveBankCoverage,
+  resolvePurchasesCoverage,
   resolveRpetcCoverage,
   rpetcCoveredDays,
   summarizeReadiness,
   toReadinessSummaryItem,
+  type BankCoverage,
   type BankTransactionInput,
   type ControlResult,
   type CreditNoteAdjustment,
@@ -15,15 +18,25 @@ import {
   type Obligation,
   type PaymentReadinessFacts,
   type PaymentReadinessResult,
+  type PurchasesCoverage,
   type ReadinessControlFact,
   type ReadinessDecisionFact,
   type ReadinessLight,
   type ReadinessSummary,
+  type RecordedRcvReading,
+  type ReviewablePayment,
   type RpetcPeriod,
   type SourceCoverageStatus,
   type SourceSnapshot,
 } from '@cotejo/core';
-import { loadRpetcSnapshotsInTx } from './bitemporal-repo.js';
+import {
+  loadBankStatementsInTx,
+  loadPurchasesInTx,
+  loadRpetcSnapshotsInTx,
+  type BankStatements,
+} from './bitemporal-repo.js';
+import { ambiguousBankPaymentsInTx } from './bank-payment-review-repo.js';
+import { isSyntheticFitId, occurrenceDedupKey } from './bank-evidence-projection.js';
 import { withTenantTx, type TenantScope } from './client.js';
 import { evaluateBoundDecisionsStatusInTx } from './approval-binding-repo.js';
 import {
@@ -70,6 +83,11 @@ export interface SourceCoverageSnapshot {
 /** Latest snapshot per source (null when never ingested). */
 export type SourceCoverageSummary = Record<CoverageSource, SourceCoverageSnapshot | null>;
 
+/** Coverage including monthly SII purchases accreditation for open invoices. */
+export type OpenInvoicesCoverage = SourceCoverageSummary & {
+  purchases: PurchasesCoverage;
+};
+
 /** An RPETC file the latest cession check relied on. */
 export interface CessionSource {
   snapshotId: string;
@@ -97,6 +115,12 @@ export interface LoadedReadinessFacts {
   evaluatedAt: Date;
   coverage: SourceCoverageSummary;
   rpetcSnapshots: SourceSnapshot[];
+  bankStatements: BankStatements;
+  purchasesHold: string | null;
+  purchasesReadings: RecordedRcvReading[];
+  paymentReviews: ReviewablePayment[];
+  automaticPayments: ReviewablePayment[];
+  companyRut: string | null;
   items: LoadedReadinessItem[];
 }
 
@@ -131,11 +155,34 @@ export interface SemaforoReviewRevision {
 
 export interface SemaforoResponse {
   evaluatedAt: Date;
-  coverage: SourceCoverageSummary;
+  coverage: OpenInvoicesCoverage;
   /** Monthly cession files needed for every unpaid invoice, newest first. */
   rpetcPeriods: RpetcPeriod[];
+  /** Bank statement coverage across all CLP accounts for open invoices. */
+  bankCoverage: BankCoverage;
+  /** Spanish explanation holding open invoices when an RCV file may have lost a credit note, or null. */
+  purchasesHold: string | null;
   /** Whole-entity summary computed BEFORE filtering/pagination. */
   summary: ReadinessSummary;
+  /** Count of bank payment reviews currently holding open invoices that still need human answers. */
+  blockingPaymentCount: number;
+  /** Unexplained/reviewed bank outflows awaiting human answer or correction. */
+  paymentReviews: ReviewablePayment[];
+  /** Automatically matched bank outflows (available for human correction). */
+  automaticPayments: ReviewablePayment[];
+  /** Active company's primary CL_RUT (used to reject self-advances). */
+  companyRut: string | null;
+  /** Distinct payable suppliers in scope (for supplier dropdowns in PaymentReviews). */
+  suppliers: Array<{ rut: string; name: string | null }>;
+  /** Payable invoice targets for allocation pickers when bank payments exist. */
+  paymentTargets: Array<{
+    obligationId: string;
+    folio: string;
+    documentType: DocumentType;
+    issuerRut: string;
+    netClp: number;
+    paidClp: number;
+  }>;
   /** Consistent entity & exportable-batch revision shared across Semáforo, MCP, digest, preview & export. */
   reviewRevision: SemaforoReviewRevision;
   filter: { light: ReadinessLight | null; limit: number; offset: number };
@@ -146,6 +193,8 @@ export interface SemaforoResponse {
 
 export interface LoadReadinessOptions {
   obligationIds?: readonly string[];
+  /** When true, enforces monthly bank-statement and SII purchases coverage gates inside evaluatePaymentReadiness. */
+  enforceCoverageGates?: boolean;
 }
 
 export interface LoadSemaforoOptions {
@@ -308,11 +357,26 @@ export async function loadReadinessFactsInTx(
   }
 
   const rpetcSnapshots = await loadRpetcSnapshotsInTx(client, evaluatedAt);
+  const bankStatements = await loadBankStatementsInTx(client, evaluatedAt);
+  const purchases = await loadPurchasesInTx(client, evaluatedAt);
+  const holds = await ambiguousBankPaymentsInTx(client, evaluatedAt);
+
+  const common = {
+    evaluatedAt,
+    coverage,
+    rpetcSnapshots,
+    bankStatements,
+    purchasesHold: purchases.hold,
+    purchasesReadings: purchases.readings,
+    paymentReviews: holds.paymentReviews,
+    automaticPayments: holds.automaticPayments,
+    companyRut: holds.companyRut,
+  };
 
   const filterIds =
     options.obligationIds !== undefined ? Array.from(new Set(options.obligationIds)) : null;
   if (filterIds !== null && filterIds.length === 0) {
-    return { evaluatedAt, coverage, rpetcSnapshots, items: [] };
+    return { ...common, items: [] };
   }
 
   const oblRes = await client.query<ObligationRow>(
@@ -343,7 +407,7 @@ export async function loadReadinessFactsInTx(
     [scope.tenantId, scope.legalEntityId, filterIds],
   );
   if (oblRes.rows.length === 0) {
-    return { evaluatedAt, coverage, rpetcSnapshots, items: [] };
+    return { ...common, items: [] };
   }
   const ids = oblRes.rows.map((r) => r.id);
   const params = [scope.tenantId, scope.legalEntityId, ids];
@@ -399,19 +463,6 @@ export async function loadReadinessFactsInTx(
             AND ol.to_obligation_id = ANY($3::uuid[])
        ) d
       GROUP BY d.to_obligation_id`,
-    params,
-  );
-  const bankRes = await client.query<{ obligation_id: string; total_clp: string }>(
-    `SELECT obligation_id, sum((payload->>'amountClp')::numeric)::text AS total_clp
-       FROM evidence
-      WHERE tenant_id = $1
-        AND legal_entity_id = $2
-        AND obligation_id = ANY($3::uuid[])
-        AND kind = 'bank_tx'
-        AND COALESCE(payload->>'direction', 'outflow') = 'outflow'
-        AND COALESCE(payload->>'reversed', 'false') <> 'true'
-        AND (payload->>'amountClp') ~ '^[0-9]+$'
-      GROUP BY obligation_id`,
     params,
   );
   const cesRes = await client.query<{ obligation_id: string; evidence_count: string; latest_recorded_at: Date }>(
@@ -597,12 +648,70 @@ export async function loadReadinessFactsInTx(
       creditNotes: allLinkedCns,
       asOfRecordedAt: evaluatedAt,
     });
+    // Map each pending `unmatched_bank_outflows.id` to its canonical `bank_statement_movements.id`
+    // and honor current `review_seq = 0` dismissals in `bank_payment_dismissals` (reviewed
+    // movements are already excluded by `loadPendingBankOutflowsInTx` and governed by `holds`).
+    const movRes = await client.query<{
+      id: string;
+      fit_id: string;
+      raw_hash: string | null;
+      occurrence_index: number | null;
+    }>(
+      `SELECT id, fit_id, raw_hash, occurrence_index
+         FROM bank_statement_movements
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND direction = 'outflow'
+          AND currency = 'CLP'
+          AND recorded_at <= $3
+        ORDER BY recorded_at ASC, id ASC`,
+      [scope.tenantId, scope.legalEntityId, evaluatedAt],
+    );
+    const movIdByFitId = new Map<string, string>();
+    const movIdByOccKey = new Map<string, string>();
+    for (const m of movRes.rows) {
+      const mFit = m.fit_id.trim();
+      if (isSyntheticFitId(mFit) && m.raw_hash && m.occurrence_index !== null) {
+        const key = occurrenceDedupKey(m.raw_hash, m.occurrence_index);
+        if (!movIdByOccKey.has(key)) movIdByOccKey.set(key, m.id);
+      } else if (mFit && !movIdByFitId.has(mFit)) {
+        movIdByFitId.set(mFit, m.id);
+      }
+    }
+    const pendingToMovementId = new Map<string, string>();
+    for (const p of pendingOutflows) {
+      const pFit = p.fitId.trim();
+      const canonicalId =
+        isSyntheticFitId(pFit) && p.rawHash && p.occurrenceIndex !== null
+          ? movIdByOccKey.get(occurrenceDedupKey(p.rawHash, p.occurrenceIndex))
+          : movIdByFitId.get(pFit);
+      pendingToMovementId.set(p.id, canonicalId ?? p.id);
+    }
+    const dismissRes = await client.query<{ obligation_id: string; movement_id: string }>(
+      `SELECT obligation_id, movement_id
+         FROM bank_payment_dismissals
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND review_seq = 0
+          AND recorded_at <= $3`,
+      [scope.tenantId, scope.legalEntityId, evaluatedAt],
+    );
+    const dismissedByObl = new Map<string, Set<string>>();
+    for (const row of dismissRes.rows) {
+      const set = dismissedByObl.get(row.obligation_id) ?? new Set<string>();
+      set.add(row.movement_id);
+      dismissedByObl.set(row.obligation_id, set);
+    }
     for (const amb of matched.ambiguous) {
+      const movId = pendingToMovementId.get(amb.transactionId) ?? amb.transactionId;
       for (const candId of amb.candidateObligationIds) {
+        if (dismissedByObl.get(candId)?.has(movId)) continue;
         ambiguousCountByObl.set(candId, (ambiguousCountByObl.get(candId) ?? 0) + 1);
       }
     }
     for (const m of matched.matches) {
+      const movId = pendingToMovementId.get(m.transactionId) ?? m.transactionId;
+      if (dismissedByObl.get(m.obligationId)?.has(movId)) continue;
       ambiguousCountByObl.set(m.obligationId, (ambiguousCountByObl.get(m.obligationId) ?? 0) + 1);
     }
   }
@@ -681,13 +790,6 @@ export async function loadReadinessFactsInTx(
     sourcesByAssessment.set(row.assessment_id, list);
   }
   const cnById = new Map(cnRes.rows.map((r) => [r.obligation_id, toSafeInt(r.total_clp)]));
-  const bankById = new Map(
-    bankRes.rows.map((r) => {
-      const grossBankPaid = toSafeInt(r.total_clp);
-      const refunded = confirmedRefundsByObl.get(r.obligation_id) ?? 0;
-      return [r.obligation_id, Math.max(0, grossBankPaid - refunded)] as const;
-    }),
-  );
   const cesById = new Map(cesRes.rows.map((r) => [r.obligation_id, r]));
   const decById = new Map(decRes.rows.map((r) => [r.obligation_id, r]));
   const boundStatusByDecId = await evaluateBoundDecisionsStatusInTx(
@@ -710,6 +812,40 @@ export async function loadReadinessFactsInTx(
   );
   const bankSettledOblIds = new Set(bankSettledBatches.flatMap((b) => b.obligationIds));
 
+  const reviewedMovementIds = new Set(
+    holds.paymentReviews.filter((p) => p.review !== null).map((p) => p.id),
+  );
+  // Enforce bank/purchases coverage gates whenever explicitly requested OR whenever the entity
+  // has adopted period-scoped bank statements (outside 019 batch-reconciliation statement imports,
+  // which already enforce their own dossier gate) / monthly RCV readings, so no invoice can ever
+  // appear `lista`/exportable while its coverage is expired or incomplete.
+  const hasWindowedBankSnapshot = bankStatements.snapshots.some(
+    (s) => s.windowStart != null && s.windowEnd != null,
+  );
+  let batchStatementSnapshotIds = new Set<string>();
+  if (hasWindowedBankSnapshot && !options.enforceCoverageGates) {
+    const batchSnapRes = await client.query<{ source_snapshot_id: string }>(
+      `SELECT DISTINCT source_snapshot_id
+         FROM reconciliation_runs
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND trigger_kind = 'statement_import'
+          AND source_snapshot_id IS NOT NULL
+          AND recorded_at <= $3`,
+      [scope.tenantId, scope.legalEntityId, evaluatedAt],
+    );
+    batchStatementSnapshotIds = new Set(batchSnapRes.rows.map((r) => r.source_snapshot_id));
+  }
+  const enforceBankCoverage =
+    Boolean(options.enforceCoverageGates) ||
+    bankStatements.snapshots.some(
+      (s) =>
+        s.windowStart != null &&
+        s.windowEnd != null &&
+        !batchStatementSnapshotIds.has(s.id),
+    );
+  const enforcePurchasesCoverage =
+    Boolean(options.enforceCoverageGates) || purchases.readings.length > 0;
   const items: LoadedReadinessItem[] = oblRes.rows.map((row) => {
     const assessed = toControlFact(assByKey.get(`${row.id}|${READINESS_CONTROL_KEYS.cession}`));
     const cessionSources = assessed ? (sourcesByAssessment.get(assessed.assessmentId) ?? []) : [];
@@ -775,6 +911,16 @@ export async function loadReadinessFactsInTx(
     const rcvSnapshotPartial =
       row.document_type === 'dte_61' ? false : latestRcvPartial || rcvPartialOblIds.has(row.id);
     const bankSnapshotPartial = row.document_type === 'dte_61' ? false : latestBankPartial;
+    const refundedFromBank = confirmedRefundsByObl.get(row.id) ?? 0;
+    const matchedBankOutflowClp = Math.max(0, (holds.paid.get(row.id) ?? 0) - refundedFromBank);
+    const allHeldPayments = row.document_type === 'dte_61' ? [] : (holds.held.get(row.id) ?? []);
+    const ambiguousBankPayments = options.enforceCoverageGates
+      ? allHeldPayments
+      : allHeldPayments.filter((p) => reviewedMovementIds.has(p.id));
+    const hasUnlinkedCreditNote =
+      row.document_type === 'dte_61'
+        ? false
+        : holds.unlinkedCreditNotes.has(row.id) || unlinkedCreditNoteCount > 0;
     const facts: PaymentReadinessFacts = {
       obligationId: row.id,
       documentType: row.document_type,
@@ -788,7 +934,28 @@ export async function loadReadinessFactsInTx(
       claimWindow: toControlFact(assByKey.get(`${row.id}|${READINESS_CONTROL_KEYS.claimWindow}`)),
       confirmedCessionEvidenceCount: cessionCount,
       hasUnassessedCessionEvidence,
-      matchedBankOutflowClp: bankById.get(row.id) ?? 0,
+      matchedBankOutflowClp,
+      ambiguousBankPayments,
+      hasUnlinkedCreditNote,
+      purchasesHold: row.document_type === 'dte_61' ? null : purchases.hold,
+      ...(enforceBankCoverage
+        ? {
+            bankCoverage: resolveBankCoverage({
+              issuedAt: row.issued_at,
+              ...bankStatements,
+              evaluatedAt,
+            }),
+          }
+        : {}),
+      ...(enforcePurchasesCoverage
+        ? {
+            purchasesCoverage: resolvePurchasesCoverage({
+              issuedAt: row.issued_at,
+              readings: purchases.readings,
+              evaluatedAt,
+            }),
+          }
+        : {}),
       latestDecision: dec
         ? {
             id: dec.id,
@@ -820,13 +987,16 @@ export async function loadReadinessFactsInTx(
     };
   });
 
-  return { evaluatedAt, coverage, rpetcSnapshots, items };
+  return { ...common, items };
 }
 
 /** Evaluates loaded facts into Semáforo items (pure; no I/O). */
 export function evaluateLoadedReadiness(loaded: LoadedReadinessFacts): SemaforoItem[] {
   return loaded.items.map((item) => {
-    const readiness = evaluatePaymentReadiness(item.facts, loaded.evaluatedAt);
+    const readiness: PaymentReadinessResult = evaluatePaymentReadiness(
+      item.facts,
+      loaded.evaluatedAt,
+    );
     return {
       obligationId: item.obligationId,
       issuerRut: item.issuerRut,
@@ -849,18 +1019,54 @@ export function evaluateLoadedReadiness(loaded: LoadedReadinessFacts): SemaforoI
   });
 }
 
+function openItems(items: readonly SemaforoItem[]): SemaforoItem[] {
+  return items.filter(
+    ({ readiness }) => readiness.light === 'verde' || readiness.light === 'amarillo',
+  );
+}
+
+function oldestOpenIssue(items: readonly SemaforoItem[], evaluatedAt: Date): Date {
+  return openItems(items).reduce(
+    (min, item) => (item.issuedAt < min ? item.issuedAt : min),
+    evaluatedAt,
+  );
+}
+
+/** Whether the bank statements in place cover every open invoice across all CLP accounts. */
+export function resolveLoadedBankCoverage(
+  { bankStatements, evaluatedAt }: LoadedReadinessFacts,
+  items: readonly SemaforoItem[],
+): BankCoverage {
+  return resolveBankCoverage({
+    issuedAt: oldestOpenIssue(items, evaluatedAt),
+    ...bankStatements,
+    evaluatedAt,
+  });
+}
+
+/** Coverage summary extended with monthly SII purchases accreditation for open invoices. */
+export function resolveLoadedCoverage(
+  { coverage, purchasesReadings, evaluatedAt }: LoadedReadinessFacts,
+  items: readonly SemaforoItem[],
+): OpenInvoicesCoverage {
+  return {
+    ...coverage,
+    purchases: resolvePurchasesCoverage({
+      issuedAt: oldestOpenIssue(items, evaluatedAt),
+      readings: purchasesReadings,
+      evaluatedAt,
+    }),
+  };
+}
+
 /** Which monthly cession files the unpaid invoices need, and which are already in place. */
 export function planLoadedRpetcPeriods(
   loaded: LoadedReadinessFacts,
   items: readonly SemaforoItem[],
 ): RpetcPeriod[] {
   return planRpetcPeriods({
-    issueDates: items
-      .filter(
-        ({ documentType, readiness }) =>
-          CEDIBLE_DOCUMENT_TYPES.has(documentType) &&
-          (readiness.light === 'verde' || readiness.light === 'amarillo'),
-      )
+    issueDates: openItems(items)
+      .filter(({ documentType }) => CEDIBLE_DOCUMENT_TYPES.has(documentType))
       .map((item) => item.issuedAt),
     snapshots: loaded.rpetcSnapshots,
     evaluatedAt: loaded.evaluatedAt,
@@ -947,6 +1153,20 @@ export async function loadSemaforo(
     readyTotalClp: readyItems.reduce((sum, item) => sum + item.readiness.netPayableClp, 0),
     evaluatedAt: loaded.evaluatedAt,
   };
+  const suppliers = new Map<string, string | null>();
+  const blocking = new Set<string>();
+  for (const { documentType, issuerRut, issuerName, readiness } of all) {
+    if (documentType !== 'dte_61' && !suppliers.get(issuerRut)) suppliers.set(issuerRut, issuerName);
+    if (readiness.blockers.includes('AMBIGUOUS_BANK_PAYMENT')) {
+      for (const payment of readiness.ambiguousBankPayments) blocking.add(payment.id);
+    }
+  }
+  const paymentReviews = [...loaded.paymentReviews].sort(
+    (a, b) =>
+      Number(blocking.has(b.id)) - Number(blocking.has(a.id)) ||
+      b.postedAt.getTime() - a.postedAt.getTime(),
+  );
+
   const filtered = all.filter(
     (item) =>
       (!light || item.readiness.light === light) &&
@@ -957,9 +1177,33 @@ export async function loadSemaforo(
 
   return {
     evaluatedAt: loaded.evaluatedAt,
-    coverage: loaded.coverage,
+    coverage: resolveLoadedCoverage(loaded, all),
     rpetcPeriods: planLoadedRpetcPeriods(loaded, all),
+    bankCoverage: resolveLoadedBankCoverage(loaded, all),
+    purchasesHold: all.some(({ readiness }) => readiness.blockers.includes('PURCHASES_INCOMPLETE'))
+      ? loaded.purchasesHold
+      : null,
     summary,
+    blockingPaymentCount: paymentReviews.filter(
+      (p) => blocking.has(p.id) && (!p.review || p.reopened),
+    ).length,
+    paymentReviews,
+    automaticPayments: loaded.automaticPayments,
+    companyRut: loaded.companyRut ?? entityRut ?? null,
+    suppliers: Array.from(suppliers, ([rut, name]) => ({ rut, name })),
+    paymentTargets:
+      paymentReviews.length > 0 || loaded.automaticPayments.length > 0
+        ? all
+            .filter((i) => i.documentType !== 'dte_61')
+            .map((i) => ({
+              obligationId: i.obligationId,
+              folio: i.folio,
+              documentType: i.documentType,
+              issuerRut: i.issuerRut,
+              netClp: i.readiness.netPayableClp,
+              paidClp: i.readiness.paidClp,
+            }))
+        : [],
     reviewRevision,
     filter: { light, limit, offset },
     totalFiltered: filtered.length,

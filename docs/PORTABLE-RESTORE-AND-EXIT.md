@@ -6,7 +6,7 @@
 
 ## 1. Qué incluye la exportación portable por empresa y versión (`cotejo.portable_export.v1`)
 
-Cada exportación portable corresponde a **una sola empresa (`tenantId`, `legalEntityId`)** sellada con `schemaId: "cotejo.portable_export.v1"`, `formatVersion: { major: 1, minor: 1 }` (con lectura compatible hacia atrás para paquetes `1.0`), conteos exactos en `manifest.counts` e integridad canónica `integrity.payloadSha256` (SHA-256 sobre JSON canónico).
+Cada exportación portable corresponde a **una sola empresa (`tenantId`, `legalEntityId`)** sellada con `schemaId: "cotejo.portable_export.v1"`, `formatVersion: { major: 1, minor: 2 }` (con lectura compatible hacia atrás para paquetes `1.0` y `1.1`), conteos exactos en `manifest.counts` e integridad canónica `integrity.payloadSha256` (SHA-256 sobre JSON canónico).
 
 ### 1.1 Datos y reglas portables (incluidos)
 
@@ -14,10 +14,10 @@ Cada exportación portable corresponde a **una sola empresa (`tenantId`, `legalE
 | --- | --- | --- |
 | **Identidad tributaria de la empresa** | `legal_entities`, `tax_identifiers` | Se preserva razón social, país y RUT de la empresa; se reasignan nuevos `tenant_id` y `legal_entity_id` y se remapean deterministamente todos los UUID internos (`deriveRestoredUuid`). |
 | **Reglas, políticas y plantillas declarativas** | `rule_versions`, `rule_events`, `routine_templates` | Se restauran todas las versiones, modos (`shadow`, `propose`, `enforce`, `archived`), contadores (`shadowMatches`, `shadowConflicts`), historial de eventos y plantillas declarativas de rutina (sin datos de empresa) con actores históricos anonimizados (`historical-actor:<sha256_16>`). |
-| **Fuentes, cortes y obligaciones** | `source_snapshots`, `obligations`, `obligation_ingestions`, `obligation_links`, `evidence`, `unmatched_cessions`, `unmatched_bank_outflows` | Se preservan fechas originales (`effective_at`, `recorded_at`, `valid_until`, `window_start/end`) y moneda (`currency`). **Nunca** se refresca `valid_until`: los cortes vencidos siguen vencidos y los cortes en moneda extranjera nunca sobrescriben cobertura CLP. |
+| **Fuentes, cortes y obligaciones** | `source_snapshots`, `obligations`, `obligation_ingestions`, `obligation_links`, `evidence`, `unmatched_cessions`, `unmatched_bank_outflows` | Se preservan fechas originales (`effective_at`, `recorded_at`, `valid_until`, `window_start/end`), moneda (`currency`) y lectura mensual de compras (`rcv_reading`). **Nunca** se refresca `valid_until`: los cortes vencidos siguen vencidos y los cortes en moneda extranjera nunca sobrescriben cobertura CLP. |
 | **Evaluaciones y decisiones** | `assessments`, `assessment_evidence`, `decisions`, `decision_events` | Se preservan `clean_valid_until` originales y el ciclo completo de eventos (`active`, `superseded_by_recheck`, `revoked`). **Nunca** se reactivan decisiones superadas ni revocadas. |
 | **Beneficiarios y comprobantes históricos de exportación** | `payees`, `payee_accounts`, `payee_account_events`, `payment_batches`, `payment_batch_items`, `payment_batch_receipts`, `payment_batch_lifecycle_events` | Se restauran beneficiarios (solo últimos 4 dígitos y huella SHA-256, cero números de cuenta en claro) y comprobantes históricos (`receipt_kind = 'export_file_generated'`, `is_bank_confirmation = false`). |
-| **Conciliación bancaria inmutable (`019`)** | `bank_statement_movements`, `reconciliation_allocations`, `reconciliation_runs` | Se restauran movimientos por cuenta/moneda, asignaciones inmutables en orden topológico (`supersedes_allocation_id`), bloqueos por ambigüedad, devoluciones/rechazos y corridas (`payment_instructions_emitted = 0`) sin perder bloqueos de pago repetido. |
+| **Conciliación bancaria inmutable y revisiones humanas (`019` + unificación)** | `bank_statement_movements`, `bank_payment_reviews`, `bank_payment_dismissals`, `reconciliation_allocations`, `reconciliation_runs` | Se restauran movimientos por cuenta/moneda (con `ruts`, `folios`, `invoice_folios`, `reversed`), revisiones humanas (`bank_payment_reviews`, remapeando `seq` de forma segura vía `RETURNING seq`), descartes (`bank_payment_dismissals`), asignaciones inmutables en orden topológico (`supersedes_allocation_id`, `review_seq`) y corridas (`payment_instructions_emitted = 0`) sin perder bloqueos de pago repetido. |
 
 ### 1.2 Credenciales, sesiones y permisos (explícitamente excluidos — reautorización obligatoria en destino)
 
@@ -38,9 +38,10 @@ Toda restauración se valida fail-closed (`validatePortableExportPackageRaw`) y 
 
 | Caso | `schemaId` / `formatVersion` | Estado | Código esperado | HTTP | Estado previo preservado |
 | --- | --- | --- | --- | --- | --- |
-| Exportación válida v1.1 de una sola empresa | `cotejo.portable_export.v1` / `1.1` | **Soportado** | `OK` | `200` | Sí |
+| Exportación válida v1.2 de una sola empresa | `cotejo.portable_export.v1` / `1.2` | **Soportado** | `OK` | `200` | Sí |
+| Exportación legada v1.1 de una sola empresa (compatible hacia atrás) | `cotejo.portable_export.v1` / `1.1` | **Soportado** | `OK` | `200` | Sí |
 | Exportación legada v1.0 de una sola empresa (compatible hacia atrás) | `cotejo.portable_export.v1` / `1.0` | **Soportado** | `OK` | `200` | Sí |
-| Versión menor no soportada (`1.2`) | `cotejo.portable_export.v1` / `1.2` | **Rechazado** | `INCOMPATIBLE_FORMAT_VERSION` | `422` | Sí (atómico) |
+| Versión menor no soportada (`1.3`) | `cotejo.portable_export.v1` / `1.3` | **Rechazado** | `INCOMPATIBLE_FORMAT_VERSION` | `422` | Sí (atómico) |
 | Versión mayor incompatible (`2.0`) | `cotejo.portable_export.v1` / `2.0` | **Rechazado** | `INCOMPATIBLE_FORMAT_VERSION` | `422` | Sí (atómico) |
 | Esquema distinto o legado (p. ej. `cotejo.audit_bundle.v1`) | `cotejo.audit_bundle.v1` / `1.0` | **Rechazado** | `UNSUPPORTED_SCHEMA_ID` | `422` | Sí (atómico) |
 | Archivo truncado, vacío, con BOM/NUL o JSON inválido | `cotejo.portable_export.v1` / `1.0` | **Rechazado** | `INVALID_JSON_OR_TRUNCATED` | `400` | Sí (atómico) |

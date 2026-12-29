@@ -16,7 +16,7 @@ export const DISTRIBUTION_ALLOWLIST_PATTERNS = Object.freeze([
   /^package\.json$/,
   /^(?:packages|apps)\/[a-z0-9-]+\/package\.json$/,
   /^(?:packages|apps)\/[a-z0-9-]+\/src\/(?:[a-zA-Z0-9._-]+\/)*[a-zA-Z0-9._-]+\.js$/,
-  /^packages\/db\/sql\/\d{3}_[a-z0-9_]+\.sql$/,
+  /^packages\/db\/sql\/(?:\d{3}|\d{14})_[a-z0-9_]+\.sql$/,
   /^apps\/web\/dist\/index\.html$/,
   /^apps\/web\/dist\/assets\/[a-zA-Z0-9._-]+\.(?:js|css|svg|png|woff2?)$/,
 ]);

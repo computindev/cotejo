@@ -2,15 +2,25 @@ import crypto from 'node:crypto';
 import type pg from 'pg';
 import {
   DEFAULT_MAX_SNAPSHOT_AGE_MS,
+  RcvReadingSchema,
   evaluateCessionControl,
+  resolvePurchasesHold,
   type CessionAssessment,
   type CessionEvidence,
   type DocumentType,
   type Obligation,
   type PriorDecision,
+  type RcvReading,
+  type RecordedRcvReading,
   type SourceCoverageStatus,
   type SourceSnapshot,
 } from '@cotejo/core';
+import {
+  ISSUER_NAME_MAX_LENGTH,
+  RECORDED_BY_MAX_LENGTH,
+  normalizeOptionalText,
+} from './provenance.js';
+export { ISSUER_NAME_MAX_LENGTH, RECORDED_BY_MAX_LENGTH, normalizeOptionalText };
 import { withTenantTx, type TenantScope } from './client.js';
 import {
   evaluateBoundDecisionsStatusInTx,
@@ -33,6 +43,8 @@ export interface RecordSnapshotInput {
   accountKey?: string | null;
   /** M10: optional provenance (user email, `cli`, connector id) persisted to `source_snapshots.recorded_by`. */
   recordedBy?: string | null;
+  /** Optional SII RCV monthly reading / empty-month attestation persisted to `source_snapshots.rcv_reading`. */
+  rcvReading?: RcvReading | null;
 }
 
 export interface RecordObligationInput {
@@ -169,41 +181,124 @@ async function dbNow(client: pg.PoolClient): Promise<Date> {
   return res.rows[0]!.ts;
 }
 
-/**
- * Normalizes optional free-text provenance/display fields (M10 `issuer_name`, `recorded_by`):
- * strips control characters, collapses whitespace, clamps length; empty -> NULL.
- */
-export function normalizeOptionalText(
-  raw: string | null | undefined,
-  maxLength: number,
-): string | null {
-  if (raw === null || raw === undefined) return null;
-  const cleaned = String(raw)
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (cleaned.length === 0) return null;
-  return Array.from(cleaned).slice(0, maxLength).join('');
+export interface LoadedPurchases {
+  readings: RecordedRcvReading[];
+  hold: string | null;
 }
 
-export const ISSUER_NAME_MAX_LENGTH = 300;
-export const RECORDED_BY_MAX_LENGTH = 320;
+function statedMonth(reading: RcvReading | null): string | null {
+  if (!reading || reading.documentCount !== 0) return null;
+  return reading.scope?.section === 'REGISTRO' && reading.scope.documentType === null
+    ? reading.scope.month
+    : null;
+}
+
+async function monthsWithDocumentsInTx(
+  client: pg.PoolClient,
+  months: readonly string[],
+  asOf: Date,
+): Promise<Set<string>> {
+  if (months.length === 0) return new Set();
+  const { rows } = await client.query<{ month: string }>(
+    `SELECT DISTINCT to_char(issued_at AT TIME ZONE 'UTC', 'YYYYMM') AS month
+       FROM obligations
+      WHERE recorded_at <= $2
+        AND to_char(issued_at AT TIME ZONE 'UTC', 'YYYYMM') = ANY($1::text[])
+     UNION
+     SELECT DISTINCT rcv_reading->'scope'->>'month' AS month
+       FROM source_snapshots
+      WHERE source = 'sii_rcv'
+        AND rcv_reading IS NOT NULL
+        AND recorded_at <= $2
+        AND rcv_reading->'scope'->>'section' = 'REGISTRO'
+        AND COALESCE((rcv_reading->>'documentCount')::int, 1) > 0
+        AND rcv_reading->'scope'->>'month' = ANY($1::text[])`,
+    [months, asOf],
+  );
+  return new Set(rows.map((r) => r.month));
+}
+
+async function assertMonthIsEmptyInTx(
+  client: pg.PoolClient,
+  rcvReading: RcvReading | null | undefined,
+  asOf: Date,
+): Promise<void> {
+  const month = statedMonth(rcvReading ?? null);
+  if (!month) return;
+  const occupied = await monthsWithDocumentsInTx(client, [month], asOf);
+  if (occupied.has(month)) {
+    throw new Error('PURCHASES_MONTH_NOT_EMPTY');
+  }
+}
+
+export async function loadPurchasesInTx(
+  client: pg.PoolClient,
+  asOf: Date,
+): Promise<LoadedPurchases> {
+  const { rows } = await client.query<{ recorded_at: Date; rcv_reading: unknown }>(
+    `SELECT recorded_at, rcv_reading
+       FROM source_snapshots
+      WHERE source = 'sii_rcv'
+        AND rcv_reading IS NOT NULL
+        AND recorded_at <= $1
+      ORDER BY recorded_at ASC, id ASC`,
+    [asOf],
+  );
+  const stored: RecordedRcvReading[] = rows.map((row) => ({
+    recordedAt: row.recorded_at,
+    reading: RcvReadingSchema.safeParse(row.rcv_reading).data ?? null,
+  }));
+  const stated = stored.flatMap(({ reading }) => {
+    const m = statedMonth(reading);
+    return m ? [m] : [];
+  });
+  const denied = stated.length > 0 ? await monthsWithDocumentsInTx(client, stated, asOf) : new Set<string>();
+  const readings = stored.filter(({ reading }) => {
+    const m = statedMonth(reading);
+    return !m || !denied.has(m);
+  });
+  if (!readings.some(({ reading }) => !reading || (reading.notReadCount > 0 && !reading.answered))) {
+    return { readings, hold: null };
+  }
+  const notes = await client.query<{ issuer_rut: string; folio: string; loaded_at: Date }>(
+    `SELECT o.issuer_rut, o.folio, max(i.recorded_at) AS loaded_at
+       FROM obligations o
+       JOIN obligation_ingestions i
+         ON i.tenant_id = o.tenant_id
+        AND i.legal_entity_id = o.legal_entity_id
+        AND i.obligation_id = o.id
+      WHERE o.document_type = 'dte_61'
+        AND i.recorded_at <= $1
+      GROUP BY o.issuer_rut, o.folio`,
+    [asOf],
+  );
+  const loadedAt = new Map(notes.rows.map((n) => [`${n.issuer_rut}|${n.folio}`, n.loaded_at]));
+  return {
+    readings,
+    hold: resolvePurchasesHold(readings, (rut, folio) => loadedAt.get(`${rut}|${folio}`)),
+  };
+}
 
 export async function recordSourceSnapshot(
   pool: pg.Pool,
   scope: TenantScope,
   input: RecordSnapshotInput,
 ): Promise<{ id: string; recordedAt: Date }> {
+  const validatedRcvReading =
+    input.rcvReading !== undefined && input.rcvReading !== null
+      ? RcvReadingSchema.parse(input.rcvReading)
+      : null;
   return withTenantTx(
     pool,
     scope,
     async (client) => {
       const id = input.id ?? crypto.randomUUID();
       const recordedAt = await dbNow(client);
+      await assertMonthIsEmptyInTx(client, validatedRcvReading, recordedAt);
       await client.query(
         `INSERT INTO source_snapshots
-          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key, recorded_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key, recorded_by, rcv_reading)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)`,
         [
           scope.tenantId,
           scope.legalEntityId,
@@ -218,6 +313,7 @@ export async function recordSourceSnapshot(
           input.windowEnd ?? null,
           input.accountKey ?? null,
           normalizeOptionalText(input.recordedBy, RECORDED_BY_MAX_LENGTH),
+          validatedRcvReading ? JSON.stringify(validatedRcvReading) : null,
         ],
       );
       return { id, recordedAt };
@@ -899,14 +995,12 @@ export async function recordCessionEvidence(
   );
 }
 
-/**
- * RPETC files that can still matter: a file older than the maximum age can no longer prove
- * anything, and the newest one explains why evidence is missing.
- */
-export async function loadRpetcSnapshotsInTx(
+export async function loadCoverageSnapshotsInTx(
   client: pg.PoolClient,
+  source: 'sii_rpetc' | 'bank_feed',
   asOf: Date,
 ): Promise<SourceSnapshot[]> {
+  const isBank = source === 'bank_feed';
   const res = await client.query<{
     id: string;
     status: SourceSnapshot['status'];
@@ -915,28 +1009,91 @@ export async function loadRpetcSnapshotsInTx(
     valid_until: Date;
     window_start: Date | null;
     window_end: Date | null;
+    account_key: string | null;
   }>(
-    `SELECT id, status, effective_at, recorded_at, valid_until, window_start, window_end
+    `SELECT id, status, effective_at, recorded_at, valid_until, window_start, window_end, account_key
        FROM source_snapshots
-      WHERE source = 'sii_rpetc'
+      WHERE source = $3
+        ${isBank ? "AND currency = 'CLP'" : ''}
         AND recorded_at <= $1
         AND (recorded_at >= $2
              OR effective_at >= $2
              OR recorded_at = (SELECT max(recorded_at) FROM source_snapshots
-                                WHERE source = 'sii_rpetc' AND recorded_at <= $1))
+                                WHERE source = $3 ${isBank ? "AND currency = 'CLP'" : ''} AND recorded_at <= $1))
       ORDER BY effective_at DESC, recorded_at DESC, id DESC`,
-    [asOf, new Date(asOf.getTime() - DEFAULT_MAX_SNAPSHOT_AGE_MS)],
+    [asOf, new Date(asOf.getTime() - DEFAULT_MAX_SNAPSHOT_AGE_MS), source],
   );
   return res.rows.map((s) => ({
     id: s.id,
-    source: 'sii_rpetc',
+    source,
     status: s.status,
     effectiveAt: s.effective_at,
     recordedAt: s.recorded_at,
     validUntil: s.valid_until,
     windowStart: s.window_start,
     windowEnd: s.window_end,
+    accountKey: isBank && s.account_key === 'default' ? '' : s.account_key,
   }));
+}
+
+export interface BankStatements {
+  snapshots: SourceSnapshot[];
+  /** Every CLP account ever uploaded; `''` represents an unnumbered account. */
+  accounts: string[];
+}
+
+export async function loadBankStatementsInTx(
+  client: pg.PoolClient,
+  asOf: Date,
+): Promise<BankStatements> {
+  const snapshots = await loadCoverageSnapshotsInTx(client, 'bank_feed', asOf);
+  const { rows } = await client.query<{ account_key: string }>(
+    `SELECT CASE WHEN account_key = 'default' THEN '' ELSE account_key END AS account_key
+       FROM source_snapshots
+      WHERE source = 'bank_feed' AND currency = 'CLP' AND account_key IS NOT NULL AND recorded_at <= $1
+     UNION
+     SELECT CASE WHEN account_key = 'default' THEN '' ELSE account_key END AS account_key
+       FROM bank_statement_movements
+      WHERE currency = 'CLP' AND recorded_at <= $1
+     UNION
+     SELECT CASE WHEN payload->>'accountKey' = 'default' THEN '' ELSE payload->>'accountKey' END AS account_key
+       FROM evidence
+      WHERE kind = 'bank_tx' AND payload ? 'accountKey' AND recorded_at <= $1`,
+    [asOf],
+  );
+  return {
+    snapshots,
+    accounts: [
+      ...new Set(
+        rows.flatMap((r) =>
+          r.account_key.split(',').map((k) => (k === 'default' ? '' : k)),
+        ),
+      ),
+    ],
+  };
+}
+
+export function listBankAccounts(pool: pg.Pool, scope: TenantScope): Promise<string[]> {
+  return withTenantTx(
+    pool,
+    scope,
+    async (client) => {
+      const now = await dbNow(client);
+      return (await loadBankStatementsInTx(client, now)).accounts;
+    },
+    { readOnly: true },
+  );
+}
+
+/**
+ * RPETC files that can still matter: a file older than the maximum age can no longer prove
+ * anything, and the newest one explains why evidence is missing.
+ */
+export async function loadRpetcSnapshotsInTx(
+  client: pg.PoolClient,
+  asOf: Date,
+): Promise<SourceSnapshot[]> {
+  return loadCoverageSnapshotsInTx(client, 'sii_rpetc', asOf);
 }
 
 async function evaluateAndPersistCessionInTx(
@@ -1206,12 +1363,28 @@ export async function recordDecision(
               `APPROVAL_REQUIRES_FRESH_CLEAN: latest visible RPETC evidence does not support clean (${facts.cession?.reasonCode ?? 'RPETC_SNAPSHOT_MISSING'})`,
             );
           }
-          if ((facts.unlinkedCreditNoteCount ?? 0) > 0) {
+          if (facts.purchasesHold) {
+            throw new Error(`PURCHASES_INCOMPLETE: ${facts.purchasesHold}`);
+          }
+          if (facts.bankCoverage && !facts.bankCoverage.covered) {
+            throw new Error(
+              `APPROVAL_REQUIRES_BANK_STATEMENT: ${facts.bankCoverage.gap}`,
+            );
+          }
+          if (facts.purchasesCoverage && !facts.purchasesCoverage.covered) {
+            throw new Error(
+              `APPROVAL_REQUIRES_PURCHASES: ${facts.purchasesCoverage.months.join(',')}`,
+            );
+          }
+          if ((facts.unlinkedCreditNoteCount ?? 0) > 0 || facts.hasUnlinkedCreditNote) {
             throw new Error(
               'APPROVAL_BLOCKED:UNLINKED_CREDIT_NOTE: supplier has an unlinked credit note that may reduce this invoice',
             );
           }
-          if ((facts.ambiguousBankPaymentCount ?? 0) > 0) {
+          if (
+            (facts.ambiguousBankPaymentCount ?? 0) > 0 ||
+            (facts.ambiguousBankPayments?.length ?? 0) > 0
+          ) {
             throw new Error(
               'APPROVAL_BLOCKED:AMBIGUOUS_BANK_PAYMENT: an unassigned bank payment may already settle this invoice',
             );
@@ -1401,38 +1574,38 @@ export async function findObligationByKey(
   });
 }
 
-export async function listObligationsQueue(
-  pool: pg.Pool,
-  scope: TenantScope,
-  options: {
-    results?: Array<'clean' | 'exception' | 'missing_evidence' | 'not_applicable'>;
-    obligationIds?: string[];
-    limit?: number;
-  } = {},
+export interface ObligationsQueueOptions {
+  results?: Array<'clean' | 'exception' | 'missing_evidence' | 'not_applicable'>;
+  obligationIds?: string[];
+  limit?: number;
+}
+
+export async function listObligationsQueueInTx(
+  client: pg.PoolClient,
+  options: ObligationsQueueOptions = {},
 ): Promise<QueueObligationItem[]> {
-  return withTenantTx(pool, scope, async (client) => {
-    const now = await dbNow(client);
-    const hasIdFilter = Boolean(options.obligationIds && options.obligationIds.length > 0);
-    const hasResultsFilter = Boolean(options.results && options.results.length > 0);
-    const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
+  const now = await dbNow(client);
+  const hasIdFilter = Boolean(options.obligationIds && options.obligationIds.length > 0);
+  const hasResultsFilter = Boolean(options.results && options.results.length > 0);
+  const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
 
-    const params: unknown[] = [limit, now];
-    const whereClauses: string[] = [];
+  const params: unknown[] = [limit, now];
+  const whereClauses: string[] = [];
 
-    if (hasIdFilter) {
-      params.push(options.obligationIds);
-      whereClauses.push(`o.id = ANY($${params.length}::uuid[])`);
-    }
-    if (hasResultsFilter) {
-      params.push(options.results);
-      whereClauses.push(
-        `COALESCE(ea.result, 'missing_evidence') = ANY($${params.length}::text[])`,
-      );
-    }
+  if (hasIdFilter) {
+    params.push(options.obligationIds);
+    whereClauses.push(`o.id = ANY($${params.length}::uuid[])`);
+  }
+  if (hasResultsFilter) {
+    params.push(options.results);
+    whereClauses.push(
+      `COALESCE(ea.result, 'missing_evidence') = ANY($${params.length}::text[])`,
+    );
+  }
 
-    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
 
-    const res = await client.query<{
+  const res = await client.query<{
       obligation_id: string;
       issuer_rut: string;
       folio: string;
@@ -1584,7 +1757,14 @@ export async function listObligationsQueue(
           }
         : null,
     }));
-  });
+}
+
+export async function listObligationsQueue(
+  pool: pg.Pool,
+  scope: TenantScope,
+  options: ObligationsQueueOptions = {},
+): Promise<QueueObligationItem[]> {
+  return withTenantTx(pool, scope, (client) => listObligationsQueueInTx(client, options));
 }
 
 export interface ExportCandidateAtomic {
@@ -1979,15 +2159,13 @@ export interface ObligationAuditPack {
   }>;
 }
 
-export async function getObligationAuditPack(
-  pool: pg.Pool,
-  scope: TenantScope,
+export async function getObligationAuditPackInTx(
+  client: pg.PoolClient,
   obligationId: string,
   asOfRecordedAt?: Date,
 ): Promise<ObligationAuditPack | null> {
-  return withTenantTx(pool, scope, async (client) => {
-    const cutoff = asOfRecordedAt ?? (await dbNow(client));
-    const oblRes = await client.query<{
+  const cutoff = asOfRecordedAt ?? (await dbNow(client));
+  const oblRes = await client.query<{
       id: string;
       issuer_rut: string;
       folio: string;
@@ -2129,7 +2307,17 @@ export async function getObligationAuditPack(
         events: eventsByDecision.get(d.id) ?? [],
       })),
     };
-  });
+}
+
+export async function getObligationAuditPack(
+  pool: pg.Pool,
+  scope: TenantScope,
+  obligationId: string,
+  asOfRecordedAt?: Date,
+): Promise<ObligationAuditPack | null> {
+  return withTenantTx(pool, scope, (client) =>
+    getObligationAuditPackInTx(client, obligationId, asOfRecordedAt),
+  );
 }
 
 export interface IngestObligationsBatchItemInput {
@@ -2162,7 +2350,10 @@ export interface IngestObligationsBatchInput {
     validUntil: Date;
     payloadSha256: string;
     recordedBy?: string | null;
+    rcvReading?: RcvReading | null;
   };
+  /** Optional alias for `rcvSnapshot` carrying full `RecordSnapshotInput` (including `rcvReading`). */
+  snapshot?: RecordSnapshotInput;
 }
 
 export interface IngestObligationBatchItemResult {
@@ -2246,22 +2437,33 @@ export async function ingestObligationsBatchAtomic(
       const recordedAt = await dbNow(client);
 
       let rcvSnapshotId: string | undefined;
-      if (input.rcvSnapshot) {
+      const snapInput = input.snapshot ?? input.rcvSnapshot;
+      if (snapInput) {
+        const validatedRcvReading =
+          snapInput.rcvReading !== undefined && snapInput.rcvReading !== null
+            ? RcvReadingSchema.parse(snapInput.rcvReading)
+            : null;
+        await assertMonthIsEmptyInTx(client, validatedRcvReading, recordedAt);
         rcvSnapshotId = crypto.randomUUID();
         await client.query(
           `INSERT INTO source_snapshots
-            (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key, recorded_by)
-           VALUES ($1, $2, $3, 'sii_rcv', $4, $5, $6, $7, $8, NULL, NULL, NULL, $9)`,
+            (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key, recorded_by, rcv_reading)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb)`,
           [
             scope.tenantId,
             scope.legalEntityId,
             rcvSnapshotId,
-            input.rcvSnapshot.status,
-            input.rcvSnapshot.effectiveAt,
+            'source' in snapInput && snapInput.source ? snapInput.source : 'sii_rcv',
+            snapInput.status,
+            snapInput.effectiveAt,
             recordedAt,
-            input.rcvSnapshot.validUntil,
-            input.rcvSnapshot.payloadSha256,
-            normalizeOptionalText(input.rcvSnapshot.recordedBy, RECORDED_BY_MAX_LENGTH),
+            snapInput.validUntil,
+            snapInput.payloadSha256,
+            'windowStart' in snapInput ? (snapInput.windowStart ?? null) : null,
+            'windowEnd' in snapInput ? (snapInput.windowEnd ?? null) : null,
+            'accountKey' in snapInput ? (snapInput.accountKey ?? null) : null,
+            normalizeOptionalText(snapInput.recordedBy, RECORDED_BY_MAX_LENGTH),
+            validatedRcvReading ? JSON.stringify(validatedRcvReading) : null,
           ],
         );
       }

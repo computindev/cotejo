@@ -1,5 +1,5 @@
 import type pg from 'pg';
-import type { CopilotDecisionAction, ReadinessState } from '@cotejo/core';
+import { paymentEvidenceValidUntil, type CopilotDecisionAction, type ReadinessState } from '@cotejo/core';
 import {
   evaluateLoadedReadiness,
   loadReadinessFactsInTx,
@@ -39,13 +39,7 @@ export async function loadDraftSubject(
   );
   const item = evaluateLoadedReadiness(loaded)[0];
   if (!item) return null;
-  const cession = loaded.items[0]?.facts.cession;
-  const cleanValidUntil =
-    cession?.result === 'clean' &&
-    cession.cleanValidUntil !== null &&
-    cession.cleanValidUntil > loaded.evaluatedAt
-      ? cession.cleanValidUntil
-      : null;
+  const cleanValidUntil = paymentEvidenceValidUntil(loaded.items[0]!.facts, loaded.evaluatedAt);
   return {
     item,
     evaluatedAt: loaded.evaluatedAt,

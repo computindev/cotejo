@@ -4,6 +4,7 @@ import {
   classifyBankMovementKind,
   evaluateBatchReconciliationDossiers,
   matchStatementMovementsToBatchesAndObligations,
+  selectEffectiveAllocations,
   type AccountCurrencyControlTotals,
   type BankMovementKind,
   type CreditNoteAdjustment,
@@ -24,6 +25,8 @@ import { withTenantTx, type TenantScope } from './client.js';
 import {
   buildCombinedLegacyEvidenceProjection,
   buildMovementDedupKey,
+  isClpCurrency,
+  isSyntheticFitId,
   loadEffectiveRefundOffsetsInTx,
   matchMovementIdentityToEvidence,
   mirrorBankTxEvidenceInTx,
@@ -233,11 +236,13 @@ async function loadLedgerStateInTx(
     rationale: string | null;
     actor_id: string;
     supersedes_allocation_id: string | null;
+    review_seq: string | null;
     recorded_at: Date;
   }>(
     `SELECT id, movement_id, obligation_id, batch_id, allocation_kind, match_rule,
             allocated_amount_clp, candidate_obligation_ids, ambiguity_reason,
-            resolution_type, cause_code, rationale, actor_id, supersedes_allocation_id, recorded_at
+            resolution_type, cause_code, rationale, actor_id, supersedes_allocation_id,
+            review_seq, recorded_at
        FROM reconciliation_allocations
       WHERE recorded_at <= $1
       ORDER BY recorded_at ASC, id ASC`,
@@ -361,6 +366,7 @@ async function loadLedgerStateInTx(
     rationale: a.rationale,
     actorId: a.actor_id,
     supersedesAllocationId: a.supersedes_allocation_id,
+    reviewSeq: a.review_seq === null ? null : Number(a.review_seq),
     recordedAt: a.recorded_at,
   }));
 
@@ -439,18 +445,14 @@ function computeLiveUnpersistedProposals(
   refreshedHoldProposals: ReturnType<typeof matchStatementMovementsToBatchesAndObligations>;
   newUnallocatedProposals: ReturnType<typeof matchStatementMovementsToBatchesAndObligations>;
 } {
-  const supersededIds = new Set<string>();
+  const effectiveAllocations = selectEffectiveAllocations(ledger.allocations);
   const resolvedMovementIds = new Set<string>();
-  for (const a of ledger.allocations) {
-    if (a.supersedesAllocationId) supersededIds.add(a.supersedesAllocationId);
-    if (a.movementId && a.allocationKind !== 'ambiguous_hold') {
-      resolvedMovementIds.add(a.movementId);
-    }
-  }
   const activeHoldById = new Map<string, PersistedAllocationRecord>();
-  for (const a of ledger.allocations) {
-    if (a.allocationKind === 'ambiguous_hold' && !supersededIds.has(a.id)) {
+  for (const a of effectiveAllocations) {
+    if (a.allocationKind === 'ambiguous_hold') {
       activeHoldById.set(a.id, a);
+    } else if (a.movementId) {
+      resolvedMovementIds.add(a.movementId);
     }
   }
   const candidateMovements = ledger.movements.filter((m) => !resolvedMovementIds.has(m.id));
@@ -461,7 +463,7 @@ function computeLiveUnpersistedProposals(
     obligations: ledger.obligations,
     creditNotes: ledger.creditNotes,
     exportedBatches: ledger.exportedBatches,
-    existingAllocations: [...ledger.allocations, ...ledger.legacyOpeningAllocations],
+    existingAllocations: [...effectiveAllocations, ...ledger.legacyOpeningAllocations],
     newMovements: candidateMovements,
     movementPostedAtById: new Map([
       ...ledger.movements.map((m) => [m.id, m.postedAt] as const),
@@ -776,6 +778,14 @@ export async function rematchBatchStatementMovementsInTx(
         WHERE m.tenant_id = $1
           AND m.legal_entity_id = $2
           AND m.recorded_at <= $3
+          AND EXISTS (
+            SELECT 1
+              FROM reconciliation_runs r
+             WHERE r.tenant_id = m.tenant_id
+               AND r.legal_entity_id = m.legal_entity_id
+               AND r.source_snapshot_id = m.source_snapshot_id
+               AND r.trigger_kind = 'statement_import'
+          )
           AND NOT EXISTS (
             SELECT 1
               FROM reconciliation_allocations a
@@ -865,6 +875,26 @@ export async function importStatementForBatchReconciliation(
 
         const fitId = (tx.fitId ?? tx.id).trim();
         const dedupKey = buildMovementDedupKey(tx, occIdx);
+
+        // Cross-path dedup: if an identical CLP movement was already recorded under `'default'`
+        // by legacy `/api/ingest/bank-statement`, treat it as deduplicated instead of creating a
+        // duplicate CLP movement row under a second account_key.
+        if (isClpCurrency(currency) && accountKey !== 'default') {
+          const isRealFitId = fitId.length > 0 && !isSyntheticFitId(fitId);
+          const existingDefault = await client.query<{ id: string }>(
+            `SELECT id FROM bank_statement_movements
+              WHERE account_key = 'default'
+                AND currency = 'CLP'
+                AND (dedup_key = $1 OR ($2::boolean AND fit_id = $3))
+              LIMIT 1`,
+            [dedupKey, isRealFitId, fitId],
+          );
+          if (existingDefault.rows[0]) {
+            deduplicatedMovements += 1;
+            continue;
+          }
+        }
+
         const movementKind = classifyBankMovementKind({
           direction: tx.direction,
           description: tx.description ?? '',
@@ -1409,6 +1439,28 @@ export async function countUnresolvedBatchAmbiguitiesByObligationInTx(
              AND res.legal_entity_id = hold.legal_entity_id
              AND res.supersedes_allocation_id = hold.id
         )
+        AND (
+          hold.movement_id IS NULL
+          OR NOT EXISTS (
+            SELECT 1
+              FROM bank_payment_reviews rev
+             WHERE rev.tenant_id = hold.tenant_id
+               AND rev.legal_entity_id = hold.legal_entity_id
+               AND rev.movement_id = hold.movement_id
+          )
+        )
+        AND (
+          hold.movement_id IS NULL
+          OR NOT EXISTS (
+            SELECT 1
+              FROM bank_payment_dismissals d
+             WHERE d.tenant_id = hold.tenant_id
+               AND d.legal_entity_id = hold.legal_entity_id
+               AND d.obligation_id = cand.obligation_id
+               AND d.movement_id = hold.movement_id
+               AND d.review_seq = 0
+          )
+        )
       GROUP BY cand.obligation_id`,
     [scope.tenantId, scope.legalEntityId, [...obligationIds]],
   );
@@ -1420,12 +1472,27 @@ export async function countUnresolvedBatchAmbiguitiesByObligationInTx(
   // entirely unallocated `bank_statement_movements` row in this entity scope now matches or
   // expands onto any of `obligationIds` (even if an obligation/batch/CN arrived without
   // triggering statement re-import).
+  const batchSnapRes = await client.query<{ source_snapshot_id: string }>(
+    `SELECT DISTINCT source_snapshot_id
+       FROM reconciliation_runs
+      WHERE tenant_id = $1
+        AND legal_entity_id = $2
+        AND trigger_kind = 'statement_import'
+        AND source_snapshot_id IS NOT NULL`,
+    [scope.tenantId, scope.legalEntityId],
+  );
+  const batchSnapshotIds = new Set(batchSnapRes.rows.map((r) => r.source_snapshot_id));
+  if (batchSnapshotIds.size === 0) {
+    return counts;
+  }
+
   const hasCandidateMovRes = await client.query<{ exists: boolean }>(
     `SELECT EXISTS (
        SELECT 1
          FROM bank_statement_movements m
         WHERE m.tenant_id = $1
           AND m.legal_entity_id = $2
+          AND m.source_snapshot_id = ANY($3::uuid[])
           AND NOT EXISTS (
             SELECT 1
               FROM reconciliation_allocations a
@@ -1435,11 +1502,30 @@ export async function countUnresolvedBatchAmbiguitiesByObligationInTx(
                AND a.allocation_kind <> 'ambiguous_hold'
           )
      ) AS exists`,
-    [scope.tenantId, scope.legalEntityId],
+    [scope.tenantId, scope.legalEntityId, [...batchSnapshotIds]],
   );
   if (hasCandidateMovRes.rows[0]?.exists) {
     const tsRes = await client.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
     const ledger = await loadLedgerStateInTx(client, tsRes.rows[0]!.ts);
+    const batchMovementIds = new Set(
+      ledger.movements
+        .filter((m) => batchSnapshotIds.has(m.sourceSnapshotId))
+        .map((m) => m.id),
+    );
+    const dismissRes = await client.query<{ obligation_id: string; movement_id: string }>(
+      `SELECT obligation_id, movement_id
+         FROM bank_payment_dismissals
+        WHERE tenant_id = $1
+          AND legal_entity_id = $2
+          AND review_seq = 0`,
+      [scope.tenantId, scope.legalEntityId],
+    );
+    const dismissedByObl = new Map<string, Set<string>>();
+    for (const row of dismissRes.rows) {
+      const set = dismissedByObl.get(row.obligation_id) ?? new Set<string>();
+      set.add(row.movement_id);
+      dismissedByObl.set(row.obligation_id, set);
+    }
     const { activeHoldById, refreshedHoldProposals, newUnallocatedProposals } =
       computeLiveUnpersistedProposals(ledger);
     const targetSet = new Set(obligationIds);
@@ -1449,12 +1535,17 @@ export async function countUnresolvedBatchAmbiguitiesByObligationInTx(
         : null;
       const priorCands = new Set(prior?.candidateObligationIds ?? []);
       for (const candId of prop.candidateObligationIds) {
-        if (targetSet.has(candId) && !priorCands.has(candId)) {
+        if (
+          targetSet.has(candId) &&
+          !priorCands.has(candId) &&
+          !(prop.movementId && dismissedByObl.get(candId)?.has(prop.movementId))
+        ) {
           counts.set(candId, (counts.get(candId) ?? 0) + 1);
         }
       }
     }
     for (const prop of newUnallocatedProposals) {
+      if (prop.movementId && !batchMovementIds.has(prop.movementId)) continue;
       const ids =
         prop.allocationKind === 'ambiguous_hold'
           ? prop.candidateObligationIds
@@ -1462,7 +1553,10 @@ export async function countUnresolvedBatchAmbiguitiesByObligationInTx(
             ? [prop.obligationId]
             : [];
       for (const candId of ids) {
-        if (targetSet.has(candId)) {
+        if (
+          targetSet.has(candId) &&
+          !(prop.movementId && dismissedByObl.get(candId)?.has(prop.movementId))
+        ) {
           counts.set(candId, (counts.get(candId) ?? 0) + 1);
         }
       }

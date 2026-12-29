@@ -5,7 +5,7 @@
     "openErpSdk": "7ec05f5edb1a8985bc1e49a9b4947bea923e121b8748c302cde6acca8171a384",
     "openSync": "4e0167c55c4c7c8ba5c055fa07af99a23b15846a14ef89254b0e367168e9fd52",
     "piRoamEvaluation": "be0de520f13acba2cce0cb7702d49901636cfa867f5f9a864d5dd016341d57ce",
-    "portableExport": "33bc9be4f285b3adfa8dfa027eff7a314d7e360208bd6e4dac909e1773ea8855",
+    "portableExport": "5d07c852d052df6492e15b1ec8127677566b3f0f189baf767a8fb7380f355359",
     "resumableInvestigation": "b8913551b94c569d4fe3342ef5742a5980bb0ec912fbb4f5f58161ae13774187",
     "reviewReceipt": "270e6d08e0fe841ba66681455db378e6eb12b898667a5916b43e03be8637c736",
     "rpetcDebtorContract": "39ec19045e8c00ed146bd0fd0772db83feb02f13775e91c186ab030edad4a96f",
@@ -119,12 +119,14 @@
           "vault_credentials_and_secrets"
         ],
         "formatMajor": 1,
-        "formatMinor": 1,
+        "formatMinor": 2,
         "maxBytes": 8388608,
         "schemaId": "cotejo.portable_export.v1",
         "sectionKeys": [
           "assessmentEvidence",
           "assessments",
+          "bankPaymentDismissals",
+          "bankPaymentReviews",
           "bankStatementMovements",
           "decisionEvents",
           "decisions",
@@ -150,7 +152,7 @@
           "unmatchedCessions"
         ]
       },
-      "digestSha256": "33bc9be4f285b3adfa8dfa027eff7a314d7e360208bd6e4dac909e1773ea8855",
+      "digestSha256": "5d07c852d052df6492e15b1ec8127677566b3f0f189baf767a8fb7380f355359",
       "sourcePackage": "@cotejo/core"
     },
     "resumableInvestigation": {
@@ -240,7 +242,7 @@
       "sourcePackage": "@cotejo/adapters"
     }
   },
-  "manifestSha256": "12f1f590e874f62f45363efca0eb2b1903f78d90344c1c8bed213565a312491d",
+  "manifestSha256": "e7f48c410a71cb4a1c703b614ed24a98d9d6171e773855241029ddc616159304",
   "manifestVersion": "1.0.0",
   "schemaVersion": "cotejo.oss_contract_manifest.v1",
   "syntheticOnly": true

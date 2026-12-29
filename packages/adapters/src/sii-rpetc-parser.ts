@@ -121,7 +121,9 @@ function parseQueryLine(line: string): RpetcQuery | null {
 }
 
 /** Half-open [start, end) UTC-midnight window, as stored in `source_snapshots`. */
-export function rpetcQueryWindow(query: RpetcQuery): { windowStart: Date; windowEnd: Date } {
+export function rpetcQueryWindow(
+  query: Pick<RpetcQuery, 'from' | 'to'>,
+): { windowStart: Date; windowEnd: Date } {
   return {
     windowStart: new Date(`${query.from}T00:00:00Z`),
     windowEnd: new Date(Date.parse(`${query.to}T00:00:00Z`) + DAY_MS),

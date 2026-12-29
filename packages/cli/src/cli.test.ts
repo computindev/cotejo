@@ -741,16 +741,18 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
 
     // 2. SII RPETC CSV (auto-detect)
     const rpetcCsvRes = await execCli(['check-file', rpetcCsvPath]);
-    expect(rpetcCsvRes.code).toBe(EXIT_CODES.OK);
+    // Readable, but it does not say which company or dates it covers: the upload refuses it.
+    expect(rpetcCsvRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
     expect(JSON.parse(rpetcCsvRes.stdout)).toMatchObject({
-      ok: true,
+      ok: false,
+      reasonCode: 'RPETC_QUERY_MISSING',
       kind: 'rpetc-csv',
       rowCount: 1,
     });
 
     // 3. SII RPETC XML (auto-detect + --pretty)
     const rpetcXmlRes = await execCli(['check-file', rpetcXmlPath, '--kind', 'rpetc-xml']);
-    expect(rpetcXmlRes.code).toBe(EXIT_CODES.OK);
+    expect(rpetcXmlRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
     const xmlJson = JSON.parse(rpetcXmlRes.stdout) as {
       kind: string;
       rowCount: number;
@@ -765,7 +767,9 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
     });
 
     const xmlPretty = await execCli(['check-file', rpetcXmlPath, '--pretty']);
-    expect(xmlPretty.code).toBe(EXIT_CODES.OK);
+    expect(xmlPretty.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
+    expect(xmlPretty.stdout).toContain('Offline Check FAILED');
+    expect(xmlPretty.stdout).toContain('RPETC_QUERY_MISSING');
     expect(xmlPretty.stdout).toContain('Kind:     rpetc-xml');
     expect(xmlPretty.stdout).toContain('Rows:     1');
 
@@ -801,6 +805,43 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
     expect(ofxJson.warnings.length).toBeGreaterThan(0);
   });
 
+  it('check-file fails cessions files the upload would refuse, and reports company and dates', async () => {
+    const check = async (name: string, lines: string[]) => {
+      const filePath = path.join(tmpDir, name);
+      await fs.writeFile(filePath, lines.join('\r\n'));
+      const res = await execCli(['check-file', filePath]);
+      return { code: res.code, json: JSON.parse(res.stdout) as Record<string, unknown> };
+    };
+    const header = 'VENDEDOR;ESTADO_CESION;DEUDOR;TIPO_DOC;FOLIO_DOC;CESIONARIO;RZ_CESIONARIO;FCH_CESION';
+    const query = (role: string) =>
+      `DATOS_CONSULTA; RUT=76111222-8;TIPO_CONSULTA=${role};DESDE_DDMMAAAA=01112026;HASTA_DDMMAAAA=30112026`;
+    const found = { coveredPeriod: { from: '2026-11-01', to: '2026-11-30' }, holderRut: '76111222-8' };
+
+    expect(await check('deudor.txt', [query('DEUDOR'), header])).toMatchObject({
+      code: EXIT_CODES.OK,
+      json: { ok: true, reasonCode: null, guidance: null, ...found },
+    });
+    expect(await check('cedente.txt', [query('CEDENTE'), header])).toMatchObject({
+      code: EXIT_CODES.EXCEPTIONS_FOUND,
+      json: {
+        ok: false,
+        reasonCode: 'RPETC_NOT_DEBTOR_QUERY',
+        guidance: expect.stringContaining('Consulta para el Deudor'),
+        coveredPeriod: null,
+        holderRut: '76111222-8',
+      },
+    });
+    expect(await check('sin-fechas.txt', [header])).toMatchObject({
+      code: EXIT_CODES.EXCEPTIONS_FOUND,
+      json: { ok: false, reasonCode: 'RPETC_QUERY_MISSING', coveredPeriod: null, holderRut: null },
+    });
+    // Named for one company, asked for another.
+    expect(await check('cesiones_76086428-5.txt', [query('DEUDOR'), header])).toMatchObject({
+      code: EXIT_CODES.EXCEPTIONS_FOUND,
+      json: { ok: false, reasonCode: 'HOLDER_RUT_CONFLICT', holderRut: null },
+    });
+  });
+
   it('check-file decodes Windows-1252 cartolas and rejects an RCV de Ventas with guidance', async () => {
     const latin1Path = path.join(tmpDir, 'cartola-latin1.csv');
     await fs.writeFile(
@@ -827,7 +868,10 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
     const ventas = await execCli(['check-file', ventasPath]);
     expect(ventas.code).toBe(EXIT_CODES.ERROR);
     const ventasError = JSON.parse(ventas.stderr) as { code: string; error: string };
-    expect(ventasError.code).toBe('PARSE_ERROR');
+    expect(ventasError).toMatchObject({
+      code: 'PARSE_ERROR',
+      detail: { reasonCode: 'RCV_VENTAS_NOT_SUPPORTED', guidance: expect.stringContaining('Ventas') },
+    });
     expect(ventasError.error).toContain('Ventas');
   });
 
@@ -914,6 +958,15 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
             folio: '9999',
             latestAssessment: null,
           },
+          {
+            obligationId: '77777777-7777-4777-8777-777777777777',
+            folio: '9998',
+            // Ceded before its first check.
+            latestAssessment: {
+              id: null, recordedAt: null, result: 'exception',
+              reasonCode: 'CESSION_EVIDENCE_UNASSESSED', cleanValidUntil: null,
+            },
+          },
         ],
       }),
     );
@@ -923,6 +976,7 @@ describe('@cotejo/cli — AX-First Robot CLI', () => {
     expect(nullAssRes.code).toBe(EXIT_CODES.EXCEPTIONS_FOUND);
     expect(nullAssMock.requests[0]?.url).toBe('http://127.0.0.1:4155/api/queue');
     expect(JSON.parse(nullAssRes.stdout)).toMatchObject({
+      exceptionCount: 1,
       missingEvidenceCount: 1,
       hasExceptions: true,
     });

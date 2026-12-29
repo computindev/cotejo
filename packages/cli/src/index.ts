@@ -15,7 +15,10 @@ import {
   parseSiiRpetcXml,
   queryCapabilityCatalog,
   sniffFinancialFile,
+  summarizeBankReading,
   verifyReviewReceiptOffline,
+  type BankRowNotRead,
+  type SniffedFinancialFile,
 } from '@cotejo/adapters';
 import {
   ControlResultSchema,
@@ -59,12 +62,13 @@ export interface ErrorEnvelope {
 
 const AssessmentSummarySchema = z
   .object({
-    id: z.string(),
+    /** Null for an invoice ceded before its first check. */
+    id: z.string().nullable(),
     result: ControlResultSchema,
     reasonCode: z.string(),
     summary: z.string().optional(),
     cleanValidUntil: z.string().nullable().optional(),
-    recordedAt: z.string().optional(),
+    recordedAt: z.string().nullable().optional(),
   })
   .passthrough();
 
@@ -562,7 +566,7 @@ export function renderHelpText(): string {
     'Exit Codes:',
     '  0  Clean / OK',
     '  1  Usage, network, authentication, file, or parse error',
-    '  2  Exceptions/missing_evidence found or audit bundle verification failed',
+    '  2  Exceptions/missing_evidence found, audit bundle verification failed, or a checked file the upload would refuse',
   ].join('\n');
 }
 
@@ -737,34 +741,47 @@ function resolveOfflineFile(
   filePath: string,
   raw: string | Uint8Array,
   requestedKind: CheckFileKindOption,
-): { content: string; kind: Exclude<CheckFileKindOption, 'auto'> } {
+): { content: string; kind: Exclude<CheckFileKindOption, 'auto'>; sniffed: SniffedFinancialFile } {
   const sniffed = sniffFinancialFile({
     filename: path.basename(filePath),
     ...(typeof raw === 'string' ? { contentText: raw } : { bytes: raw }),
   });
   if (sniffed.decodedText === null) {
-    throw new CliError('PARSE_ERROR', sniffed.guidance ?? 'File could not be decoded.');
+    throw new CliError('PARSE_ERROR', sniffed.guidance ?? 'File could not be decoded.', {
+      detail: { reasonCode: sniffed.reasonCode, guidance: sniffed.guidance },
+    });
   }
   if (requestedKind !== 'auto') {
-    return { content: sniffed.decodedText, kind: requestedKind };
+    return { content: sniffed.decodedText, kind: requestedKind, sniffed };
   }
   if (sniffed.kind === 'unsupported' || sniffed.kind === 'unknown') {
     throw new CliError(
       'PARSE_ERROR',
       `${sniffed.guidance ?? 'Could not auto-detect file kind.'} (--kind rcv|rpetc-csv|rpetc-xml|bank)`,
+      { detail: { reasonCode: sniffed.reasonCode, guidance: sniffed.guidance } },
     );
   }
-  return { content: sniffed.decodedText, kind: SNIFFED_KIND_TO_CLI[sniffed.kind] };
+  return { content: sniffed.decodedText, kind: SNIFFED_KIND_TO_CLI[sniffed.kind], sniffed };
 }
 
 export interface CheckFileSummary {
-  ok: true;
+  /** False when the web upload would refuse this file. */
+  ok: boolean;
   command: 'check-file';
   path: string;
+  reasonCode: SniffedFinancialFile['reasonCode'];
+  guidance: string | null;
+  coveredPeriod: SniffedFinancialFile['coveredPeriod'];
+  /** Company the file belongs to. The caller must compare it: this command knows no company. */
+  holderRut: string | null;
   kind: DetectedFileKind;
   rowCount: number;
   payloadSha256: string;
   warnings: string[];
+  /** Bank statements only: what was read, to compare with the bank. */
+  reading?: ReturnType<typeof summarizeBankReading>;
+  /** Bank statements and purchases. In purchases, any of these may be a lost credit note. */
+  notRead?: BankRowNotRead[];
   deduplicatedFitIds?: string[] | undefined;
   sampleRows: Array<Record<string, unknown>>;
 }
@@ -775,22 +792,38 @@ function serializeCheckFile(
   requestedKind: CheckFileKindOption,
   sampleLimit: number,
 ): CheckFileSummary {
-  const { content, kind: effectiveKind } = resolveOfflineFile(filePath, raw, requestedKind);
+  const { content, kind: effectiveKind, sniffed } = resolveOfflineFile(
+    filePath,
+    raw,
+    requestedKind,
+  );
+  const base = {
+    ok: sniffed.reasonCode === null,
+    command: 'check-file' as const,
+    path: filePath,
+    reasonCode: sniffed.reasonCode,
+    guidance: sniffed.guidance,
+    coveredPeriod: sniffed.coveredPeriod,
+    holderRut: sniffed.detectedHolderRut,
+  };
 
   try {
     if (effectiveKind === 'rcv') {
-      const parsed = parseSiiRcvCsv(content, { filename: path.basename(filePath) });
+      // The sniffer also knows the other sheets of an Excel file.
+      const parsed =
+        sniffed.purchases ?? parseSiiRcvCsv(content, { filename: path.basename(filePath) });
       if (parsed.error) {
-        throw new CliError('PARSE_ERROR', parsed.error.guidanceEs);
+        throw new CliError('PARSE_ERROR', parsed.error.guidanceEs, {
+          detail: { reasonCode: parsed.error.code, guidance: parsed.error.guidanceEs },
+        });
       }
       return {
-        ok: true,
-        command: 'check-file',
-        path: filePath,
+        ...base,
         kind: 'rcv',
         rowCount: parsed.rows.length,
         payloadSha256: parsed.payloadSha256,
         warnings: parsed.warnings,
+        notRead: parsed.notRead,
         sampleRows: parsed.rows.slice(0, sampleLimit).map((r) => ({
           issuerRut: r.issuerRut,
           issuerName: r.issuerName,
@@ -806,9 +839,7 @@ function serializeCheckFile(
     if (effectiveKind === 'rpetc-csv') {
       const parsed = parseSiiRpetcCsv(content);
       return {
-        ok: true,
-        command: 'check-file',
-        path: filePath,
+        ...base,
         kind: 'rpetc-csv',
         rowCount: parsed.cessions.length,
         payloadSha256: parsed.payloadSha256,
@@ -828,9 +859,7 @@ function serializeCheckFile(
     if (effectiveKind === 'rpetc-xml') {
       const parsed = parseSiiRpetcXml(content);
       return {
-        ok: true,
-        command: 'check-file',
-        path: filePath,
+        ...base,
         kind: 'rpetc-xml',
         rowCount: parsed.cessions.length,
         payloadSha256: parsed.payloadSha256,
@@ -847,15 +876,16 @@ function serializeCheckFile(
       };
     }
 
-    const parsed = parseBankStatement(content);
+    // The sniffer also knows the other sheets of an Excel file.
+    const parsed = sniffed.bank ?? parseBankStatement(content);
     return {
-      ok: true,
-      command: 'check-file',
-      path: filePath,
+      ...base,
       kind: parsed.format === 'ofx' ? 'bank-ofx' : 'bank-csv',
       rowCount: parsed.transactions.length,
       payloadSha256: parsed.payloadSha256,
       warnings: parsed.warnings,
+      reading: summarizeBankReading(parsed),
+      notRead: parsed.notRead,
       deduplicatedFitIds: parsed.deduplicatedFitIds,
       sampleRows: parsed.transactions.slice(0, sampleLimit).map((tx) => ({
         fitId: tx.fitId,
@@ -873,6 +903,7 @@ function serializeCheckFile(
     throw new CliError(
       'PARSE_ERROR',
       `Failed to parse ${filePath} as ${effectiveKind}: ${err instanceof Error ? err.message : String(err)}`,
+      { detail: { reasonCode: sniffed.reasonCode, guidance: sniffed.guidance } },
     );
   }
 }
@@ -1031,6 +1062,7 @@ function renderPrettyOutput(payload: Record<string, unknown>): string {
 
   if (command === 'check-file') {
     const kind = String(payload['kind'] ?? 'unknown');
+    const period = payload['coveredPeriod'] as SniffedFinancialFile['coveredPeriod'];
     const filePath = String(payload['path'] ?? '');
     const rowCount = Number(payload['rowCount'] ?? 0);
     const sha = String(payload['payloadSha256'] ?? '');
@@ -1042,8 +1074,12 @@ function renderPrettyOutput(payload: Record<string, unknown>): string {
       : [];
 
     const lines = [
-      `Offline Check OK: ${filePath}`,
+      `Offline Check ${payload['ok'] ? 'OK' : 'FAILED'}: ${filePath}`,
+      ...(payload['ok'] ? [] : [`  Reason:   ${payload['reasonCode']}: ${payload['guidance']}`]),
+      ...(payload['ok'] && payload['guidance'] ? [`  Notice:   ${payload['guidance']}`] : []),
       `  Kind:     ${kind}`,
+      `  Company:  ${payload['holderRut'] ?? 'not stated in the file'}`,
+      ...(period ? [`  Period:   ${period.from} to ${period.to}`] : []),
       `  Rows:     ${rowCount}`,
       `  SHA-256:  ${sha}`,
       `  Warnings: ${warnings.length}`,
@@ -1461,7 +1497,7 @@ export async function runCli(
 
       const summary = serializeCheckFile(filePath, content, kindParsed.data, sampleLimit);
       writeSuccess(stdout, { ...summary }, pretty);
-      return EXIT_CODES.OK;
+      return summary.ok ? EXIT_CODES.OK : EXIT_CODES.EXCEPTIONS_FOUND;
     }
 
     // 100% OFFLINE tamper-evident audit bundle verification (zero network/server required)

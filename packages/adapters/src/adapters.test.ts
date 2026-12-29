@@ -67,7 +67,7 @@ describe('SII RCV CSV parser', () => {
     expect(resAcuse.rows[0]?.siiReceivedAt).toEqual(new Date('2026-11-04T12:00:00Z'));
   });
 
-  it('canonicalizes leading-zero folios, enforces strict integer CLP amounts, rejects rollover dates, and warns on unknown document types', () => {
+  it('canonicalizes leading-zero folios, enforces strict integer CLP amounts and rejects rollover dates; an unsupported type loads without a warning', () => {
     expect(canonicalizeFolio('004002')).toBe('4002');
     expect(canonicalizeFolio('000')).toBe('0');
     expect(canonicalizeFolio('  000010  ')).toBe('10');
@@ -94,12 +94,12 @@ describe('SII RCV CSV parser', () => {
       amountClp: 250_000,
       documentType: 'other',
     });
-    // 3 skipped rows (decimal dot, decimal comma, invalid Feb 31) + 1 unknown doc type warning
-    expect(res.warnings).toHaveLength(4);
+    // Decimal dot, decimal comma, invalid Feb 31
+    expect(res.notRead.map((r) => r.row)).toEqual([3, 4, 5]);
+    expect(res.warnings).toHaveLength(3);
     expect(res.warnings.some((w) => w.includes('1500000.00'))).toBe(true);
     expect(res.warnings.some((w) => w.includes('1.234,50'))).toBe(true);
     expect(res.warnings.some((w) => w.includes('31/02/2026'))).toBe(true);
-    expect(res.warnings.some((w) => w.includes('unknown SII document type'))).toBe(true);
   });
 });
 

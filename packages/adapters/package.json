@@ -41,6 +41,10 @@
       "types": "./src/sdk/index.ts",
       "default": "./src/sdk/index.ts"
     },
+    "./revenue-cashflow": {
+      "types": "./src/revenue-cashflow/index.ts",
+      "default": "./src/revenue-cashflow/index.ts"
+    },
     "./live": {
       "types": "./src/live/index.ts",
       "default": "./src/live/index.ts"

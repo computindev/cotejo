@@ -25,6 +25,7 @@
     "verify:oss-package": "node scripts/verify-oss-package.mjs",
     "verify:catalog": "node scripts/verify-capability-catalog.mjs",
     "verify:rpetc-homologation": "node scripts/verify-rpetc-homologation.mjs",
+    "verify:omitted-revenue-13w": "node scripts/verify-omitted-revenue-13w.mjs",
     "verify:autonomous-exit": "node scripts/verify-autonomous-exit.mjs",
     "db:migrate": "node scripts/migrate-db.mjs",
     "db:up": "docker compose up -d postgres",

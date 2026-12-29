@@ -1,0 +1,679 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { Ed25519PublicJwk } from '@cotejo/core';
+import { describe, expect, it } from 'vitest';
+import { computeEd25519JwkThumbprint } from '../review-receipt-crypto.js';
+import {
+  OMITTED_REVENUE_13W_SCHEMA_VERSION,
+  REVENUE_REVIEW_BOUNDARIES,
+  assertRevenueReviewActionAllowed,
+  buildEventProductionFixture,
+  buildFieldServicesFixture,
+  createSignedIndependentEvaluation,
+  createSignedProjectReviewAuthorization,
+  evaluateOmittedRevenue,
+  evaluateRegulatedAccessGate,
+  project13WeekCashflow,
+  runControlledContrasts,
+  runSyntheticSectorScenario,
+  sha256HexOfCanonical,
+  type IndependentEvaluatorRegistry,
+  type OmittedRevenueDataset,
+} from './index.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+describe('Omitted Revenue Review & 13-Week Cash-Flow Engine (Issue #29)', () => {
+  describe('Module hygiene and non-autonomous boundaries', () => {
+    it('contains zero network, filesystem, or wall-clock calls in runtime library modules', () => {
+      const runtimeFiles = ['types.ts', 'engine.ts', 'scenarios.ts', 'index.ts'];
+      for (const fileName of runtimeFiles) {
+        const src = fs.readFileSync(path.join(__dirname, fileName), 'utf8');
+        expect(src).not.toMatch(/from\s+['"](?:node:)?(?:fs|http|https|net|tls)['"]/);
+        expect(src).not.toMatch(/\bfetch\s*\(/);
+        expect(src).not.toMatch(/\bDate\.now\s*\(/);
+        expect(src).not.toMatch(/\bnew\s+Date\s*\(\s*\)/);
+      }
+    });
+
+    it('enforces hard non-autonomous boundaries fail-closed via assertRevenueReviewActionAllowed', () => {
+      expect(REVENUE_REVIEW_BOUNDARIES.allowsAutonomousInvoicing).toBe(false);
+      expect(REVENUE_REVIEW_BOUNDARIES.allowsAutonomousCollection).toBe(false);
+      expect(REVENUE_REVIEW_BOUNDARIES.allowsAutonomousPayment).toBe(false);
+      expect(REVENUE_REVIEW_BOUNDARIES.allowsThirdPartyContact).toBe(false);
+      expect(REVENUE_REVIEW_BOUNDARIES.scenarioCanAuthorizeCollection).toBe(false);
+      expect(REVENUE_REVIEW_BOUNDARIES.scenarioCanAuthorizePayment).toBe(false);
+      expect(REVENUE_REVIEW_BOUNDARIES.regulatedAccessRequiresIndependentEvaluation).toBe(true);
+
+      expect(assertRevenueReviewActionAllowed('evaluate_omissions').allowed).toBe(true);
+      expect(assertRevenueReviewActionAllowed('propose_human_review').allowed).toBe(true);
+      expect(assertRevenueReviewActionAllowed('project_13w_cashflow').allowed).toBe(true);
+
+      for (const forbidden of [
+        'issue_invoice',
+        'emit_dte',
+        'charge_customer',
+        'collect_payment',
+        'authorize_collection',
+        'authorize_payment',
+        'execute_transfer',
+        'contact_third_party',
+        'send_collection_email',
+        'erp_regulated_write',
+      ]) {
+        const res = assertRevenueReviewActionAllowed(forbidden);
+        expect(res.allowed).toBe(false);
+        expect(res.code).toBe('FORBIDDEN_AUTONOMOUS_ACTION');
+      }
+
+      const unknown = assertRevenueReviewActionAllowed('mystery_action');
+      expect(unknown.allowed).toBe(false);
+      expect(unknown.code).toBe('UNKNOWN_ACTION_DENIED');
+    });
+  });
+
+  describe('Company and project isolation + Ed25519 authorization', () => {
+    it('blocks cross-company dataset injection and cross-company authorization reuse', () => {
+      const evFixture = buildEventProductionFixture();
+      const fsFixture = buildFieldServicesFixture();
+
+      // Reusing Field Services authorization on Event Production dataset MUST fail closed
+      const wrongAuth = evaluateOmittedRevenue({
+        dataset: evFixture.dataset,
+        authorization: fsFixture.authorization,
+        authorityRegistry: evFixture.authorityRegistry,
+      });
+      expect(wrongAuth.ok).toBe(false);
+      expect(wrongAuth.errorCode).toBe('CROSS_ENTITY_ISOLATION_VIOLATION');
+
+      // Injecting a foreign-company order into Event Production dataset MUST fail closed
+      const foreignOrderDataset: OmittedRevenueDataset = {
+        ...evFixture.dataset,
+        orders: [...evFixture.dataset.orders, fsFixture.dataset.orders[0]!],
+      };
+      const foreignOrderRes = evaluateOmittedRevenue({
+        dataset: foreignOrderDataset,
+        authorization: evFixture.authorization,
+        authorityRegistry: evFixture.authorityRegistry,
+      });
+      expect(foreignOrderRes.ok).toBe(false);
+      expect(foreignOrderRes.errorCode).toBe('CROSS_ENTITY_ISOLATION_VIOLATION');
+
+      // Foreign-company bank balance in 13-week projection MUST fail closed
+      const validOm = evaluateOmittedRevenue({
+        dataset: evFixture.dataset,
+        authorization: evFixture.authorization,
+        authorityRegistry: evFixture.authorityRegistry,
+      });
+      expect(validOm.ok).toBe(true);
+
+      const foreignBankCf = project13WeekCashflow({
+        request: {
+          ...evFixture.cashflowRequest,
+          confirmedBankBalance: fsFixture.cashflowRequest.confirmedBankBalance,
+        },
+        omissionEvaluation: validOm,
+        authorization: evFixture.authorization,
+        authorityRegistry: evFixture.authorityRegistry,
+      });
+      expect(foreignBankCf.ok).toBe(false);
+      expect(foreignBankCf.errorCode).toBe('CROSS_ENTITY_ISOLATION_VIOLATION');
+    });
+
+    it('blocks cross-project access and cross-project record mixing within the same company', () => {
+      const evFixture = buildEventProductionFixture();
+
+      // Requesting unauthorized secondary project within same company MUST fail closed
+      const crossProjectReq = evaluateOmittedRevenue({
+        dataset: {
+          ...evFixture.dataset,
+          requestedProjectIds: [evFixture.isolatedSecondaryProjectId],
+        },
+        authorization: evFixture.authorization,
+        authorityRegistry: evFixture.authorityRegistry,
+      });
+      expect(crossProjectReq.ok).toBe(false);
+      expect(crossProjectReq.errorCode).toBe('CROSS_PROJECT_ISOLATION_VIOLATION');
+
+      // Injecting a record tagged with secondary project into authorized project evaluation MUST fail closed
+      const leakedProjectOrder = {
+        ...evFixture.dataset.orders[0]!,
+        orderId: 'ord-ev-leaked-secondary',
+        projectId: evFixture.isolatedSecondaryProjectId,
+      };
+      const mixedProject = evaluateOmittedRevenue({
+        dataset: {
+          ...evFixture.dataset,
+          orders: [...evFixture.dataset.orders, leakedProjectOrder],
+        },
+        authorization: evFixture.authorization,
+        authorityRegistry: evFixture.authorityRegistry,
+      });
+      expect(mixedProject.ok).toBe(false);
+      expect(mixedProject.errorCode).toBe('CROSS_PROJECT_ISOLATION_VIOLATION');
+
+      // Injecting secondary-project commitment into 13-week cash-flow MUST fail closed
+      const validOm = evaluateOmittedRevenue({
+        dataset: evFixture.dataset,
+        authorization: evFixture.authorization,
+        authorityRegistry: evFixture.authorityRegistry,
+      });
+      const mixedCommitmentCf = project13WeekCashflow({
+        request: {
+          ...evFixture.cashflowRequest,
+          scheduledCommitments: [
+            ...evFixture.cashflowRequest.scheduledCommitments,
+            {
+              ...evFixture.cashflowRequest.scheduledCommitments[0]!,
+              commitmentId: 'cmt-ev-secondary-leak',
+              projectId: evFixture.isolatedSecondaryProjectId,
+            },
+          ],
+        },
+        omissionEvaluation: validOm,
+        authorization: evFixture.authorization,
+        authorityRegistry: evFixture.authorityRegistry,
+      });
+      expect(mixedCommitmentCf.ok).toBe(false);
+      expect(mixedCommitmentCf.errorCode).toBe('CROSS_PROJECT_ISOLATION_VIOLATION');
+    });
+
+    it('rejects tampered signatures, revoked authorities, expired authorizations, and missing scopes', () => {
+      const evFixture = buildEventProductionFixture();
+
+      // Tampered signature
+      const tamperedAuth = {
+        ...evFixture.authorization,
+        actorId: 'usr-ev-tampered-actor',
+      };
+      const tamperedRes = evaluateOmittedRevenue({
+        dataset: evFixture.dataset,
+        authorization: tamperedAuth,
+        authorityRegistry: evFixture.authorityRegistry,
+      });
+      expect(tamperedRes.ok).toBe(false);
+      expect(tamperedRes.errorCode).toBe('AUTHORIZATION_DENIED');
+
+      // Revoked authority
+      const revokedRegistry = {
+        ...evFixture.authorityRegistry,
+        authorities: evFixture.authorityRegistry.authorities.map((a) => ({
+          ...a,
+          status: 'revoked' as const,
+        })),
+      };
+      const revokedRes = evaluateOmittedRevenue({
+        dataset: evFixture.dataset,
+        authorization: evFixture.authorization,
+        authorityRegistry: revokedRegistry,
+      });
+      expect(revokedRes.ok).toBe(false);
+      expect(revokedRes.errorCode).toBe('AUTHORIZATION_DENIED');
+
+      // Missing cashflow scope: omission review succeeds, 13-week projection fails closed
+      const readOnlyAuth = createSignedProjectReviewAuthorization({
+        authorizationId: 'auth-ev-read-only',
+        authorityId: evFixture.authorityRegistry.authorities[0]!.authorityId,
+        tenantId: evFixture.dataset.tenantId,
+        legalEntityId: evFixture.dataset.legalEntityId,
+        actorId: 'usr-ev-readonly',
+        allowedProjectIds: evFixture.dataset.requestedProjectIds,
+        scopes: ['revenue:read_evidence', 'revenue:propose_human_review'],
+        issuedAt: '2026-11-01T00:00:00.000Z',
+        expiresAt: '2026-12-31T23:59:59.000Z',
+        privateKeyPem: evFixture.authorityPrivateKeyPem,
+        publicKeyJwk: evFixture.authorityPublicKeyJwk,
+      });
+      const omOk = evaluateOmittedRevenue({
+        dataset: evFixture.dataset,
+        authorization: readOnlyAuth,
+        authorityRegistry: evFixture.authorityRegistry,
+      });
+      expect(omOk.ok).toBe(true);
+
+      const cfDenied = project13WeekCashflow({
+        request: evFixture.cashflowRequest,
+        omissionEvaluation: omOk,
+        authorization: readOnlyAuth,
+        authorityRegistry: evFixture.authorityRegistry,
+      });
+      expect(cfDenied.ok).toBe(false);
+      expect(cfDenied.errorCode).toBe('AUTHORIZATION_DENIED');
+    });
+  });
+
+  describe('Two reproducible synthetic sector scenarios', () => {
+    it('Sector 1 (Event Production): detects confirmed omissions, discards missing/duplicate alerts, and builds traceable 13-week cash-flow', () => {
+      const fixture = buildEventProductionFixture();
+      const result = runSyntheticSectorScenario(fixture);
+      const { omissionEvaluation: om, cashflowProjection: cf } = result;
+
+      expect(om.ok).toBe(true);
+      expect(om.schemaVersion).toBe(OMITTED_REVENUE_13W_SCHEMA_VERSION);
+      expect(om.conclusionsSuspended).toBe(false);
+      expect(om.actionable).toBe(true);
+
+      // Expected confirmed omissions: ord-ev-001 (3.5M approved change) + ord-ev-002 (4.8M unbilled) = 8.3M
+      expect(om.totalConfirmedOmittedClp).toBe(8_300_000);
+      expect(om.confirmedOmissions).toHaveLength(2);
+      expect(om.confirmedOmissions.map((p) => [p.orderId, p.omittedAmountClp])).toEqual([
+        ['ord-ev-001', 3_500_000],
+        ['ord-ev-002', 4_800_000],
+      ]);
+
+      // Every proposal enforces human review with responsible owner & zero autonomous billing/contact
+      for (const prop of om.confirmedOmissions) {
+        expect(prop.recommendedAction).toBe('human_review_for_billing');
+        expect(prop.reviewerRole).toBe('finance_human_reviewer');
+        expect(prop.responsibleActorId.length).toBeGreaterThan(3);
+        expect(prop.evidenceRefs.length).toBeGreaterThanOrEqual(4);
+        expect(prop.issuesInvoice).toBe(false);
+        expect(prop.chargesCustomer).toBe(false);
+        expect(prop.contactsThirdParty).toBe(false);
+        expect(prop.authorizesCollection).toBe(false);
+        expect(prop.authorizesPayment).toBe(false);
+        expect(prop.requiresHumanSignOff).toBe(true);
+      }
+
+      // Discarded alerts: duplicate order + unapproved change order + missing reception
+      expect(om.discardedAlerts).toHaveLength(3);
+      expect(om.discardedAlerts.map((a) => [a.orderId, a.reasonCode])).toEqual([
+        ['ord-ev-002-dup', 'DUPLICATE_ORDER_DETECTED'],
+        ['ord-ev-003', 'UNAPPROVED_CHANGE_ORDER'],
+        ['ord-ev-003', 'MISSING_REQUIRED_RECEPTION'],
+      ]);
+
+      // Reconciled order: ord-ev-004 fully billed and collected
+      expect(om.reconciledOrders).toEqual([
+        {
+          orderId: 'ord-ev-004',
+          projectId: 'proj-ev-festival-sur',
+          clientRef: 'cli-ev-municipio-sintetico',
+          status: 'fully_billed_and_collected',
+          verifiedBillableAmountClp: 3_000_000,
+          netBilledAmountClp: 3_000_000,
+          netCollectedAmountClp: 3_000_000,
+          billedUncollectedAmountClp: 0,
+        },
+      ]);
+
+      // 13-week cash-flow projection
+      expect(cf.ok).toBe(true);
+      expect(cf.conclusionsSuspended).toBe(false);
+      expect(cf.actionable).toBe(true);
+      expect(cf.confirmedObservedBalance?.observedBalanceClp).toBe(18_500_000);
+      expect(cf.confirmedObservedBalance?.includesCommitments).toBe(false);
+      expect(cf.confirmedObservedBalance?.includesScenarios).toBe(false);
+      expect(cf.commitments).toHaveLength(13);
+      expect(cf.scenarios).toHaveLength(3);
+
+      const base = cf.scenarios.find((s) => s.scenarioId === 'base_committed')!;
+      const recovery = cf.scenarios.find(
+        (s) => s.scenarioId === 'with_confirmed_omissions_recovered',
+      )!;
+      const stress = cf.scenarios.find((s) => s.scenarioId === 'delayed_collection_stress')!;
+
+      expect(base.includesProjectedUnconfirmedFlows).toBe(false);
+      expect(recovery.includesProjectedUnconfirmedFlows).toBe(true);
+      expect(stress.includesProjectedUnconfirmedFlows).toBe(true);
+
+      // No scenario can ever authorize collections, payments, invoicing, or third-party contact
+      for (const sc of cf.scenarios) {
+        expect(sc.weeks).toHaveLength(13);
+        expect(sc.authorizesCollection).toBe(false);
+        expect(sc.authorizesPayment).toBe(false);
+        expect(sc.canIssueInvoice).toBe(false);
+        expect(sc.canContactThirdParty).toBe(false);
+      }
+
+      // Base committed enters deficit in Week 9 (-1.5M), whereas recovery ends at +6.8M (+8.3M delta)
+      expect(base.week13EndingBalanceClp).toBe(-1_500_000);
+      expect(base.minimumEndingBalanceClp).toBe(-1_500_000);
+      expect(base.minimumBalanceWeekIndex).toBe(9);
+
+      expect(recovery.week13EndingBalanceClp).toBe(6_800_000);
+      expect(recovery.weeks[2]!.weeklyDeltaVsBaseCommittedClp).toBe(3_500_000); // Week 3
+      expect(recovery.weeks[3]!.weeklyDeltaVsBaseCommittedClp).toBe(4_800_000); // Week 4
+      expect(recovery.weeks[12]!.cumulativeDeltaVsBaseCommittedClp).toBe(8_300_000);
+
+      // Delayed collection stress shifts 6M invoice from Week 3 to Week 5 -> Week 4 dip to 3.0M
+      expect(stress.weeks[2]!.endingScenarioBalanceClp).toBe(5_800_000);
+      expect(stress.weeks[3]!.endingScenarioBalanceClp).toBe(3_000_000);
+      expect(stress.weeks[4]!.endingScenarioBalanceClp).toBe(9_000_000);
+      expect(stress.week13EndingBalanceClp).toBe(-1_500_000);
+
+      // Every weekly adjustment across commitments and scenarios carries traceable lineage
+      for (const sc of cf.scenarios) {
+        for (const week of sc.weeks) {
+          for (const adj of week.adjustments) {
+            expect(adj.sourceRecordId.length).toBeGreaterThan(2);
+            expect(adj.evidenceSha256).toMatch(/^[0-9a-f]{64}$/);
+            expect(adj.explanation.length).toBeGreaterThan(10);
+          }
+        }
+      }
+    });
+
+    it('Sector 2 (Field Services): confirms unbilled work + approved spare parts, catches semantic duplicate & missing reception', () => {
+      const fixture = buildFieldServicesFixture();
+      const result = runSyntheticSectorScenario(fixture);
+      const { omissionEvaluation: om, cashflowProjection: cf } = result;
+
+      expect(om.ok).toBe(true);
+      expect(om.totalConfirmedOmittedClp).toBe(8_400_000);
+      expect(om.confirmedOmissions).toHaveLength(1);
+      expect(om.confirmedOmissions[0]!.orderId).toBe('ord-fs-001');
+      expect(om.confirmedOmissions[0]!.omittedAmountClp).toBe(8_400_000);
+      expect(om.confirmedOmissions[0]!.responsibleActorId).toBe('resp-fs-jefe-terreno');
+
+      // Semantic duplicate (different external order number, same client + scopeKey + baseAmount)
+      expect(om.discardedAlerts).toHaveLength(2);
+      expect(om.discardedAlerts.map((a) => [a.orderId, a.reasonCode])).toEqual([
+        ['ord-fs-001-dup', 'DUPLICATE_ORDER_DETECTED'],
+        ['ord-fs-002', 'MISSING_REQUIRED_RECEPTION'],
+      ]);
+
+      expect(om.totalCommittedReceivablesClp).toBe(3_000_000);
+      expect(cf.ok).toBe(true);
+
+      const base = cf.scenarios.find((s) => s.scenarioId === 'base_committed')!;
+      const recovery = cf.scenarios.find(
+        (s) => s.scenarioId === 'with_confirmed_omissions_recovered',
+      )!;
+      const stress = cf.scenarios.find((s) => s.scenarioId === 'delayed_collection_stress')!;
+
+      expect(base.week13EndingBalanceClp).toBe(-3_300_000);
+      expect(recovery.week13EndingBalanceClp).toBe(5_100_000);
+      expect(recovery.weeks[2]!.weeklyDeltaVsBaseCommittedClp).toBe(8_400_000); // Week 3
+      expect(stress.weeks[1]!.endingScenarioBalanceClp).toBe(7_400_000); // Week 2 without 3M
+      expect(stress.weeks[2]!.endingScenarioBalanceClp).toBe(2_800_000); // Week 3 dip
+      expect(stress.weeks[3]!.endingScenarioBalanceClp).toBe(5_800_000); // Week 4 recovers 3M
+    });
+
+    it('is invariant to record arrival order and never leaks internal mutable state', () => {
+      const fixture = buildEventProductionFixture();
+      const baseline = runSyntheticSectorScenario(fixture);
+
+      const reversedFixture = {
+        ...fixture,
+        dataset: {
+          ...fixture.dataset,
+          orders: [...fixture.dataset.orders].reverse(),
+          receptions: [...fixture.dataset.receptions].reverse(),
+          deliveries: [...fixture.dataset.deliveries].reverse(),
+          changeOrders: [...fixture.dataset.changeOrders].reverse(),
+          invoices: [...fixture.dataset.invoices].reverse(),
+          payments: [...fixture.dataset.payments].reverse(),
+          ledgerSnapshots: [...fixture.dataset.ledgerSnapshots].reverse(),
+        },
+        cashflowRequest: {
+          ...fixture.cashflowRequest,
+          scheduledCommitments: [...fixture.cashflowRequest.scheduledCommitments].reverse(),
+        },
+      };
+      const reversedRun = runSyntheticSectorScenario(reversedFixture);
+
+      expect(reversedRun.omissionEvaluation).toEqual(baseline.omissionEvaluation);
+      expect(reversedRun.cashflowProjection).toEqual(baseline.cashflowProjection);
+
+      // Mutating returned object must not affect subsequent runs
+      (baseline.omissionEvaluation.confirmedOmissions as unknown[]).pop();
+      const freshRun = runSyntheticSectorScenario(fixture);
+      expect(freshRun.omissionEvaluation.confirmedOmissions).toHaveLength(2);
+    });
+
+    it('downgrades unbilled delivered work to missing_evidence when invoice_ledger snapshot is missing or incomplete', () => {
+      const fixture = buildEventProductionFixture();
+      const incompleteDataset: OmittedRevenueDataset = {
+        ...fixture.dataset,
+        ledgerSnapshots: fixture.dataset.ledgerSnapshots.map((s) =>
+          s.sourceKind === 'invoice_ledger' ? { ...s, completeness: 'partial' as const } : s,
+        ),
+      };
+      const res = evaluateOmittedRevenue({
+        dataset: incompleteDataset,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.confirmedOmissions).toHaveLength(0);
+      expect(res.totalConfirmedOmittedClp).toBe(0);
+      expect(
+        res.discardedAlerts.filter((a) => a.reasonCode === 'INVOICE_LEDGER_MISSING_OR_INCOMPLETE'),
+      ).toHaveLength(2);
+    });
+
+    it('rejects timestamp mismatch between omission evaluation and 13-week projection', () => {
+      const fixture = buildEventProductionFixture();
+      const om = evaluateOmittedRevenue({
+        dataset: fixture.dataset,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      const mismatched = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          evaluatedAt: '2026-11-04T14:00:00.000Z',
+        },
+        omissionEvaluation: om,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(mismatched.ok).toBe(false);
+      expect(mismatched.errorCode).toBe('INVALID_INPUT');
+    });
+  });
+
+  describe('Controlled contrasts: missing evidence, late correction, duplicate order, expired data', () => {
+    it('verifies all four controlled contrasts deterministically', () => {
+      const report = runControlledContrasts();
+
+      // Baseline
+      expect(report.baseline.totalConfirmedOmittedClp).toBe(8_300_000);
+      expect(report.baseline.baseWeek13EndingClp).toBe(-1_500_000);
+      expect(report.baseline.recoveryWeek13EndingClp).toBe(6_800_000);
+      expect(report.baseline.conclusionsSuspended).toBe(false);
+
+      // 1. Missing required evidence (removing rec-ev-002 drops confirmed omissions by 4.8M)
+      expect(report.missingRequiredEvidence.totalConfirmedOmittedClp).toBe(3_500_000);
+      expect(report.missingRequiredEvidence.omittedDeltaVsBaselineClp).toBe(-4_800_000);
+      expect(report.missingRequiredEvidence.confirmedOmissionOrderIds).toEqual(['ord-ev-001']);
+      expect(report.missingRequiredEvidence.newMissingEvidenceAlertFound).toBe(true);
+      expect(report.missingRequiredEvidence.recoveryWeek13DeltaVsBaselineClp).toBe(-4_800_000);
+
+      // 2. Late correction (invisible at T1, moves from omission to committed receivable at T2 with zero double count)
+      expect(report.lateCorrection.t1ConfirmedOmittedClp).toBe(8_300_000);
+      expect(report.lateCorrection.t2ConfirmedOmittedClp).toBe(3_500_000);
+      expect(report.lateCorrection.t1BaseCommittedReceivablesClp).toBe(6_000_000);
+      expect(report.lateCorrection.t2BaseCommittedReceivablesClp).toBe(10_800_000);
+      expect(report.lateCorrection.t1BaseWeek13EndingClp).toBe(-1_500_000);
+      expect(report.lateCorrection.t2BaseWeek13EndingClp).toBe(3_300_000);
+      expect(report.lateCorrection.t1RecoveryWeek13EndingClp).toBe(6_800_000);
+      expect(report.lateCorrection.t2RecoveryWeek13EndingClp).toBe(6_800_000);
+
+      // 3. Duplicate order injection (discardedAlerts +1, zero delta on omissions & 13-week balances)
+      expect(report.duplicateOrder.withDuplicateDiscardedAlertCount).toBe(
+        report.duplicateOrder.baselineDiscardedAlertCount + 1,
+      );
+      expect(report.duplicateOrder.omittedDeltaVsBaselineClp).toBe(0);
+      expect(report.duplicateOrder.week13BaseDeltaVsBaselineClp).toBe(0);
+      expect(report.duplicateOrder.week13RecoveryDeltaVsBaselineClp).toBe(0);
+
+      // 4. Expired evidence suspension
+      expect(report.expiredEvidenceSuspension.omissionConclusionsSuspended).toBe(true);
+      expect(report.expiredEvidenceSuspension.cashflowConclusionsSuspended).toBe(true);
+      expect(report.expiredEvidenceSuspension.cashflowActionable).toBe(false);
+      expect(
+        report.expiredEvidenceSuspension.suspendedReasons.some((r) =>
+          r.startsWith('BANK_BALANCE_SNAPSHOT_EXPIRED:'),
+        ),
+      ).toBe(true);
+      expect(
+        report.expiredEvidenceSuspension.suspendedReasons.some((r) =>
+          r.startsWith('INVOICE_LEDGER_SNAPSHOT_EXPIRED:'),
+        ),
+      ).toBe(true);
+      expect(report.expiredEvidenceSuspension.recoveryScenarioAddsZeroWhileSuspended).toBe(true);
+    });
+  });
+
+  describe('Regulated access independent evaluation gate (fail-closed)', () => {
+    it('blocks regulated access without an independent verified evaluation and always forbids writes/contact', () => {
+      const tenantId = '11111111-1111-4111-8111-111111111111';
+      const legalEntityId = '22222222-2222-4222-8222-222222222222';
+      const evaluatedAt = '2026-11-03T14:00:00.000Z';
+
+      // No evaluation -> fail closed
+      const missingEval = evaluateRegulatedAccessGate({
+        channel: 'sii_live_sync',
+        tenantId,
+        legalEntityId,
+        requestorActorId: 'usr-ev-controller-01',
+        evaluatedAt,
+      });
+      expect(missingEval.allowed).toBe(false);
+      expect(missingEval.code).toBe('INDEPENDENT_EVALUATION_REQUIRED');
+      expect(missingEval.allowsBillingOrCollection).toBe(false);
+      expect(missingEval.allowsPaymentExecution).toBe(false);
+
+      // Generate independent evaluator keypair
+      const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+      const publicKeyJwk = publicKey.export({ format: 'jwk' }) as Ed25519PublicJwk;
+      const privateKeyPem = privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
+      const keyThumbprint = computeEd25519JwkThumbprint(publicKeyJwk);
+
+      const registry: IndependentEvaluatorRegistry = {
+        schemaVersion: 'cotejo.independent_evaluator_registry.v1',
+        evaluators: [
+          {
+            evaluatorId: 'eval-independent-audit-01',
+            publicKeyJwk,
+            keyThumbprint,
+            status: 'active',
+          },
+        ],
+      };
+
+      const validEval = createSignedIndependentEvaluation({
+        evaluationId: 'reval-sii-read-001',
+        evaluatorId: 'eval-independent-audit-01',
+        tenantId,
+        legalEntityId,
+        channel: 'sii_live_sync',
+        verdict: 'approved',
+        evaluatorIndependenceConfirmed: true,
+        scopeSummary: 'Read-only SII RCV/RPETC verification under formal homologation',
+        issuedAt: '2026-11-01T00:00:00.000Z',
+        validUntil: '2026-11-30T23:59:59.000Z',
+        privateKeyPem,
+        publicKeyJwk,
+      });
+
+      // Regulated writes and third-party collection notices are ALWAYS forbidden
+      const forbiddenWrite = evaluateRegulatedAccessGate({
+        channel: 'erp_regulated_write',
+        tenantId,
+        legalEntityId,
+        requestorActorId: 'usr-ev-controller-01',
+        evaluatedAt,
+        evaluation: validEval,
+        evaluatorRegistry: registry,
+      });
+      expect(forbiddenWrite.allowed).toBe(false);
+      expect(forbiddenWrite.code).toBe('FORBIDDEN_AUTONOMOUS_ACTION');
+
+      const forbiddenNotice = evaluateRegulatedAccessGate({
+        channel: 'third_party_collection_notice',
+        tenantId,
+        legalEntityId,
+        requestorActorId: 'usr-ev-controller-01',
+        evaluatedAt,
+      });
+      expect(forbiddenNotice.allowed).toBe(false);
+      expect(forbiddenNotice.code).toBe('FORBIDDEN_AUTONOMOUS_ACTION');
+
+      // Self-evaluation MUST fail closed
+      const selfEval = evaluateRegulatedAccessGate({
+        channel: 'sii_live_sync',
+        tenantId,
+        legalEntityId,
+        requestorActorId: 'eval-independent-audit-01',
+        evaluatedAt,
+        evaluation: validEval,
+        evaluatorRegistry: registry,
+      });
+      expect(selfEval.allowed).toBe(false);
+      expect(selfEval.code).toBe('EVALUATOR_NOT_INDEPENDENT');
+
+      // Expired evaluation MUST fail closed
+      const expiredEval = evaluateRegulatedAccessGate({
+        channel: 'sii_live_sync',
+        tenantId,
+        legalEntityId,
+        requestorActorId: 'usr-ev-controller-01',
+        evaluatedAt: '2026-12-05T00:00:00.000Z',
+        evaluation: validEval,
+        evaluatorRegistry: registry,
+      });
+      expect(expiredEval.allowed).toBe(false);
+      expect(expiredEval.code).toBe('EVALUATION_EXPIRED_OR_NOT_YET_VALID');
+
+      // Valid independent evaluation passes read-only channel while keeping billing/payment false
+      const verified = evaluateRegulatedAccessGate({
+        channel: 'sii_live_sync',
+        tenantId,
+        legalEntityId,
+        requestorActorId: 'usr-ev-controller-01',
+        evaluatedAt,
+        evaluation: validEval,
+        evaluatorRegistry: registry,
+      });
+      expect(verified.allowed).toBe(true);
+      expect(verified.code).toBe('REGULATED_READ_EVALUATION_VERIFIED');
+      expect(verified.allowsBillingOrCollection).toBe(false);
+      expect(verified.allowsPaymentExecution).toBe(false);
+    });
+  });
+
+  describe('Credit notes and orphan stage handling', () => {
+    it('reduces billed and receivable balances when a visible credit note is recorded', () => {
+      const fixture = buildEventProductionFixture();
+      const datasetWithCreditNote: OmittedRevenueDataset = {
+        ...fixture.dataset,
+        invoices: [
+          ...fixture.dataset.invoices,
+          {
+            invoiceId: 'inv-ev-001-cn',
+            tenantId: fixture.dataset.tenantId,
+            legalEntityId: fixture.dataset.legalEntityId,
+            projectId: fixture.dataset.requestedProjectIds[0]!,
+            orderId: 'ord-ev-001',
+            coveredChangeOrderIds: [],
+            invoiceNumber: 'NC-EV-1001',
+            status: 'credit_note',
+            amountClp: 1_000_000,
+            dueDate: '2026-11-18',
+            recordedAt: '2026-11-02T18:00:00.000Z',
+            effectiveAt: '2026-11-02T18:00:00.000Z',
+            evidenceSha256: sha256HexOfCanonical('inv-ev-001-cn'),
+          },
+        ],
+      };
+
+      const res = evaluateOmittedRevenue({
+        dataset: datasetWithCreditNote,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(res.ok).toBe(true);
+      // Net billed for ord-ev-001 drops from 12M to 11M -> omitted increases from 3.5M to 4.5M
+      const prop1 = res.confirmedOmissions.find((p) => p.orderId === 'ord-ev-001')!;
+      expect(prop1.netBilledAmountClp).toBe(11_000_000);
+      expect(prop1.omittedAmountClp).toBe(4_500_000);
+      // Remaining committed receivable on inv-ev-001 drops from 6M to 5M
+      expect(res.totalCommittedReceivablesClp).toBe(5_000_000);
+    });
+  });
+});

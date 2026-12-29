@@ -859,5 +859,170 @@ describe('Omitted Revenue Review & 13-Week Cash-Flow Engine (Issue #29)', () => 
       expect(allAdjSourceIds).not.toContain('cmt-ev-stale-paid-inv-004');
       expect(allAdjSourceIds).not.toContain('inv-ev-004');
     });
+
+    it('suspends 13-week conclusions when payable_commitments snapshot is missing, incomplete, or expired even with empty scheduledCommitments', () => {
+      const fixture = buildEventProductionFixture();
+      const om = evaluateOmittedRevenue({
+        dataset: fixture.dataset,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(om.ok).toBe(true);
+
+      // 1. Empty scheduledCommitments + missing payable_commitments snapshot
+      const cfMissingPayable = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          scheduledCommitments: [],
+          ledgerSnapshots: fixture.cashflowRequest.ledgerSnapshots.filter(
+            (s) => s.sourceKind !== 'payable_commitments',
+          ),
+        },
+        omissionEvaluation: om,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(cfMissingPayable.ok).toBe(true);
+      expect(cfMissingPayable.conclusionsSuspended).toBe(true);
+      expect(cfMissingPayable.actionable).toBe(false);
+      expect(cfMissingPayable.suspendedReasons).toContain(
+        'PAYABLE_COMMITMENTS_SNAPSHOT_MISSING:proj-ev-festival-sur',
+      );
+      const baseMissing = cfMissingPayable.scenarios.find((s) => s.scenarioId === 'base_committed')!;
+      const recMissing = cfMissingPayable.scenarios.find(
+        (s) => s.scenarioId === 'with_confirmed_omissions_recovered',
+      )!;
+      expect(recMissing.week13EndingBalanceClp).toBe(baseMissing.week13EndingBalanceClp);
+
+      // 2. Empty scheduledCommitments + partial payable_commitments snapshot
+      const cfPartialPayable = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          scheduledCommitments: [],
+          ledgerSnapshots: fixture.cashflowRequest.ledgerSnapshots.map((s) =>
+            s.sourceKind === 'payable_commitments' ? { ...s, completeness: 'partial' as const } : s,
+          ),
+        },
+        omissionEvaluation: om,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(cfPartialPayable.ok).toBe(true);
+      expect(cfPartialPayable.conclusionsSuspended).toBe(true);
+      expect(cfPartialPayable.actionable).toBe(false);
+      expect(cfPartialPayable.suspendedReasons).toContain(
+        'PAYABLE_COMMITMENTS_SNAPSHOT_INCOMPLETE:snap-ev-pay-001',
+      );
+
+      // 3. Empty scheduledCommitments + expired payable_commitments snapshot
+      const cfExpiredPayable = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          scheduledCommitments: [],
+          ledgerSnapshots: fixture.cashflowRequest.ledgerSnapshots.map((s) =>
+            s.sourceKind === 'payable_commitments'
+              ? { ...s, validUntil: '2026-11-03T13:59:59.000Z' }
+              : s,
+          ),
+        },
+        omissionEvaluation: om,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(cfExpiredPayable.ok).toBe(true);
+      expect(cfExpiredPayable.conclusionsSuspended).toBe(true);
+      expect(cfExpiredPayable.actionable).toBe(false);
+      expect(cfExpiredPayable.suspendedReasons).toContain(
+        'PAYABLE_COMMITMENTS_SNAPSHOT_EXPIRED:snap-ev-pay-001',
+      );
+    });
+
+    it('merges transitive duplicate-order aliases across external and semantic keys regardless of bridge arrival order', () => {
+      const fixture = buildEventProductionFixture();
+      const baseOrder = fixture.dataset.orders.find((o) => o.orderId === 'ord-ev-002')!;
+
+      // Chain A (ext=OC-FEST-2026-002, sem=S1), B (ext=OC-ALIAS-Y, sem=S1), C (ext=OC-ALIAS-Y, sem=S2)
+      const orderB = {
+        ...baseOrder,
+        orderId: 'ord-ev-002-bridge-b',
+        externalOrderNumber: 'OC-ALIAS-Y',
+        recordedAt: '2026-10-23T10:00:00.000Z',
+        evidenceSha256: sha256HexOfCanonical('ord-ev-002-bridge-b'),
+      };
+      const orderC = {
+        ...baseOrder,
+        orderId: 'ord-ev-002-chained-c',
+        externalOrderNumber: 'OC-ALIAS-Y',
+        scopeKey: 'streaming-multicamara-hd-reclasificado',
+        recordedAt: '2026-10-24T10:00:00.000Z',
+        evidenceSha256: sha256HexOfCanonical('ord-ev-002-chained-c'),
+      };
+
+      // Case 1: A -> B -> C (discarded B introduces ext=OC-ALIAS-Y used by C)
+      const resABC = evaluateOmittedRevenue({
+        dataset: {
+          ...fixture.dataset,
+          orders: [...fixture.dataset.orders, orderB, orderC],
+          invoices: [
+            ...fixture.dataset.invoices,
+            {
+              invoiceId: 'inv-ev-002-via-c',
+              tenantId: fixture.dataset.tenantId,
+              legalEntityId: fixture.dataset.legalEntityId,
+              projectId: fixture.dataset.requestedProjectIds[0]!,
+              orderId: 'ord-ev-002-chained-c',
+              coveredChangeOrderIds: [],
+              invoiceNumber: 'F-EV-1002-C',
+              status: 'issued',
+              amountClp: 4_800_000,
+              dueDate: '2026-11-24',
+              recordedAt: '2026-11-02T14:00:00.000Z',
+              effectiveAt: '2026-11-02T14:00:00.000Z',
+              evidenceSha256: sha256HexOfCanonical('inv-ev-002-via-c'),
+            },
+          ],
+        },
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(resABC.ok).toBe(true);
+      expect(resABC.confirmedOmissions.map((p) => p.orderId)).toEqual(['ord-ev-001']);
+      expect(resABC.totalConfirmedOmittedClp).toBe(3_500_000);
+      expect(
+        resABC.discardedAlerts.find((a) => a.orderId === 'ord-ev-002-bridge-b')?.duplicateOfOrderId,
+      ).toBe('ord-ev-002');
+      expect(
+        resABC.discardedAlerts.find((a) => a.orderId === 'ord-ev-002-chained-c')?.duplicateOfOrderId,
+      ).toBe('ord-ev-002');
+      expect(
+        resABC.derivedInvoiceReceivables.find((r) => r.invoiceId === 'inv-ev-002-via-c')?.orderId,
+      ).toBe('ord-ev-002');
+
+      // Case 2: A -> C -> B (B arrives AFTER C and bridges A and C transitively)
+      const orderCEarlier = {
+        ...orderC,
+        recordedAt: '2026-10-23T08:00:00.000Z',
+      };
+      const orderBLater = {
+        ...orderB,
+        recordedAt: '2026-10-25T10:00:00.000Z',
+      };
+      const resACB = evaluateOmittedRevenue({
+        dataset: {
+          ...fixture.dataset,
+          orders: [...fixture.dataset.orders, orderCEarlier, orderBLater],
+        },
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(resACB.ok).toBe(true);
+      expect(
+        resACB.discardedAlerts.find((a) => a.orderId === 'ord-ev-002-chained-c')?.duplicateOfOrderId,
+      ).toBe('ord-ev-002');
+      expect(
+        resACB.discardedAlerts.find((a) => a.orderId === 'ord-ev-002-bridge-b')?.duplicateOfOrderId,
+      ).toBe('ord-ev-002');
+      expect(resACB.totalConfirmedOmittedClp).toBe(8_300_000);
+    });
   });
 });

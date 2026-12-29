@@ -434,8 +434,6 @@ export function evaluateOmittedRevenue(input: {
   const canonicalOrders: PurchaseOrderRecord[] = [];
   const canonicalOrderById = new Map<string, PurchaseOrderRecord>();
   const duplicateOrderToCanonicalId = new Map<string, string>();
-  const seenExternalOrderKey = new Map<string, string>();
-  const seenSemanticOrderKey = new Map<string, string>();
 
   const confirmedOmissions: HumanReviewProposal[] = [];
   const discardedAlerts: DiscardedAlert[] = [];
@@ -466,14 +464,61 @@ export function evaluateOmittedRevenue(input: {
     }
   }
 
-  for (const order of visibleOrders) {
+  // Disjoint-set (Union-Find) over sorted visibleOrders so both external-order and
+  // semantic keys are always registered as aliases and transitive bridges merge cleanly
+  // onto the earliest bitemporal order (minimum index) as the canonical root.
+  const ufParent = visibleOrders.map((_, idx) => idx);
+  const ufFind = (idx: number): number => {
+    let root = idx;
+    while (ufParent[root] !== root) {
+      root = ufParent[root]!;
+    }
+    let curr = idx;
+    while (ufParent[curr] !== root) {
+      const next = ufParent[curr]!;
+      ufParent[curr] = root;
+      curr = next;
+    }
+    return root;
+  };
+  const ufUnion = (a: number, b: number): void => {
+    const ra = ufFind(a);
+    const rb = ufFind(b);
+    if (ra === rb) return;
+    if (ra < rb) {
+      ufParent[rb] = ra;
+    } else {
+      ufParent[ra] = rb;
+    }
+  };
+
+  const firstIndexByExtKey = new Map<string, number>();
+  const firstIndexBySemKey = new Map<string, number>();
+  for (let i = 0; i < visibleOrders.length; i += 1) {
+    const order = visibleOrders[i]!;
     const extKey = `${order.projectId}|${order.clientRef.trim().toLowerCase()}|${order.externalOrderNumber.trim().toLowerCase()}`;
     const semKey = `${order.projectId}|${order.clientRef.trim().toLowerCase()}|${order.scopeKey.trim().toLowerCase()}|${order.baseAmountClp}`;
-    const existingByExt = seenExternalOrderKey.get(extKey);
-    const existingBySem = seenSemanticOrderKey.get(semKey);
-    const duplicateOf = existingByExt ?? existingBySem ?? null;
 
-    if (duplicateOf !== null) {
+    const prevExt = firstIndexByExtKey.get(extKey);
+    if (prevExt !== undefined) {
+      ufUnion(prevExt, i);
+    } else {
+      firstIndexByExtKey.set(extKey, i);
+    }
+
+    const prevSem = firstIndexBySemKey.get(semKey);
+    if (prevSem !== undefined) {
+      ufUnion(prevSem, i);
+    } else {
+      firstIndexBySemKey.set(semKey, i);
+    }
+  }
+
+  for (let i = 0; i < visibleOrders.length; i += 1) {
+    const order = visibleOrders[i]!;
+    const rootIdx = ufFind(i);
+    if (rootIdx !== i) {
+      const duplicateOf = visibleOrders[rootIdx]!.orderId;
       duplicateOrderToCanonicalId.set(order.orderId, duplicateOf);
       discardedAlerts.push({
         alertId: `alrt-${sha256HexOfCanonical(['dup', order.orderId, duplicateOf]).slice(0, 12)}`,
@@ -494,8 +539,6 @@ export function evaluateOmittedRevenue(input: {
       continue;
     }
 
-    seenExternalOrderKey.set(extKey, order.orderId);
-    seenSemanticOrderKey.set(semKey, order.orderId);
     canonicalOrders.push(order);
     canonicalOrderById.set(order.orderId, order);
   }
@@ -1431,6 +1474,32 @@ export function project13WeekCashflow(input: {
     }
     if (bankSnap.completeness !== 'complete') {
       suspendedReasonSet.add(`BANK_BALANCE_INCOMPLETE:${bankSnap.snapshotId}`);
+    }
+  }
+
+  // Validate required payable_commitments ledger snapshot for every requested project
+  // independently of whether scheduledCommitments contains any rows, so a missing,
+  // incomplete, or expired payable ledger can never masquerade as zero liabilities.
+  for (const projectId of om.projectIds) {
+    const projectPayableSnap = selectLatestVisibleSnapshot(
+      req.ledgerSnapshots,
+      'payable_commitments',
+      projectId,
+      asOfRecordedAtMs,
+    );
+    if (projectPayableSnap === null) {
+      suspendedReasonSet.add(`PAYABLE_COMMITMENTS_SNAPSHOT_MISSING:${projectId}`);
+    } else {
+      if (projectPayableSnap.completeness !== 'complete') {
+        suspendedReasonSet.add(
+          `PAYABLE_COMMITMENTS_SNAPSHOT_INCOMPLETE:${projectPayableSnap.snapshotId}`,
+        );
+      }
+      if (parseIsoUtcMs(projectPayableSnap.validUntil) <= evaluatedAtMs) {
+        suspendedReasonSet.add(
+          `PAYABLE_COMMITMENTS_SNAPSHOT_EXPIRED:${projectPayableSnap.snapshotId}`,
+        );
+      }
     }
   }
 

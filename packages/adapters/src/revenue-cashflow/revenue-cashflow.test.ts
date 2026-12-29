@@ -1043,5 +1043,107 @@ describe('Omitted Revenue Review & 13-Week Cash-Flow Engine (Issue #29)', () => 
       ).toBe('ord-ev-002');
       expect(resACB.totalConfirmedOmittedClp).toBe(8_300_000);
     });
+
+    it('enforces the effective-time cutoff so future-effective payments, deliveries, and receptions do not apply prematurely', () => {
+      const fixture = buildEventProductionFixture();
+
+      // Payment recorded on Nov 3 (<= asOfRecordedAt) but effective & settled on Nov 6 (> evaluatedAt)
+      // MUST NOT reduce the CLP 6,000,000 outstanding receivable on Nov 3!
+      const datasetWithFuturePayment: OmittedRevenueDataset = {
+        ...fixture.dataset,
+        payments: [
+          ...fixture.dataset.payments,
+          {
+            paymentId: 'pay-ev-001-future-effective',
+            tenantId: fixture.dataset.tenantId,
+            legalEntityId: fixture.dataset.legalEntityId,
+            projectId: fixture.dataset.requestedProjectIds[0]!,
+            orderId: 'ord-ev-001',
+            invoiceId: 'inv-ev-001',
+            amountClp: 6_000_000,
+            settlementStatus: 'confirmed',
+            settledDate: '2026-11-06',
+            recordedAt: '2026-11-03T12:00:00.000Z',
+            effectiveAt: '2026-11-06T12:00:00.000Z',
+            evidenceSha256: sha256HexOfCanonical('pay-ev-001-future-effective'),
+          },
+        ],
+        // Also move ord-ev-002's reception effectiveAt into the future -> cannot confirm omission on Nov 3!
+        receptions: fixture.dataset.receptions.map((r) =>
+          r.receptionId === 'rec-ev-002'
+            ? { ...r, effectiveAt: '2026-11-06T10:00:00.000Z' }
+            : r,
+        ),
+      };
+
+      const omNov3 = evaluateOmittedRevenue({
+        dataset: datasetWithFuturePayment,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(omNov3.ok).toBe(true);
+      // Future-effective payment MUST NOT reduce the 6M receivable at Nov 3
+      expect(omNov3.totalCommittedReceivablesClp).toBe(6_000_000);
+      // Future-effective rec-ev-002 MUST NOT confirm ord-ev-002 omission at Nov 3
+      expect(omNov3.confirmedOmissions.map((p) => p.orderId)).toEqual(['ord-ev-001']);
+      expect(omNov3.totalConfirmedOmittedClp).toBe(3_500_000);
+
+      // Once evaluatedAt advances to Nov 6T14:00Z, both the payment and rec-ev-002 take effect
+      const omNov6 = evaluateOmittedRevenue({
+        dataset: {
+          ...datasetWithFuturePayment,
+          asOfRecordedAt: '2026-11-06T14:00:00.000Z',
+          evaluatedAt: '2026-11-06T14:00:00.000Z',
+        },
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(omNov6.ok).toBe(true);
+      expect(omNov6.totalCommittedReceivablesClp).toBe(0);
+      expect(omNov6.confirmedOmissions.map((p) => p.orderId)).toEqual(['ord-ev-001', 'ord-ev-002']);
+      expect(omNov6.totalConfirmedOmittedClp).toBe(8_300_000);
+    });
+
+    it('rejects duplicate snapshot IDs in project13WeekCashflow fail-closed regardless of array order', () => {
+      const fixture = buildEventProductionFixture();
+      const om = evaluateOmittedRevenue({
+        dataset: fixture.dataset,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(om.ok).toBe(true);
+
+      const bankSnap = fixture.cashflowRequest.ledgerSnapshots.find(
+        (s) => s.snapshotId === 'snap-ev-bank-001',
+      )!;
+      const partialDuplicateBankSnap = {
+        ...bankSnap,
+        completeness: 'partial' as const,
+      };
+
+      const cfPartialFirst = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          ledgerSnapshots: [partialDuplicateBankSnap, ...fixture.cashflowRequest.ledgerSnapshots],
+        },
+        omissionEvaluation: om,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(cfPartialFirst.ok).toBe(false);
+      expect(cfPartialFirst.errorCode).toBe('INVALID_INPUT');
+
+      const cfCompleteFirst = project13WeekCashflow({
+        request: {
+          ...fixture.cashflowRequest,
+          ledgerSnapshots: [...fixture.cashflowRequest.ledgerSnapshots, partialDuplicateBankSnap],
+        },
+        omissionEvaluation: om,
+        authorization: fixture.authorization,
+        authorityRegistry: fixture.authorityRegistry,
+      });
+      expect(cfCompleteFirst.ok).toBe(false);
+      expect(cfCompleteFirst.errorCode).toBe('INVALID_INPUT');
+    });
   });
 });

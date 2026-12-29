@@ -410,24 +410,28 @@ export function evaluateOmittedRevenue(input: {
   const asOfRecordedAtMs = parseIsoUtcMs(ds.asOfRecordedAt);
   const evaluatedAtMs = parseIsoUtcMs(ds.evaluatedAt);
 
-  // 4. Bitemporal visibility filter (recordedAt <= asOfRecordedAt) + deterministic sort
+  // 4. Bitemporal visibility filter (recordedAt <= asOfRecordedAt AND effectiveAt <= evaluatedAt) + deterministic sort
+  const isVisibleAt = (rec: { readonly recordedAt: string; readonly effectiveAt: string }): boolean =>
+    parseIsoUtcMs(rec.recordedAt) <= asOfRecordedAtMs &&
+    parseIsoUtcMs(rec.effectiveAt) <= evaluatedAtMs;
+
   const visibleOrders = ds.orders
-    .filter((o) => parseIsoUtcMs(o.recordedAt) <= asOfRecordedAtMs)
+    .filter((o) => isVisibleAt(o))
     .sort((a, b) => compareBitemporalRecords(a, b, a.orderId, b.orderId));
   const visibleReceptions = ds.receptions
-    .filter((r) => parseIsoUtcMs(r.recordedAt) <= asOfRecordedAtMs)
+    .filter((r) => isVisibleAt(r))
     .sort((a, b) => compareBitemporalRecords(a, b, a.receptionId, b.receptionId));
   const visibleDeliveries = ds.deliveries
-    .filter((d) => parseIsoUtcMs(d.recordedAt) <= asOfRecordedAtMs)
+    .filter((d) => isVisibleAt(d))
     .sort((a, b) => compareBitemporalRecords(a, b, a.deliveryId, b.deliveryId));
   const visibleChanges = ds.changeOrders
-    .filter((c) => parseIsoUtcMs(c.recordedAt) <= asOfRecordedAtMs)
+    .filter((c) => isVisibleAt(c))
     .sort((a, b) => compareBitemporalRecords(a, b, a.changeOrderId, b.changeOrderId));
   const visibleInvoices = ds.invoices
-    .filter((i) => parseIsoUtcMs(i.recordedAt) <= asOfRecordedAtMs)
+    .filter((i) => isVisibleAt(i))
     .sort((a, b) => compareBitemporalRecords(a, b, a.invoiceId, b.invoiceId));
   const visiblePayments = ds.payments
-    .filter((p) => parseIsoUtcMs(p.recordedAt) <= asOfRecordedAtMs)
+    .filter((p) => isVisibleAt(p) && parseIsoDateUtcMs(p.settledDate) <= evaluatedAtMs)
     .sort((a, b) => compareBitemporalRecords(a, b, a.paymentId, b.paymentId));
 
   // 5. Deduplicate orders by externalOrderNumber OR semantic tuple (projectId, clientRef, scopeKey, baseAmountClp)
@@ -1422,15 +1426,14 @@ export function project13WeekCashflow(input: {
     }
   }
 
-  const dupCommitmentErr = assertUniqueIds(
-    req.scheduledCommitments,
-    (c) => c.commitmentId,
-    'scheduledCommitment',
-  );
-  if (dupCommitmentErr !== null) {
+  const dupCashflowIdErrors = [
+    assertUniqueIds(req.scheduledCommitments, (c) => c.commitmentId, 'scheduledCommitment'),
+    assertUniqueIds(req.ledgerSnapshots, (s) => s.snapshotId, 'ledgerSnapshot'),
+  ].filter((e): e is string => e !== null);
+  if (dupCashflowIdErrors.length > 0) {
     return buildErrorCashflowResult({
       errorCode: 'INVALID_INPUT',
-      errorMessage: dupCommitmentErr,
+      errorMessage: dupCashflowIdErrors.join('; '),
       tenantId: om.tenantId,
       legalEntityId: om.legalEntityId,
       projectIds: om.projectIds,
@@ -1504,7 +1507,11 @@ export function project13WeekCashflow(input: {
   }
 
   const visibleCommitments = req.scheduledCommitments
-    .filter((c) => parseIsoUtcMs(c.recordedAt) <= asOfRecordedAtMs)
+    .filter(
+      (c) =>
+        parseIsoUtcMs(c.recordedAt) <= asOfRecordedAtMs &&
+        parseIsoUtcMs(c.effectiveAt) <= evaluatedAtMs,
+    )
     .sort((a, b) => compareBitemporalRecords(a, b, a.commitmentId, b.commitmentId));
 
   for (const c of visibleCommitments) {

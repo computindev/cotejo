@@ -1,13 +1,24 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useReducer, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Toggle, ToggleGroup } from '@ui-sdk/react/toggle';
 import { describeError, formatClp, formatWhen, SOURCE_COPY } from '../copy-es';
+import { UiSelect } from '../ui/controls';
+import {
+  INITIAL_APPROVAL_FLOW_STATE,
+  canOpenApprovalPreview,
+  consumeMidFlowSwitchNotice,
+  makeEntityKey,
+  markMidFlowEntityKey,
+  reduceApprovalFlow,
+  resolveLocalConfirmationGuidance,
+} from './approval-flow-state';
+import { LocalApprovalFlow, LocalConfirmationGuidanceBox } from './LocalApprovalFlow';
 import {
   createRoutineTemplateApi,
   fetchEntityInvitations,
   fetchMobileSummary,
   fetchMulticompanyPortfolio,
   fetchRoutineTemplates,
-  issueLocalStepUpApi,
   previewExternalNoticeApi,
   previewLocalApprovalApi,
   replicateRoutineTemplateApi,
@@ -64,10 +75,10 @@ export function MulticompanyPanel({
   const [templateNameInput, setTemplateNameInput] = useState('Rutina semanal de control previo');
   const [lastReplication, setLastReplication] = useState<ReplicateTemplateResponse | null>(null);
   const [lastNotice, setLastNotice] = useState<ExternalNotice | null>(null);
-  const [stepUpPassword, setStepUpPassword] = useState('');
-  const [stepUpTargetItemRef, setStepUpTargetItemRef] = useState<string | null>(null);
-  const [stepUpResolvedRevisionId, setStepUpResolvedRevisionId] = useState<string | null>(null);
-  const [stepUpVerifiedId, setStepUpVerifiedId] = useState<string | null>(null);
+  const [approvalState, dispatchApproval] = useReducer(
+    reduceApprovalFlow,
+    INITIAL_APPROVAL_FLOW_STATE,
+  );
 
   const portfolioQuery = useQuery({
     queryKey: ['multicompany', 'portfolio'],
@@ -153,27 +164,93 @@ export function MulticompanyPanel({
     },
   });
 
-  const stepUpMutation = useMutation({
-    mutationFn: async (args: { obligationId: string; reauthProof: string }) => {
-      const preview = await previewLocalApprovalApi({ obligationId: args.obligationId });
-      if (!preview.canConfirm || !preview.approvable) {
-        throw new Error(preview.blockers[0] ?? 'APPROVAL_PREVIEW_BLOCKED');
-      }
-      setStepUpResolvedRevisionId(preview.revisionId);
-      return issueLocalStepUpApi({
-        revisionId: preview.revisionId,
-        reauthProof: args.reauthProof,
-      });
-    },
-    onSuccess: (res) => {
-      setStepUpVerifiedId(res.challengeId);
-      setStepUpPassword('');
-    },
-  });
-
   const summary = summaryQuery.data;
   const portfolio = portfolioQuery.data;
   const otherEntities = (portfolio?.entities ?? []).filter((e) => !e.isActive);
+  const activeEntityKey = summary
+    ? makeEntityKey(summary.entityScope.tenantId, summary.entityScope.legalEntityId)
+    : '';
+  const canApproveInActiveEntity = Boolean(
+    summary?.entityScope.capabilities.includes('approve'),
+  );
+
+  useEffect(() => {
+    if (!summary) return;
+    const switchNotice = consumeMidFlowSwitchNotice(activeEntityKey);
+    if (switchNotice) {
+      dispatchApproval({
+        type: 'INVALIDATE',
+        reason: switchNotice.reason,
+        messageEs: switchNotice.messageEs,
+      });
+      return;
+    }
+    dispatchApproval({ type: 'SYNC_WITH_SUMMARY', summary });
+  }, [summary, activeEntityKey]);
+
+  useEffect(() => {
+    if (!summary) return;
+    const isMidFlow =
+      approvalState.stage === 'loading_preview' ||
+      approvalState.stage === 'preview' ||
+      approvalState.stage === 'reauth' ||
+      approvalState.stage === 'confirm';
+    if (isMidFlow) {
+      markMidFlowEntityKey(approvalState.entityKey);
+    } else if (approvalState.invalidationNotice?.reason !== 'ENTITY_SWITCHED') {
+      markMidFlowEntityKey(null);
+    }
+  }, [summary, approvalState.stage, approvalState.entityKey, approvalState.invalidationNotice?.reason]);
+
+  const canOpenPreview = canOpenApprovalPreview(approvalState);
+
+  const handleOpenApprovalPreview = useCallback(
+    async (itemRef: string, obligationId: string) => {
+      if (!activeEntityKey || !canOpenPreview) return;
+      dispatchApproval({
+        type: 'OPEN_PREVIEW',
+        entityKey: activeEntityKey,
+        itemRef,
+        obligationId,
+      });
+      try {
+        const preview = await previewLocalApprovalApi({ obligationId });
+        dispatchApproval({
+          type: 'PREVIEW_LOADED',
+          entityKey: activeEntityKey,
+          obligationId,
+          preview,
+        });
+      } catch (err) {
+        dispatchApproval({
+          type: 'PREVIEW_FAILED',
+          messageEs: `No se pudo cargar la vista previa de aprobación: ${describeError(err)}`,
+        });
+      }
+    },
+    [activeEntityKey, canOpenPreview],
+  );
+
+  const handleSwitchEntityWithCleanup = useCallback(
+    (target: { tenantId: string; legalEntityId: string }) => {
+      if (approvalState.stage === 'receipt') {
+        dispatchApproval({ type: 'CLOSE_RECEIPT' });
+      } else if (approvalState.stage !== 'idle') {
+        dispatchApproval({
+          type: 'INVALIDATE',
+          reason: 'ENTITY_SWITCHED',
+          messageEs:
+            'Cambiaste de empresa/RUT. Se limpió todo el estado transitorio de reautenticación y confirmación; revisa la empresa activa antes de confirmar.',
+        });
+      }
+      onSwitchEntity(target);
+    },
+    [approvalState.stage, onSwitchEntity],
+  );
+
+  const handleRefreshMulticompany = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ['multicompany'] });
+  }, [queryClient]);
 
   if (summaryQuery.isError) {
     return (
@@ -275,7 +352,7 @@ export function MulticompanyPanel({
                   type="button"
                   className="btn btn-sm btn-primary"
                   onClick={() =>
-                    onSwitchEntity({
+                    handleSwitchEntityWithCleanup({
                       tenantId: ent.tenantId,
                       legalEntityId: ent.legalEntityId,
                     })
@@ -376,161 +453,169 @@ export function MulticompanyPanel({
                     : `Bloqueado: ${formatClp(summary.totals.blockedClp ?? 0)} · Incierto: ${formatClp(summary.totals.uncertainClp ?? 0)} · Verificado: ${formatClp(summary.totals.verifiedReadyClp ?? 0)}`}
                 </p>
               </div>
-              <div className="guia-btn-row" role="group" aria-label="Ordenar pendientes">
+              <ToggleGroup<MulticompanySortMode>
+                className="guia-btn-row"
+                aria-label="Ordenar pendientes"
+                value={[sortMode]}
+                deselectable={false}
+                onValueChange={(next) => {
+                  if (next[0]) {
+                    setSortMode(next[0]);
+                    setOffset(0);
+                  }
+                }}
+              >
                 {SORT_OPTIONS.map((opt) => (
-                  <button
+                  <Toggle
                     key={opt.id}
-                    type="button"
+                    value={opt.id}
                     className={`btn btn-sm ${sortMode === opt.id ? 'btn-primary' : ''}`}
-                    aria-pressed={sortMode === opt.id}
-                    onClick={() => {
-                      setSortMode(opt.id);
-                      setOffset(0);
-                    }}
                   >
                     {opt.label}
-                  </button>
+                  </Toggle>
                 ))}
-              </div>
+              </ToggleGroup>
             </div>
+
+            {approvalState.invalidationNotice && (
+              <div
+                className="mc-approval-banner mc-approval-banner-warn"
+                role="alert"
+                data-testid="mc-approval-invalidated"
+                data-reason={approvalState.invalidationNotice.reason}
+                style={{ marginBottom: '0.75rem' }}
+              >
+                {approvalState.invalidationNotice.messageEs}
+              </div>
+            )}
+
+            {approvalState.stage === 'receipt' && (
+              <div data-testid="mc-approval-receipt-container" style={{ marginBottom: '0.75rem' }}>
+                <LocalApprovalFlow
+                  state={approvalState}
+                  activeEntityKey={activeEntityKey}
+                  deviceState={summary.syncStatus.deviceState}
+                  dispatch={dispatchApproval}
+                  onApprovalConfirmed={handleRefreshMulticompany}
+                  onRefreshRequired={handleRefreshMulticompany}
+                />
+              </div>
+            )}
 
             {summary.items.length === 0 ? (
               <p className="muted-text">No hay pendientes abiertos para este RUT.</p>
             ) : (
               <div className="mc-items-list" data-testid="mc-pending-items">
-                {summary.items.map((item) => (
-                  <article
-                    key={item.itemRef}
-                    className={`guia-card ${
-                      item.light === 'rojo'
-                        ? 'guia-card-blocked'
-                        : item.light === 'amarillo'
-                          ? 'guia-card-uncertain'
-                          : 'guia-card-verified'
-                    }`}
-                    data-testid={`mc-item-${item.folio ?? item.itemRef}`}
-                  >
-                    <div className="guia-card-top">
-                      <div>
-                        <span className="guia-bucket-pill">
-                          Urgencia: {item.urgency.toUpperCase()} · {item.statusLabel}
-                        </span>
-                        <h3 className="guia-folio-title">
-                          {item.folio
-                            ? `Factura ${item.folio}`
-                            : `Referencia opaca ${item.itemRef}`}
-                        </h3>
-                        <p className="muted-text">
-                          {item.supplierName
-                            ? `${item.supplierName} (${item.supplierRut ?? ''})`
-                            : 'Proveedor restringido por alcance móvil'}
-                        </p>
-                      </div>
-                      <div className="guia-amount-col">
-                        <strong className="guia-amount tabular">
-                          {item.amountClp !== null
-                            ? formatClp(item.amountClp)
-                            : 'Monto oculto'}
-                        </strong>
-                        <span className="muted-text">Responsable: {item.responsibleRole}</span>
-                      </div>
-                    </div>
+                {summary.items.map((item) => {
+                  const localGuidance = resolveLocalConfirmationGuidance({
+                    entityName: summary.entityScope.legalName,
+                    entityRut: summary.entityScope.entityRut,
+                    deviceState: summary.syncStatus.deviceState,
+                    canApproveByRole: canApproveInActiveEntity,
+                    item,
+                  });
+                  const canStartLocalCircuit =
+                    item.confirmationCircuit.canConfirm &&
+                    Boolean(item.obligationId) &&
+                    localGuidance === null;
+                  const isFlowTarget =
+                    approvalState.stage !== 'idle' &&
+                    approvalState.stage !== 'receipt' &&
+                    approvalState.itemRef === item.itemRef;
 
-                    <p className="muted-text">
-                      Vigencia:{' '}
-                      {item.isExpired
-                        ? 'Vencida'
-                        : item.validUntil
-                          ? formatWhen(item.validUntil)
-                          : 'Sin vigencia confirmada'}
-                      {' · '}Siguiente paso: {item.nextStep}
-                    </p>
-
-                    <div className="mc-item-actions">
-                      {item.obligationId && (
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          onClick={() => onInspectObligation(item.obligationId!)}
-                        >
-                          Ver auditoría
-                        </button>
-                      )}
-                      {item.confirmationCircuit.canConfirm && item.obligationId ? (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-success"
-                          onClick={() => {
-                            setStepUpTargetItemRef(item.itemRef);
-                            setStepUpResolvedRevisionId(
-                              item.confirmationCircuit.requiredRevisionId,
-                            );
-                            setStepUpVerifiedId(null);
-                          }}
-                        >
-                          Validar versión exacta (circuito local #12)
-                        </button>
-                      ) : (
-                        <span className="muted-text">
-                          Confirmación bloqueada: {item.confirmationCircuit.blockedReason}
-                        </span>
-                      )}
-                    </div>
-
-                    {stepUpTargetItemRef === item.itemRef && item.obligationId && (
-                      <form
-                        className="mc-stepup-box"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          stepUpMutation.mutate({
-                            obligationId: item.obligationId!,
-                            reauthProof: stepUpPassword,
-                          });
-                        }}
-                      >
-                        <p className="muted-text mono">
-                          Circuito local #12 · Revisión de aprobación:{' '}
-                          {stepUpResolvedRevisionId ??
-                            item.confirmationCircuit.requiredRevisionId ??
-                            'se resolverá desde /api/approvals/preview'}
-                        </p>
-                        <label className="field">
-                          <span className="field-label">
-                            Reautenticación local (contraseña de tu sesión Cotejo)
+                  return (
+                    <article
+                      key={item.itemRef}
+                      className={`guia-card ${
+                        item.light === 'rojo'
+                          ? 'guia-card-blocked'
+                          : item.light === 'amarillo'
+                            ? 'guia-card-uncertain'
+                            : 'guia-card-verified'
+                      }`}
+                      data-testid={`mc-item-${item.folio ?? item.itemRef}`}
+                    >
+                      <div className="guia-card-top">
+                        <div>
+                          <span className="guia-bucket-pill">
+                            Urgencia: {item.urgency.toUpperCase()} · {item.statusLabel}
                           </span>
-                          <input
-                            type="password"
-                            className="input"
-                            value={stepUpPassword}
-                            onChange={(e) => setStepUpPassword(e.target.value)}
-                            minLength={6}
-                            required
-                          />
-                        </label>
-                        <button
-                          type="submit"
-                          className="btn btn-sm btn-primary"
-                          disabled={stepUpMutation.isPending || stepUpPassword.length < 6}
-                        >
-                          {stepUpMutation.isPending
-                            ? 'Verificando…'
-                            : 'Emitir desafío local para esta versión'}
-                        </button>
-                        {stepUpVerifiedId && (
-                          <p className="guia-ok-hint" role="status">
-                            Desafío local verificado ({stepUpVerifiedId.slice(0, 8)}…) vinculado a
-                            la versión exacta.
+                          <h3 className="guia-folio-title">
+                            {item.folio
+                              ? `Factura ${item.folio}`
+                              : `Referencia opaca ${item.itemRef}`}
+                          </h3>
+                          <p className="muted-text">
+                            {item.supplierName
+                              ? `${item.supplierName} (${item.supplierRut ?? ''})`
+                              : 'Proveedor restringido por alcance móvil'}
                           </p>
+                        </div>
+                        <div className="guia-amount-col">
+                          <strong className="guia-amount tabular">
+                            {item.amountClp !== null
+                              ? formatClp(item.amountClp)
+                              : 'Monto oculto'}
+                          </strong>
+                          <span className="muted-text">Responsable: {item.responsibleRole}</span>
+                        </div>
+                      </div>
+
+                      <p className="muted-text">
+                        Vigencia:{' '}
+                        {item.isExpired
+                          ? 'Vencida'
+                          : item.validUntil
+                            ? formatWhen(item.validUntil)
+                            : 'Sin vigencia confirmada'}
+                        {' · '}Siguiente paso: {item.nextStep}
+                      </p>
+
+                      <div className="mc-item-actions">
+                        {item.obligationId && (
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => onInspectObligation(item.obligationId!)}
+                          >
+                            Ver auditoría
+                          </button>
                         )}
-                        {stepUpMutation.isError && (
-                          <p className="error-text" role="alert">
-                            {describeError(stepUpMutation.error)}
-                          </p>
+                        {canStartLocalCircuit ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-success"
+                            disabled={!canOpenPreview}
+                            data-testid={`mc-open-approval-preview-${item.folio ?? item.itemRef}`}
+                            onClick={() =>
+                              void handleOpenApprovalPreview(item.itemRef, item.obligationId!)
+                            }
+                          >
+                            Revisar y aprobar versión
+                          </button>
+                        ) : (
+                          <span className="muted-text" data-testid="mc-confirmation-blocked-reason">
+                            Confirmación bloqueada:{' '}
+                            {item.confirmationCircuit.blockedReason ?? 'LOCAL_CONFIRMATION_REQUIRED'}
+                          </span>
                         )}
-                      </form>
-                    )}
-                  </article>
-                ))}
+                      </div>
+
+                      {localGuidance && <LocalConfirmationGuidanceBox guidance={localGuidance} />}
+
+                      {isFlowTarget && (
+                        <LocalApprovalFlow
+                          state={approvalState}
+                          activeEntityKey={activeEntityKey}
+                          deviceState={summary.syncStatus.deviceState}
+                          dispatch={dispatchApproval}
+                          onApprovalConfirmed={handleRefreshMulticompany}
+                          onRefreshRequired={handleRefreshMulticompany}
+                        />
+                      )}
+                    </article>
+                  );
+                })}
               </div>
             )}
 
@@ -623,24 +708,19 @@ export function MulticompanyPanel({
                 </div>
                 {otherEntities.length > 0 && (
                   <div className="mc-replicate-controls">
-                    <select
-                      className="select select-compact"
-                      aria-label={`Destino para replicar ${tpl.templateKey}`}
+                    <UiSelect
+                      compact
+                      ariaLabel={`Destino para replicar ${tpl.templateKey}`}
                       value={
                         targetEntityKey ||
                         `${otherEntities[0]!.tenantId}:${otherEntities[0]!.legalEntityId}`
                       }
-                      onChange={(e) => setTargetEntityKey(e.target.value)}
-                    >
-                      {otherEntities.map((e) => (
-                        <option
-                          key={`${e.tenantId}:${e.legalEntityId}`}
-                          value={`${e.tenantId}:${e.legalEntityId}`}
-                        >
-                          {e.legalName} ({e.entityRut ?? ''})
-                        </option>
-                      ))}
-                    </select>
+                      onValueChange={setTargetEntityKey}
+                      options={otherEntities.map((e) => ({
+                        value: `${e.tenantId}:${e.legalEntityId}`,
+                        label: `${e.legalName} (${e.entityRut ?? ''})`,
+                      }))}
+                    />
                     <button
                       type="button"
                       className="btn btn-sm btn-primary"

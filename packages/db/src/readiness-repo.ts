@@ -1014,15 +1014,27 @@ export function planLoadedRpetcPeriods(
   });
 }
 
-/** Deterministic Semáforo ordering: rojo → amarillo → verde → gris, then issuedAt DESC, folio. */
+/**
+ * Deterministic Semáforo ordering:
+ * - Lights: rojo → amarillo → verde → gris.
+ * - Open lights (`rojo`, `amarillo`, `verde`): `readiness.rule` ASC, then `issuedAt` DESC, `folio`, `obligationId`.
+ * - Settled (`gris`): `issuedAt` DESC first so recent `pagada`/`en_nomina`/`sin_saldo`/`no_aplica`
+ *   invoices surface before any pagination cap (e.g. initial 20 settled rows), then `folio`, `obligationId`
+ *   (matching client-side `selectRecentSettled` tie-breaking identically across page boundaries).
+ */
 export function sortSemaforoItems(items: readonly SemaforoItem[]): SemaforoItem[] {
   return [...items].sort((a, b) => {
     const l = LIGHT_SORT_RANK[a.readiness.light] - LIGHT_SORT_RANK[b.readiness.light];
     if (l !== 0) return l;
-    const r = a.readiness.rule - b.readiness.rule;
-    if (r !== 0) return r;
-    const t = b.issuedAt.getTime() - a.issuedAt.getTime();
-    if (t !== 0) return t;
+    if (a.readiness.light === 'gris') {
+      const t = b.issuedAt.getTime() - a.issuedAt.getTime();
+      if (t !== 0) return t;
+    } else {
+      const r = a.readiness.rule - b.readiness.rule;
+      if (r !== 0) return r;
+      const t = b.issuedAt.getTime() - a.issuedAt.getTime();
+      if (t !== 0) return t;
+    }
     if (a.folio !== b.folio) return a.folio < b.folio ? -1 : 1;
     return a.obligationId < b.obligationId ? -1 : a.obligationId > b.obligationId ? 1 : 0;
   });

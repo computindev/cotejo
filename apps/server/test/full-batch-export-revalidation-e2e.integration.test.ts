@@ -789,6 +789,24 @@ describe('Full Batch Export Revalidation E2E — Vision Scenario 34 -> 31 -> 30 
     });
     expect(reApproveOld.status).toBe(409);
 
+    // Direct lookup by ID (`GET /api/payment-batches/proposals/:id`) returns exact proposal under entity FORCE RLS
+    const getP2Res = await revReq(`/api/payment-batches/proposals/${blockedChangedJson.proposalId}`);
+    expect(getP2Res.status).toBe(200);
+    const getP2Json = (await getP2Res.json()) as {
+      id: string;
+      status: string;
+      proposedBatchRevisionId: string;
+    };
+    expect(getP2Json.id).toBe(blockedChangedJson.proposalId);
+    expect(getP2Json.status).toBe('proposed');
+    expect(getP2Json.proposedBatchRevisionId).toBe(blockedChangedJson.proposedBatchRevisionId);
+
+    // Cross-entity lookup of another entity's proposal ID fails closed with 404 (FORCE RLS)
+    const crossEntityGetP2 = await req(
+      `/api/payment-batches/proposals/${blockedChangedJson.proposalId}`,
+    );
+    expect(crossEntityGetP2.status).toBe(404);
+
     // Explicitly approving the new proposal P2 for the live revision unblocks export
     const approveP2 = await revReq(
       `/api/payment-batches/proposals/${blockedChangedJson.proposalId}/approve`,

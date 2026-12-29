@@ -1,0 +1,299 @@
+{
+  "schemaVersion": "cotejo.open_sync_vector_sequence.v1",
+  "protocolVersion": "cotejo.open_sync.v1",
+  "syntheticOnly": true,
+  "trustBindingsFile": "trust-bindings.synthetic.json",
+  "trustBindingsSha256": "0d2b639d65668fbab724f4e9449ae8da313bb91d0acca7a83b676eba8cd4c4fd",
+  "steps": [
+    {
+      "step": 1,
+      "file": "valid-status-held.synthetic.json",
+      "vectorId": "open-sync-v1-valid-held",
+      "category": "valid",
+      "sha256": "3608262970737b01dd7e65c2eefdad4e0b19c69ba34b02e93f457c2ea0f805df",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": true,
+        "code": "SYNC_STATUS_ACCEPTED"
+      }
+    },
+    {
+      "step": 2,
+      "file": "valid-status-ready.synthetic.json",
+      "vectorId": "open-sync-v1-valid-ready",
+      "category": "valid",
+      "sha256": "dde7f7d089375551dfb3993a554a85830db0ef18569453ad99cf7505e4fe7c5d",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": true,
+        "code": "SYNC_STATUS_ACCEPTED"
+      }
+    },
+    {
+      "step": 3,
+      "file": "rejected-cloud-directive.synthetic.json",
+      "vectorId": "open-sync-v1-cloud-directive",
+      "category": "rejected",
+      "sha256": "9f1d3aa7ab949fd540c537b132d69e6dbfa87cf5253d60d95c77596707b97c1a",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "CLOUD_COMMAND_FORBIDDEN"
+      }
+    },
+    {
+      "step": 4,
+      "file": "rejected-cross-device-key.synthetic.json",
+      "vectorId": "open-sync-v1-cross-device-key",
+      "category": "rejected",
+      "sha256": "f28635c95c0dbcfc6efdf80c54e8989725b3a5f5fdd202f688d34c49a53bb7c2",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "DEVICE_KEY_MISMATCH"
+      }
+    },
+    {
+      "step": 5,
+      "file": "rejected-cross-entity.synthetic.json",
+      "vectorId": "open-sync-v1-cross-entity",
+      "category": "rejected",
+      "sha256": "d9a3c2e857ad1d0548681fd56cc199c84a6dcc8ff9ddafcbb320d91f1bf0ee9b",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "CROSS_ENTITY_DEVICE_MISMATCH"
+      }
+    },
+    {
+      "step": 6,
+      "file": "rejected-duplicate-json-key.synthetic.json",
+      "vectorId": "open-sync-v1-duplicate-json-key",
+      "category": "rejected",
+      "sha256": "87df5a8dea4b9abcf5e3dbd5a9597a1de9cf35408f747c1550594fafbfc6a76f",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "DUPLICATE_JSON_KEY"
+      }
+    },
+    {
+      "step": 7,
+      "file": "rejected-expired-message.synthetic.json",
+      "vectorId": "open-sync-v1-expired-message",
+      "category": "rejected",
+      "sha256": "3e5e23d53c114b428e15351137cfbc2b9a19784b2a5a6c4ee15093d2e16c30f5",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "MESSAGE_EXPIRED"
+      }
+    },
+    {
+      "step": 8,
+      "file": "rejected-expired-ready-status.synthetic.json",
+      "vectorId": "open-sync-v1-expired-ready-status",
+      "category": "rejected",
+      "sha256": "8dbfc146bef39bdf2ad87c8e2a68790e4eb108bf038ee4ec70a804efd8e8928c",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "STATUS_ALREADY_EXPIRED"
+      }
+    },
+    {
+      "step": 9,
+      "file": "rejected-protocol-paused.synthetic.json",
+      "vectorId": "open-sync-v1-protocol-paused",
+      "category": "rejected",
+      "sha256": "4195727d6f7f2fae26e1e1078e81d4fa40daf0c1ad24eb8258242881836b1bef",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [],
+        "pauseGlobal": true
+      },
+      "expected": {
+        "accepted": false,
+        "code": "PROTOCOL_PAUSED"
+      }
+    },
+    {
+      "step": 10,
+      "file": "rejected-replay-message-id.synthetic.json",
+      "vectorId": "open-sync-v1-replay-message-id",
+      "category": "rejected",
+      "sha256": "6953bb01117d18a3adc8d78c27a5477033708783dc2a438fac55f8272c44e779",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 1,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "REPLAY_MESSAGE_ID"
+      }
+    },
+    {
+      "step": 11,
+      "file": "rejected-replay-sequence.synthetic.json",
+      "vectorId": "open-sync-v1-non-monotonic-sequence",
+      "category": "rejected",
+      "sha256": "ca43a97ae636b055d37f9c7f5b776efc5aa77585dd70a74dd96a54c120544ec2",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 1,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "NON_MONOTONIC_SEQUENCE"
+      }
+    },
+    {
+      "step": 12,
+      "file": "rejected-revoked-device.synthetic.json",
+      "vectorId": "open-sync-v1-revoked-device",
+      "category": "rejected",
+      "sha256": "a8a57cee6e690a3dfb7587a078416106747ae5b373c0a7398c0890e02b261fc7",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [
+          "dev-alpha-01"
+        ],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "DEVICE_REVOKED"
+      }
+    },
+    {
+      "step": 13,
+      "file": "rejected-secret-payload.synthetic.json",
+      "vectorId": "open-sync-v1-secret-payload",
+      "category": "rejected",
+      "sha256": "1bc5827e3a1ab5acad845f90f6780c28c4022c10cf48b41d7abf9dffdf65513a",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "SECRET_OR_SENSITIVE_MATERIAL_REJECTED"
+      }
+    },
+    {
+      "step": 14,
+      "file": "rejected-stale-revision.synthetic.json",
+      "vectorId": "open-sync-v1-stale-revision",
+      "category": "rejected",
+      "sha256": "b8f0379eb0d6dad149b5e37e6794082fef32fde90ed797c682f3143e50c5b8d4",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 1,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "STALE_REVISION_REJECTED"
+      }
+    },
+    {
+      "step": 15,
+      "file": "rejected-tampered-signature.synthetic.json",
+      "vectorId": "open-sync-v1-tampered-signature",
+      "category": "rejected",
+      "sha256": "56ba9e038b64f06d2a891530476b24ca48eb56c414c73b88d4babde2a6a0f9da",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "INVALID_SIGNATURE"
+      }
+    },
+    {
+      "step": 16,
+      "file": "rejected-undeclared-field.synthetic.json",
+      "vectorId": "open-sync-v1-undeclared-field",
+      "category": "rejected",
+      "sha256": "0d1816eddd4b6bf37da90eaa27bbe3bb29a500f8719beb8c0909620f3293fde4",
+      "evaluatedAt": "2026-04-01T12:02:00.000Z",
+      "initialState": {
+        "trustBindingsCount": 4,
+        "seedEnvelopesCount": 0,
+        "revokedDeviceIds": [],
+        "pauseGlobal": false
+      },
+      "expected": {
+        "accepted": false,
+        "code": "UNDECLARED_FIELD_REJECTED"
+      }
+    }
+  ]
+}

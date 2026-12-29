@@ -1,10 +1,17 @@
 import { z } from 'zod';
 import {
+  ApiError,
+  BatchRevisionIdSchema,
   BlockedPaymentItemSchema,
   DecisionActionSchema,
+  PaymentBatchBlockedSchema,
+  ReplacementBatchProposalSchema,
   getActiveEntityGuardHeaders,
   parseApiError,
+  type BatchRevisionId,
+  type BlockedPaymentItem,
   type DecisionAction,
+  type PaymentBatchBlocked,
 } from './api';
 
 /** Client for the M10 routes. Mirrors the server response shapes; does no money arithmetic. */
@@ -212,14 +219,98 @@ export const ConnectionsSchema = z.object({
   ),
 });
 
-export const BatchPreviewSchema = z.object({
-  exportable: z.boolean(),
-  readyCount: z.number(),
-  readyTotalClp: z.number(),
-  items: z.array(SemaforoItemSchema),
-  blockedItems: z.array(BlockedPaymentItemSchema),
-});
+export const BatchPreviewSchema = z
+  .object({
+    evaluatedAt: z.string().datetime({ offset: true }),
+    batchRevisionId: BatchRevisionIdSchema,
+    exportable: z.boolean(),
+    readyCount: z.number().int().nonnegative(),
+    readyTotalClp: z.number().int().nonnegative(),
+    items: z.array(SemaforoItemSchema),
+    blockedItems: z.array(BlockedPaymentItemSchema),
+    proposedRevision: ReplacementBatchProposalSchema.nullable().optional().default(null),
+  })
+  .superRefine((val, ctx) => {
+    if (val.exportable && val.blockedItems.length > 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['exportable'],
+        message: 'Preview cannot be exportable while blockedItems is non-empty',
+      });
+    }
+    if (!val.exportable && val.blockedItems.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['blockedItems'],
+        message: 'Blocked preview must include at least one blocked item',
+      });
+    }
+  });
 export type BatchPreview = z.infer<typeof BatchPreviewSchema>;
+
+export const BatchProposalStatusSchema = z.enum(['proposed', 'approved', 'superseded']);
+export type BatchProposalStatus = z.infer<typeof BatchProposalStatusSchema>;
+
+export const BatchProposalEventSchema = z.object({
+  id: z.string().uuid(),
+  eventSeq: z.number().int().positive(),
+  eventType: BatchProposalStatusSchema,
+  actorId: z.string().min(1),
+  actorRole: z.string().min(1),
+  rationale: z.string(),
+  recordedAt: z.string().datetime({ offset: true }),
+});
+export type BatchProposalEvent = z.infer<typeof BatchProposalEventSchema>;
+
+export const BatchProposalRecordSchema = z
+  .object({
+    id: z.string().uuid(),
+    previousBatchRevisionId: BatchRevisionIdSchema,
+    proposedBatchRevisionId: BatchRevisionIdSchema,
+    bankFormat: z.string().min(1),
+    requestedObligationIds: z.array(z.string().uuid()).min(1),
+    proposedObligationIds: z.array(z.string().uuid()).min(1),
+    excludedObligationIds: z.array(z.string().uuid()).min(1),
+    proposedRowCount: z.number().int().positive(),
+    proposedTotalAmountClp: z.number().int().nonnegative(),
+    blockingCauses: z.array(BlockedPaymentItemSchema),
+    status: BatchProposalStatusSchema,
+    createdByActorId: z.string().min(1),
+    recordedAt: z.string().datetime({ offset: true }),
+    events: z.array(BatchProposalEventSchema),
+  })
+  .superRefine((val, ctx) => {
+    if (val.proposedObligationIds.length !== val.proposedRowCount) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['proposedRowCount'],
+        message: 'proposedObligationIds length must equal proposedRowCount',
+      });
+    }
+  });
+export type BatchProposalRecord = z.infer<typeof BatchProposalRecordSchema>;
+
+export const BatchProposalListSchema = z.object({
+  count: z.number().int().nonnegative(),
+  proposals: z.array(BatchProposalRecordSchema),
+});
+export type BatchProposalList = z.infer<typeof BatchProposalListSchema>;
+
+export class BatchProposalBlockedError extends ApiError {
+  readonly batchRevisionId: BatchRevisionId | null;
+  readonly blockedItems: BlockedPaymentItem[];
+
+  constructor(payload: PaymentBatchBlocked) {
+    super({
+      status: 409,
+      code: 'PAYMENT_BATCH_BLOCKED',
+      message: 'PAYMENT_BATCH_BLOCKED: replacement proposal blocked by live evidence',
+    });
+    this.name = 'BatchProposalBlockedError';
+    this.batchRevisionId = payload.batchRevisionId ?? null;
+    this.blockedItems = payload.blockedItems;
+  }
+}
 
 const BatchSummarySchema = z.object({
   id: z.string(),
@@ -347,17 +438,58 @@ export function fetchSemaforo(
 
 const SEMAFORO_PAGE = 500;
 
-/** Every open invoice, red to green, and the newest `settled` ones: the server lists those last. */
+function compareSettledNewestFirst(a: SemaforoItem, b: SemaforoItem): number {
+  const ta = Date.parse(a.issuedAt);
+  const tb = Date.parse(b.issuedAt);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && tb !== ta) return tb - ta;
+  if (a.issuedAt !== b.issuedAt) return a.issuedAt < b.issuedAt ? 1 : -1;
+  if (a.folio !== b.folio) return a.folio < b.folio ? -1 : 1;
+  return a.obligationId < b.obligationId ? -1 : a.obligationId > b.obligationId ? 1 : 0;
+}
+
+/**
+ * Preserves open-invoice server order and caps settled (`gris`) items to the newest
+ * `settledLimit` by `issuedAt` descending, independent of `readiness.state`.
+ */
+export function selectRecentSettled(
+  items: readonly SemaforoItem[],
+  settledLimit: number,
+): SemaforoItem[] {
+  const open: SemaforoItem[] = [];
+  const settled: SemaforoItem[] = [];
+  for (const item of items) {
+    if (item.readiness.light === 'gris') settled.push(item);
+    else open.push(item);
+  }
+  settled.sort(compareSettledNewestFirst);
+  const cap = Math.max(0, Math.trunc(settledLimit));
+  return [...open, ...settled.slice(0, cap)];
+}
+
+/**
+ * Every open invoice (red to green, server order) and the newest `settled` (`gris`)
+ * invoices by `issuedAt` descending. Since `/api/semaforo` returns `gris` rows newest-first,
+ * pagination stops as soon as all open rows plus `settled` rows are loaded.
+ */
 export async function fetchInvoices(settled: number): Promise<SemaforoResponse> {
+  const cap = Math.max(0, Math.trunc(settled));
   const first = await fetchSemaforo({ limit: SEMAFORO_PAGE });
   const items = [...first.items];
-  const wanted = first.totalFiltered - Math.max(0, first.summary.byLight.gris.count - settled);
-  while (items.length < wanted) {
-    const page = await fetchSemaforo({ limit: SEMAFORO_PAGE, offset: items.length });
+  const seen = new Set(items.map((item) => item.obligationId));
+  const wanted = first.totalFiltered - Math.max(0, first.summary.byLight.gris.count - cap);
+  let offset = items.length;
+  while (items.length < wanted && offset < first.totalFiltered) {
+    const page = await fetchSemaforo({ limit: SEMAFORO_PAGE, offset });
     if (page.items.length === 0) break;
-    items.push(...page.items);
+    for (const item of page.items) {
+      if (!seen.has(item.obligationId)) {
+        seen.add(item.obligationId);
+        items.push(item);
+      }
+    }
+    offset += page.items.length;
   }
-  return { ...first, items: items.slice(0, wanted) };
+  return { ...first, items: selectRecentSettled(items, cap) };
 }
 
 /** Every approved, exportable invoice, across all pages. */
@@ -394,8 +526,80 @@ export function commitUpload(
 
 export const fetchConnections = () => getJson('/api/connections', ConnectionsSchema);
 
-export function previewBatch(obligationIds: string[]): Promise<BatchPreview> {
-  return postJson('/api/payment-batches/preview', { obligationIds }, BatchPreviewSchema);
+export function previewBatch(
+  obligationIds: string[],
+  bankFormat?: string,
+): Promise<BatchPreview> {
+  return postJson(
+    '/api/payment-batches/preview',
+    { obligationIds, ...(bankFormat ? { bankFormat } : {}) },
+    BatchPreviewSchema,
+  );
+}
+
+export function fetchBatchProposals(limit = 50): Promise<BatchProposalList> {
+  const safeLimit = Math.min(Math.max(Math.trunc(limit), 1), 200);
+  return getJson(`/api/payment-batches/proposals?limit=${safeLimit}`, BatchProposalListSchema);
+}
+
+export function fetchBatchProposal(proposalId: string): Promise<BatchProposalRecord> {
+  const validId = z.string().uuid().parse(proposalId);
+  return getJson(
+    `/api/payment-batches/proposals/${encodeURIComponent(validId)}`,
+    BatchProposalRecordSchema,
+  );
+}
+
+export async function approveBatchProposal(input: {
+  proposalId: string;
+  expectedBatchRevisionId: BatchRevisionId;
+  rationale: string;
+}): Promise<BatchProposalRecord> {
+  const proposalId = z.string().uuid().parse(input.proposalId);
+  const expectedBatchRevisionId = BatchRevisionIdSchema.parse(input.expectedBatchRevisionId);
+  const rationale = z.string().trim().min(3).max(1000).parse(input.rationale);
+
+  const res = await postRaw(
+    `/api/payment-batches/proposals/${encodeURIComponent(proposalId)}/approve`,
+    { expectedBatchRevisionId, rationale },
+  );
+
+  if (res.status === 409) {
+    const raw: unknown = await res.clone().json().catch(() => null);
+    if (
+      typeof raw === 'object' &&
+      raw !== null &&
+      'error' in raw &&
+      (raw as { error?: unknown }).error === 'PAYMENT_BATCH_BLOCKED'
+    ) {
+      const parsed = PaymentBatchBlockedSchema.safeParse(raw);
+      if (parsed.success) {
+        throw new BatchProposalBlockedError(parsed.data);
+      }
+      throw new ApiError({
+        status: 409,
+        code: 'MALFORMED_BATCH_RESPONSE',
+        message: 'MALFORMED_BATCH_RESPONSE: incomplete blocked proposal response',
+      });
+    }
+  }
+
+  if (!res.ok) {
+    throw await parseApiError(res, 'Proposal approval failed');
+  }
+
+  const approved = BatchProposalRecordSchema.parse(await res.json());
+  if (
+    approved.status !== 'approved' ||
+    approved.proposedBatchRevisionId !== expectedBatchRevisionId
+  ) {
+    throw new ApiError({
+      status: 409,
+      code: 'STALE_BATCH_REVISION',
+      message: 'STALE_BATCH_REVISION: approved proposal revision does not match confirmed revision',
+    });
+  }
+  return approved;
 }
 
 export const fetchBatches = () => getJson('/api/payment-batches', BatchListSchema);

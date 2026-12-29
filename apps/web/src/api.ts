@@ -198,18 +198,83 @@ export const SignedAuditBundleSchema = z.object({
 });
 export type SignedAuditBundle = z.infer<typeof SignedAuditBundleSchema>;
 
+export const BatchRevisionIdSchema = z.string().regex(/^batch_[0-9a-f]{64}$/);
+export type BatchRevisionId = z.infer<typeof BatchRevisionIdSchema>;
+
+export const EXPORT_RECEIPT_DISCLAIMER_ES =
+  'Comprobante de archivo generado por Cotejo. No acredita un pago ejecutado ni constituye confirmación bancaria; la ejecución y confirmación ocurren en tu banco.';
+
 export const BlockedPaymentItemSchema = z.object({
-  obligationId: z.string(),
-  folio: z.string(),
+  obligationId: z.string().min(1),
+  folio: z.string().min(1),
   reason: z.string().min(1),
 });
 export type BlockedPaymentItem = z.infer<typeof BlockedPaymentItemSchema>;
 
+export const ReplacementBatchProposalSchema = z
+  .object({
+    proposalId: z.string().uuid().optional(),
+    previousBatchRevisionId: BatchRevisionIdSchema,
+    proposedBatchRevisionId: BatchRevisionIdSchema,
+    requestedObligationIds: z.array(z.string().uuid()).min(1),
+    proposedObligationIds: z.array(z.string().uuid()).min(1),
+    excludedObligationIds: z.array(z.string().uuid()).min(1),
+    rowCount: z.number().int().positive(),
+    totalAmountClp: z.number().int().nonnegative(),
+    requiresNewApproval: z.literal(true),
+    status: z.literal('pending_human_review'),
+    reasonSummaryEs: z.string().min(1),
+  })
+  .superRefine((val, ctx) => {
+    if (val.proposedObligationIds.length !== val.rowCount) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['rowCount'],
+        message: 'proposedObligationIds length must equal rowCount',
+      });
+    }
+    if (val.proposedBatchRevisionId === val.previousBatchRevisionId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['proposedBatchRevisionId'],
+        message: 'proposedBatchRevisionId must differ from previousBatchRevisionId',
+      });
+    }
+  });
+export type ReplacementBatchProposal = z.infer<typeof ReplacementBatchProposalSchema>;
+
 export const PaymentBatchBlockedSchema = z.object({
   error: z.literal('PAYMENT_BATCH_BLOCKED'),
+  batchRevisionId: BatchRevisionIdSchema.nullable().optional(),
+  evaluatedAt: z.string().datetime({ offset: true }).optional(),
   blockedItems: z.array(BlockedPaymentItemSchema).min(1),
+  proposedRevision: ReplacementBatchProposalSchema.nullable().optional(),
 });
 export type PaymentBatchBlocked = z.infer<typeof PaymentBatchBlockedSchema>;
+
+export const BatchRequiresNewApprovalSchema = z.object({
+  error: z.literal('BATCH_REVISION_REQUIRES_NEW_APPROVAL'),
+  message: z.string().optional(),
+  proposalId: z.string().uuid(),
+  proposedBatchRevisionId: BatchRevisionIdSchema,
+  rowCount: z.number().int().positive(),
+  totalAmountClp: z.number().int().nonnegative(),
+});
+export type BatchRequiresNewApproval = z.infer<typeof BatchRequiresNewApprovalSchema>;
+
+export const StaleBatchRevisionSchema = z.object({
+  error: z.literal('STALE_BATCH_REVISION'),
+  expectedBatchRevisionId: BatchRevisionIdSchema,
+  liveBatchRevisionId: BatchRevisionIdSchema,
+});
+export type StaleBatchRevision = z.infer<typeof StaleBatchRevisionSchema>;
+
+export interface PaymentBatchExportOptions {
+  idempotencyKey?: string;
+  expectedBatchRevisionId?: BatchRevisionId;
+  allowReexport?: boolean;
+  bankFormat?: string;
+}
 
 export type PaymentBatchExportOutcome =
   | {
@@ -218,11 +283,38 @@ export type PaymentBatchExportOutcome =
       filename: string;
       exportedCount: number;
       totalAmountClp: number;
+      batchId: string | null;
+      batchRevisionId: BatchRevisionId | null;
+      csvSha256: string | null;
+      replayed: boolean;
+      receiptId: string | null;
+      receiptSha256: string | null;
+      receiptKind: 'export_file_generated';
+      bankConfirmation: 'not_confirmed_by_bank';
+      disclaimerEs: string;
     }
   | {
       ok: false;
       error: 'PAYMENT_BATCH_BLOCKED';
+      batchRevisionId: BatchRevisionId | null;
+      evaluatedAt: string | null;
       blockedItems: BlockedPaymentItem[];
+      proposedRevision: ReplacementBatchProposal | null;
+    }
+  | {
+      ok: false;
+      error: 'BATCH_REVISION_REQUIRES_NEW_APPROVAL';
+      proposalId: string;
+      proposedBatchRevisionId: BatchRevisionId;
+      rowCount: number;
+      totalAmountClp: number;
+      message: string | null;
+    }
+  | {
+      ok: false;
+      error: 'STALE_BATCH_REVISION';
+      expectedBatchRevisionId: BatchRevisionId;
+      liveBatchRevisionId: BatchRevisionId;
     };
 
 export type BlockedReasonCategory =
@@ -379,6 +471,11 @@ export function getActiveEntityGuardHeaders(): Record<string, string> {
     'x-cotejo-expected-entity': `${activeExpectedScope.tenantId}:${activeExpectedScope.legalEntityId}`,
     ...(activeExpectedScope.rut ? { 'x-cotejo-expected-rut': activeExpectedScope.rut } : {}),
   };
+}
+
+export function getActiveEntityGuardScopeKey(): string | null {
+  if (!activeExpectedScope) return null;
+  return `${activeExpectedScope.tenantId}:${activeExpectedScope.legalEntityId}:${activeExpectedScope.rut ?? ''}`;
 }
 
 export interface MatchedPolicySuggestion {
@@ -706,20 +803,109 @@ export async function fetchSignedAuditBundle(
   return SignedAuditBundleSchema.parse(await res.json());
 }
 
+function parseNonNegativeHeaderInt(raw: string | null): number | null {
+  if (raw === null || !/^\d+$/.test(raw.trim())) return null;
+  const parsed = Number(raw.trim());
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function parseSafeExportFilename(contentDisposition: string | null): string {
+  if (!contentDisposition) return 'cotejo-nomina-pagos.csv';
+  const match = /filename="(cotejo-nomina-[a-zA-Z0-9_-]+\.csv)"/.exec(contentDisposition);
+  return match?.[1] ?? 'cotejo-nomina-pagos.csv';
+}
+
 export async function exportPaymentBatch(
   obligationIds: string[],
-  idempotencyKey?: string,
+  optionsOrKey?: string | PaymentBatchExportOptions,
 ): Promise<PaymentBatchExportOutcome> {
+  const options: PaymentBatchExportOptions =
+    typeof optionsOrKey === 'string' ? { idempotencyKey: optionsOrKey } : (optionsOrKey ?? {});
+  const idempotencyKey = options.idempotencyKey?.trim();
+  const expectedBatchRevisionId =
+    options.expectedBatchRevisionId !== undefined
+      ? BatchRevisionIdSchema.parse(options.expectedBatchRevisionId)
+      : undefined;
+
   const res = await fetch(
     '/api/export/payment-batch',
-    domainPostInit({ obligationIds, ...(idempotencyKey ? { idempotencyKey } : {}) }),
+    domainPostInit({
+      obligationIds,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(expectedBatchRevisionId ? { expectedBatchRevisionId } : {}),
+      ...(options.allowReexport !== undefined ? { allowReexport: options.allowReexport } : {}),
+      ...(options.bankFormat ? { bankFormat: options.bankFormat } : {}),
+    }),
   );
 
   if (res.status === 409) {
-    // Other 409s (already exported, idempotency conflict) fall through to the error below.
-    const blocked = PaymentBatchBlockedSchema.safeParse(await res.clone().json().catch(() => null));
-    if (blocked.success) {
-      return { ok: false, error: blocked.data.error, blockedItems: blocked.data.blockedItems };
+    const raw: unknown = await res.clone().json().catch(() => null);
+    const errorCode =
+      typeof raw === 'object' && raw !== null && 'error' in raw
+        ? (raw as { error?: unknown }).error
+        : undefined;
+    const reasonCode =
+      typeof raw === 'object' && raw !== null && 'reason' in raw
+        ? (raw as { reason?: unknown }).reason
+        : undefined;
+
+    if (
+      errorCode === 'PAYMENT_BATCH_BLOCKED' &&
+      reasonCode !== 'PAYMENT_BATCH_SUPERSEDED_RECONCILIATION_REQUIRED'
+    ) {
+      const blocked = PaymentBatchBlockedSchema.safeParse(raw);
+      if (!blocked.success) {
+        throw new ApiError({
+          status: 409,
+          code: 'MALFORMED_BATCH_RESPONSE',
+          message: 'MALFORMED_BATCH_RESPONSE: incomplete or invalid blocked batch payload',
+        });
+      }
+      return {
+        ok: false,
+        error: blocked.data.error,
+        batchRevisionId: blocked.data.batchRevisionId ?? null,
+        evaluatedAt: blocked.data.evaluatedAt ?? null,
+        blockedItems: blocked.data.blockedItems,
+        proposedRevision: blocked.data.proposedRevision ?? null,
+      };
+    }
+
+    if (errorCode === 'BATCH_REVISION_REQUIRES_NEW_APPROVAL') {
+      const reqApproval = BatchRequiresNewApprovalSchema.safeParse(raw);
+      if (!reqApproval.success) {
+        throw new ApiError({
+          status: 409,
+          code: 'MALFORMED_BATCH_RESPONSE',
+          message: 'MALFORMED_BATCH_RESPONSE: incomplete replacement approval requirement payload',
+        });
+      }
+      return {
+        ok: false,
+        error: reqApproval.data.error,
+        proposalId: reqApproval.data.proposalId,
+        proposedBatchRevisionId: reqApproval.data.proposedBatchRevisionId,
+        rowCount: reqApproval.data.rowCount,
+        totalAmountClp: reqApproval.data.totalAmountClp,
+        message: reqApproval.data.message ?? null,
+      };
+    }
+
+    if (errorCode === 'STALE_BATCH_REVISION') {
+      const stale = StaleBatchRevisionSchema.safeParse(raw);
+      if (!stale.success) {
+        throw new ApiError({
+          status: 409,
+          code: 'MALFORMED_BATCH_RESPONSE',
+          message: 'MALFORMED_BATCH_RESPONSE: incomplete stale batch revision payload',
+        });
+      }
+      return {
+        ok: false,
+        error: stale.data.error,
+        expectedBatchRevisionId: stale.data.expectedBatchRevisionId,
+        liveBatchRevisionId: stale.data.liveBatchRevisionId,
+      };
     }
   }
 
@@ -727,16 +913,113 @@ export async function exportPaymentBatch(
     throw await parseApiError(res, 'Payment batch export failed');
   }
 
+  const contentType = res.headers.get('content-type');
+  if (contentType && !contentType.toLowerCase().includes('text/csv')) {
+    throw new ApiError({
+      status: res.status,
+      code: 'MALFORMED_BATCH_RESPONSE',
+      message: 'MALFORMED_BATCH_RESPONSE: unexpected content-type for CSV export',
+    });
+  }
+
   const csv = await res.text();
-  const exportedCount = Number(res.headers.get('x-cotejo-exported-count') ?? obligationIds.length);
-  const totalAmountClp = Number(res.headers.get('x-cotejo-total-clp') ?? 0);
+  if (csv.trim().length === 0) {
+    throw new ApiError({
+      status: res.status,
+      code: 'MALFORMED_BATCH_RESPONSE',
+      message: 'MALFORMED_BATCH_RESPONSE: empty CSV payload',
+    });
+  }
+
+  const rawCount = res.headers.get('x-cotejo-exported-count');
+  const rawTotal = res.headers.get('x-cotejo-total-clp');
+  const parsedCount = parseNonNegativeHeaderInt(rawCount);
+  const parsedTotal = parseNonNegativeHeaderInt(rawTotal);
+
+  if ((rawCount !== null && (parsedCount === null || parsedCount === 0)) || (expectedBatchRevisionId && parsedCount === null)) {
+    throw new ApiError({
+      status: res.status,
+      code: 'MALFORMED_BATCH_RESPONSE',
+      message: 'MALFORMED_BATCH_RESPONSE: invalid x-cotejo-exported-count header',
+    });
+  }
+  if (expectedBatchRevisionId !== undefined && parsedCount !== obligationIds.length) {
+    throw new ApiError({
+      status: 409,
+      code: 'MALFORMED_BATCH_RESPONSE',
+      message: `MALFORMED_BATCH_RESPONSE: exported count ${parsedCount} does not match confirmed ${obligationIds.length}`,
+    });
+  }
+  if ((rawTotal !== null && parsedTotal === null) || (expectedBatchRevisionId && parsedTotal === null)) {
+    throw new ApiError({
+      status: res.status,
+      code: 'MALFORMED_BATCH_RESPONSE',
+      message: 'MALFORMED_BATCH_RESPONSE: invalid x-cotejo-total-clp header',
+    });
+  }
+
+  const rawReceiptKind = res.headers.get('x-cotejo-receipt-kind');
+  if (rawReceiptKind !== null && rawReceiptKind !== 'export_file_generated') {
+    throw new ApiError({
+      status: res.status,
+      code: 'MALFORMED_BATCH_RESPONSE',
+      message: 'MALFORMED_BATCH_RESPONSE: invalid x-cotejo-receipt-kind header',
+    });
+  }
+  const rawBankConf = res.headers.get('x-cotejo-bank-confirmation');
+  if (rawBankConf !== null && rawBankConf !== 'not_confirmed_by_bank') {
+    throw new ApiError({
+      status: res.status,
+      code: 'MALFORMED_BATCH_RESPONSE',
+      message: 'MALFORMED_BATCH_RESPONSE: invalid x-cotejo-bank-confirmation header',
+    });
+  }
+
+  const rawRevisionId = res.headers.get('x-cotejo-batch-revision-id');
+  let batchRevisionId: BatchRevisionId | null = null;
+  if (rawRevisionId !== null) {
+    const parsedRev = BatchRevisionIdSchema.safeParse(rawRevisionId);
+    if (!parsedRev.success) {
+      throw new ApiError({
+        status: res.status,
+        code: 'MALFORMED_BATCH_RESPONSE',
+        message: 'MALFORMED_BATCH_RESPONSE: invalid x-cotejo-batch-revision-id header',
+      });
+    }
+    batchRevisionId = parsedRev.data;
+  }
+  if (expectedBatchRevisionId !== undefined) {
+    if (batchRevisionId === null) {
+      throw new ApiError({
+        status: res.status,
+        code: 'MALFORMED_BATCH_RESPONSE',
+        message: 'MALFORMED_BATCH_RESPONSE: missing x-cotejo-batch-revision-id header',
+      });
+    }
+    if (batchRevisionId !== expectedBatchRevisionId) {
+      throw new ApiError({
+        status: 409,
+        code: 'BATCH_REVISION_MISMATCH',
+        message: `BATCH_REVISION_MISMATCH: expected ${expectedBatchRevisionId}, got ${batchRevisionId}`,
+      });
+    }
+  }
 
   return {
     ok: true,
     csv,
-    filename: 'cotejo-nomina-pagos.csv',
-    exportedCount: Number.isFinite(exportedCount) ? exportedCount : obligationIds.length,
-    totalAmountClp: Number.isFinite(totalAmountClp) ? totalAmountClp : 0,
+    filename: parseSafeExportFilename(res.headers.get('content-disposition')),
+    exportedCount: parsedCount ?? obligationIds.length,
+    totalAmountClp: parsedTotal ?? 0,
+    batchId: res.headers.get('x-cotejo-batch-id'),
+    batchRevisionId,
+    csvSha256: res.headers.get('x-cotejo-batch-sha256'),
+    replayed: res.headers.get('x-cotejo-batch-replayed') === 'true',
+    receiptId: res.headers.get('x-cotejo-receipt-id'),
+    receiptSha256: res.headers.get('x-cotejo-receipt-sha256'),
+    receiptKind: 'export_file_generated',
+    bankConfirmation: 'not_confirmed_by_bank',
+    disclaimerEs: EXPORT_RECEIPT_DISCLAIMER_ES,
   };
 }
 

@@ -410,7 +410,9 @@ describe('PaymentBatchBlockedSchema & exportPaymentBatch', () => {
     expect(blockedOutcome.ok).toBe(false);
     if (!blockedOutcome.ok) {
       expect(blockedOutcome.error).toBe('PAYMENT_BATCH_BLOCKED');
-      expect(blockedOutcome.blockedItems[0]?.folio).toBe('8820');
+      if (blockedOutcome.error === 'PAYMENT_BATCH_BLOCKED') {
+        expect(blockedOutcome.blockedItems[0]?.folio).toBe('8820');
+      }
     }
 
     const csvText =

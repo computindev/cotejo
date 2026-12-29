@@ -10,6 +10,85 @@ permissions:
   contents: read
 
 jobs:
+  merge-policy-classify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Classify PR Risk Against Trusted Base Policy
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            node --input-type=module -e '
+              import { loadMergePolicy } from "./scripts/classify-pr-risk.mjs";
+              const p = loadMergePolicy();
+              console.log(JSON.stringify({ event: process.env.EVENT_NAME, schemaVersion: p.schemaVersion, mode: p.mode, autoMergeEnabled: p.autoMergeEnabled }, null, 2));
+            '
+            exit 0
+          fi
+
+          if ! [[ "${BASE_SHA}" =~ ^[0-9a-f]{40}$ && "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: Invalid BASE_SHA or HEAD_SHA" >&2
+            exit 1
+          fi
+
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || ! git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "${BASE_SHA}" "${HEAD_SHA}"
+          fi
+
+          TRUSTED_DIR="${RUNNER_TEMP}/trusted-base"
+          REPORT_FILE="${RUNNER_TEMP}/merge-policy-report.json"
+          cleanup() {
+            git worktree remove --force "${TRUSTED_DIR}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          # Execute the classifier and policy strictly from BASE_SHA so a PR cannot alter its own risk tier.
+          git worktree add --detach "${TRUSTED_DIR}" "${BASE_SHA}"
+          node "${TRUSTED_DIR}/scripts/classify-pr-risk.mjs" --base "${BASE_SHA}" --head "${HEAD_SHA}" > "${REPORT_FILE}"
+          cat "${REPORT_FILE}"
+
+          REPORT_FILE="${REPORT_FILE}" BASE_SHA="${BASE_SHA}" node --input-type=module -e '
+            import fs from "node:fs";
+            const report = JSON.parse(fs.readFileSync(process.env.REPORT_FILE, "utf8"));
+            if (report.schemaVersion !== "cotejo.merge_policy.v1") {
+              throw new Error(`Unexpected schemaVersion: ${report.schemaVersion}`);
+            }
+            if (!["low", "medium", "high"].includes(report.tier)) {
+              throw new Error(`Unexpected tier: ${report.tier}`);
+            }
+            const expectedPrefix = `${process.env.BASE_SHA}:.github/merge-policy.json`;
+            if (report.policySource !== expectedPrefix) {
+              throw new Error(`Unexpected policySource: ${report.policySource} (expected ${expectedPrefix})`);
+            }
+            if (report.mode === "shadow" && report.autoMergeEligible !== false) {
+              throw new Error("Shadow mode must never mark autoMergeEligible=true");
+            }
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              const lines = [
+                "### Merge Policy Classification (Trusted Base)",
+                "",
+                `- **Tier:** \`${report.tier}\``,
+                `- **Policy mode:** \`${report.mode}\``,
+                `- **Auto-merge eligible:** \`${report.autoMergeEligible}\``,
+                `- **Policy source:** \`${report.policySource}\``,
+                `- **Files classified:** \`${report.fileClassifications.length}\``,
+                "",
+              ];
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n"));
+            }
+          '
+
   static-and-unit:
     runs-on: ubuntu-latest
     steps:
@@ -277,6 +356,7 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     needs:
+      - merge-policy-classify
       - static-and-unit
       - offline-verifiers
       - db-and-integration
@@ -286,6 +366,7 @@ jobs:
     steps:
       - name: Check all upstream CI jobs succeeded
         env:
+          MERGE_POLICY_CLASSIFY: ${{ needs.merge-policy-classify.result }}
           STATIC_AND_UNIT: ${{ needs.static-and-unit.result }}
           OFFLINE_VERIFIERS: ${{ needs.offline-verifiers.result }}
           DB_AND_INTEGRATION: ${{ needs.db-and-integration.result }}
@@ -294,6 +375,7 @@ jobs:
         run: |
           failed=0
           for pair in \
+            "merge-policy-classify:${MERGE_POLICY_CLASSIFY}" \
             "static-and-unit:${STATIC_AND_UNIT}" \
             "offline-verifiers:${OFFLINE_VERIFIERS}" \
             "db-and-integration:${DB_AND_INTEGRATION}" \

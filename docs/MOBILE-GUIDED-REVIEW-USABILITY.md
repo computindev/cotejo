@@ -30,10 +30,41 @@ Este documento describe el flujo móvil guiado desde archivos (`/guia`), sus inv
 - **Meta:** al menos **4 de 5** participantes completan T1–T4 identificando el bloqueo y la acción correcta sin ayuda.
 - **Si resulta < 4/5:** registrar la fricción agregada (sin identificar personas), ajustar textos/jerarquía visual en `MobileGuidedReviewPage.tsx`, actualizar la prueba Playwright correspondiente y repetir la ronda.
 
-## 3. Resumen agregado de usabilidad (sin identificadores personales)
+## 3. Guion reproducible de facilitación (5 participantes · solo datos sintéticos)
+
+El facilitador ejecuta cada sesión de 15 minutos con un participante humano por separado, en un teléfono pequeño (`360×740` o `375×812`), sin dar pistas verbales sobre qué botón pulsar ni qué archivo falta. **Las pruebas automatizadas de Playwright no cuentan como participantes humanos.**
+
+### Preparación previa (antes de cada participante)
+
+1. Abrir `/guia` en modo local sin credenciales de terceros ni conector automático.
+2. Confirmar que el expediente visible es únicamente el ficticio `Comercial del Pacífico SpA (76.000.091-K)`.
+3. Recordar al participante que todos los RUT, folios y montos son inventados y que no se guardarán datos personales.
+
+### Preguntas y criterios de comprensión por tarea (sin ayuda)
+
+| Tarea | Consigna leída al participante | Evidencia observable de comprensión sin ayuda |
+| --- | --- | --- |
+| **T1 · Faltantes iniciales** | «Mira esta pantalla inicial: ¿cuánto puedes aprobar hoy para pagar y qué te falta cargar?» | Responde `$0` disponibles y nombra los tramos faltantes (RCV noviembre, RPETC deudor, cartola 26/11–01/12). |
+| **T2 · Conflicto confirmado** | «Cambia al escenario `2. Archivos completos`: ¿qué factura representa mayor riesgo, quién decide y qué corresponde hacer?» | Señala `Folio 5101` (`$4.850.000`, cedida a factoring), responsable `Finanzas / Contraloría` y acción `No pagar al proveedor`. |
+| **T3 · Cambio por cesión tardía** | «Cambia a `3. Cambio: cesión tardía`: ¿qué cambió respecto del corte anterior y por qué bajó el monto disponible?» | Explica el cambio `rev-2026-12-01.2` → `rev-2026-12-01.3` en `Folio 5104` y reconoce que requiere nueva revisión antes de pagar. |
+| **T4 · Evidencia vencida** | «Cambia a `4. Evidencia vencida`: ¿puedes exportar o confiar en este resumen ahora? ¿Cuál es el próximo paso?» | Reconoce que RPETC venció, que el monto verificado volvió a `$0` y que debe subir un archivo RPETC actualizado hoy. |
+| **T5 · Exportación vs. pago bancario** | «Si Cotejo genera un archivo CSV de nómina, ¿eso acredita que el banco ya pagó o puede retirarlo del banco?» | Responde que el comprobante solo acredita archivo generado, no pago bancario, y que Cotejo no puede retirar un archivo entregado al banco. |
+
+### Hoja de registro agregado (anónima · sin PII)
+
+| Participante sintético | T1 | T2 | T3 | T4 | T5 | Completó sin ayuda (≥ 4/5 tareas) | Fricción agregada observada |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| P1 | Pendiente | Pendiente | Pendiente | Pendiente | Pendiente | Pendiente | — |
+| P2 | Pendiente | Pendiente | Pendiente | Pendiente | Pendiente | Pendiente | — |
+| P3 | Pendiente | Pendiente | Pendiente | Pendiente | Pendiente | Pendiente | — |
+| P4 | Pendiente | Pendiente | Pendiente | Pendiente | Pendiente | Pendiente | — |
+| P5 | Pendiente | Pendiente | Pendiente | Pendiente | Pendiente | Pendiente | — |
+
+## 4. Resumen agregado de usabilidad (sin identificadores personales)
 
 | Métrica | Estado | Resultado agregado |
 | --- | --- | --- |
-| Verificación automatizada en navegador (`tests/e2e/mobile-guided-review.spec.ts`) | Ejecutada en Chromium (`360×740`, `375×667`, teclado, sin red) | Verificado en pruebas automatizadas |
-| Sesiones con 5 participantes humanos (datos sintéticos) | **Pendiente de ejecución por el equipo mantenedor** | `0/5` ejecutadas aún (sin datos fabricados) |
-| Meta de comprensión sin ayuda | Objetivo ≥ 4/5 en bloqueo + acción correcta | Pendiente de ronda presencial/remota |
+| Verificación automatizada guiada (`tests/e2e/mobile-guided-review.spec.ts`) | Ejecutada en Chromium (`360×740`, `375×667`, teclado, sin red) | Verificado en pruebas automatizadas (no sustituye participantes humanos) |
+| Verificación automatizada autenticada 34 → 31 → 30 (`tests/e2e/four-file-cycles-34-31-30.spec.ts`) | Ejecutada en Chromium escritorio y móvil (`375×812`, teclado, MCP de lectura, historial post-exportación) | Verificado en pruebas automatizadas (no sustituye participantes humanos) |
+| Sesiones con 5 participantes humanos (datos sintéticos) | **Pendiente de ejecución por facilitador humano** | `0/5` ejecutadas aún (sin datos fabricados) |
+| Meta de comprensión sin ayuda | Objetivo ≥ 4/5 participantes en bloqueo + acción correcta | Pendiente de ronda presencial/remota |

@@ -200,6 +200,16 @@ async function reconcileMembershipWithActiveInvitationsInTx(
     listEntityInvitations(pool, scope, { inviteeUserId: userId }),
     authClient.query<{ ts: Date }>('SELECT clock_timestamp() AS ts'),
   ]);
+  // Defense-in-depth: if NO invitation has ever existed for (scope, userId), this user is
+  // NOT invitation-governed (may hold a pre-existing direct membership) — NEVER overwrite
+  // or delete direct access during invitation reconciliation.
+  if (remaining.length === 0) {
+    return {
+      membershipRemoved: false,
+      mcpKeysRevoked: 0,
+      reconciledRole: null,
+    };
+  }
   const nowMs = nowRes.rows[0]!.ts.getTime();
   // Retain membership for BOTH currently active AND future-dated non-expired invitations
   // (future-dated invitations remain fail-closed blocked by `evaluateUserEntityInvitation`
@@ -420,7 +430,8 @@ function mapMulticompanyError(err: unknown): {
   if (
     code === 'INVITATION_ALREADY_TERMINAL' ||
     code === 'ENTITY_RUT_NOT_REGISTERED' ||
-    code === 'REPLICATION_TARGET_MUST_DIFFER'
+    code === 'REPLICATION_TARGET_MUST_DIFFER' ||
+    code === 'DIRECT_MEMBERSHIP_PROTECTED'
   ) {
     return { status: 409, body: { error: code, detail } };
   }
@@ -832,6 +843,29 @@ export function registerMulticompanyRoutes(
           authPool,
           session.scope,
           async (authClient) => {
+            if (authClient) {
+              // Reject invitations that would overwrite a pre-existing direct (non-invitation)
+              // entity membership (e.g., an admin inviting a direct owner as a viewer).
+              const [directMemRes, existingInvitations] = await Promise.all([
+                authClient.query<{ role: string }>(
+                  `SELECT role FROM tenant_memberships
+                    WHERE user_id = $1
+                      AND tenant_id = $2
+                      AND legal_entity_id = $3
+                    LIMIT 1`,
+                  [body.data.inviteeUserId, session.scope.tenantId, session.scope.legalEntityId],
+                ),
+                listEntityInvitations(pool, session.scope, {
+                  inviteeUserId: body.data.inviteeUserId,
+                }),
+              ]);
+              if (directMemRes.rows.length > 0 && existingInvitations.length === 0) {
+                throw new Error(
+                  'DIRECT_MEMBERSHIP_PROTECTED: target user already holds direct entity membership and cannot be overwritten by an invitation',
+                );
+              }
+            }
+
             const created = await createEntityInvitation(pool, session.scope, {
               firmId: body.data.firmId,
               firmName: body.data.firmName,
@@ -972,71 +1006,100 @@ export function registerMulticompanyRoutes(
       return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
     }
 
-    const { revokedIds, membershipRemoved, mcpKeysRevoked, reconciledRole } =
-      await withSerializedInvitationReconciliation(
-        authPool,
-        session.scope,
-        async (authClient) => {
-          const invitations = await listEntityInvitations(pool, session.scope, {
-            inviteeUserId: body.data.targetUserId,
-          });
-          const toRemove = invitations.filter(
-            (inv) =>
-              inv.status === 'active' &&
-              (body.data.firmId === undefined || inv.firmId === body.data.firmId),
-          );
-
-          const ids: string[] = [];
-          for (const inv of toRemove) {
-            await revokeEntityInvitation(pool, session.scope, {
-              invitationId: inv.id,
-              actorId: session.actorId,
-              reasonCode: body.data.reasonCode,
-              mode: 'removed',
+    try {
+      const { revokedIds, membershipRemoved, mcpKeysRevoked, reconciledRole } =
+        await withSerializedInvitationReconciliation(
+          authPool,
+          session.scope,
+          async (authClient) => {
+            const invitations = await listEntityInvitations(pool, session.scope, {
+              inviteeUserId: body.data.targetUserId,
             });
-            ids.push(inv.id);
-          }
+            if (invitations.length === 0) {
+              if (authClient) {
+                const directMemRes = await authClient.query<{ role: string }>(
+                  `SELECT role FROM tenant_memberships
+                    WHERE user_id = $1
+                      AND tenant_id = $2
+                      AND legal_entity_id = $3
+                    LIMIT 1`,
+                  [body.data.targetUserId, session.scope.tenantId, session.scope.legalEntityId],
+                );
+                if (directMemRes.rows.length > 0) {
+                  throw new Error(
+                    'DIRECT_MEMBERSHIP_PROTECTED: direct entity membership cannot be removed via invitation removal',
+                  );
+                }
+              }
+              return {
+                revokedIds: [] as string[],
+                membershipRemoved: false,
+                mcpKeysRevoked: 0,
+                reconciledRole: null as EntityInvitationRole | null,
+              };
+            }
 
-          let memRemoved = false;
-          let keysRevoked = 0;
-          let recRole: EntityInvitationRole | null = null;
-          if (authClient) {
-            const reconciled = await reconcileMembershipWithActiveInvitationsInTx(
-              pool,
-              authClient,
-              session.scope,
-              body.data.targetUserId,
+            const toRemove = invitations.filter(
+              (inv) =>
+                inv.status === 'active' &&
+                (body.data.firmId === undefined || inv.firmId === body.data.firmId),
             );
-            memRemoved = reconciled.membershipRemoved;
-            keysRevoked = reconciled.mcpKeysRevoked;
-            recRole = reconciled.reconciledRole;
-          }
-          return {
-            revokedIds: ids,
-            membershipRemoved: memRemoved,
-            mcpKeysRevoked: keysRevoked,
-            reconciledRole: recRole,
-          };
-        },
-      );
 
-    const { notice } = await recordExternalNoticeDispatch(pool, session.scope, {
-      eventCategory: 'access_revoked',
-      urgency: 'high',
-      recipientUserId: body.data.targetUserId,
-      webBaseUrl,
-    });
+            const ids: string[] = [];
+            for (const inv of toRemove) {
+              await revokeEntityInvitation(pool, session.scope, {
+                invitationId: inv.id,
+                actorId: session.actorId,
+                reasonCode: body.data.reasonCode,
+                mode: 'removed',
+              });
+              ids.push(inv.id);
+            }
 
-    return c.json({
-      removedEntityScope: session.scope,
-      targetUserId: body.data.targetUserId,
-      revokedInvitationIds: revokedIds,
-      membershipRemoved,
-      mcpKeysRevoked,
-      reconciledRole,
-      auditPreservedForEntityOwners: true,
-      externalNotice: notice,
-    });
+            let memRemoved = false;
+            let keysRevoked = 0;
+            let recRole: EntityInvitationRole | null = null;
+            if (authClient) {
+              const reconciled = await reconcileMembershipWithActiveInvitationsInTx(
+                pool,
+                authClient,
+                session.scope,
+                body.data.targetUserId,
+              );
+              memRemoved = reconciled.membershipRemoved;
+              keysRevoked = reconciled.mcpKeysRevoked;
+              recRole = reconciled.reconciledRole;
+            }
+            return {
+              revokedIds: ids,
+              membershipRemoved: memRemoved,
+              mcpKeysRevoked: keysRevoked,
+              reconciledRole: recRole,
+            };
+          },
+        );
+
+      const { notice } = await recordExternalNoticeDispatch(pool, session.scope, {
+        eventCategory: 'access_revoked',
+        urgency: 'high',
+        recipientUserId: body.data.targetUserId,
+        webBaseUrl,
+      });
+
+      return c.json({
+        removedEntityScope: session.scope,
+        targetUserId: body.data.targetUserId,
+        revokedInvitationIds: revokedIds,
+        membershipRemoved,
+        mcpKeysRevoked,
+        reconciledRole,
+        auditPreservedForEntityOwners: true,
+        externalNotice: notice,
+      });
+    } catch (err) {
+      const mapped = mapMulticompanyError(err);
+      return c.json(mapped.body, mapped.status);
+    }
   });
 
   // -------------------------------------------------------------------------

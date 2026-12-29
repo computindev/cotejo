@@ -1533,5 +1533,65 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     );
     expect(roReplicate.status).toBe(403);
     expect(roReplicate.json.error).toBe('FORBIDDEN_TARGET_ENTITY_SCOPE');
+
+    // (G) Direct memberships are protected from being downgraded or deleted by invitation APIs (Codex P1):
+    // An invited `admin` on Entity 1 CANNOT invite the existing direct `owner1` as a `viewer`
+    // and CANNOT remove `owner1`'s direct membership via `/api/multicompany/entities/remove`!
+    expect((await owner1.agent.req('POST', '/api/session/active-entity', scope1)).status).toBe(200);
+    const invitedAdmin = await signUpAndSignIn(
+      `invited-admin-${suffix}@norte.test`,
+      'Admin Invitado',
+    );
+    expect(
+      (
+        await owner1.agent.req('POST', '/api/multicompany/invitations', {
+          firmId: 'firm-invited-admin',
+          firmName: 'Estudio Admin Invitado',
+          inviteeUserId: invitedAdmin.userId,
+          inviteeEmail: `invited-admin-${suffix}@norte.test`,
+          role: 'admin',
+          capabilities: ['read', 'approve'],
+          validFrom,
+          validUntil,
+        })
+      ).status,
+    ).toBe(201);
+
+    const downgradeDirectOwner = await invitedAdmin.agent.req(
+      'POST',
+      '/api/multicompany/invitations',
+      {
+        firmId: 'firm-hijack',
+        firmName: 'Estudio Hijack',
+        inviteeUserId: owner1Id,
+        inviteeEmail: owner1Email,
+        role: 'viewer',
+        capabilities: ['read'],
+        validFrom,
+        validUntil,
+      },
+    );
+    expect(downgradeDirectOwner.status).toBe(409);
+    expect(downgradeDirectOwner.json.error).toBe('DIRECT_MEMBERSHIP_PROTECTED');
+
+    const removeDirectOwner = await invitedAdmin.agent.req(
+      'POST',
+      '/api/multicompany/entities/remove',
+      {
+        targetUserId: owner1Id,
+        reasonCode: 'ATTEMPT_REMOVE_DIRECT_OWNER',
+      },
+    );
+    expect(removeDirectOwner.status).toBe(409);
+    expect(removeDirectOwner.json.error).toBe('DIRECT_MEMBERSHIP_PROTECTED');
+
+    // Direct owner1 still retains full direct owner authority with zero invitations overwriting it!
+    const owner1StillOwner = await owner1.agent.req('GET', '/api/multicompany/invitations');
+    expect(owner1StillOwner.status).toBe(200);
+    expect(
+      (owner1StillOwner.json.invitations as Array<{ inviteeUserId: string }>).some(
+        (inv) => inv.inviteeUserId === owner1Id,
+      ),
+    ).toBe(false);
   });
 });

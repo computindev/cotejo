@@ -117,6 +117,8 @@ const LEDGER_TABLES = {
 const TENANT_CHECK =
   '((tenant_id = app_current_tenant_id()) AND (legal_entity_id = app_current_legal_entity_id())';
 
+const SOURCE_SNAPSHOTS_CURRENCY_CHECK = "CHECK ((currency ~ '^[A-Z]{2,5}$'::text))";
+
 /** Fails closed: `IF NOT EXISTS` keeps whatever was already there, even a policy open to everyone. */
 async function assertLedgerSafeguards(client, filename) {
   const tables = LEDGER_TABLES[filename];
@@ -127,7 +129,10 @@ async function assertLedgerSafeguards(client, filename) {
       `SELECT 1 FROM pg_constraint
         WHERE conrelid = 'public.source_snapshots'::regclass
           AND conname = 'source_snapshots_currency_check'
-          AND convalidated`,
+          AND contype = 'c'
+          AND convalidated
+          AND pg_get_constraintdef(oid) = $1`,
+      [SOURCE_SNAPSHOTS_CURRENCY_CHECK],
     );
     if (checks.length === 0) {
       throw new Error(

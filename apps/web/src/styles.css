@@ -3609,3 +3609,81 @@ button.doc {
   border: 1px dashed var(--border-strong);
   word-break: break-word;
 }
+
+/* Batch revision review & replacement proposal confirmation (#74) */
+.batch-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+
+.batch-meta-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.batch-revision-code {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  color: var(--text-primary);
+}
+
+.batch-blocked-stack {
+  display: grid;
+  gap: 12px;
+}
+
+.batch-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 10px;
+  margin: 12px 0;
+}
+
+.batch-diff-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.batch-diff-delta {
+  border-color: var(--danger-border);
+}
+
+.batch-blocked-causes {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.batch-next-step {
+  margin: 10px 0 0;
+}
+
+.batch-proposal-box {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+}
+
+.batch-receipt-meta {
+  display: grid;
+  gap: 4px;
+  margin: 8px 0;
+  font-size: 13px;
+}

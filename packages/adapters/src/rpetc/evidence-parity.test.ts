@@ -383,6 +383,49 @@ describe('Criterion 1: Pre-normalization metadata, limits, format & classificati
     expect(truncLines.classification).toBe('incomplete');
     expect(truncLines.reasons).toContain('LINE_COUNT_MISMATCH_TRUNCATED');
 
+    // Declared recordCount mismatch
+    const truncRecords = validateAndNormalizeRpetcDownload({
+      metadata: {
+        segmentId: 'seg-tr',
+        legalEntityId: 'entity-01',
+        expectedDebtorRut: DEBTOR_RUT,
+        channel: 'portal_file',
+        declaredFormat: 'portal_txt',
+        fileName: txt.fileName,
+        sourceRef: 'portal:tr',
+        declaredRecordCount: 5,
+        reportCutoffAt: facts.reportCutoffAt,
+        downloadedAt: facts.downloadedAt,
+        ingestedAt: facts.ingestedAt,
+      },
+      payload: txt.payload,
+    });
+    expect(truncRecords.classification).toBe('incomplete');
+    expect(truncRecords.reasons).toContain('RECORD_COUNT_MISMATCH_TRUNCATED');
+
+    // TXT row column count mismatch (truncated mid-row without declaredByteLength)
+    const txtLines = txt.payload.split('\r\n');
+    const truncatedRowPayload = [txtLines[0], txtLines[1], txtLines[2]!.split(';').slice(0, 6).join(';'), ''].join(
+      '\r\n',
+    );
+    const truncRow = validateAndNormalizeRpetcDownload({
+      metadata: {
+        segmentId: 'seg-trow',
+        legalEntityId: 'entity-01',
+        expectedDebtorRut: DEBTOR_RUT,
+        channel: 'portal_file',
+        declaredFormat: 'portal_txt',
+        fileName: txt.fileName,
+        sourceRef: 'portal:trow',
+        reportCutoffAt: facts.reportCutoffAt,
+        downloadedAt: facts.downloadedAt,
+        ingestedAt: facts.ingestedAt,
+      },
+      payload: truncatedRowPayload,
+    });
+    expect(truncRow.classification).toBe('incomplete');
+    expect(truncRow.reasons).toContain('TRUNCATED_ROW_OR_COLUMN_MISMATCH');
+
     // Truncated XML missing closing root tag
     const xml = renderSyntheticRpetcPayload(DEBTOR_RUT, facts, 'api_xml');
     const truncXml = validateAndNormalizeRpetcDownload(
@@ -405,6 +448,131 @@ describe('Criterion 1: Pre-normalization metadata, limits, format & classificati
     );
     expect(truncXml.classification).toBe('incomplete');
     expect(truncXml.reasons).toContain('TRUNCATED_XML_PAYLOAD');
+  });
+
+  it('treats unrecognized query parameters (e.g. ESTADO=VIGENTE) as filters and rejects unconfirmed 6-column TXT layouts for absence proof', () => {
+    const emptyOfficial = renderSyntheticRpetcPayload(
+      DEBTOR_RUT,
+      makeSegmentFacts({ segmentId: 'seg-estado', records: [] }),
+      'portal_txt',
+    );
+    const estadoFilteredPayload = emptyOfficial.payload.replace(
+      'HASTA_DDMMAAAA=25112026',
+      'HASTA_DDMMAAAA=25112026;ESTADO=VIGENTE',
+    );
+    const estadoSeg = validateAndNormalizeRpetcDownload({
+      metadata: {
+        segmentId: 'seg-estado-filter',
+        legalEntityId: 'entity-01',
+        expectedDebtorRut: DEBTOR_RUT,
+        channel: 'portal_file',
+        declaredFormat: 'portal_txt',
+        fileName: 'estado-vigente.txt',
+        sourceRef: 'portal:estado-vigente.txt',
+        reportCutoffAt: '2026-11-25T15:00:00.000Z',
+        downloadedAt: '2026-11-25T15:01:00.000Z',
+        ingestedAt: '2026-11-25T15:02:00.000Z',
+      },
+      payload: estadoFilteredPayload,
+    });
+    expect(estadoSeg.classification).toBe('filtered');
+    expect(estadoSeg.coverageStatus).toBe('partial');
+    expect(estadoSeg.filtersApplied).toContain('ESTADO=VIGENTE');
+    expect(estadoSeg.reasons).toContain('FILTERED_QUERY_NO_ABSENCE_PROOF');
+
+    // Unconfirmed 6-column TXT layout with valid DATOS_CONSULTA: header-only must NEVER yield complete/clean
+    const unconfirmedEmptyPayload = [
+      `DATOS_CONSULTA; RUT=${DEBTOR_RUT};TIPO_CONSULTA=DEUDOR;DESDE_DDMMAAAA=01112026;HASTA_DDMMAAAA=25112026`,
+      'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion',
+      '',
+    ].join('\r\n');
+    const unconfirmedEmpty = validateAndNormalizeRpetcDownload({
+      metadata: {
+        segmentId: 'seg-6col-empty',
+        legalEntityId: 'entity-01',
+        expectedDebtorRut: DEBTOR_RUT,
+        channel: 'portal_file',
+        declaredFormat: 'portal_txt',
+        fileName: 'six-col-empty.txt',
+        sourceRef: 'portal:six-col-empty.txt',
+        reportCutoffAt: '2026-11-25T15:00:00.000Z',
+        downloadedAt: '2026-11-25T15:01:00.000Z',
+        ingestedAt: '2026-11-25T15:02:00.000Z',
+      },
+      payload: unconfirmedEmptyPayload,
+    });
+    expect(unconfirmedEmpty.classification).toBe('unapproved_format');
+    expect(unconfirmedEmpty.coverageStatus).toBe('partial');
+    expect(unconfirmedEmpty.reasons).toContain('UNCONFIRMED_TXT_LAYOUT');
+
+    const emptyDossier = appendSegmentToDossier(
+      createLocalRpetcDossier({
+        dossierId: 'dos-6col-empty',
+        legalEntityId: 'entity-01',
+        debtorRut: DEBTOR_RUT,
+      }),
+      unconfirmedEmpty,
+    );
+    expect(emptyDossier.ok).toBe(true);
+    if (!emptyDossier.ok) throw new Error('expected append to succeed');
+    const emptyEval = evaluateDossierWithSingleEngine({
+      dossier: emptyDossier.dossier,
+      obligations: [makeObligation()],
+      asOfRecordedAt: new Date('2026-11-25T15:30:00.000Z'),
+    });
+    expect(emptyEval.documents[0]?.assessment.result).toBe('missing_evidence');
+    expect(emptyEval.documents[0]?.assessment.reasonCode).toBe('RPETC_SNAPSHOT_INCOMPLETE');
+
+    // Unconfirmed 6-column TXT layout WITH a positive cession row still blocks the ceded invoice while refusing clean on others
+    const unconfirmedPositivePayload = [
+      `DATOS_CONSULTA; RUT=${DEBTOR_RUT};TIPO_CONSULTA=DEUDOR;DESDE_DDMMAAAA=01112026;HASTA_DDMMAAAA=25112026`,
+      'RUT Emisor;Tipo DTE;Folio;RUT Cesionario;Razon Social Cesionario;Fecha Cesion',
+      `${ISSUER_RUT};33;2001;${CESSIONAIRE_RUT};Factoring Sintetico S.A.;2026-11-10T14:00:00.000Z`,
+      '',
+    ].join('\r\n');
+    const unconfirmedPositive = validateAndNormalizeRpetcDownload({
+      metadata: {
+        segmentId: 'seg-6col-positive',
+        legalEntityId: 'entity-01',
+        expectedDebtorRut: DEBTOR_RUT,
+        channel: 'portal_file',
+        declaredFormat: 'portal_txt',
+        fileName: 'six-col-positive.txt',
+        sourceRef: 'portal:six-col-positive.txt',
+        reportCutoffAt: '2026-11-25T15:00:00.000Z',
+        downloadedAt: '2026-11-25T15:01:00.000Z',
+        ingestedAt: '2026-11-25T15:02:00.000Z',
+      },
+      payload: unconfirmedPositivePayload,
+    });
+    expect(unconfirmedPositive.classification).toBe('unapproved_format');
+    expect(unconfirmedPositive.coverageStatus).toBe('partial');
+    expect(unconfirmedPositive.records).toHaveLength(1);
+
+    const posDossier = appendSegmentToDossier(
+      createLocalRpetcDossier({
+        dossierId: 'dos-6col-pos',
+        legalEntityId: 'entity-01',
+        debtorRut: DEBTOR_RUT,
+      }),
+      unconfirmedPositive,
+    );
+    expect(posDossier.ok).toBe(true);
+    if (!posDossier.ok) throw new Error('expected append to succeed');
+    const posEval = evaluateDossierWithSingleEngine({
+      dossier: posDossier.dossier,
+      obligations: [
+        makeObligation({ id: 'obl-ceded', folio: '2001' }),
+        makeObligation({ id: 'obl-other', folio: '2002' }),
+      ],
+      asOfRecordedAt: new Date('2026-11-25T15:30:00.000Z'),
+    });
+    expect(posEval.documents.find((d) => d.obligationId === 'obl-ceded')?.assessment.result).toBe(
+      'exception',
+    );
+    expect(posEval.documents.find((d) => d.obligationId === 'obl-other')?.assessment.result).toBe(
+      'missing_evidence',
+    );
   });
 
   it('never renews snapshot expiry when re-importing old bytes at a later ingestedAt', () => {
@@ -1026,7 +1194,7 @@ describe('Criterion 4 & Closing Evidence: Portal vs API parity matrix & observat
       idempotencyKey: 'parity-sim-001',
     });
     expect(created.ok).toBe(true);
-    if (!created.ok) return;
+    if (!created.ok) throw new Error('expected simulator createDebtorReport to succeed');
 
     const status = sim.getReportStatus(access, {
       contractVersion: RPETC_CONTRACT_VERSION,
@@ -1036,7 +1204,9 @@ describe('Criterion 4 & Closing Evidence: Portal vs API parity matrix & observat
       taskId: created.data.taskId,
     });
     expect(status.ok).toBe(true);
-    if (!status.ok || status.data.status !== 'ready') return;
+    if (!status.ok) throw new Error('expected simulator getReportStatus to succeed');
+    expect(status.data.status).toBe('ready');
+    if (status.data.status !== 'ready') throw new Error('expected simulator status to be ready');
 
     now = new Date('2026-11-25T15:01:00.000Z');
     const downloaded = sim.downloadReport(access, {
@@ -1048,7 +1218,7 @@ describe('Criterion 4 & Closing Evidence: Portal vs API parity matrix & observat
       downloadToken: status.data.downloadToken,
     });
     expect(downloaded.ok).toBe(true);
-    if (!downloaded.ok) return;
+    if (!downloaded.ok) throw new Error('expected simulator downloadReport to succeed');
 
     // Normalize simulator JSON download vs equivalent Portal TXT
     const apiSeg = validateAndNormalizeRpetcDownload(

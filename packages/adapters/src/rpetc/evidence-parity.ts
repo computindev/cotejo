@@ -89,6 +89,7 @@ export type RpetcDownloadClassification = z.infer<typeof RpetcDownloadClassifica
 export const RpetcValidationReasonSchema = z.enum([
   'UNAPPROVED_FORMAT',
   'UNSUPPORTED_FORMAT',
+  'UNCONFIRMED_TXT_LAYOUT',
   'FORMAT_NOT_CORROBORATED',
   'EXTENSION_CONTENT_MISMATCH',
   'HTML_PAYLOAD_REJECTED',
@@ -491,6 +492,22 @@ interface ParsedFormatOutput {
   readonly warnings: string[];
 }
 
+const UNCONDITIONAL_TXT_QUERY_KEYS = new Set([
+  'DATOS_CONSULTA',
+  'RUT',
+  'TIPO_CONSULTA',
+  'DESDE_DDMMAAAA',
+  'HASTA_DDMMAAAA',
+]);
+
+const UNCONDITIONAL_XML_QUERY_TAGS = new Set([
+  'rutdeudor',
+  'tipoconsulta',
+  'desde',
+  'hasta',
+  'fechacorte',
+]);
+
 function parseDatosConsultaLine(line: string): {
   debtorRut: string | null;
   role: RpetcQueryRole | null;
@@ -500,26 +517,22 @@ function parseDatosConsultaLine(line: string): {
   valid: boolean;
 } {
   const params = new Map<string, string>();
-  for (const part of line.split(';')) {
-    const eq = part.indexOf('=');
-    if (eq < 0) continue;
-    const k = part.slice(0, eq).trim().toUpperCase();
-    const v = part.slice(eq + 1).trim();
-    if (k) params.set(k, v);
-  }
   const filters: string[] = [];
-  for (const filterKey of [
-    'CEDENTE',
-    'RUT_CEDENTE',
-    'CESIONARIO',
-    'RUT_CESIONARIO',
-    'FOLIO',
-    'TIPO_DTE',
-    'TIPO_DOC',
-  ]) {
-    const val = params.get(filterKey);
-    if (val && val.toLowerCase() !== 'null' && val !== '*') {
-      filters.push(`${filterKey}=${val}`);
+  for (const part of line.split(';')) {
+    const trimmedPart = part.trim();
+    if (!trimmedPart) continue;
+    const eq = trimmedPart.indexOf('=');
+    const k = (eq >= 0 ? trimmedPart.slice(0, eq) : trimmedPart).trim().toUpperCase();
+    const v = (eq >= 0 ? trimmedPart.slice(eq + 1) : '').trim();
+    if (!k) continue;
+    params.set(k, v);
+    if (
+      !UNCONDITIONAL_TXT_QUERY_KEYS.has(k) &&
+      v.length > 0 &&
+      !/^null$/i.test(v) &&
+      v !== '*'
+    ) {
+      filters.push(`${k}=${v}`);
     }
   }
   try {
@@ -658,6 +671,12 @@ function parseTxtPayload(
   }
 
   const headers = headerLine.split(';').map(normalizeHeader);
+  const isOfficialSiiTxtLayout =
+    headers.includes('vendedor') &&
+    headers.includes('estado_cesion') &&
+    headers.includes('deudor') &&
+    headers.includes('folio_doc') &&
+    headers.includes('cesionario');
   const findCol = (aliases: readonly string[], exclude: readonly number[] = []): number => {
     const exact = headers.findIndex(
       (h, idx) => !exclude.includes(idx) && aliases.some((a) => h === a),
@@ -712,6 +731,13 @@ function parseTxtPayload(
     };
   }
 
+  if (!isOfficialSiiTxtLayout) {
+    reasons.push('UNCONFIRMED_TXT_LAYOUT');
+    warnings.push(
+      'RPETC_UNCONFIRMED_LAYOUT: non-official TXT column layout cannot prove company-wide absence of cessions',
+    );
+  }
+
   const rowCount = dataSection.length - 1;
   if (rowCount > limits.maxRecordCount) {
     reasons.push('RECORD_LIMIT_EXCEEDED');
@@ -737,7 +763,7 @@ function parseTxtPayload(
       payloadPeriodTo: parsedQuery.periodTo,
       payloadCutoffAt: null,
       payloadFilters: parsedQuery.filters,
-      attestedEmptyFromPayload: parsedQuery.valid,
+      attestedEmptyFromPayload: parsedQuery.valid && isOfficialSiiTxtLayout,
       records: [],
       reasons,
       warnings,
@@ -1101,9 +1127,17 @@ function parseXmlPayload(
       const rawCutoff = extractXmlTag(queryBlock, 'FechaCorte');
       payloadCutoffAt = rawCutoff ? parseExplicitTimestampUtc(rawCutoff) : null;
 
-      for (const fTag of ['FiltroCedente', 'FiltroCesionario', 'FiltroFolio', 'FiltroTipoDte']) {
-        const fVal = extractXmlTag(queryBlock, fTag);
-        if (fVal) payloadFilters.push(`${fTag}=${fVal}`);
+      for (const match of queryBlock.matchAll(/<([A-Za-z0-9_:-]+)(?:\s[^>]*)?>([\s\S]*?)<\/\1>/g)) {
+        const tagName = match[1]!;
+        const tagValue = (match[2] ?? '').trim();
+        if (
+          !UNCONDITIONAL_XML_QUERY_TAGS.has(tagName.toLowerCase()) &&
+          tagValue.length > 0 &&
+          !/^null$/i.test(tagValue) &&
+          tagValue !== '*'
+        ) {
+          payloadFilters.push(`${tagName}=${tagValue}`);
+        }
       }
       queryValid = Boolean(payloadDebtorRut && payloadRole && payloadPeriodFrom && payloadPeriodTo);
       if (!queryValid) reasons.push('MISSING_QUERY_METADATA');
@@ -1633,9 +1667,12 @@ function finalizeValidatedSegment(
     (r) =>
       r !== 'NON_DEBTOR_ROLE' &&
       r !== 'FILTERED_QUERY_NO_ABSENCE_PROOF' &&
+      r !== 'UNCONFIRMED_TXT_LAYOUT' &&
+      r !== 'UNAPPROVED_FORMAT' &&
       r !== 'EMPTY_NOT_ATTESTED' &&
       r !== 'MISSING_INSCRIPTION_DATE',
   );
+  const isUnconfirmedLayout = uniqueReasons.includes('UNCONFIRMED_TXT_LAYOUT');
   const isFilteredOrWrongRole =
     uniqueReasons.includes('NON_DEBTOR_ROLE') ||
     uniqueReasons.includes('FILTERED_QUERY_NO_ABSENCE_PROOF');
@@ -1645,6 +1682,10 @@ function finalizeValidatedSegment(
 
   if (hasIncompleteReasons) {
     classification = 'incomplete';
+    coverageStatus = 'partial';
+  } else if (isUnconfirmedLayout) {
+    uniqueReasons.push('UNAPPROVED_FORMAT');
+    classification = 'unapproved_format';
     coverageStatus = 'partial';
   } else if (isFilteredOrWrongRole) {
     classification = 'filtered';

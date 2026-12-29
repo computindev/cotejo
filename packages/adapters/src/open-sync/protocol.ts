@@ -841,6 +841,7 @@ export interface RecoverableBackupSnapshot {
   readonly tombstones?: readonly RevocationTombstone[];
   readonly revokedSupportGrantIds?: readonly string[];
   readonly pauseStates?: {
+    readonly pauseCounter?: number;
     readonly globalPause: PauseState;
     readonly entityPauses: Readonly<Record<string, PauseState>>;
   };
@@ -1756,7 +1757,7 @@ export function createOpenSyncSimulatedReceiver(
       pauseCounter += 1;
       const state: PauseState = {
         paused: true,
-        pauseId: `pause-${String(pauseCounter).padStart(4, '0')}`,
+        pauseId: `pause-${String(pauseCounter).padStart(4, '0')}-${crypto.randomUUID()}`,
         pausedAt: nowIso(),
         pausedByActorId: input.actorId,
         reason: input.reason,
@@ -2000,6 +2001,7 @@ export function createOpenSyncSimulatedReceiver(
         tombstones: [...tombstonesByDeviceKey.values()].map((t) => structuredClone(t)),
         revokedSupportGrantIds: [...revokedSupportGrantIds],
         pauseStates: {
+          pauseCounter,
           globalPause: structuredClone(globalPause),
           entityPauses: activeEntityPauses,
         },
@@ -2032,7 +2034,7 @@ export function createOpenSyncSimulatedReceiver(
             p.reason.trim().length > 0,
         );
       const syncPauseCounter = (pauseId: string) => {
-        const m = /^pause-(\d+)$/.exec(pauseId);
+        const m = /^pause-(\d+)(?:-[0-9a-f-]+)?$/.exec(pauseId);
         if (m) {
           const num = Number.parseInt(m[1]!, 10);
           if (Number.isSafeInteger(num) && num > pauseCounter) {
@@ -2041,6 +2043,13 @@ export function createOpenSyncSimulatedReceiver(
         }
       };
       if (snapshot.pauseStates) {
+        if (
+          typeof snapshot.pauseStates.pauseCounter === 'number' &&
+          Number.isSafeInteger(snapshot.pauseStates.pauseCounter) &&
+          snapshot.pauseStates.pauseCounter > pauseCounter
+        ) {
+          pauseCounter = snapshot.pauseStates.pauseCounter;
+        }
         if (isValidActivePause(snapshot.pauseStates.globalPause) && !globalPause.paused) {
           globalPause = structuredClone(snapshot.pauseStates.globalPause);
           if (globalPause.pauseId) syncPauseCounter(globalPause.pauseId);

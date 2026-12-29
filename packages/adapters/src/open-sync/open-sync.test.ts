@@ -1624,6 +1624,49 @@ describe('temporary authorized support access & emergency pause mechanism', () =
       ok: false,
       code: 'PROTOCOL_PAUSED',
     });
+
+    // 4. Resuming a pause, exporting an unpaused snapshot, recovering into a fresh receiver, and
+    // triggering a NEW pause must produce a unique pauseId so the prior resume confirmation cannot replay
+    const firstPause = source.getPauseState();
+    const firstResumeConfirmation = createStrongConfirmationProof({
+      action: 'resume_protocol',
+      tenantId: '00000000-0000-4000-8000-000000000000',
+      legalEntityId: '00000000-0000-4000-8000-000000000000',
+      targetId: firstPause.pauseId!,
+      keyOrScopeRef: 'global',
+      method: 'local_step_up_challenge',
+      challengeHash: sha256('resume-first-pause'),
+      confirmedByActorId: 'owner-alpha@synthetic.example',
+      confirmedAt: '2026-04-01T11:59:30.000Z',
+    });
+    expect(
+      source.resumeProtocol({
+        scope: 'global',
+        actorId: 'owner-alpha@synthetic.example',
+        strongConfirmation: firstResumeConfirmation,
+      }).ok,
+    ).toBe(true);
+
+    const postResumeUnpausedSnapshot = source.exportBackupSnapshot(['dossier-01']);
+    const recoveredFresh = createOpenSyncSimulatedReceiver({ clock: () => now });
+    recoveredFresh.recoverFromBackupSnapshot(postResumeUnpausedSnapshot);
+
+    const secondPause = recoveredFresh.pauseProtocol({
+      scope: 'global',
+      actorId: 'owner-alpha@synthetic.example',
+      reason: 'second_incident_after_recovery',
+    });
+    expect(secondPause.pauseId).not.toBe(firstPause.pauseId);
+
+    // Replaying the previous incident's confirmation MUST be rejected
+    const replayResume = recoveredFresh.resumeProtocol({
+      scope: 'global',
+      actorId: 'owner-alpha@synthetic.example',
+      strongConfirmation: firstResumeConfirmation,
+    });
+    expect(replayResume.ok).toBe(false);
+    expect(replayResume.code).toBe('CONFIRMATION_MISMATCH');
+    expect(recoveredFresh.getPauseState().paused).toBe(true);
   });
 
   it('rejects backup-tampered support and device validity window extensions during recovery', () => {

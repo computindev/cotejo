@@ -1,6 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  Collapsible,
+  CollapsiblePanel,
+  CollapsibleTrigger,
+} from '@ui-sdk/react/collapsible';
+import {
   ApiError,
   VAULT_PROVIDER_PRESETS,
   confirmVaultWiden,
@@ -12,9 +17,9 @@ import {
   parseCommaSeparatedList,
   requestVaultWiden,
   revokeVaultCredential,
-  type VaultCredentialMetadata,
 } from './api';
-import { formatShortTimestamp } from './CoveragePill';
+import { VaultCredentialCard } from './VaultCredentialCard';
+import { UiSelect } from './ui/controls';
 
 export interface VaultPanelProps {
   activeEntityName?: string | undefined;
@@ -244,9 +249,10 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
   };
 
   return (
-    <section
-      className="panel vault-section"
-      aria-label="Bóveda de Credenciales"
+    <Collapsible
+      open={createOpen}
+      onOpenChange={setCreateOpen}
+      render={<section className="panel vault-section" aria-label="Bóveda de Credenciales" />}
     >
       <div className="panel-header">
         <div className="form-row">
@@ -262,14 +268,9 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
           )}
         </div>
         {!isNotConfigured && (
-          <button
-            type="button"
-            className="btn btn-sm btn-primary"
-            onClick={() => setCreateOpen((prev) => !prev)}
-            aria-expanded={createOpen}
-          >
+          <CollapsibleTrigger className="btn btn-sm btn-primary">
             {createOpen ? 'Ocultar formulario' : 'Registrar credencial cifrada'}
-          </button>
+          </CollapsibleTrigger>
         )}
       </div>
 
@@ -359,27 +360,19 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
               </div>
             </div>
 
-            {createOpen && (
+            <CollapsiblePanel>
               <form
                 className="vault-create-form"
                 onSubmit={handleCreateSubmit}
                 aria-label="Registrar nueva credencial en la bóveda"
               >
                 <div className="policy-form-grid">
-                  <label className="field">
-                    <span className="field-label">Proveedor *</span>
-                    <select
-                      className="select"
-                      value={provider}
-                      onChange={(e) => handleProviderChange(e.target.value)}
-                    >
-                      {VAULT_PROVIDER_PRESETS.map((p) => (
-                        <option key={p.value} value={p.value}>
-                          {p.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                  <UiSelect
+                    label="Proveedor *"
+                    value={provider}
+                    onValueChange={handleProviderChange}
+                    options={VAULT_PROVIDER_PRESETS}
+                  />
 
                   <label className="field">
                     <span className="field-label">Etiqueta *</span>
@@ -470,7 +463,7 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
                   </div>
                 </div>
               </form>
-            )}
+            </CollapsiblePanel>
 
             {vaultQuery.isLoading && (
               <p className="muted-text" style={{ margin: 0 }}>
@@ -507,7 +500,7 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
                     }
                     onNarrow={(hosts, operations, expiresAt, reason) => {
                       setStatusMessage(null);
-                      narrowMutation.mutate({
+                      return narrowMutation.mutateAsync({
                         credentialId: cred.id,
                         hosts,
                         operations,
@@ -517,7 +510,7 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
                     }}
                     onRequestWiden={(hosts, operations, expiresAt, reason) => {
                       setStatusMessage(null);
-                      widenRequestMutation.mutate({
+                      return widenRequestMutation.mutateAsync({
                         credentialId: cred.id,
                         hosts,
                         operations,
@@ -527,7 +520,7 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
                     }}
                     onConfirmWiden={(baseSeq, reason) => {
                       setStatusMessage(null);
-                      confirmWidenMutation.mutate({
+                      return confirmWidenMutation.mutateAsync({
                         credentialId: cred.id,
                         baseSeq,
                         ...(reason ? { reason } : {}),
@@ -535,7 +528,7 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
                     }}
                     onRevoke={(reason) => {
                       setStatusMessage(null);
-                      revokeMutation.mutate({ credentialId: cred.id, reason });
+                      return revokeMutation.mutateAsync({ credentialId: cred.id, reason });
                     }}
                   />
                 ))}
@@ -544,367 +537,6 @@ export function VaultPanel({ activeEntityName, activeEntityRut }: VaultPanelProp
           </>
         )}
       </div>
-    </section>
-  );
-}
-
-interface VaultCredentialCardProps {
-  credential: VaultCredentialMetadata;
-  busy: boolean;
-  onNarrow: (
-    hosts: string[],
-    operations: string[],
-    expiresAt: string | null,
-    reason?: string,
-  ) => void;
-  onRequestWiden: (
-    hosts: string[],
-    operations: string[],
-    expiresAt: string | null,
-    reason: string,
-  ) => void;
-  onConfirmWiden: (baseSeq: number, reason?: string) => void;
-  onRevoke: (reason: string) => void;
-}
-
-function VaultCredentialCard({
-  credential,
-  busy,
-  onNarrow,
-  onRequestWiden,
-  onConfirmWiden,
-  onRevoke,
-}: VaultCredentialCardProps) {
-  const [activeAction, setActiveAction] = useState<
-    'none' | 'narrow' | 'widen-request' | 'widen-confirm' | 'revoke'
-  >('none');
-
-  const [hostsDraft, setHostsDraft] = useState(credential.lock.policy.hosts.join(', '));
-  const [opsDraft, setOpsDraft] = useState(credential.lock.policy.operations.join(', '));
-  const [reasonDraft, setReasonDraft] = useState('');
-
-  const isRevoked = credential.status === 'revoked' || credential.lock.revoked;
-  const pendingSeq = credential.lock.pendingWidenSeq ?? null;
-
-  const openAction = (
-    next: 'none' | 'narrow' | 'widen-request' | 'widen-confirm' | 'revoke',
-  ) => {
-    setHostsDraft(credential.lock.policy.hosts.join(', '));
-    setOpsDraft(credential.lock.policy.operations.join(', '));
-    setReasonDraft('');
-    setActiveAction((curr) => (curr === next ? 'none' : next));
-  };
-
-  return (
-    <article
-      className={`vault-card ${isRevoked ? 'is-revoked' : ''}`}
-      data-testid={`vault-card-${credential.id}`}
-    >
-      <div className="vault-card-head">
-        <div className="policy-card-identity">
-          <div className="form-row">
-            <h3 className="policy-rule-key">{credential.label}</h3>
-            <span className="criteria-chip mono">{credential.provider}</span>
-            {isRevoked ? (
-              <span className="pill pill-exception">REVOCADA</span>
-            ) : (
-              <span className="pill pill-clean">ACTIVA</span>
-            )}
-            <span className="pill pill-version mono">
-              seq #{credential.lock.seq} · {credential.lock.lastEventKind}
-            </span>
-            {pendingSeq !== null && !isRevoked && (
-              <span className="pill pill-policy-propose mono">
-                WIDEN PENDIENTE (CAS #{pendingSeq})
-              </span>
-            )}
-          </div>
-          <span className="muted-text mono">
-            Creada por {credential.createdBy} · Actualizada{' '}
-            {formatShortTimestamp(credential.updatedAt)} · Expira:{' '}
-            {credential.lock.policy.expiresAt
-              ? formatShortTimestamp(credential.lock.policy.expiresAt)
-              : 'Sin vencimiento'}
-          </span>
-        </div>
-
-        {!isRevoked && (
-          <div className="form-row">
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={busy}
-              onClick={() => openAction('narrow')}
-            >
-              Estrechar (Narrow)
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={busy}
-              onClick={() => openAction('widen-request')}
-            >
-              Solicitar ampliación
-            </button>
-            {pendingSeq !== null && (
-              <button
-                type="button"
-                className="btn btn-sm btn-warning"
-                disabled={busy}
-                onClick={() => openAction('widen-confirm')}
-              >
-                Confirmar ampliación (CAS #{pendingSeq})
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn btn-sm btn-outline-danger"
-              disabled={busy}
-              onClick={() => openAction('revoke')}
-            >
-              Revocar
-            </button>
-          </div>
-        )}
-      </div>
-
-      <div className="vault-policy-meta">
-        <div>
-          <span className="field-label">Hosts permitidos</span>
-          <div className="policy-chip-row" style={{ marginTop: 4 }}>
-            {credential.lock.policy.hosts.map((host) => (
-              <span key={host} className="criteria-chip mono">
-                {host}
-              </span>
-            ))}
-          </div>
-        </div>
-        <div>
-          <span className="field-label">Operaciones permitidas</span>
-          <div className="policy-chip-row" style={{ marginTop: 4 }}>
-            {credential.lock.policy.operations.map((op) => (
-              <span key={op} className="criteria-chip mono">
-                {op}
-              </span>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {!isRevoked && activeAction === 'narrow' && (
-        <div className="vault-action-drawer">
-          <p className="muted-text" style={{ margin: 0 }}>
-            <strong>Estrechar alcance (subconjunto estricto):</strong> elimina hosts u operaciones
-            para reducir el privilegio de esta credencial.
-          </p>
-          <div className="policy-form-grid">
-            <label className="field">
-              <span className="field-label">Hosts (subconjunto)</span>
-              <input
-                type="text"
-                className="input mono"
-                value={hostsDraft}
-                onChange={(e) => setHostsDraft(e.target.value)}
-              />
-            </label>
-            <label className="field">
-              <span className="field-label">Operaciones (subconjunto)</span>
-              <input
-                type="text"
-                className="input mono"
-                value={opsDraft}
-                onChange={(e) => setOpsDraft(e.target.value)}
-              />
-            </label>
-            <label className="field">
-              <span className="field-label">Motivo (opcional)</span>
-              <input
-                type="text"
-                className="input"
-                value={reasonDraft}
-                onChange={(e) => setReasonDraft(e.target.value)}
-                placeholder="Restringir solo a cartolas"
-              />
-            </label>
-          </div>
-          <div className="form-row">
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={busy}
-              onClick={() => {
-                onNarrow(
-                  parseCommaSeparatedList(hostsDraft),
-                  parseCommaSeparatedList(opsDraft),
-                  credential.lock.policy.expiresAt,
-                  reasonDraft.trim() || undefined,
-                );
-                setActiveAction('none');
-              }}
-            >
-              Confirmar estrechamiento
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => setActiveAction('none')}
-            >
-              Cancelar
-            </button>
-          </div>
-        </div>
-      )}
-
-      {!isRevoked && activeAction === 'widen-request' && (
-        <div className="vault-action-drawer">
-          <p className="muted-text" style={{ margin: 0 }}>
-            <strong>Solicitar ampliación:</strong> propone nuevos hosts u operaciones dentro del
-            manifiesto del proveedor. Quedará pendiente hasta confirmación{' '}
-            <code className="mono">owner/admin</code>.
-          </p>
-          <div className="policy-form-grid">
-            <label className="field">
-              <span className="field-label">Hosts propuestos</span>
-              <input
-                type="text"
-                className="input mono"
-                value={hostsDraft}
-                onChange={(e) => setHostsDraft(e.target.value)}
-              />
-            </label>
-            <label className="field">
-              <span className="field-label">Operaciones propuestas</span>
-              <input
-                type="text"
-                className="input mono"
-                value={opsDraft}
-                onChange={(e) => setOpsDraft(e.target.value)}
-              />
-            </label>
-            <label className="field">
-              <span className="field-label">Justificación *</span>
-              <input
-                type="text"
-                className="input"
-                value={reasonDraft}
-                onChange={(e) => setReasonDraft(e.target.value)}
-                placeholder="Habilitar refresh OAuth en horario hábil"
-              />
-            </label>
-          </div>
-          <div className="form-row">
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              disabled={busy || reasonDraft.trim().length < 3}
-              onClick={() => {
-                onRequestWiden(
-                  parseCommaSeparatedList(hostsDraft),
-                  parseCommaSeparatedList(opsDraft),
-                  credential.lock.policy.expiresAt,
-                  reasonDraft.trim(),
-                );
-                setActiveAction('none');
-              }}
-            >
-              Registrar solicitud de ampliación
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => setActiveAction('none')}
-            >
-              Cancelar
-            </button>
-          </div>
-        </div>
-      )}
-
-      {!isRevoked && activeAction === 'widen-confirm' && pendingSeq !== null && (
-        <div className="alert alert-draft" style={{ marginBottom: 0 }}>
-          <div className="alert-head">
-            <h4 className="alert-title">
-              Confirmación humana explícita — Ampliación con CAS seq #{pendingSeq}
-            </h4>
-          </div>
-          <p className="guardrail-copy" style={{ marginBottom: 8 }}>
-            Solo usuarios con rol <code className="mono">owner</code> o{' '}
-            <code className="mono">admin</code> pueden confirmar esta ampliación. Si ocurrió algún
-            estrechamiento intermedio, el servidor rechazará con{' '}
-            <code className="mono">409 VAULT_STALE_WIDEN_CAS</code>.
-          </p>
-          <div className="form-row">
-            <input
-              type="text"
-              className="input"
-              style={{ maxWidth: 320 }}
-              value={reasonDraft}
-              onChange={(e) => setReasonDraft(e.target.value)}
-              placeholder="Nota de aprobación humana (opcional)"
-            />
-            <button
-              type="button"
-              className="btn btn-sm btn-warning"
-              disabled={busy}
-              onClick={() => {
-                onConfirmWiden(pendingSeq, reasonDraft.trim() || undefined);
-                setActiveAction('none');
-              }}
-            >
-              Confirmar ampliación (baseSeq={pendingSeq})
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => setActiveAction('none')}
-            >
-              Cancelar
-            </button>
-          </div>
-        </div>
-      )}
-
-      {!isRevoked && activeAction === 'revoke' && (
-        <div className="alert alert-danger" role="alert" style={{ marginBottom: 0 }}>
-          <div className="alert-head">
-            <h4 className="alert-title">
-              Confirmar revocación terminal e irreversible de &ldquo;{credential.label}&rdquo;
-            </h4>
-          </div>
-          <p className="guardrail-copy" style={{ marginBottom: 8 }}>
-            La revocación elimina permanentemente el ciphertext en la bóveda y bloquea cualquier
-            uso o ampliación futura.
-          </p>
-          <div className="form-row">
-            <input
-              type="text"
-              className="input"
-              style={{ maxWidth: 320 }}
-              value={reasonDraft}
-              onChange={(e) => setReasonDraft(e.target.value)}
-              placeholder="Motivo de revocación (ej. rotación de certificado)"
-            />
-            <button
-              type="button"
-              className="btn btn-sm btn-outline-danger"
-              disabled={busy}
-              onClick={() => {
-                onRevoke(reasonDraft.trim() || 'Revocada manualmente desde consola web');
-                setActiveAction('none');
-              }}
-            >
-              Confirmar revocación irreversible
-            </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => setActiveAction('none')}
-            >
-              Cancelar
-            </button>
-          </div>
-        </div>
-      )}
-    </article>
+    </Collapsible>
   );
 }

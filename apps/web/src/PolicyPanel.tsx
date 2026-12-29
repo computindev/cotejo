@@ -1,6 +1,15 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertDialog,
+  AlertDialogBackdrop,
+  AlertDialogClose,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from '@ui-sdk/react/alert-dialog';
+import {
   ApiError,
   createPolicy,
   describePolicyReason,
@@ -17,6 +26,7 @@ import { Loading } from './Loading';
 import { useOverview } from './SideStatus';
 import { documentName } from './controles/ControlView';
 import { ACTION_COPY, describeError, formatClp, formatWhen } from './copy-es';
+import { UiSelect } from './ui/controls';
 
 /** What each stage changes on screen. No stage decides anything by itself. */
 const STAGES: readonly { mode: PolicyRuleMode; label: string; mark: string; explain: string }[] = [
@@ -46,11 +56,17 @@ function useSupplierNames() {
   return new Map(useOverview().data?.suppliers?.map(({ rut, name }) => [rut, name]) ?? []);
 }
 
+const DOCUMENT_OPTIONS = [
+  ...DOCUMENTS.map((type) => ({ value: type, label: documentName(type) })),
+  { value: 'any' as const, label: 'Cualquier documento' },
+];
+const ACTION_OPTIONS = ACTIONS.map((value) => ({ value, label: ACTION_COPY[value] }));
+
 function RuleForm() {
   const queryClient = useQueryClient();
   const names = useSupplierNames();
   const [rut, setRut] = useState('');
-  const [documentType, setDocumentType] = useState<PolicyDocumentType | ''>('dte_33');
+  const [documentType, setDocumentType] = useState<PolicyDocumentType | 'any'>('dte_33');
   const [max, setMax] = useState('');
   const [action, setAction] = useState<DecisionAction>('hold_payment');
   const [rationale, setRationale] = useState('');
@@ -63,7 +79,7 @@ function RuleForm() {
           recommendedAction: action,
           rationaleTemplate: rationale.trim(),
           ...(issuer ? { matchIssuerRut: issuer } : {}),
-          ...(documentType ? { matchDocumentType: documentType } : {}),
+          ...(documentType !== 'any' ? { matchDocumentType: documentType } : {}),
           ...(max ? { maxAmountClp: Number(max) } : {}),
         },
       });
@@ -85,23 +101,22 @@ function RuleForm() {
             onChange={(e) => setRut(e.target.value)} />
           <datalist id="rule-suppliers">{[...names].map(([value, name]) => <option key={value} value={value}>{name}</option>)}</datalist>
         </label>
-        <label className="field">
-          <span className="field-label">y es una</span>
-          <select className="select" value={documentType} onChange={(e) => setDocumentType(e.target.value as PolicyDocumentType | '')}>
-            {DOCUMENTS.map((type) => <option key={type} value={type}>{documentName(type)}</option>)}
-            <option value="">Cualquier documento</option>
-          </select>
-        </label>
+        <UiSelect
+          label="y es una"
+          value={documentType}
+          onValueChange={setDocumentType}
+          options={DOCUMENT_OPTIONS}
+        />
         <label className="field">
           <span className="field-label">de hasta</span>
           <input className="input" type="number" inputMode="numeric" min={0} step={1} value={max} placeholder="Cualquier monto" onChange={(e) => setMax(e.target.value)} />
         </label>
-        <label className="field">
-          <span className="field-label">proponer</span>
-          <select className="select" value={action} onChange={(e) => setAction(e.target.value as DecisionAction)}>
-            {ACTIONS.map((value) => <option key={value} value={value}>{ACTION_COPY[value]}</option>)}
-          </select>
-        </label>
+        <UiSelect
+          label="proponer"
+          value={action}
+          onValueChange={setAction}
+          options={ACTION_OPTIONS}
+        />
       </div>
       <label className="field">
         <span className="field-label">Motivo que se propondrá</span>
@@ -121,7 +136,6 @@ function RuleForm() {
 function RuleRow({ rule, canDecide }: { rule: PolicyRule; canDecide: boolean }) {
   const queryClient = useQueryClient();
   const names = useSupplierNames();
-  const [archiving, setArchiving] = useState(false);
   const change = useMutation({
     mutationFn: (to: PolicyRuleMode | boolean) =>
       typeof to === 'boolean' ? recordPolicyShadowOutcome(rule.ruleKey, to) : transitionPolicyMode(rule.ruleKey, to),
@@ -156,22 +170,40 @@ function RuleRow({ rule, canDecide }: { rule: PolicyRule; canDecide: boolean }) 
             : `${missing === 1 ? 'Falta 1 acierto' : `Faltan ${missing} aciertos`} para avanzar.`}
         </p>
       )}
-      {canDecide && rule.mode !== 'archived' && (archiving ? (
-        <div className="button-row">
-          <span>Archivar no se puede deshacer.</span>
-          {button('Archivar para siempre', 'archived', 'btn-danger')}
-          <button type="button" className="btn btn-sm btn-ghost" onClick={() => setArchiving(false)}>Cancelar</button>
-        </div>
-      ) : (
+      {canDecide && rule.mode !== 'archived' && (
         <div className="button-row">
           {button('Acertó', true)}
           {button('Se equivocó', false)}
           {next && rule.shadowConflicts === 0 && missing === 0 && button(next.action, next.mode, 'btn-primary')}
           {rule.mode === 'enforce' && button('Quitar la confianza', 'propose')}
           {rule.mode === 'propose' && button('Volver a prueba', 'shadow')}
-          <button type="button" className="btn btn-sm btn-ghost" onClick={() => setArchiving(true)}>Archivar</button>
+          <AlertDialog>
+            <AlertDialogTrigger className="btn btn-sm btn-ghost" disabled={change.isPending}>
+              Archivar
+            </AlertDialogTrigger>
+            <AlertDialogBackdrop className="sheet-back" />
+            <AlertDialogContent className="alert-dialog">
+              <AlertDialogTitle className="section-title">Archivar esta regla</AlertDialogTitle>
+              <AlertDialogDescription className="muted-text">
+                Archivar no se puede deshacer. La regla dejará de proponerse en Cesiones y quedará solo como historial.
+              </AlertDialogDescription>
+              {change.isError && <p className="error-text" role="alert">{explainError(change.error)}</p>}
+              <div className="button-row">
+                <AlertDialogClose className="btn btn-sm btn-ghost" disabled={change.isPending}>
+                  Cancelar
+                </AlertDialogClose>
+                <AlertDialogClose
+                  className="btn btn-sm btn-danger"
+                  disabled={change.isPending}
+                  action={() => change.mutateAsync('archived')}
+                >
+                  {change.isPending ? 'Archivando…' : 'Archivar para siempre'}
+                </AlertDialogClose>
+              </div>
+            </AlertDialogContent>
+          </AlertDialog>
         </div>
-      ))}
+      )}
       {change.isError && <p className="error-text" role="alert">{explainError(change.error)}</p>}
     </li>
   );

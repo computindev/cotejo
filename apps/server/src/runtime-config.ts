@@ -1,5 +1,8 @@
 import { hkdfSync } from 'node:crypto';
+import { z } from 'zod';
+import { TrustedIssuerKeySchema, type TrustedIssuerKey } from '@cotejo/core';
 import { parseAssistantLlmUrl, type AssistantLlmConfig } from './copilot-routes.js';
+import type { ReceiptKeyringConfig } from './review-receipt-routes.js';
 
 export const DEV_BETTER_AUTH_SECRET =
   'cotejo-dev-better-auth-secret-change-in-prod-32bytes!';
@@ -27,6 +30,7 @@ export interface ResolvedServerRuntimeConfig {
   allowedOrigins: string[];
   vaultPublicKeyPem: string | null;
   vaultKekId: string;
+  receiptKeyring: ReceiptKeyringConfig | null;
 }
 
 function isPlaceholderOrDevSecret(value: string | undefined, devDefault: string): boolean {
@@ -104,6 +108,29 @@ export function resolveServerRuntimeConfig(
   const vaultPublicKeyPem = rawVaultPem.length > 0 ? rawVaultPem : null;
   const vaultKekId = env.VAULT_KEK_ID?.trim() || 'kek-v1';
 
+  const rawReceiptPem = env.RECEIPT_SIGNING_PRIVATE_KEY_PEM?.trim().replace(/\\n/g, '\n') ?? '';
+  let receiptKeyring: ReceiptKeyringConfig | null = null;
+  if (rawReceiptPem.length > 0) {
+    const kid = env.RECEIPT_SIGNING_KID?.trim() || 'receipt-ed25519-v1';
+    const validFrom = env.RECEIPT_SIGNING_VALID_FROM?.trim() || '2026-01-01T00:00:00.000Z';
+    let historicalKeys: TrustedIssuerKey[] | undefined;
+    if (env.RECEIPT_HISTORICAL_KEYS_JSON?.trim()) {
+      const parsedHist = z
+        .array(TrustedIssuerKeySchema)
+        .safeParse(JSON.parse(env.RECEIPT_HISTORICAL_KEYS_JSON));
+      if (!parsedHist.success) {
+        throw new Error(
+          `INVALID_RECEIPT_HISTORICAL_KEYS_JSON: ${parsedHist.error.issues[0]?.message ?? 'invalid JSON'}`,
+        );
+      }
+      historicalKeys = parsedHist.data;
+    }
+    receiptKeyring = {
+      activeKey: { kid, privateKeyPem: rawReceiptPem, validFrom },
+      ...(historicalKeys ? { historicalKeys } : {}),
+    };
+  }
+
   return {
     nodeEnv,
     isProduction,
@@ -119,5 +146,6 @@ export function resolveServerRuntimeConfig(
     allowedOrigins,
     vaultPublicKeyPem,
     vaultKekId,
+    receiptKeyring,
   };
 }

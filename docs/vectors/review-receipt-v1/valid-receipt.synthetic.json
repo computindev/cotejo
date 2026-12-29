@@ -1,0 +1,67 @@
+{
+  "payload": {
+    "schemaVersion": "cotejo.review_receipt.v1",
+    "receiptId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+    "issuedAt": "2026-12-28T14:00:00.000Z",
+    "audience": "external_counterparty",
+    "purpose": "verification_only",
+    "issuer": {
+      "organizationId": "urn:cotejo:org:11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222",
+      "tenantId": "11111111-1111-4111-8111-111111111111",
+      "legalEntityId": "22222222-2222-4222-8222-222222222222",
+      "issuerLabel": "Organizacion Sintetica Alfa SpA",
+      "statusEndpoint": "https://issuer-alfa.example.test/api/review-receipts/status"
+    },
+    "subject": {
+      "obligationId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1",
+      "documentRefHash": "100eea4ee1a648fe1748fb736daf3e6a3b24bc4323581edaab04181539ce7af3",
+      "documentType": "dte_33"
+    },
+    "review": {
+      "assessmentId": "cccccccc-cccc-4ccc-8ccc-ccccccccccc2",
+      "controlKey": "cl.sii.rpetc_cession",
+      "ruleVersion": "cl.sii.rpetc_cession@v1",
+      "result": "clean",
+      "reasonCode": "NO_CESSION_FOUND",
+      "asOfRecordedAt": "2026-12-28T13:55:00.000Z",
+      "validUntil": "2026-12-29T13:55:00.000Z",
+      "evidence": [
+        {
+          "evidenceId": "dddddddd-dddd-4ddd-8ddd-ddddddddddd1",
+          "kind": "sii_rpetc_snapshot",
+          "source": "sii_rpetc",
+          "sourceSnapshotId": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee1",
+          "payloadSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "effectiveAt": "2026-12-28T13:55:00.000Z",
+          "recordedAt": "2026-12-28T13:55:01.000Z",
+          "validUntil": "2026-12-29T13:55:00.000Z"
+        }
+      ],
+      "decision": {
+        "decisionId": "ffffffff-ffff-4fff-8fff-fffffffffff1",
+        "action": "approve_for_payment",
+        "status": "active",
+        "recordedAt": "2026-12-28T13:58:00.000Z"
+      },
+      "supersedes": {
+        "previousAssessmentId": "cccccccc-cccc-4ccc-8ccc-ccccccccccc1",
+        "previousDecisionId": null,
+        "previousReceiptId": null,
+        "reason": "Re-evaluated bitemporal control assessment"
+      },
+      "auditBundleRef": {
+        "schemaVersion": "cotejo.audit_bundle.v1",
+        "payloadSha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "keyFingerprint": "0123456789abcdef"
+      }
+    }
+  },
+  "proof": {
+    "algorithm": "EdDSA",
+    "kid": "org-a-ed25519-2026-02",
+    "keyThumbprint": "KcDwvILuC8RlNLVTn3pOrBLLAENDd8lAcmex_bx2Dxc",
+    "payloadSha256": "bc323568dad4b4d3fb776bdb5f79108d72380c49d33f080aa798dd753492ef7f",
+    "protected": "eyJhbGciOiJFZERTQSIsImlzcyI6InVybjpjb3Rlam86b3JnOjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMToyMjIyMjIyMi0yMjIyLTQyMjItODIyMi0yMjIyMjIyMjIyMjIiLCJraWQiOiJvcmctYS1lZDI1NTE5LTIwMjYtMDIiLCJ0eXAiOiJjb3Rlam8ucmV2aWV3X3JlY2VpcHQudjErandzIn0",
+    "signature": "45roTesA4qp9OKXDX8uZeOmE8quJQ88Xex-IcDQTSdeHsiJ4J9Ss9EQ2gnNrECnDfWGA2KketfDyEnxBVrA4Dg"
+  }
+}

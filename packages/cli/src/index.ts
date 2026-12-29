@@ -4,6 +4,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import {
   activateCapabilityCatalog,
+  applyReceiptCurrencyLookup,
   BUILT_IN_CAPABILITY_CATALOG,
   CapabilityAccessModeSchema,
   CapabilityAvailabilityStatusSchema,
@@ -14,8 +15,15 @@ import {
   parseSiiRpetcXml,
   queryCapabilityCatalog,
   sniffFinancialFile,
+  verifyReviewReceiptOffline,
 } from '@cotejo/adapters';
-import { ControlResultSchema, DocumentTypeSchema, type ControlResult } from '@cotejo/core';
+import {
+  ControlResultSchema,
+  DocumentTypeSchema,
+  ReceiptAudienceSchema,
+  SignedReviewReceiptSchema,
+  type ControlResult,
+} from '@cotejo/core';
 import { CliError, CotejoHttpClient, type FetchLike } from './http-client.js';
 
 export const CLI_VERSION = '0.0.1';
@@ -474,9 +482,22 @@ const VALUE_FLAGS = new Set([
   'availability',
   'operation',
   'verify-manifest',
+  'trust-store',
+  'status-url',
+  'audience',
+  'control-key',
 ]);
 
-const BOOLEAN_FLAGS = new Set(['pretty', 'help', 'version', 'all', 'include-archived', 'no-examples']);
+const BOOLEAN_FLAGS = new Set([
+  'pretty',
+  'help',
+  'version',
+  'all',
+  'include-archived',
+  'no-examples',
+  'check-currency',
+  'require-current',
+]);
 
 const ALLOWED_COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
   health: new Set(),
@@ -487,6 +508,14 @@ const ALLOWED_COMMAND_FLAGS: Record<string, ReadonlySet<string>> = {
   audit: new Set(['as-of']),
   'audit-bundle': new Set(['as-of', 'out']),
   'verify-bundle': new Set(['secret']),
+  'review-receipt': new Set(['as-of', 'audience', 'control-key', 'out']),
+  'verify-receipt': new Set([
+    'trust-store',
+    'as-of',
+    'check-currency',
+    'status-url',
+    'require-current',
+  ]),
   policies: new Set(['include-archived']),
   'mcp-tools': new Set(),
   'mcp-call': new Set(['args']),
@@ -510,6 +539,10 @@ export function renderHelpText(): string {
     '  audit <obligationId> [--as-of ISO]              Fetch bitemporal obligation audit pack',
     '  audit-bundle <id> [--as-of ISO] [--out <path>]  Download signed tamper-evident bitemporal audit bundle',
     '  verify-bundle <path> [--secret <secret>]        100% offline SHA-256 + HMAC-SHA256 audit bundle verification',
+    '  review-receipt <id> [--audience <aud>]          Download portable Ed25519 review receipt (cotejo.review_receipt.v1)',
+    '          [--control-key <key>] [--as-of ISO] [--out <path>]',
+    '  verify-receipt <path> --trust-store <store>     Standalone Ed25519 receipt verifier (zero account offline; optional --check-currency)',
+    '          [--as-of ISO] [--check-currency] [--status-url <url>] [--require-current]',
     '  policies [--include-archived]                   List versioned policy rules',
     '  mcp-tools                                       List read-only / draft tools from POST /mcp',
     '  mcp-call <toolName> [--args \'<json>\']           Invoke a read-only / draft tool via POST /mcp',
@@ -1056,6 +1089,37 @@ function renderPrettyOutput(payload: Record<string, unknown>): string {
     ].join('\n');
   }
 
+  if (command === 'verify-receipt') {
+    const local = (payload['localVerification'] ?? {}) as Record<string, unknown>;
+    const currency = (payload['currencyVerification'] ?? {}) as Record<string, unknown>;
+    const authz = (payload['authorization'] ?? {}) as Record<string, unknown>;
+    const filePath = String(payload['path'] ?? '');
+    const localOk = Boolean(local['integrityValid']) && Boolean(local['provenanceValid']);
+    return [
+      `Review Receipt Verification [${localOk ? 'LOCAL_OK' : 'LOCAL_FAILED'} / currency=${String(currency['status'] ?? 'unknown')}]: ${filePath}`,
+      `  Issuer Org:             ${String(payload['organizationId'] ?? '-')}`,
+      `  Local Integrity/Ed25519:${localOk ? ' valid' : ' INVALID'} (${String(local['reasonCode'] ?? '-')})`,
+      `  Locally Expired:        ${Boolean(local['locallyExpired']) ? 'yes' : 'no'}`,
+      `  Currency Status:        ${String(currency['status'] ?? 'unknown')} (${String(currency['mode'] ?? 'offline_unconfirmed')})`,
+      `  Current Evidence OK:    ${Boolean(authz['mayUseAsCurrentEvidence']) ? 'yes' : `no (${String(authz['blockedReason'] ?? 'blocked')})`}`,
+      `  Authorizes Payment:     no (never)`,
+      `  Grants Source Files:    no (never)`,
+    ].join('\n');
+  }
+
+  if (command === 'review-receipt') {
+    const savedTo = String(payload['savedTo'] ?? '');
+    const receiptId = String(payload['receiptId'] ?? '-');
+    const orgId = String(payload['organizationId'] ?? '-');
+    const kid = String(payload['kid'] ?? '-');
+    return [
+      `Portable Review Receipt Saved: ${savedTo}`,
+      `  Receipt ID:   ${receiptId}`,
+      `  Organization: ${orgId}`,
+      `  Key ID (kid): ${kid}`,
+    ].join('\n');
+  }
+
   if (command === 'catalog') {
     if (payload['mode'] === 'verify-manifest') {
       const activated = Boolean(payload['activated']);
@@ -1164,8 +1228,14 @@ export async function runCli(
   const env = deps.env ?? process.env;
   const stdout = deps.stdout ?? ((text: string) => process.stdout.write(text));
   const stderr = deps.stderr ?? ((text: string) => process.stderr.write(text));
-  const readFile = deps.readFile ?? ((p: string) => fs.readFile(p));
-  const writeFile = deps.writeFile ?? ((p: string, content: string) => fs.writeFile(p, content, 'utf8'));
+  const resolveCliPath = (p: string): string => {
+    if (path.isAbsolute(p)) return p;
+    const initCwd = env['INIT_CWD'];
+    return initCwd ? path.resolve(initCwd, p) : p;
+  };
+  const readFile = deps.readFile ?? ((p: string) => fs.readFile(resolveCliPath(p)));
+  const writeFile =
+    deps.writeFile ?? ((p: string, content: string) => fs.writeFile(resolveCliPath(p), content, 'utf8'));
   const prettyHint = argv.includes('--pretty');
 
   try {
@@ -1460,6 +1530,142 @@ export async function runCli(
       return verification.valid ? EXIT_CODES.OK : EXIT_CODES.EXCEPTIONS_FOUND;
     }
 
+    // Standalone Ed25519 portable review receipt verifier (zero account required offline;
+    // optional --check-currency performs authenticated live currency & supersession lookup).
+    if (command === 'verify-receipt') {
+      const filePath = parsed.positionals[0];
+      if (!filePath) {
+        throw new CliError(
+          'USAGE_ERROR',
+          'Missing required receipt path. Usage: cotejo verify-receipt <receipt.json> --trust-store <trust-store.json> [--as-of ISO] [--check-currency] [--status-url URL] [--require-current]',
+        );
+      }
+
+      const trustStorePath = parsed.flags.get('trust-store');
+      if (typeof trustStorePath !== 'string' || trustStorePath.trim().length === 0) {
+        throw new CliError(
+          'USAGE_ERROR',
+          'Missing required --trust-store <filepath>. Explicit issuer trust store is required to prevent unknown-issuer and cross-organization confusion.',
+        );
+      }
+
+      let evaluatedAt = new Date();
+      const asOfRaw = parsed.flags.get('as-of');
+      if (typeof asOfRaw === 'string') {
+        const parsedMs = Date.parse(asOfRaw);
+        if (Number.isNaN(parsedMs)) {
+          throw new CliError(
+            'USAGE_ERROR',
+            `Invalid --as-of timestamp "${asOfRaw}". Provide a valid ISO-8601 timestamp.`,
+          );
+        }
+        evaluatedAt = new Date(parsedMs);
+      }
+
+      const readJsonFile = async (p: string, label: string): Promise<unknown> => {
+        let rawContent: string;
+        try {
+          const raw = await readFile(p);
+          rawContent = typeof raw === 'string' ? raw : Buffer.from(raw).toString('utf8');
+        } catch (err) {
+          throw new CliError(
+            'FILE_READ_ERROR',
+            `Could not read ${label} "${p}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        try {
+          return JSON.parse(rawContent) as unknown;
+        } catch (err) {
+          throw new CliError(
+            'PARSE_ERROR',
+            `Could not parse JSON in ${label} "${p}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      };
+
+      const parsedReceipt = await readJsonFile(filePath, 'receipt');
+      const parsedTrustStore = await readJsonFile(trustStorePath, 'trust store');
+
+      let report = verifyReviewReceiptOffline(parsedReceipt, parsedTrustStore, { evaluatedAt });
+      const checkCurrency = parsed.flags.get('check-currency') === true;
+      const requireCurrent = parsed.flags.get('require-current') === true;
+
+      if (
+        checkCurrency &&
+        report.localVerification.integrityValid &&
+        report.localVerification.provenanceValid
+      ) {
+        const validReceipt = SignedReviewReceiptSchema.safeParse(parsedReceipt);
+        const rawStatusUrl = parsed.flags.get('status-url');
+        const configuredBaseUrl = parsed.global.url ?? env['COTEJO_URL'];
+        const receiptEndpoint = validReceipt.success
+          ? validReceipt.data.payload.issuer.statusEndpoint ?? null
+          : null;
+        const targetUrlStr =
+          typeof rawStatusUrl === 'string' && rawStatusUrl.trim().length > 0
+            ? rawStatusUrl.trim()
+            : configuredBaseUrl
+              ? `${configuredBaseUrl.replace(/\/+$/, '')}/api/review-receipts/status`
+              : receiptEndpoint;
+
+        if (!targetUrlStr) {
+          report = applyReceiptCurrencyLookup(report, {
+            kind: 'unreachable',
+            error:
+              'No status endpoint configured (provide --status-url, --url, or issuer.statusEndpoint).',
+          });
+        } else {
+          try {
+            const targetUrl = new URL(targetUrlStr);
+            const liveClient = new CotejoHttpClient({
+              baseUrl: targetUrl.origin,
+              apiKey: parsed.global.apiKey ?? env['COTEJO_API_KEY'],
+              cookie: parsed.global.cookie ?? env['COTEJO_COOKIE'],
+              fetchImpl: deps.fetchImpl,
+            });
+            const response = await liveClient.getJson(targetUrl.pathname, {
+              obligationId: report.obligationId ?? undefined,
+              assessmentId: report.assessmentId ?? undefined,
+              controlKey: report.controlKey ?? undefined,
+              kid: report.localVerification.kid ?? undefined,
+              decisionId:
+                validReceipt.success && validReceipt.data.payload.review.decision
+                  ? validReceipt.data.payload.review.decision.decisionId
+                  : undefined,
+            });
+            report = applyReceiptCurrencyLookup(report, { kind: 'response', response });
+          } catch (err) {
+            report = applyReceiptCurrencyLookup(report, {
+              kind: 'unreachable',
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+      }
+
+      const localPassed =
+        report.localVerification.integrityValid &&
+        report.localVerification.provenanceValid &&
+        !report.localVerification.locallyExpired;
+      const passed =
+        checkCurrency || requireCurrent
+          ? localPassed && report.authorization.mayUseAsCurrentEvidence
+          : localPassed;
+
+      writeSuccess(
+        stdout,
+        {
+          ok: passed,
+          command: 'verify-receipt',
+          path: filePath,
+          trustStore: trustStorePath,
+          ...report,
+        },
+        pretty,
+      );
+      return passed ? EXIT_CODES.OK : EXIT_CODES.EXCEPTIONS_FOUND;
+    }
+
     const baseUrl = parsed.global.url ?? env['COTEJO_URL'] ?? DEFAULT_COTEJO_URL;
     const apiKey = parsed.global.apiKey ?? env['COTEJO_API_KEY'];
     const cookie = parsed.global.cookie ?? env['COTEJO_COOKIE'];
@@ -1727,6 +1933,87 @@ export async function runCli(
 
       const renderedBundle = pretty ? JSON.stringify(raw, null, 2) : JSON.stringify(raw);
       stdout(`${renderedBundle}\n`);
+      return EXIT_CODES.OK;
+    }
+
+    if (command === 'review-receipt') {
+      const obligationId = parsed.positionals[0];
+      if (!obligationId) {
+        throw new CliError(
+          'USAGE_ERROR',
+          'Missing required obligationId. Usage: cotejo review-receipt <obligationId> [--audience external_counterparty|auditor|internal_bpo] [--control-key <key>] [--as-of ISO] [--out <filepath>]',
+        );
+      }
+
+      const asOfRaw = parsed.flags.get('as-of');
+      let asOf: string | undefined;
+      if (typeof asOfRaw === 'string') {
+        if (Number.isNaN(Date.parse(asOfRaw))) {
+          throw new CliError(
+            'USAGE_ERROR',
+            `Invalid --as-of timestamp "${asOfRaw}". Provide a valid ISO-8601 timestamp.`,
+          );
+        }
+        asOf = asOfRaw;
+      }
+
+      const audienceRaw = parsed.flags.get('audience');
+      let audience: string | undefined;
+      if (typeof audienceRaw === 'string') {
+        const parsedAud = ReceiptAudienceSchema.safeParse(audienceRaw);
+        if (!parsedAud.success) {
+          throw new CliError(
+            'USAGE_ERROR',
+            `Invalid --audience "${audienceRaw}". Expected one of: external_counterparty, auditor, internal_bpo.`,
+          );
+        }
+        audience = parsedAud.data;
+      }
+
+      const controlKeyRaw = parsed.flags.get('control-key');
+      const controlKey = typeof controlKeyRaw === 'string' ? controlKeyRaw : undefined;
+
+      const raw = await client.getJson(
+        `/api/obligations/${encodeURIComponent(obligationId)}/review-receipt`,
+        { asOf, audience, controlKey },
+      );
+      const parsedReceipt = SignedReviewReceiptSchema.safeParse(raw);
+      if (!parsedReceipt.success) {
+        throw new CliError(
+          'INVALID_RESPONSE',
+          'Unexpected payload from GET /api/obligations/:id/review-receipt.',
+          { detail: raw },
+        );
+      }
+
+      const outPath = parsed.flags.get('out');
+      if (typeof outPath === 'string') {
+        try {
+          await writeFile(outPath, `${JSON.stringify(raw, null, 2)}\n`);
+        } catch (err) {
+          throw new CliError(
+            'FILE_WRITE_ERROR',
+            `Could not write review receipt to "${outPath}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        writeSuccess(
+          stdout,
+          {
+            ok: true,
+            command: 'review-receipt',
+            savedTo: outPath,
+            receiptId: parsedReceipt.data.payload.receiptId,
+            organizationId: parsedReceipt.data.payload.issuer.organizationId,
+            kid: parsedReceipt.data.proof.kid,
+            payloadSha256: parsedReceipt.data.proof.payloadSha256,
+          },
+          pretty,
+        );
+        return EXIT_CODES.OK;
+      }
+
+      const rendered = pretty ? JSON.stringify(raw, null, 2) : JSON.stringify(raw);
+      stdout(`${rendered}\n`);
       return EXIT_CODES.OK;
     }
 

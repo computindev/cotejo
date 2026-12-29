@@ -1,12 +1,18 @@
 import { z } from 'zod';
 import { sha256HexPure } from './approval-binding.js';
+import {
+  TemplateCadenceSchema,
+  TemplateRequiredSourceSchema,
+  TemplateRuleSpecSchema,
+} from './multicompany-isolation.js';
 import { RuleDefinitionSchema, RuleModeSchema } from './policy-engine.js';
 import { DEFAULT_MAX_SNAPSHOT_AGE_MS, resolveRpetcCoverage } from './rpetc-coverage.js';
 import { ControlResultSchema, DocumentTypeSchema, type SourceSnapshot } from './types.js';
 
 export const PORTABLE_EXPORT_SCHEMA_ID = 'cotejo.portable_export.v1' as const;
 export const PORTABLE_EXPORT_FORMAT_MAJOR = 1 as const;
-export const PORTABLE_EXPORT_FORMAT_MINOR = 0 as const;
+export const PORTABLE_EXPORT_FORMAT_MINOR = 1 as const;
+export const PORTABLE_EXPORT_SUPPORTED_MINORS = [0, 1] as const;
 export const PORTABLE_EXPORT_MAX_BYTES = 8 * 1024 * 1024;
 
 export const PORTABLE_EXPORT_EXCLUDED_CATEGORIES = [
@@ -21,7 +27,7 @@ export const PORTABLE_EXPORT_EXCLUDED_CATEGORIES = [
 export type PortableExportExcludedCategory =
   (typeof PORTABLE_EXPORT_EXCLUDED_CATEGORIES)[number];
 
-export const PORTABLE_EXPORT_SECTION_KEYS = [
+export const PORTABLE_EXPORT_V1_0_SECTION_KEYS = [
   'taxIdentifiers',
   'ruleVersions',
   'ruleEvents',
@@ -45,6 +51,18 @@ export const PORTABLE_EXPORT_SECTION_KEYS = [
   'paymentBatchLifecycleEvents',
 ] as const;
 
+export const PORTABLE_EXPORT_V1_1_ADDED_SECTION_KEYS = [
+  'bankStatementMovements',
+  'reconciliationAllocations',
+  'reconciliationRuns',
+  'routineTemplates',
+] as const;
+
+export const PORTABLE_EXPORT_SECTION_KEYS = [
+  ...PORTABLE_EXPORT_V1_0_SECTION_KEYS,
+  ...PORTABLE_EXPORT_V1_1_ADDED_SECTION_KEYS,
+] as const;
+
 export type PortableExportSectionKey = (typeof PORTABLE_EXPORT_SECTION_KEYS)[number];
 
 export interface PortableScopeManifestEntry {
@@ -65,9 +83,9 @@ export const PORTABLE_EXPORT_SCOPE_MANIFEST: readonly PortableScopeManifestEntry
   {
     category: 'rules_and_policy_history',
     includedInPortableExport: true,
-    tablesOrArtifacts: ['rule_versions', 'rule_events'],
+    tablesOrArtifacts: ['rule_versions', 'rule_events', 'routine_templates'],
     destinationBehaviorEs:
-      'Se restauran todas las versiones, modos (shadow/propose/enforce/archived), contadores e historial de promocion/degradacion con actores historicos anonimizados.',
+      'Se restauran todas las versiones, modos (shadow/propose/enforce/archived), contadores, historial de promocion/degradacion y plantillas declarativas de rutina (sin datos de empresa) con actores historicos anonimizados.',
   },
   {
     category: 'sources_cuts_and_obligations',
@@ -82,7 +100,7 @@ export const PORTABLE_EXPORT_SCOPE_MANIFEST: readonly PortableScopeManifestEntry
       'unmatched_bank_outflows',
     ],
     destinationBehaviorEs:
-      'Se preservan fechas exactas (effective_at, recorded_at, valid_until, window_start/end) sin refrescar ni revivir cortes caducados.',
+      'Se preservan fechas exactas (effective_at, recorded_at, valid_until, window_start/end) y moneda (currency) sin refrescar ni revivir cortes caducados.',
   },
   {
     category: 'assessments_and_decisions_history',
@@ -110,6 +128,17 @@ export const PORTABLE_EXPORT_SCOPE_MANIFEST: readonly PortableScopeManifestEntry
     ],
     destinationBehaviorEs:
       'Se restauran beneficiarios (sin numeros de cuenta en claro, solo ultimos 4 digitos y SHA-256) y comprobantes historicos de exportacion (is_bank_confirmation=false).',
+  },
+  {
+    category: 'bank_statement_reconciliation_ledger',
+    includedInPortableExport: true,
+    tablesOrArtifacts: [
+      'bank_statement_movements',
+      'reconciliation_allocations',
+      'reconciliation_runs',
+    ],
+    destinationBehaviorEs:
+      'Se restauran movimientos por cuenta/moneda, asignaciones inmutables, bloqueos por ambiguedad, devoluciones/rechazos y corridas de conciliacion (payment_instructions_emitted=0) en orden topologico.',
   },
   {
     category: 'vault_credentials_and_secrets',
@@ -152,9 +181,12 @@ export const PORTABLE_EXPORT_SCOPE_MANIFEST: readonly PortableScopeManifestEntry
       'scoped_permission_events',
       'permission_deliveries',
       'permission_delivery_events',
+      'entity_invitations',
+      'entity_invitation_events',
+      'external_notice_dispatches',
     ],
     destinationBehaviorEs:
-      'Excluido; los permisos acotados no se transfieren y deben autorizarse nuevamente por el titular en destino.',
+      'Excluido; los permisos acotados, invitaciones de estudios/terceros y avisos externos no se transfieren y deben autorizarse nuevamente por el titular en destino.',
   },
   {
     category: 'step_up_and_pending_review_drafts',
@@ -162,7 +194,10 @@ export const PORTABLE_EXPORT_SCOPE_MANIFEST: readonly PortableScopeManifestEntry
     tablesOrArtifacts: [
       'approval_step_up_challenges',
       'approval_bindings',
+      'approval_binding_events',
       'payment_batch_proposals',
+      'payment_batch_proposal_events',
+      'payment_batch_alerts',
       'signed #draft=... URLs',
       'DRAFT_SIGNING_SECRET',
     ],
@@ -175,10 +210,12 @@ export const PORTABLE_EXPORT_SCOPE_MANIFEST: readonly PortableScopeManifestEntry
     tablesOrArtifacts: [
       'Ed25519 device private keys',
       'open_sync device bindings',
+      'entity_sync_heartbeats',
+      'sync_runs',
       'temporary support grants',
     ],
     destinationBehaviorEs:
-      'Excluido; los dispositivos retirados o vinculados en origen no se transfieren y la operacion local funciona con sincronizacion desactivada.',
+      'Excluido; los dispositivos retirados o vinculados y sus latidos de sincronizacion en origen no se transfieren y la operacion local funciona con sincronizacion desactivada.',
   },
 ] as const;
 
@@ -207,19 +244,29 @@ export interface PortableCompatibilityMatrixRow {
 
 export const PORTABLE_EXPORT_COMPATIBILITY_MATRIX: readonly PortableCompatibilityMatrixRow[] = [
   {
-    caseId: 'v1_0_valid_single_entity',
+    caseId: 'v1_1_valid_single_entity',
+    schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+    formatVersion: '1.1',
+    expectedStatus: 'supported',
+    expectedCode: 'OK',
+    priorStatePreserved: true,
+    notesEs:
+      'Formato vigente v1.1 de una sola empresa (incluye moneda de cortes, conciliacion bancaria inmutable y plantillas declarativas de rutina) con integridad SHA-256 valida, referencias completas y cero credenciales/permisos.',
+  },
+  {
+    caseId: 'v1_0_backward_compatible_single_entity',
     schemaId: PORTABLE_EXPORT_SCHEMA_ID,
     formatVersion: '1.0',
     expectedStatus: 'supported',
     expectedCode: 'OK',
     priorStatePreserved: true,
     notesEs:
-      'Formato vigente v1.0 de una sola empresa con integridad SHA-256 valida, referencias completas y cero credenciales/permisos.',
+      'Formato legado v1.0 (21 secciones, moneda por defecto CLP) aceptado con compatibilidad hacia atras y verificacion estricta del SHA-256 original.',
   },
   {
     caseId: 'v1_minor_unsupported',
     schemaId: PORTABLE_EXPORT_SCHEMA_ID,
-    formatVersion: '1.1',
+    formatVersion: '1.2',
     expectedStatus: 'rejected',
     expectedCode: 'INCOMPATIBLE_FORMAT_VERSION',
     priorStatePreserved: true,
@@ -364,7 +411,9 @@ export const PortableRuleEventRowSchema = EntityScopedMetaSchema.extend({
   recordedAt: IsoTimestampSchema,
 }).strict();
 
-export const PortableSourceSnapshotRowSchema = EntityScopedMetaSchema.extend({
+const CurrencyCodeSchema = z.string().regex(/^[A-Z]{2,5}$/);
+
+export const PortableSourceSnapshotRowV10Schema = EntityScopedMetaSchema.extend({
   id: UuidSchema,
   source: z.enum(['sii_rpetc', 'sii_rcv', 'bank_feed', 'erp_po']),
   status: z.enum(['complete', 'partial', 'failed']),
@@ -376,6 +425,10 @@ export const PortableSourceSnapshotRowSchema = EntityScopedMetaSchema.extend({
   windowEnd: IsoTimestampSchema.nullable(),
   accountKey: z.string().max(160).nullable(),
   recordedByRef: z.string().max(160).nullable(),
+}).strict();
+
+export const PortableSourceSnapshotRowSchema = PortableSourceSnapshotRowV10Schema.extend({
+  currency: CurrencyCodeSchema,
 }).strict();
 
 export const PortableObligationRowSchema = EntityScopedMetaSchema.extend({
@@ -627,7 +680,95 @@ export const PortablePaymentBatchLifecycleEventRowSchema = EntityScopedMetaSchem
   recordedAt: IsoTimestampSchema,
 }).strict();
 
-const SectionCountsSchema = z
+export const PortableBankStatementMovementRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  sourceSnapshotId: UuidSchema,
+  accountKey: z.string().min(1).max(160),
+  currency: CurrencyCodeSchema,
+  fitId: z.string().min(1).max(200),
+  dedupKey: z.string().min(1).max(300),
+  rawHash: z.string().max(128).nullable(),
+  occurrenceIndex: z.number().int().nonnegative().nullable(),
+  direction: z.enum(['outflow', 'inflow']),
+  movementKind: z.enum([
+    'payment_outflow',
+    'grouped_payment_outflow',
+    'refund_or_return_inflow',
+    'credit_inflow',
+    'bank_rejection_notice',
+  ]),
+  amountClp: z.number().int().nonnegative(),
+  postedAt: IsoTimestampSchema,
+  counterpartyRut: z.string().max(64).nullable(),
+  counterpartyName: z.string().max(300),
+  description: z.string().max(500),
+  referenceFolio: z.string().max(128).nullable(),
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableReconciliationAllocationRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  movementId: UuidSchema.nullable(),
+  obligationId: UuidSchema.nullable(),
+  batchId: UuidSchema.nullable(),
+  allocationKind: z.enum([
+    'payment_match',
+    'grouped_payment_split',
+    'refund_return',
+    'confirmed_rejection',
+    'ambiguous_hold',
+    'human_resolution',
+  ]),
+  matchRule: z.string().min(1).max(160),
+  allocatedAmountClp: z.number().int().nonnegative(),
+  candidateObligationIds: z.array(UuidSchema),
+  ambiguityReason: z.string().max(500).nullable(),
+  resolutionType: z
+    .enum([
+      'assign_obligations',
+      'assign_refund',
+      'confirm_rejection',
+      'mark_non_payable_expense',
+    ])
+    .nullable(),
+  causeCode: z.string().min(1).max(160),
+  rationale: z.string().max(1000).nullable(),
+  actorRef: HistoricalActorRefSchema,
+  supersedesAllocationId: UuidSchema.nullable(),
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableReconciliationRunRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  sourceSnapshotId: UuidSchema.nullable(),
+  accountKey: z.string().min(1).max(160),
+  currency: CurrencyCodeSchema,
+  triggerKind: z.enum(['statement_import', 'human_resolution']),
+  insertedMovements: z.number().int().nonnegative(),
+  deduplicatedMovements: z.number().int().nonnegative(),
+  autoAllocationsCount: z.number().int().nonnegative(),
+  ambiguousHoldsCount: z.number().int().nonnegative(),
+  controlTotals: z.union([z.array(z.unknown()), z.record(z.unknown())]),
+  paymentInstructionsEmitted: z.literal(0),
+  actorRef: HistoricalActorRefSchema,
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+export const PortableRoutineTemplateRowSchema = EntityScopedMetaSchema.extend({
+  id: UuidSchema,
+  templateKey: z.string().min(1).max(160),
+  version: z.number().int().min(1),
+  name: z.string().min(1).max(300),
+  description: z.string().max(1000),
+  scheduleCadence: TemplateCadenceSchema,
+  requiredSources: z.array(TemplateRequiredSourceSchema).min(1),
+  ruleSpecs: z.array(TemplateRuleSpecSchema).max(50),
+  replicatedFromTemplateKey: z.string().max(160).nullable(),
+  createdByActorRef: HistoricalActorRefSchema,
+  recordedAt: IsoTimestampSchema,
+}).strict();
+
+const SectionCountsV10Schema = z
   .object({
     taxIdentifiers: z.number().int().nonnegative(),
     ruleVersions: z.number().int().nonnegative(),
@@ -653,6 +794,118 @@ const SectionCountsSchema = z
   })
   .strict();
 
+const SectionCountsSchema = SectionCountsV10Schema.extend({
+  bankStatementMovements: z.number().int().nonnegative(),
+  reconciliationAllocations: z.number().int().nonnegative(),
+  reconciliationRuns: z.number().int().nonnegative(),
+  routineTemplates: z.number().int().nonnegative(),
+}).strict();
+
+const SourceScopeSchema = z
+  .object({
+    tenantId: UuidSchema,
+    legalEntityId: UuidSchema,
+    legalName: NonEmptyTextSchema,
+    countryCode: z.string().min(2).max(8),
+    primaryTaxIdentifier: z
+      .object({
+        scheme: z.string().min(1).max(64),
+        value: z.string().min(1).max(128),
+      })
+      .strict()
+      .nullable(),
+  })
+  .strict();
+
+const PortabilityBoundarySchema = z
+  .object({
+    credentialsIncluded: z.literal(false),
+    sessionsIncluded: z.literal(false),
+    permissionsIncluded: z.literal(false),
+    deviceKeysIncluded: z.literal(false),
+    reauthorizationRequiredAtDestination: z.literal(true),
+    excludedCategories: z
+      .array(z.enum(PORTABLE_EXPORT_EXCLUDED_CATEGORIES))
+      .refine(
+        (arr) => {
+          const set = new Set(arr);
+          return (
+            arr.length === PORTABLE_EXPORT_EXCLUDED_CATEGORIES.length &&
+            PORTABLE_EXPORT_EXCLUDED_CATEGORIES.every((c) => set.has(c))
+          );
+        },
+        { message: 'excludedCategories must declare all required non-portable categories' },
+      ),
+  })
+  .strict();
+
+const SectionsV10Schema = z
+  .object({
+    taxIdentifiers: z.array(PortableTaxIdentifierRowSchema),
+    ruleVersions: z.array(PortableRuleVersionRowSchema),
+    ruleEvents: z.array(PortableRuleEventRowSchema),
+    sourceSnapshots: z.array(PortableSourceSnapshotRowV10Schema),
+    obligations: z.array(PortableObligationRowSchema),
+    obligationIngestions: z.array(PortableObligationIngestionRowSchema),
+    obligationLinks: z.array(PortableObligationLinkRowSchema),
+    evidence: z.array(PortableEvidenceRowSchema),
+    unmatchedCessions: z.array(PortableUnmatchedCessionRowSchema),
+    unmatchedBankOutflows: z.array(PortableUnmatchedBankOutflowRowSchema),
+    assessments: z.array(PortableAssessmentRowSchema),
+    assessmentEvidence: z.array(PortableAssessmentEvidenceRowSchema),
+    decisions: z.array(PortableDecisionRowSchema),
+    decisionEvents: z.array(PortableDecisionEventRowSchema),
+    payees: z.array(PortablePayeeRowSchema),
+    payeeAccounts: z.array(PortablePayeeAccountRowSchema),
+    payeeAccountEvents: z.array(PortablePayeeAccountEventRowSchema),
+    paymentBatches: z.array(PortablePaymentBatchRowSchema),
+    paymentBatchItems: z.array(PortablePaymentBatchItemRowSchema),
+    paymentBatchReceipts: z.array(PortablePaymentBatchReceiptRowSchema),
+    paymentBatchLifecycleEvents: z.array(PortablePaymentBatchLifecycleEventRowSchema),
+  })
+  .strict();
+
+export const PortableEntityExportPayloadV10Schema = z
+  .object({
+    schemaId: z.literal(PORTABLE_EXPORT_SCHEMA_ID),
+    formatVersion: z
+      .object({
+        major: z.literal(PORTABLE_EXPORT_FORMAT_MAJOR),
+        minor: z.literal(0),
+      })
+      .strict(),
+    appVersion: z.string().min(1).max(64),
+    exportedAt: IsoTimestampSchema,
+    sourceScope: SourceScopeSchema,
+    portabilityBoundary: PortabilityBoundarySchema,
+    manifest: z
+      .object({
+        counts: SectionCountsV10Schema,
+      })
+      .strict(),
+    sections: SectionsV10Schema,
+  })
+  .strict();
+
+export const PortableEntityExportBundleV10Schema = z
+  .object({
+    schemaId: z.literal(PORTABLE_EXPORT_SCHEMA_ID),
+    formatVersion: z
+      .object({
+        major: z.literal(PORTABLE_EXPORT_FORMAT_MAJOR),
+        minor: z.literal(0),
+      })
+      .strict(),
+    payload: PortableEntityExportPayloadV10Schema,
+    integrity: z
+      .object({
+        algorithm: z.literal('SHA-256'),
+        payloadSha256: Sha256HexSchema,
+      })
+      .strict(),
+  })
+  .strict();
+
 export const PortableEntityExportPayloadSchema = z
   .object({
     schemaId: z.literal(PORTABLE_EXPORT_SCHEMA_ID),
@@ -664,72 +917,20 @@ export const PortableEntityExportPayloadSchema = z
       .strict(),
     appVersion: z.string().min(1).max(64),
     exportedAt: IsoTimestampSchema,
-    sourceScope: z
-      .object({
-        tenantId: UuidSchema,
-        legalEntityId: UuidSchema,
-        legalName: NonEmptyTextSchema,
-        countryCode: z.string().min(2).max(8),
-        primaryTaxIdentifier: z
-          .object({
-            scheme: z.string().min(1).max(64),
-            value: z.string().min(1).max(128),
-          })
-          .strict()
-          .nullable(),
-      })
-      .strict(),
-    portabilityBoundary: z
-      .object({
-        credentialsIncluded: z.literal(false),
-        sessionsIncluded: z.literal(false),
-        permissionsIncluded: z.literal(false),
-        deviceKeysIncluded: z.literal(false),
-        reauthorizationRequiredAtDestination: z.literal(true),
-        excludedCategories: z
-          .array(z.enum(PORTABLE_EXPORT_EXCLUDED_CATEGORIES))
-          .refine(
-            (arr) => {
-              const set = new Set(arr);
-              return (
-                arr.length === PORTABLE_EXPORT_EXCLUDED_CATEGORIES.length &&
-                PORTABLE_EXPORT_EXCLUDED_CATEGORIES.every((c) => set.has(c))
-              );
-            },
-            { message: 'excludedCategories must declare all required non-portable categories' },
-          ),
-      })
-      .strict(),
+    sourceScope: SourceScopeSchema,
+    portabilityBoundary: PortabilityBoundarySchema,
     manifest: z
       .object({
         counts: SectionCountsSchema,
       })
       .strict(),
-    sections: z
-      .object({
-        taxIdentifiers: z.array(PortableTaxIdentifierRowSchema),
-        ruleVersions: z.array(PortableRuleVersionRowSchema),
-        ruleEvents: z.array(PortableRuleEventRowSchema),
-        sourceSnapshots: z.array(PortableSourceSnapshotRowSchema),
-        obligations: z.array(PortableObligationRowSchema),
-        obligationIngestions: z.array(PortableObligationIngestionRowSchema),
-        obligationLinks: z.array(PortableObligationLinkRowSchema),
-        evidence: z.array(PortableEvidenceRowSchema),
-        unmatchedCessions: z.array(PortableUnmatchedCessionRowSchema),
-        unmatchedBankOutflows: z.array(PortableUnmatchedBankOutflowRowSchema),
-        assessments: z.array(PortableAssessmentRowSchema),
-        assessmentEvidence: z.array(PortableAssessmentEvidenceRowSchema),
-        decisions: z.array(PortableDecisionRowSchema),
-        decisionEvents: z.array(PortableDecisionEventRowSchema),
-        payees: z.array(PortablePayeeRowSchema),
-        payeeAccounts: z.array(PortablePayeeAccountRowSchema),
-        payeeAccountEvents: z.array(PortablePayeeAccountEventRowSchema),
-        paymentBatches: z.array(PortablePaymentBatchRowSchema),
-        paymentBatchItems: z.array(PortablePaymentBatchItemRowSchema),
-        paymentBatchReceipts: z.array(PortablePaymentBatchReceiptRowSchema),
-        paymentBatchLifecycleEvents: z.array(PortablePaymentBatchLifecycleEventRowSchema),
-      })
-      .strict(),
+    sections: SectionsV10Schema.extend({
+      sourceSnapshots: z.array(PortableSourceSnapshotRowSchema),
+      bankStatementMovements: z.array(PortableBankStatementMovementRowSchema),
+      reconciliationAllocations: z.array(PortableReconciliationAllocationRowSchema),
+      reconciliationRuns: z.array(PortableReconciliationRunRowSchema),
+      routineTemplates: z.array(PortableRoutineTemplateRowSchema),
+    }).strict(),
   })
   .strict();
 
@@ -752,6 +953,8 @@ export const PortableEntityExportBundleSchema = z
   })
   .strict();
 
+export type PortableEntityExportPayloadV10 = z.infer<typeof PortableEntityExportPayloadV10Schema>;
+export type PortableEntityExportBundleV10 = z.infer<typeof PortableEntityExportBundleV10Schema>;
 export type PortableEntityExportPayload = z.infer<typeof PortableEntityExportPayloadSchema>;
 export type PortableEntityExportBundle = z.infer<typeof PortableEntityExportBundleSchema>;
 export type PortableSectionCounts = z.infer<typeof SectionCountsSchema>;
@@ -992,6 +1195,18 @@ const FORBIDDEN_NON_PORTABLE_KEY_NAMES = new Set([
   'open_sync_bindings',
   'vault',
   'vault_credentials',
+  'entity_invitations',
+  'entityinvitations',
+  'entity_invitation_events',
+  'entityinvitationevents',
+  'entity_sync_heartbeats',
+  'entitysyncheartbeats',
+  'external_notice_dispatches',
+  'externalnoticedispatches',
+  'invitee_email',
+  'inviteeemail',
+  'authenticated_entry_url',
+  'authenticatedentryurl',
 ]);
 
 const FORBIDDEN_SECRET_VALUE_PATTERNS: readonly RegExp[] = [
@@ -1037,6 +1252,7 @@ export type PortableBundleValidationResult =
       readonly ok: true;
       readonly bundle: PortableEntityExportBundle;
       readonly payloadSha256: string;
+      readonly sourceFormatVersion: { readonly major: 1; readonly minor: 0 | 1 };
     }
   | {
       readonly ok: false;
@@ -1141,12 +1357,16 @@ export function validatePortableExportPackageRaw(
       'Missing or malformed formatVersion object.',
     );
   }
-  if (fv.major !== PORTABLE_EXPORT_FORMAT_MAJOR || fv.minor !== PORTABLE_EXPORT_FORMAT_MINOR) {
+  if (
+    fv.major !== PORTABLE_EXPORT_FORMAT_MAJOR ||
+    (fv.minor !== 0 && fv.minor !== PORTABLE_EXPORT_FORMAT_MINOR)
+  ) {
     return failValidation(
       'INCOMPATIBLE_FORMAT_VERSION',
-      `Incompatible portable export formatVersion ${fv.major}.${fv.minor} (supported: ${PORTABLE_EXPORT_FORMAT_MAJOR}.${PORTABLE_EXPORT_FORMAT_MINOR}).`,
+      `Incompatible portable export formatVersion ${fv.major}.${fv.minor} (supported: ${PORTABLE_EXPORT_FORMAT_MAJOR}.0, ${PORTABLE_EXPORT_FORMAT_MAJOR}.${PORTABLE_EXPORT_FORMAT_MINOR}).`,
     );
   }
+  const sourceFormatMinor: 0 | 1 = fv.minor === 0 ? 0 : 1;
 
   // 2. Scan for forbidden non-portable credentials, sessions, permissions, keys, secrets
   const forbiddenHit = containsForbiddenNonPortableMaterial(root);
@@ -1191,7 +1411,9 @@ export function validatePortableExportPackageRaw(
     );
   }
 
-  for (const key of PORTABLE_EXPORT_SECTION_KEYS) {
+  const requiredSectionKeys =
+    sourceFormatMinor === 0 ? PORTABLE_EXPORT_V1_0_SECTION_KEYS : PORTABLE_EXPORT_SECTION_KEYS;
+  for (const key of requiredSectionKeys) {
     if (!Array.isArray(rawSections[key])) {
       return failValidation(
         'INCOMPLETE_BUNDLE',
@@ -1206,17 +1428,68 @@ export function validatePortableExportPackageRaw(
     }
   }
 
-  // 4. Strict Zod validation
-  const zodRes = PortableEntityExportBundleSchema.safeParse(root);
-  if (!zodRes.success) {
-    const firstIssue = zodRes.error.issues[0];
-    return failValidation(
-      'INVALID_SCHEMA',
-      `Portable export failed strict schema validation at ${firstIssue?.path.join('.') || 'root'}: ${firstIssue?.message ?? 'invalid schema'}`,
-    );
+  // 4. Strict Zod validation (preserving exact raw v1.0 payload for SHA-256 verification before upgrading to internal v1.1 representation)
+  let bundle: PortableEntityExportBundle;
+  let payloadForIntegrityHash: unknown;
+  if (sourceFormatMinor === 0) {
+    const zodResV10 = PortableEntityExportBundleV10Schema.safeParse(root);
+    if (!zodResV10.success) {
+      const firstIssue = zodResV10.error.issues[0];
+      return failValidation(
+        'INVALID_SCHEMA',
+        `Portable export v1.0 failed strict schema validation at ${firstIssue?.path.join('.') || 'root'}: ${firstIssue?.message ?? 'invalid schema'}`,
+      );
+    }
+    const v10 = zodResV10.data;
+    payloadForIntegrityHash = v10.payload;
+    bundle = {
+      schemaId: v10.schemaId,
+      formatVersion: {
+        major: PORTABLE_EXPORT_FORMAT_MAJOR,
+        minor: PORTABLE_EXPORT_FORMAT_MINOR,
+      },
+      payload: {
+        ...v10.payload,
+        formatVersion: {
+          major: PORTABLE_EXPORT_FORMAT_MAJOR,
+          minor: PORTABLE_EXPORT_FORMAT_MINOR,
+        },
+        manifest: {
+          counts: {
+            ...v10.payload.manifest.counts,
+            bankStatementMovements: 0,
+            reconciliationAllocations: 0,
+            reconciliationRuns: 0,
+            routineTemplates: 0,
+          },
+        },
+        sections: {
+          ...v10.payload.sections,
+          sourceSnapshots: v10.payload.sections.sourceSnapshots.map((snap) => ({
+            ...snap,
+            currency: 'CLP',
+          })),
+          bankStatementMovements: [],
+          reconciliationAllocations: [],
+          reconciliationRuns: [],
+          routineTemplates: [],
+        },
+      },
+      integrity: v10.integrity,
+    };
+  } else {
+    const zodRes = PortableEntityExportBundleSchema.safeParse(root);
+    if (!zodRes.success) {
+      const firstIssue = zodRes.error.issues[0];
+      return failValidation(
+        'INVALID_SCHEMA',
+        `Portable export failed strict schema validation at ${firstIssue?.path.join('.') || 'root'}: ${firstIssue?.message ?? 'invalid schema'}`,
+      );
+    }
+    bundle = zodRes.data;
+    payloadForIntegrityHash = bundle.payload;
   }
 
-  const bundle = zodRes.data;
   const { payload, integrity } = bundle;
   const { sourceScope, sections } = payload;
 
@@ -1275,6 +1548,8 @@ export function validatePortableExportPackageRaw(
     ['paymentBatchItems', sections.paymentBatchItems],
     ['paymentBatchReceipts', sections.paymentBatchReceipts],
     ['paymentBatchLifecycleEvents', sections.paymentBatchLifecycleEvents],
+    ['reconciliationRuns', sections.reconciliationRuns],
+    ['routineTemplates', sections.routineTemplates],
   ];
   for (const [secName, rows] of idBearingSections) {
     const uniq = collectUniqueIds(rows, secName);
@@ -1298,6 +1573,13 @@ export function validatePortableExportPackageRaw(
   if (!payeeAccountIdsRes.ok) return failValidation('INVALID_SCHEMA', payeeAccountIdsRes.message);
   const batchIdsRes = collectUniqueIds(sections.paymentBatches, 'paymentBatches');
   if (!batchIdsRes.ok) return failValidation('INVALID_SCHEMA', batchIdsRes.message);
+  const movementIdsRes = collectUniqueIds(sections.bankStatementMovements, 'bankStatementMovements');
+  if (!movementIdsRes.ok) return failValidation('INVALID_SCHEMA', movementIdsRes.message);
+  const allocationIdsRes = collectUniqueIds(
+    sections.reconciliationAllocations,
+    'reconciliationAllocations',
+  );
+  if (!allocationIdsRes.ok) return failValidation('INVALID_SCHEMA', allocationIdsRes.message);
 
   const ruleVersionIds = ruleVersionIdsRes.ids;
   const snapshotIds = snapshotIdsRes.ids;
@@ -1308,6 +1590,8 @@ export function validatePortableExportPackageRaw(
   const payeeIds = payeeIdsRes.ids;
   const payeeAccountIds = payeeAccountIdsRes.ids;
   const batchIds = batchIdsRes.ids;
+  const movementIds = movementIdsRes.ids;
+  const allocationIds = allocationIdsRes.ids;
 
   for (const row of sections.ruleEvents) {
     if (!ruleVersionIds.has(row.ruleVersionId)) {
@@ -1593,8 +1877,104 @@ export function validatePortableExportPackageRaw(
     }
   }
 
+  // 019 reconciliation ledger checks: unique movement dedupKey per (accountKey, currency), FKs, acyclic supersedes
+  const seenMovementDedupKeys = new Set<string>();
+  for (const row of sections.bankStatementMovements) {
+    if (!snapshotIds.has(row.sourceSnapshotId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'bankStatementMovements references missing sourceSnapshotId.',
+      );
+    }
+    const compositeKey = `${row.accountKey}\u0000${row.currency}\u0000${row.dedupKey}`;
+    if (seenMovementDedupKeys.has(compositeKey)) {
+      return failValidation(
+        'INVALID_SCHEMA',
+        'Duplicate (accountKey, currency, dedupKey) in bankStatementMovements.',
+      );
+    }
+    seenMovementDedupKeys.add(compositeKey);
+  }
+
+  const allocationSupersedesMap = new Map<string, string>();
+  for (const row of sections.reconciliationAllocations) {
+    if (row.movementId && !movementIds.has(row.movementId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'reconciliationAllocations references missing movementId.',
+      );
+    }
+    if (row.obligationId && !obligationIds.has(row.obligationId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'reconciliationAllocations references missing obligationId.',
+      );
+    }
+    if (row.batchId && !batchIds.has(row.batchId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'reconciliationAllocations references missing batchId.',
+      );
+    }
+    for (const candId of row.candidateObligationIds) {
+      if (!obligationIds.has(candId)) {
+        return failValidation(
+          'DANGLING_REFERENCE',
+          'reconciliationAllocations references missing candidateObligationId.',
+        );
+      }
+    }
+    if (row.supersedesAllocationId) {
+      if (
+        !allocationIds.has(row.supersedesAllocationId) ||
+        row.supersedesAllocationId === row.id
+      ) {
+        return failValidation(
+          'DANGLING_REFERENCE',
+          'reconciliationAllocations references missing or self-referential supersedesAllocationId.',
+        );
+      }
+      allocationSupersedesMap.set(row.id, row.supersedesAllocationId);
+    }
+  }
+  for (const startId of allocationSupersedesMap.keys()) {
+    const visited = new Set<string>();
+    let cur: string | undefined = startId;
+    while (cur) {
+      if (visited.has(cur)) {
+        return failValidation(
+          'DANGLING_REFERENCE',
+          'Cycle detected in reconciliationAllocations.supersedesAllocationId chain.',
+        );
+      }
+      visited.add(cur);
+      cur = allocationSupersedesMap.get(cur);
+    }
+  }
+
+  for (const row of sections.reconciliationRuns) {
+    if (row.sourceSnapshotId && !snapshotIds.has(row.sourceSnapshotId)) {
+      return failValidation(
+        'DANGLING_REFERENCE',
+        'reconciliationRuns references missing sourceSnapshotId.',
+      );
+    }
+  }
+
+  const seenRoutineTemplateVersions = new Set<string>();
+  for (const row of sections.routineTemplates) {
+    const key = `${row.templateKey}\u0000${row.version}`;
+    if (seenRoutineTemplateVersions.has(key)) {
+      return failValidation(
+        'INVALID_SCHEMA',
+        'Duplicate (templateKey, version) in routineTemplates.',
+      );
+    }
+    seenRoutineTemplateVersions.add(key);
+  }
+
   // 7. Integrity hash verification (last, after full schema & reference checks)
-  const computedSha256 = computePortablePayloadSha256(payload);
+  const computedSha256 = sha256HexPure(canonicalizePortableJson(payloadForIntegrityHash));
   if (computedSha256 !== integrity.payloadSha256) {
     return failValidation(
       'INTEGRITY_HASH_MISMATCH',
@@ -1606,6 +1986,10 @@ export function validatePortableExportPackageRaw(
     ok: true,
     bundle,
     payloadSha256: computedSha256,
+    sourceFormatVersion: {
+      major: PORTABLE_EXPORT_FORMAT_MAJOR,
+      minor: sourceFormatMinor,
+    },
   };
 }
 
@@ -1627,12 +2011,55 @@ export interface InstallationRuleSummary {
 export interface InstallationSourceCutSummary {
   readonly source: string;
   readonly status: string;
+  readonly currency?: string;
   readonly payloadSha256: string;
   readonly effectiveAt: string;
   readonly validUntil: string;
   readonly windowStart: string | null;
   readonly windowEnd: string | null;
   readonly accountKey: string | null;
+}
+
+export interface InstallationReconciliationMovementSummary {
+  readonly accountKey: string;
+  readonly currency: string;
+  readonly dedupKey: string;
+  readonly direction: string;
+  readonly movementKind: string;
+  readonly amountClp: number;
+  readonly postedAt: string;
+}
+
+export interface InstallationReconciliationAllocationSummary {
+  readonly allocationKind: string;
+  readonly matchRule: string;
+  readonly allocatedAmountClp: number;
+  readonly resolutionType: string | null;
+  readonly causeCode: string;
+  readonly obligationBusinessKey: string | null;
+  readonly movementDedupKey: string | null;
+  readonly hasSupersedes: boolean;
+}
+
+export interface InstallationReconciliationRunSummary {
+  readonly accountKey: string;
+  readonly currency: string;
+  readonly triggerKind: string;
+  readonly insertedMovements: number;
+  readonly deduplicatedMovements: number;
+  readonly autoAllocationsCount: number;
+  readonly ambiguousHoldsCount: number;
+  readonly paymentInstructionsEmitted: number;
+}
+
+export interface InstallationRoutineTemplateSummary {
+  readonly templateKey: string;
+  readonly version: number;
+  readonly name: string;
+  readonly scheduleCadence: string;
+  readonly requiredSources: readonly string[];
+  readonly ruleSpecsDigestSha256: string;
+  readonly replicatedFromTemplateKey: string | null;
 }
 
 export interface InstallationObligationSummary {
@@ -1678,6 +2105,10 @@ export interface InstallationDomainSnapshot {
   readonly sourcesAndCuts: readonly InstallationSourceCutSummary[];
   readonly obligations: readonly InstallationObligationSummary[];
   readonly paymentBatches: readonly InstallationBatchSummary[];
+  readonly reconciliationMovements?: readonly InstallationReconciliationMovementSummary[];
+  readonly reconciliationAllocations?: readonly InstallationReconciliationAllocationSummary[];
+  readonly reconciliationRuns?: readonly InstallationReconciliationRunSummary[];
+  readonly routineTemplates?: readonly InstallationRoutineTemplateSummary[];
   readonly activePermissionsCount: number;
   readonly activeMcpKeysCount: number;
 }
@@ -1690,6 +2121,10 @@ export interface CrossInstallationParityResult {
     readonly sourcesAndCuts: number;
     readonly obligations: number;
     readonly paymentBatches: number;
+    readonly reconciliationMovements: number;
+    readonly reconciliationAllocations: number;
+    readonly reconciliationRuns: number;
+    readonly routineTemplates: number;
   };
 }
 
@@ -1727,12 +2162,14 @@ export function compareInstallationSnapshots(
   }
 
   const sortCuts = (cuts: readonly InstallationSourceCutSummary[]) =>
-    [...cuts].sort((a, b) =>
-      compareCodeUnits(
-        `${a.source}|${a.effectiveAt}|${a.payloadSha256}|${a.validUntil}`,
-        `${b.source}|${b.effectiveAt}|${b.payloadSha256}|${b.validUntil}`,
-      ),
-    );
+    [...cuts]
+      .map((c) => ({ ...c, currency: c.currency ?? 'CLP' }))
+      .sort((a, b) =>
+        compareCodeUnits(
+          `${a.source}|${a.currency}|${a.effectiveAt}|${a.payloadSha256}|${a.validUntil}`,
+          `${b.source}|${b.currency}|${b.effectiveAt}|${b.payloadSha256}|${b.validUntil}`,
+        ),
+      );
   const sCuts = sortCuts(source.sourcesAndCuts);
   const rCuts = sortCuts(restored.sourcesAndCuts);
   if (canonicalizePortableJson(sCuts) !== canonicalizePortableJson(rCuts)) {
@@ -1779,6 +2216,67 @@ export function compareInstallationSnapshots(
     );
   }
 
+  const sortMovements = (rows: readonly InstallationReconciliationMovementSummary[] = []) =>
+    [...rows].sort((a, b) =>
+      compareCodeUnits(
+        `${a.accountKey}|${a.currency}|${a.dedupKey}`,
+        `${b.accountKey}|${b.currency}|${b.dedupKey}`,
+      ),
+    );
+  const sMovements = sortMovements(source.reconciliationMovements);
+  const rMovements = sortMovements(restored.reconciliationMovements);
+  if (canonicalizePortableJson(sMovements) !== canonicalizePortableJson(rMovements)) {
+    differences.push(
+      `reconciliationMovements mismatch (source=${sMovements.length}, restored=${rMovements.length})`,
+    );
+  }
+
+  const sortAllocations = (rows: readonly InstallationReconciliationAllocationSummary[] = []) =>
+    [...rows].sort((a, b) =>
+      compareCodeUnits(
+        `${a.movementDedupKey ?? ''}|${a.obligationBusinessKey ?? ''}|${a.allocationKind}|${a.matchRule}|${a.allocatedAmountClp}|${a.resolutionType ?? ''}|${a.causeCode}|${a.hasSupersedes}`,
+        `${b.movementDedupKey ?? ''}|${b.obligationBusinessKey ?? ''}|${b.allocationKind}|${b.matchRule}|${b.allocatedAmountClp}|${b.resolutionType ?? ''}|${b.causeCode}|${b.hasSupersedes}`,
+      ),
+    );
+  const sAllocations = sortAllocations(source.reconciliationAllocations);
+  const rAllocations = sortAllocations(restored.reconciliationAllocations);
+  if (canonicalizePortableJson(sAllocations) !== canonicalizePortableJson(rAllocations)) {
+    differences.push(
+      `reconciliationAllocations mismatch (source=${sAllocations.length}, restored=${rAllocations.length})`,
+    );
+  }
+
+  const sortRuns = (rows: readonly InstallationReconciliationRunSummary[] = []) =>
+    [...rows].sort((a, b) =>
+      compareCodeUnits(
+        `${a.accountKey}|${a.currency}|${a.triggerKind}|${a.insertedMovements}|${a.deduplicatedMovements}|${a.autoAllocationsCount}|${a.ambiguousHoldsCount}`,
+        `${b.accountKey}|${b.currency}|${b.triggerKind}|${b.insertedMovements}|${b.deduplicatedMovements}|${b.autoAllocationsCount}|${b.ambiguousHoldsCount}`,
+      ),
+    );
+  const sRuns = sortRuns(source.reconciliationRuns);
+  const rRuns = sortRuns(restored.reconciliationRuns);
+  if (canonicalizePortableJson(sRuns) !== canonicalizePortableJson(rRuns)) {
+    differences.push(
+      `reconciliationRuns mismatch (source=${sRuns.length}, restored=${rRuns.length})`,
+    );
+  }
+
+  const sortTemplates = (rows: readonly InstallationRoutineTemplateSummary[] = []) =>
+    [...rows]
+      .map((t) => ({ ...t, requiredSources: [...t.requiredSources].sort(compareCodeUnits) }))
+      .sort((a, b) =>
+        a.templateKey === b.templateKey
+          ? a.version - b.version
+          : compareCodeUnits(a.templateKey, b.templateKey),
+      );
+  const sTemplates = sortTemplates(source.routineTemplates);
+  const rTemplates = sortTemplates(restored.routineTemplates);
+  if (canonicalizePortableJson(sTemplates) !== canonicalizePortableJson(rTemplates)) {
+    differences.push(
+      `routineTemplates mismatch (source=${sTemplates.length}, restored=${rTemplates.length})`,
+    );
+  }
+
   return {
     parityPassed: differences.length === 0,
     differences,
@@ -1787,6 +2285,10 @@ export function compareInstallationSnapshots(
       sourcesAndCuts: sCuts.length,
       obligations: sObls.length,
       paymentBatches: sBatches.length,
+      reconciliationMovements: sMovements.length,
+      reconciliationAllocations: sAllocations.length,
+      reconciliationRuns: sRuns.length,
+      routineTemplates: sTemplates.length,
     },
   };
 }

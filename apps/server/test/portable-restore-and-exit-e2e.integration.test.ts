@@ -1134,8 +1134,8 @@ describe('Two-Isolated-Installations Portable Restore, Rejection Matrix & Sync-D
         expectedError: 'INCOMPATIBLE_FORMAT_VERSION',
       },
       {
-        name: 'incompatible_format_minor_v1_1',
-        body: JSON.stringify({ ...validBundle, formatVersion: { major: 1, minor: 1 } }),
+        name: 'incompatible_format_minor_v1_2',
+        body: JSON.stringify({ ...validBundle, formatVersion: { major: 1, minor: 2 } }),
         expectedStatus: 422,
         expectedError: 'INCOMPATIBLE_FORMAT_VERSION',
       },

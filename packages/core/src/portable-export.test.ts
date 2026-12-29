@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { sha256HexPure } from './approval-binding.js';
 import {
   PORTABLE_EXPORT_COMPATIBILITY_MATRIX,
   PORTABLE_EXPORT_EXCLUDED_CATEGORIES,
@@ -8,6 +9,7 @@ import {
   PORTABLE_EXPORT_SCHEMA_ID,
   PORTABLE_EXPORT_SCOPE_MANIFEST,
   anonymizeHistoricalActorRef,
+  canonicalizePortableJson,
   compareInstallationSnapshots,
   deriveRestoredUuid,
   sealPortableExportPayload,
@@ -73,6 +75,10 @@ function buildValidPayload(): PortableEntityExportPayload {
         paymentBatchItems: 0,
         paymentBatchReceipts: 0,
         paymentBatchLifecycleEvents: 0,
+        bankStatementMovements: 0,
+        reconciliationAllocations: 0,
+        reconciliationRuns: 0,
+        routineTemplates: 0,
       },
     },
     sections: {
@@ -123,6 +129,7 @@ function buildValidPayload(): PortableEntityExportPayload {
           id: SNAP_1,
           source: 'sii_rpetc',
           status: 'complete',
+          currency: 'CLP',
           effectiveAt: '2026-12-28T09:00:00.000Z',
           recordedAt: '2026-12-28T09:01:00.000Z',
           validUntil: '2026-12-29T09:00:00.000Z',
@@ -233,6 +240,10 @@ function buildValidPayload(): PortableEntityExportPayload {
       paymentBatchItems: [],
       paymentBatchReceipts: [],
       paymentBatchLifecycleEvents: [],
+      bankStatementMovements: [],
+      reconciliationAllocations: [],
+      reconciliationRuns: [],
+      routineTemplates: [],
     },
   };
 }
@@ -293,8 +304,8 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
       ok: false,
       code: 'INCOMPATIBLE_FORMAT_VERSION',
     });
-    const v11 = { ...sealed, formatVersion: { major: 1, minor: 1 } };
-    expect(validatePortableExportPackageRaw(JSON.stringify(v11))).toMatchObject({
+    const v12 = { ...sealed, formatVersion: { major: 1, minor: 2 } };
+    expect(validatePortableExportPackageRaw(JSON.stringify(v12))).toMatchObject({
       ok: false,
       code: 'INCOMPATIBLE_FORMAT_VERSION',
     });
@@ -446,6 +457,7 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
       id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
       source: 'sii_rpetc',
       status: 'partial',
+      currency: 'CLP',
       effectiveAt: '2026-12-28T09:01:30.000Z',
       recordedAt: '2026-12-28T09:01:30.000Z',
       validUntil: '2026-12-29T09:01:30.000Z',
@@ -464,6 +476,190 @@ describe('Portable Export Contract, Compatibility Matrix & Fail-Closed Validator
 
     // 7. Codex P2 regression: PORTABLE_EXPORT_MAX_BYTES is aligned with HTTP 8 MiB bodyLimit
     expect(PORTABLE_EXPORT_MAX_BYTES).toBe(8 * 1024 * 1024);
+  });
+
+  it('supports backward-compatible v1.0 bundles and enforces 019/020 integrity, cycles, and forbidden keys in v1.1', () => {
+    // 1. Legacy v1.0 bundle (21 sections, no sourceSnapshots[].currency) passes SHA-256 & normalizes cleanly
+    const v11Payload = buildValidPayload();
+    const {
+      bankStatementMovements: _m,
+      reconciliationAllocations: _a,
+      reconciliationRuns: _r,
+      routineTemplates: _t,
+      ...v10SectionsBase
+    } = v11Payload.sections;
+    const {
+      bankStatementMovements: _mc,
+      reconciliationAllocations: _ac,
+      reconciliationRuns: _rc,
+      routineTemplates: _tc,
+      ...v10Counts
+    } = v11Payload.manifest.counts;
+    const v10Payload = {
+      ...v11Payload,
+      formatVersion: { major: 1, minor: 0 },
+      manifest: { counts: v10Counts },
+      sections: {
+        ...v10SectionsBase,
+        sourceSnapshots: v10SectionsBase.sourceSnapshots.map(({ currency: _c, ...rest }) => rest),
+      },
+    };
+    const v10Bundle = {
+      schemaId: PORTABLE_EXPORT_SCHEMA_ID,
+      formatVersion: { major: 1, minor: 0 },
+      payload: v10Payload,
+      integrity: {
+        algorithm: 'SHA-256' as const,
+        payloadSha256: sha256HexPure(canonicalizePortableJson(v10Payload)),
+      },
+    };
+    const v10Res = validatePortableExportPackageRaw(JSON.stringify(v10Bundle));
+    expect(v10Res.ok).toBe(true);
+    if (v10Res.ok) {
+      expect(v10Res.sourceFormatVersion).toEqual({ major: 1, minor: 0 });
+      expect(v10Res.bundle.payload.sections.sourceSnapshots[0]!.currency).toBe('CLP');
+      expect(v10Res.bundle.payload.sections.bankStatementMovements).toEqual([]);
+      expect(v10Res.bundle.payload.sections.reconciliationAllocations).toEqual([]);
+      expect(v10Res.bundle.payload.sections.reconciliationRuns).toEqual([]);
+      expect(v10Res.bundle.payload.sections.routineTemplates).toEqual([]);
+    }
+
+    // 2. 019 reconciliationAllocations supersedesAllocationId cycle is rejected
+    const movId = '10000000-0000-4000-8000-000000000101';
+    const allocA = '10000000-0000-4000-8000-000000000102';
+    const allocB = '10000000-0000-4000-8000-000000000103';
+    const cyclicAlloc = buildValidPayload();
+    cyclicAlloc.sections.bankStatementMovements.push({
+      sourceTenantId: TENANT_A,
+      sourceLegalEntityId: ENTITY_A,
+      id: movId,
+      sourceSnapshotId: SNAP_1,
+      accountKey: 'acct-clp',
+      currency: 'CLP',
+      fitId: 'FIT-1',
+      dedupKey: 'dedup-1',
+      rawHash: null,
+      occurrenceIndex: 0,
+      direction: 'outflow',
+      movementKind: 'payment_outflow',
+      amountClp: 1_250_000,
+      postedAt: '2026-12-28T09:30:00.000Z',
+      counterpartyRut: '76555444-6',
+      counterpartyName: 'Proveedor Sintetico SpA',
+      description: 'Pago 8001',
+      referenceFolio: '8001',
+      recordedAt: '2026-12-28T09:31:00.000Z',
+    });
+    cyclicAlloc.sections.reconciliationAllocations.push(
+      {
+        sourceTenantId: TENANT_A,
+        sourceLegalEntityId: ENTITY_A,
+        id: allocA,
+        movementId: movId,
+        obligationId: OBL_1,
+        batchId: null,
+        allocationKind: 'ambiguous_hold',
+        matchRule: 'amount_only',
+        allocatedAmountClp: 1_250_000,
+        candidateObligationIds: [OBL_1],
+        ambiguityReason: 'two_candidates',
+        resolutionType: null,
+        causeCode: 'AMBIGUOUS_OUTFLOW',
+        rationale: null,
+        actorRef: anonymizeHistoricalActorRef('system'),
+        supersedesAllocationId: allocB,
+        recordedAt: '2026-12-28T09:32:00.000Z',
+      },
+      {
+        sourceTenantId: TENANT_A,
+        sourceLegalEntityId: ENTITY_A,
+        id: allocB,
+        movementId: movId,
+        obligationId: OBL_1,
+        batchId: null,
+        allocationKind: 'human_resolution',
+        matchRule: 'human_assignment',
+        allocatedAmountClp: 1_250_000,
+        candidateObligationIds: [OBL_1],
+        ambiguityReason: null,
+        resolutionType: 'assign_obligations',
+        causeCode: 'HUMAN_ASSIGNED',
+        rationale: 'Verified',
+        actorRef: anonymizeHistoricalActorRef('owner-a@install-a.test'),
+        supersedesAllocationId: allocA,
+        recordedAt: '2026-12-28T09:35:00.000Z',
+      },
+    );
+    cyclicAlloc.manifest.counts.bankStatementMovements = 1;
+    cyclicAlloc.manifest.counts.reconciliationAllocations = 2;
+    expect(
+      validatePortableExportPackageRaw(JSON.stringify(sealPortableExportPayload(cyclicAlloc))),
+    ).toMatchObject({ ok: false, code: 'DANGLING_REFERENCE' });
+
+    // 3. 019 duplicate (accountKey, currency, dedupKey) movement rejected
+    const dupMov = buildValidPayload();
+    dupMov.sections.bankStatementMovements.push(
+      {
+        sourceTenantId: TENANT_A,
+        sourceLegalEntityId: ENTITY_A,
+        id: movId,
+        sourceSnapshotId: SNAP_1,
+        accountKey: 'acct-clp',
+        currency: 'CLP',
+        fitId: 'FIT-1',
+        dedupKey: 'same-key',
+        rawHash: null,
+        occurrenceIndex: 0,
+        direction: 'outflow',
+        movementKind: 'payment_outflow',
+        amountClp: 100_000,
+        postedAt: '2026-12-28T09:30:00.000Z',
+        counterpartyRut: null,
+        counterpartyName: '',
+        description: '',
+        referenceFolio: null,
+        recordedAt: '2026-12-28T09:31:00.000Z',
+      },
+      {
+        sourceTenantId: TENANT_A,
+        sourceLegalEntityId: ENTITY_A,
+        id: '10000000-0000-4000-8000-000000000104',
+        sourceSnapshotId: SNAP_1,
+        accountKey: 'acct-clp',
+        currency: 'CLP',
+        fitId: 'FIT-2',
+        dedupKey: 'same-key',
+        rawHash: null,
+        occurrenceIndex: 1,
+        direction: 'outflow',
+        movementKind: 'payment_outflow',
+        amountClp: 100_000,
+        postedAt: '2026-12-28T09:30:00.000Z',
+        counterpartyRut: null,
+        counterpartyName: '',
+        description: '',
+        referenceFolio: null,
+        recordedAt: '2026-12-28T09:32:00.000Z',
+      },
+    );
+    dupMov.manifest.counts.bankStatementMovements = 2;
+    expect(
+      validatePortableExportPackageRaw(JSON.stringify(sealPortableExportPayload(dupMov))),
+    ).toMatchObject({ ok: false, code: 'INVALID_SCHEMA' });
+
+    // 4. 020 non-portable keys (entity_invitations, entity_sync_heartbeats, external_notice_dispatches) rejected
+    const baseBundle = sealPortableExportPayload(buildValidPayload());
+    for (const forbiddenKey of [
+      'entity_invitations',
+      'entity_sync_heartbeats',
+      'external_notice_dispatches',
+    ]) {
+      const injected = { ...JSON.parse(JSON.stringify(baseBundle)), [forbiddenKey]: [] };
+      expect(validatePortableExportPackageRaw(JSON.stringify(injected))).toMatchObject({
+        ok: false,
+        code: 'FORBIDDEN_NON_PORTABLE_DATA',
+      });
+    }
   });
 
   it('derives deterministic collision-free destination UUIDs and compares cross-installation snapshots independently of IDs', () => {

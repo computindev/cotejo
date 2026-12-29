@@ -514,7 +514,11 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     expect(semObl1.readiness.state).toBe('pagada');
     expect(semObl1.readiness.paidClp).toBe(500_000);
     expect(semObl1.readiness.blockers).not.toContain('DUPLICATE_PAYMENT_DETECTED');
+    // Regression (Codex P1): legitimate installments (300k + 500k = 800k net payable) MUST stay
+    // `pagada` and NOT be misclassified as `DUPLICATE_PAYMENT_DETECTED` by Control #2!
+    expect(semObl3.readiness.state).toBe('pagada');
     expect(semObl3.readiness.paidClp).toBe(800_000); // exact sum of 300k + 500k, never doubled to 1.6M!
+    expect(semObl3.readiness.blockers).not.toContain('DUPLICATE_PAYMENT_DETECTED');
 
     // 7. Ambiguity blocks export of BOTH obl5 and obl6 EVEN WITH allowReexport: true
     const blockedAmbExport = await app.request('/api/export/payment-batch', {
@@ -1106,5 +1110,96 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     const recon9102 = reconList.items.find((i) => i.obligationId === obl9102)!;
     expect(recon9102.latestAssessment?.result).toBe('exception');
     expect(recon9102.latestAssessment?.reasonCode).toBe('CREDIT_NOTE_INOPONIBLE_POST_CESSION');
+
+    // Regression (Codex P1): human-resolved historical rejection (posted BEFORE retry batch)
+    // MUST link to the earlier attempt (not the newer retry), keeping `mayRepeatPayment: false`!
+    const oblHistId = crypto.randomUUID();
+    const batchOldId = crypto.randomUUID();
+    const batchNewId = crypto.randomUUID();
+    const snapOldId = crypto.randomUUID();
+    const movHistId = crypto.randomUUID();
+    const tOldBatch = new Date(now.getTime() - 12 * 24 * 60 * 60 * 1000);
+    const tHistRej = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
+    const tNewBatch = new Date(now.getTime() - 1 * 60 * 60 * 1000);
+    await adminPool.query(
+      `INSERT INTO obligations (tenant_id, legal_entity_id, id, issuer_rut, folio, document_type, amount_clp, issued_at, effective_at, recorded_at)
+       VALUES ($1, $2, $3, $4, '9103', 'dte_33', 150000, $5, $5, $5)`,
+      [tenantA, entityA, oblHistId, SUPPLIER_B_RUT, tOldBatch],
+    );
+    const assHistId = crypto.randomUUID();
+    const decHistId = crypto.randomUUID();
+    await adminPool.query(
+      `INSERT INTO assessments (tenant_id, legal_entity_id, id, obligation_id, control_key, result, reason_code, summary, clean_valid_until, effective_at, recorded_at)
+       VALUES ($1, $2, $3, $4, 'cl.sii.rpetc_cession', 'clean', 'NO_CESSION_WITH_COMPLETE_SNAPSHOT', 'ok', $5, $6, $6)`,
+      [tenantA, entityA, assHistId, oblHistId, new Date(now.getTime() + 86400000), tOldBatch],
+    );
+    await adminPool.query(
+      `INSERT INTO decisions (tenant_id, legal_entity_id, id, obligation_id, assessment_id, actor_id, action, idempotency_key, rationale, recorded_at)
+       VALUES ($1, $2, $3, $4, $5, 'cfo-a@sintetica.cl', 'approve_for_payment', $6, 'ok', $7)`,
+      [tenantA, entityA, decHistId, oblHistId, assHistId, `hist-dec-${crypto.randomUUID()}`, tOldBatch],
+    );
+    await adminPool.query(
+      `INSERT INTO payment_batches (tenant_id, legal_entity_id, id, bank_format, row_count, total_amount_clp, csv_sha256, exported_by_user_id, exported_by_email, recorded_at)
+       VALUES ($1, $2, $3, 'cl_standard_csv_v1', 1, 150000, $5, 'cfo-a', 'cfo-a@sintetica.cl', $6),
+              ($1, $2, $4, 'cl_standard_csv_v1', 1, 150000, $7, 'cfo-a', 'cfo-a@sintetica.cl', $8)`,
+      [
+        tenantA,
+        entityA,
+        batchOldId,
+        batchNewId,
+        crypto.randomBytes(32).toString('hex'),
+        tOldBatch,
+        crypto.randomBytes(32).toString('hex'),
+        tNewBatch,
+      ],
+    );
+    await adminPool.query(
+      `INSERT INTO payment_batch_items (tenant_id, legal_entity_id, id, batch_id, obligation_id, assessment_id, decision_id, gross_amount_clp, credit_note_deduction_clp, net_amount_clp, recorded_at)
+       VALUES ($1, $2, $3, $4, $6, $7, $8, 150000, 0, 150000, $9),
+              ($1, $2, $5, $10, $6, $7, $8, 150000, 0, 150000, $11)`,
+      [
+        tenantA,
+        entityA,
+        crypto.randomUUID(),
+        batchOldId,
+        crypto.randomUUID(),
+        oblHistId,
+        assHistId,
+        decHistId,
+        tOldBatch,
+        batchNewId,
+        tNewBatch,
+      ],
+    );
+    await adminPool.query(
+      `INSERT INTO source_snapshots (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, account_key)
+       VALUES ($1, $2, $3, 'bank_feed', 'complete', $4, $4, $5, $6, 'cta-clp-01')`,
+      [tenantA, entityA, snapOldId, now, new Date(now.getTime() + 86400000), crypto.randomBytes(32).toString('hex')],
+    );
+    await adminPool.query(
+      `INSERT INTO bank_statement_movements (tenant_id, legal_entity_id, id, source_snapshot_id, account_key, currency, fit_id, dedup_key, direction, movement_kind, amount_clp, posted_at, counterparty_rut, counterparty_name, description, recorded_at)
+       VALUES ($1, $2, $3, $4, 'cta-clp-01', 'CLP', 'OP-HIST-9103', 'fitId:OP-HIST-9103', 'inflow', 'bank_rejection_notice', 150000, $5, $6, 'Proveedor Beta', 'Rechazo historico', $7)`,
+      [tenantA, entityA, movHistId, snapOldId, tHistRej, SUPPLIER_B_RUT, now],
+    );
+
+    const resolveHistRes = await app.request('/api/reconciliation/resolutions', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        movementId: movHistId,
+        resolutionType: 'confirm_rejection',
+        allocations: [{ obligationId: oblHistId, amountClp: 150_000 }],
+        causeCode: 'HISTORICAL_REJECTION_CONFIRMED',
+        rationale: 'Rechazo historico del primer intento confirmado manualmente',
+      }),
+    });
+    expect(resolveHistRes.status).toBe(201);
+    const resolveHistJson = (await resolveHistRes.json()) as {
+      dossiers: Array<{ obligationId: string; status: string; mayRepeatPayment: boolean; allocationHistory: Array<{ batchId: string | null }> }>;
+    };
+    const dHist = resolveHistJson.dossiers.find((d) => d.obligationId === oblHistId)!;
+    expect(dHist.allocationHistory[0]!.batchId).toBe(batchOldId); // bound to OLD attempt, NEVER batchNewId!
+    expect(dHist.status).toBe('unknown'); // newer retry batchNewId still unconfirmed!
+    expect(dHist.mayRepeatPayment).toBe(false);
   });
 });

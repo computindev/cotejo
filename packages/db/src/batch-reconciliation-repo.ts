@@ -30,8 +30,10 @@ import { withTenantTx, type TenantScope } from './client.js';
 import {
   applyConfirmedRefundOffsetsToBankTxInputs,
   BANK_RECONCILIATION_CONTROL_KEY,
+  coalesceVerifiedInstallmentOutflows,
   isSyntheticFitId,
   loadEffectiveRefundOffsetsInTx,
+  loadInstallmentBackedObligationIdsInTx,
   type BankTxEvidencePayload,
   type IngestBankTransactionRecord,
 } from './reconciliation-repo.js';
@@ -527,6 +529,9 @@ async function reevaluateAffectedControl2InTx(
   const confirmedRefundsByObl = await loadEffectiveRefundOffsetsInTx(client, {
     obligationIds: uniqueIds,
   });
+  const installmentBackedOblIds = await loadInstallmentBackedObligationIdsInTx(client, {
+    obligationIds: uniqueIds,
+  });
 
   const snapshots: SourceSnapshot[] = snapRes.rows.map((r) => ({
     id: r.id,
@@ -585,9 +590,22 @@ async function reevaluateAffectedControl2InTx(
     matchedObligationId: r.obligation_id,
     reversed: Boolean(r.payload.reversed),
   }));
-  const bankTxInputs = applyConfirmedRefundOffsetsToBankTxInputs(
-    rawBankTxInputs,
-    confirmedRefundsByObl,
+  const cnTotalByObl = new Map<string, number>();
+  for (const cn of creditNotes) {
+    cnTotalByObl.set(cn.obligationId, (cnTotalByObl.get(cn.obligationId) ?? 0) + cn.amountClp);
+  }
+  const netPayableByObl = new Map<string, number>();
+  for (const row of oblRes.rows) {
+    netPayableByObl.set(
+      row.id,
+      Math.max(0, Number(row.amount_clp) - (cnTotalByObl.get(row.id) ?? 0)),
+    );
+  }
+
+  const bankTxInputs = coalesceVerifiedInstallmentOutflows(
+    applyConfirmedRefundOffsetsToBankTxInputs(rawBankTxInputs, confirmedRefundsByObl),
+    netPayableByObl,
+    installmentBackedOblIds,
   );
   const validEvidenceIds = new Set([
     ...evRes.rows.map((e) => e.id),
@@ -1261,23 +1279,39 @@ export async function resolveAmbiguousReconciliationMovement(
         );
         insertedAllocationIds.push(allocId);
       } else {
-        // Preserve latest exported payment-batch attempt linkage on human-assigned allocations
-        // so subsequent auto-matched refunds/rejections offset the right attempt cleanly.
-        const latestBatchRes = await client.query<{ obligation_id: string; batch_id: string }>(
-          `SELECT DISTINCT ON (obligation_id) obligation_id, batch_id
+        // Associate human-assigned allocations with the exported batch attempt chronologically
+        // compatible with `movement.postedAt` (never attaching a historical rejection to a newer
+        // retry exported after `movement.postedAt`).
+        const allBatchesRes = await client.query<{
+          obligation_id: string;
+          batch_id: string;
+          recorded_at: Date;
+        }>(
+          `SELECT obligation_id, batch_id, recorded_at
              FROM payment_batch_items
             WHERE obligation_id = ANY($1::uuid[])
               AND recorded_at <= $2
             ORDER BY obligation_id, recorded_at DESC, id DESC`,
           [targetOblIds, now],
         );
-        const latestBatchByObl = new Map(
-          latestBatchRes.rows.map((r) => [r.obligation_id, r.batch_id]),
-        );
+        const batchesByObl = new Map<string, Array<{ batchId: string; recordedAt: Date }>>();
+        for (const r of allBatchesRes.rows) {
+          const list = batchesByObl.get(r.obligation_id) ?? [];
+          list.push({ batchId: r.batch_id, recordedAt: r.recorded_at });
+          batchesByObl.set(r.obligation_id, list);
+        }
+        const resolveBatchForResolution = (obligationId: string): string | null => {
+          const batches = batchesByObl.get(obligationId);
+          if (!batches || batches.length === 0) return null;
+          const cutoffMs = movement.postedAt.getTime() + 24 * 60 * 60 * 1000;
+          const compatible = batches.find((b) => b.recordedAt.getTime() <= cutoffMs);
+          if (compatible) return compatible.batchId;
+          return batches[batches.length - 1]!.batchId;
+        };
 
         for (const alloc of input.allocations) {
           const allocId = crypto.randomUUID();
-          const linkedBatchId = latestBatchByObl.get(alloc.obligationId) ?? null;
+          const linkedBatchId = resolveBatchForResolution(alloc.obligationId);
           await client.query(
             `INSERT INTO reconciliation_allocations
               (tenant_id, legal_entity_id, id, movement_id, obligation_id, batch_id,

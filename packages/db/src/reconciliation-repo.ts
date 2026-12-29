@@ -491,6 +491,141 @@ export async function loadEffectiveRefundOffsetsInTx(
 }
 
 /**
+ * Loads the set of obligation IDs that have >= 2 verified payment allocations in
+ * `reconciliation_allocations`, used to distinguish legitimate partial installments
+ * (e.g. 40k + 60k settling a 100k invoice) from genuine duplicate payments in Control #2.
+ */
+export async function loadInstallmentBackedObligationIdsInTx(
+  client: pg.PoolClient,
+  options: { cutoff?: Date | undefined; obligationIds?: readonly string[] | undefined } = {},
+): Promise<Set<string>> {
+  const filterIds =
+    options.obligationIds !== undefined ? Array.from(new Set(options.obligationIds)) : null;
+  if (filterIds !== null && filterIds.length === 0) return new Set();
+
+  const params: unknown[] = [];
+  const where = [
+    'obligation_id IS NOT NULL',
+    `(allocation_kind IN ('payment_match', 'grouped_payment_split') OR (allocation_kind = 'human_resolution' AND resolution_type = 'assign_obligations'))`,
+  ];
+  if (filterIds !== null) {
+    params.push(filterIds);
+    where.push(`obligation_id = ANY($${params.length}::uuid[])`);
+  }
+  if (options.cutoff) {
+    params.push(options.cutoff);
+    where.push(`recorded_at <= $${params.length}`);
+  }
+
+  const res = await client.query<{ obligation_id: string }>(
+    `SELECT obligation_id
+       FROM reconciliation_allocations
+      WHERE ${where.join(' AND ')}
+      GROUP BY obligation_id
+     HAVING count(*) >= 2`,
+    params,
+  );
+  return new Set(res.rows.map((r) => r.obligation_id));
+}
+
+/**
+ * Coalesces legitimate partial installment outflows (backed by `reconciliation_allocations`)
+ * into a single aggregate `BankTransactionInput` per obligation before Control #2 evaluation
+ * ONLY when ALL of the following safety conditions hold:
+ *   1. The obligation is in `installmentBackedOblIds` (at least 2 verified payment allocations).
+ *   2. Every non-reversed matched outflow is strictly smaller than `netPayableClp`.
+ *   3. The combined sum does NOT exceed `netPayableClp` (never hides overpayments!).
+ *   4. No two outflows share the same `(normalizedCounterpartyRut, amountClp)` within
+ *      `duplicateWindowDays` (7 days), preserving detection of genuine duplicate partial transfers.
+ */
+export function coalesceVerifiedInstallmentOutflows(
+  inputs: readonly BankTransactionInput[],
+  netPayableByObligation: ReadonlyMap<string, number>,
+  installmentBackedOblIds: ReadonlySet<string>,
+  duplicateWindowDays = 7,
+): BankTransactionInput[] {
+  if (installmentBackedOblIds.size === 0) return [...inputs];
+
+  const groupedByObl = new Map<string, BankTransactionInput[]>();
+  for (const tx of inputs) {
+    if (
+      tx.direction === 'outflow' &&
+      !tx.reversed &&
+      tx.matchedObligationId &&
+      installmentBackedOblIds.has(tx.matchedObligationId)
+    ) {
+      const list = groupedByObl.get(tx.matchedObligationId) ?? [];
+      list.push(tx);
+      groupedByObl.set(tx.matchedObligationId, list);
+    }
+  }
+
+  const windowMs = duplicateWindowDays * 24 * 60 * 60 * 1000;
+  const coalescedByObl = new Map<string, BankTransactionInput>();
+  for (const [oblId, txs] of groupedByObl.entries()) {
+    if (txs.length < 2) continue;
+    const netPayable = netPayableByObligation.get(oblId);
+    if (netPayable === undefined || netPayable <= 0) continue;
+
+    const totalPaid = txs.reduce((s, t) => s + t.amountClp, 0);
+    if (totalPaid > netPayable) continue;
+    if (txs.some((t) => t.amountClp <= 0 || t.amountClp >= netPayable)) continue;
+
+    // Never coalesce if any pair has identical (counterpartyRut, amountClp) within duplicateWindowDays
+    let hasPotentialDuplicatePair = false;
+    for (let i = 0; i < txs.length && !hasPotentialDuplicatePair; i += 1) {
+      for (let j = i + 1; j < txs.length; j += 1) {
+        const a = txs[i]!;
+        const b = txs[j]!;
+        if (a.amountClp !== b.amountClp) continue;
+        const rutA = a.counterpartyRut ? normalizeRutComparable(a.counterpartyRut) : null;
+        const rutB = b.counterpartyRut ? normalizeRutComparable(b.counterpartyRut) : null;
+        if (
+          rutA &&
+          rutB &&
+          rutA === rutB &&
+          Math.abs(a.postedAt.getTime() - b.postedAt.getTime()) <= windowMs
+        ) {
+          hasPotentialDuplicatePair = true;
+          break;
+        }
+      }
+    }
+    if (hasPotentialDuplicatePair) continue;
+
+    const sorted = [...txs].sort(
+      (a, b) => a.postedAt.getTime() - b.postedAt.getTime() || a.id.localeCompare(b.id),
+    );
+    const latest = sorted[sorted.length - 1]!;
+    coalescedByObl.set(oblId, {
+      ...latest,
+      amountClp: totalPaid,
+    });
+  }
+
+  if (coalescedByObl.size === 0) return [...inputs];
+
+  const emittedObls = new Set<string>();
+  const result: BankTransactionInput[] = [];
+  for (const tx of inputs) {
+    if (
+      tx.direction === 'outflow' &&
+      !tx.reversed &&
+      tx.matchedObligationId &&
+      coalescedByObl.has(tx.matchedObligationId)
+    ) {
+      if (!emittedObls.has(tx.matchedObligationId)) {
+        emittedObls.add(tx.matchedObligationId);
+        result.push(coalescedByObl.get(tx.matchedObligationId)!);
+      }
+      continue;
+    }
+    result.push(tx);
+  }
+  return result;
+}
+
+/**
  * Applies effective confirmed refund/rejection offsets (from `reconciliation_allocations`)
  * onto immutable `bank_tx` evidence inputs in-memory without mutating the ledger, so EVERY
  * Control #2 evaluation path (`reconciliation-repo.ts` and `batch-reconciliation-repo.ts`)
@@ -679,6 +814,7 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
     [cutoff],
   );
   const confirmedRefundsByObl = await loadEffectiveRefundOffsetsInTx(client, { cutoff });
+  const installmentBackedOblIds = await loadInstallmentBackedObligationIdsInTx(client, { cutoff });
 
   const priorDecisionsByObligation = new Map<string, PriorDecision[]>();
   for (const row of decRes.rows) {
@@ -725,9 +861,22 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
     ...cessions.map((c) => c.id),
   ]);
 
-  const effectiveBankTxInputs = applyConfirmedRefundOffsetsToBankTxInputs(
-    bankEvidenceRows.map(mapBankTxEvidenceToInput),
-    confirmedRefundsByObl,
+  const cnTotalByObl = new Map<string, number>();
+  for (const cn of creditNotes) {
+    cnTotalByObl.set(cn.obligationId, (cnTotalByObl.get(cn.obligationId) ?? 0) + cn.amountClp);
+  }
+  const netPayableByObl = new Map<string, number>();
+  for (const obl of obligations) {
+    netPayableByObl.set(obl.id, Math.max(0, obl.amountClp - (cnTotalByObl.get(obl.id) ?? 0)));
+  }
+
+  const effectiveBankTxInputs = coalesceVerifiedInstallmentOutflows(
+    applyConfirmedRefundOffsetsToBankTxInputs(
+      bankEvidenceRows.map(mapBankTxEvidenceToInput),
+      confirmedRefundsByObl,
+    ),
+    netPayableByObl,
+    installmentBackedOblIds,
   );
 
   return {

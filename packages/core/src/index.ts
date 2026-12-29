@@ -13,4 +13,5 @@ export * from './payment-readiness.js';
 export * from './copilot-intents.js';
 export * from './scoped-permissions.js';
 export * from './privacy-outputs.js';
+export * from './approval-binding.js';
 export * from './review-receipt.js';

@@ -48,12 +48,14 @@ import {
   createCotejoMcpServer,
 } from '@cotejo/mcp';
 import {
+  createBetterAuthStepUpVerifier,
   formatSessionApiResponse,
   resolveHumanSession,
   resolveMcpAuth,
   serializeActiveEntityCookie,
   serializeClearActiveEntityCookie,
   type CotejoAuth,
+  type StepUpAuthVerifier,
 } from './auth.js';
 import { registerBatchRoutes } from './batch-routes.js';
 import { jsonCsrfGuard } from './csrf.js';
@@ -72,6 +74,7 @@ import {
   WrongEntityUploadError,
 } from './ingest-service.js';
 import { registerCopilotRoutes, type AssistantLlmConfig } from './copilot-routes.js';
+import { registerApprovalRoutes } from './approval-routes.js';
 import { registerPermissionRoutes } from './permission-routes.js';
 import {
   registerReviewReceiptRoutes,
@@ -148,6 +151,12 @@ export interface CreateServerOptions {
    * and `/api/receipt-keys` fail closed with `503 RECEIPT_SIGNING_NOT_CONFIGURED`.
    */
   receiptKeyring?: ReceiptKeyringResolver;
+  /**
+   * Optional step-up authentication verifier for `POST /api/approvals/step-up`.
+   * Defaults to `createBetterAuthStepUpVerifier(authPool)` when Better-auth is configured;
+   * fails closed when neither is provided.
+   */
+  verifyStepUpAuth?: StepUpAuthVerifier;
 }
 
 const IngestRcvBodySchema = z.object({
@@ -252,6 +261,7 @@ export function createCotejoApp(options: CreateServerOptions) {
     onEvent,
     vault,
     receiptKeyring,
+    verifyStepUpAuth,
   } = options;
 
   const hasBetterAuth = Boolean(auth && authPool);
@@ -1164,6 +1174,13 @@ export function createCotejoApp(options: CreateServerOptions) {
     webBaseUrl,
     draftSigningSecret,
     ...(receiptKeyring ? { receiptKeyring } : {}),
+  });
+  const resolvedStepUpVerifier =
+    verifyStepUpAuth ?? (authPool ? createBetterAuthStepUpVerifier(authPool) : undefined);
+  registerApprovalRoutes(app, {
+    pool,
+    draftSigningSecret: draftLinkSecret,
+    ...(resolvedStepUpVerifier ? { verifyStepUpAuth: resolvedStepUpVerifier } : {}),
   });
   registerReviewRoutes(app, {
     pool,

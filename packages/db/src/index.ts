@@ -11,3 +11,4 @@ export * from './payment-batch-repo.js';
 export * from './readiness-repo.js';
 export * from './entity-repo.js';
 export * from './permission-repo.js';
+export * from './approval-binding-repo.js';

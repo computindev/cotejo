@@ -64,6 +64,9 @@ jobs:
       - name: Verify Capability Catalog (Offline, Zero-Credentials & Governance)
         run: pnpm verify:catalog
 
+      - name: Verify RPETC Homologation Gate, Parallel Observation & Pause/Fallback (Offline)
+        run: pnpm verify:rpetc-homologation
+
       - name: Compare self-hosted and limited-sync artifacts
         run: pnpm build:limited-sync && pnpm verify:profiles
 

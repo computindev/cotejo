@@ -2232,4 +2232,387 @@ describe('PostgreSQL 17 Unified Bank Payment Reviews, Dismissals, RCV Reading & 
       overviewAfterP2Review.dossiers.find((d) => d.obligationId === oblP2.obligationId)!.netPaidClp,
     ).toBe(700_000);
   });
+
+  it('Round 3 New P1: CSV -> OFX re-import of the same payment (fitId=900, NAME - MEMO) never double-counts paidClp on invoice-first or statement-first paths', async () => {
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
+    const postedAt = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+
+    // (a) Invoice-first (matched) path: CSV then OFX `NAME - MEMO`
+    {
+      const scope: TenantScope = {
+        tenantId: crypto.randomUUID(),
+        legalEntityId: crypto.randomUUID(),
+      };
+      await adminPool.query(`INSERT INTO tenants (id, name) VALUES ($1, 'Tenant CsvOfxMatched')`, [
+        scope.tenantId,
+      ]);
+      await adminPool.query(
+        `INSERT INTO legal_entities (id, tenant_id, legal_name, country_code) VALUES ($1, $2, 'CsvOfxMatched SpA', 'CL')`,
+        [scope.legalEntityId, scope.tenantId],
+      );
+      await adminPool.query(
+        `INSERT INTO tax_identifiers (id, tenant_id, legal_entity_id, scheme, value) VALUES ($1, $2, $3, 'CL_RUT', '76888777-2')`,
+        [crypto.randomUUID(), scope.tenantId, scope.legalEntityId],
+      );
+
+      const obl = await ingestObligation(runtimePool, scope, {
+        issuerRut: '76.101.202-9',
+        issuerName: 'Proveedor A SpA',
+        folio: '8005',
+        documentType: 'dte_33',
+        amountClp: 500_000,
+        issuedAt,
+        effectiveAt: issuedAt,
+        source: 'sii_rcv_csv',
+        rawHash: crypto.randomBytes(32).toString('hex'),
+      });
+      await recordSourceSnapshot(runtimePool, scope, {
+        source: 'sii_rpetc',
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 12 * 60 * 60 * 1000),
+        windowStart: new Date(issuedAt.getTime() - 2 * 24 * 60 * 60 * 1000),
+        windowEnd: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+      });
+      await evaluateAndPersistCession(runtimePool, scope, obl.obligationId);
+
+      // 1st import: CSV format
+      await ingestBankStatementAndReconcile(runtimePool, scope, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        accountKey: 'cta-csv-ofx',
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+        recordedBy: 'cfo@csvofx.test',
+        transactions: [
+          {
+            id: '900',
+            fitId: '900',
+            direction: 'outflow',
+            amountClp: 500_000,
+            postedAt,
+            accountKey: 'cta-csv-ofx',
+            counterpartyRut: '76.101.202-9',
+            counterpartyName: 'Proveedor A SpA',
+            description: 'Transferencia Proveedor A F8005',
+            referenceFolio: '8005',
+            rawHash: crypto.createHash('sha256').update('csv-row-8005').digest('hex'),
+          },
+        ],
+      });
+
+      // 2nd import: OFX format (`NAME - MEMO`, different rawHash, same fitId/day/amount/RUT/folio)
+      const ofxReimport = await ingestBankStatementAndReconcile(runtimePool, scope, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        accountKey: 'cta-csv-ofx',
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+        recordedBy: 'cfo@csvofx.test',
+        transactions: [
+          {
+            id: '900',
+            fitId: '900',
+            direction: 'outflow',
+            amountClp: 500_000,
+            postedAt,
+            accountKey: 'cta-csv-ofx',
+            counterpartyRut: '76.101.202-9',
+            counterpartyName: 'PROVEEDOR A SPA',
+            description: 'PROVEEDOR A SPA - Transferencia Proveedor A F8005',
+            referenceFolio: '8005',
+            rawHash: crypto.createHash('sha256').update('ofx-row-8005').digest('hex'),
+          },
+        ],
+      });
+      expect(ofxReimport.assessments[0]!.assessment.result).toBe('clean');
+      expect(ofxReimport.assessments[0]!.assessment.reasonCode).not.toBe(
+        'DUPLICATE_PAYMENT_DETECTED',
+      );
+
+      const counts = await withTenantTx(
+        runtimePool,
+        scope,
+        async (client) => {
+          const m = await client.query<{ c: string }>(
+            `SELECT count(*)::text AS c FROM bank_statement_movements WHERE fit_id = '900'`,
+          );
+          const e = await client.query<{ c: string }>(
+            `SELECT count(*)::text AS c FROM evidence WHERE kind = 'bank_tx' AND obligation_id = $1`,
+            [obl.obligationId],
+          );
+          return { movements: Number(m.rows[0]!.c), evidence: Number(e.rows[0]!.c) };
+        },
+        { readOnly: true },
+      );
+      expect(counts).toEqual({ movements: 1, evidence: 1 });
+
+      const sem = await loadSemaforo(runtimePool, scope);
+      expect(sem.items.find((i) => i.obligationId === obl.obligationId)!.readiness).toMatchObject({
+        state: 'pagada',
+        paidClp: 500_000,
+        outstandingClp: 0,
+      });
+    }
+
+    // (b) Statement-first (pending -> rematch) path: CSV then OFX `NAME - MEMO` (even without folio on OFX)
+    {
+      const scope: TenantScope = {
+        tenantId: crypto.randomUUID(),
+        legalEntityId: crypto.randomUUID(),
+      };
+      await adminPool.query(`INSERT INTO tenants (id, name) VALUES ($1, 'Tenant CsvOfxPending')`, [
+        scope.tenantId,
+      ]);
+      await adminPool.query(
+        `INSERT INTO legal_entities (id, tenant_id, legal_name, country_code) VALUES ($1, $2, 'CsvOfxPending SpA', 'CL')`,
+        [scope.legalEntityId, scope.tenantId],
+      );
+      await adminPool.query(
+        `INSERT INTO tax_identifiers (id, tenant_id, legal_entity_id, scheme, value) VALUES ($1, $2, $3, 'CL_RUT', '76888777-2')`,
+        [crypto.randomUUID(), scope.tenantId, scope.legalEntityId],
+      );
+
+      // 1st import (CSV) BEFORE invoice arrives
+      await ingestBankStatementAndReconcile(runtimePool, scope, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        accountKey: 'cta-csv-ofx-pend',
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+        recordedBy: 'cfo@csvofx.test',
+        transactions: [
+          {
+            id: '900',
+            fitId: '900',
+            direction: 'outflow',
+            amountClp: 500_000,
+            postedAt,
+            accountKey: 'cta-csv-ofx-pend',
+            counterpartyRut: '76.101.202-9',
+            counterpartyName: 'Proveedor A SpA',
+            description: 'Transferencia Proveedor A F8005',
+            referenceFolio: '8005',
+            rawHash: crypto.createHash('sha256').update('csv-pend-8005').digest('hex'),
+          },
+        ],
+      });
+
+      // 2nd import (OFX `NAME - MEMO`, omitting referenceFolio -> substring containment still agrees!)
+      await ingestBankStatementAndReconcile(runtimePool, scope, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        accountKey: 'cta-csv-ofx-pend',
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+        recordedBy: 'cfo@csvofx.test',
+        transactions: [
+          {
+            id: '900',
+            fitId: '900',
+            direction: 'outflow',
+            amountClp: 500_000,
+            postedAt,
+            accountKey: 'cta-csv-ofx-pend',
+            counterpartyRut: '76.101.202-9',
+            counterpartyName: 'PROVEEDOR A SPA',
+            description: 'PROVEEDOR A SPA - Transferencia Proveedor A F8005',
+            rawHash: crypto.createHash('sha256').update('ofx-pend-8005').digest('hex'),
+          },
+        ],
+      });
+
+      const pending = await listPendingBankOutflows(runtimePool, scope);
+      expect(pending).toHaveLength(1);
+      const movCount = await withTenantTx(
+        runtimePool,
+        scope,
+        async (client) => {
+          const r = await client.query<{ c: string }>(
+            `SELECT count(*)::text AS c FROM bank_statement_movements WHERE fit_id = '900'`,
+          );
+          return Number(r.rows[0]!.c);
+        },
+        { readOnly: true },
+      );
+      expect(movCount).toBe(1);
+
+      // Now invoice arrives -> auto-rematch pays $500,000 cleanly!
+      const obl = await ingestObligation(runtimePool, scope, {
+        issuerRut: '76.101.202-9',
+        issuerName: 'Proveedor A SpA',
+        folio: '8005',
+        documentType: 'dte_33',
+        amountClp: 500_000,
+        issuedAt,
+        effectiveAt: issuedAt,
+        source: 'sii_rcv_csv',
+        rawHash: crypto.randomBytes(32).toString('hex'),
+      });
+      const sem = await loadSemaforo(runtimePool, scope);
+      expect(sem.items.find((i) => i.obligationId === obl.obligationId)!.readiness).toMatchObject({
+        state: 'pagada',
+        paidClp: 500_000,
+        outstandingClp: 0,
+      });
+      expect(await listPendingBankOutflows(runtimePool, scope)).toHaveLength(0);
+    }
+  });
+
+  it('Round 3 New P2: re-importing a statement with a named account key after importing under default deduplicates cleanly while keeping distinct named accounts strictly isolated', async () => {
+    const scope: TenantScope = {
+      tenantId: crypto.randomUUID(),
+      legalEntityId: crypto.randomUUID(),
+    };
+    await adminPool.query(`INSERT INTO tenants (id, name) VALUES ($1, 'Tenant DefaultToNamed')`, [
+      scope.tenantId,
+    ]);
+    await adminPool.query(
+      `INSERT INTO legal_entities (id, tenant_id, legal_name, country_code) VALUES ($1, $2, 'DefaultToNamed SpA', 'CL')`,
+      [scope.legalEntityId, scope.tenantId],
+    );
+    await adminPool.query(
+      `INSERT INTO tax_identifiers (id, tenant_id, legal_entity_id, scheme, value) VALUES ($1, $2, $3, 'CL_RUT', '76888777-2')`,
+      [crypto.randomUUID(), scope.tenantId, scope.legalEntityId],
+    );
+
+    const now = new Date();
+    const issuedAt = new Date(now.getTime() - 10 * 24 * 60 * 60 * 1000);
+    const postedAt = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+
+    const oblMatched = await ingestObligation(runtimePool, scope, {
+      issuerRut: '76.101.202-9',
+      issuerName: 'Proveedor Default Named SpA',
+      folio: '8801',
+      documentType: 'dte_33',
+      amountClp: 320_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: crypto.randomBytes(32).toString('hex'),
+    });
+
+    const stmtTxs = [
+      {
+        id: 'OP-DEF-1',
+        fitId: 'OP-DEF-1',
+        direction: 'outflow' as const,
+        amountClp: 320_000,
+        postedAt,
+        counterpartyRut: '76.101.202-9',
+        counterpartyName: 'Proveedor Default Named SpA',
+        description: 'TEF Factura 8801',
+        referenceFolio: '8801',
+        rawHash: crypto.createHash('sha256').update('def-named-8801').digest('hex'),
+      },
+      {
+        id: 'OP-DEF-PEND',
+        fitId: 'OP-DEF-PEND',
+        direction: 'outflow' as const,
+        amountClp: 190_000,
+        postedAt,
+        description: 'Transferencia pendiente sin RUT',
+        rawHash: crypto.createHash('sha256').update('def-named-pend').digest('hex'),
+      },
+    ];
+
+    // Step 1: Import under `default` (accountKey omitted / null)
+    await ingestBankStatementAndReconcile(runtimePool, scope, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@defnamed.test',
+      transactions: stmtTxs,
+    });
+
+    // Step 2: Re-import the EXACT same statement with a named account key (`cta-named-1`)
+    const namedReimport = await ingestBankStatementAndReconcile(runtimePool, scope, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      accountKey: 'cta-named-1',
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@defnamed.test',
+      transactions: stmtTxs.map((tx) => ({ ...tx, accountKey: 'cta-named-1' })),
+    });
+    expect(namedReimport.assessments[0]!.assessment.result).toBe('clean');
+    expect(namedReimport.assessments[0]!.assessment.reasonCode).not.toBe(
+      'DUPLICATE_PAYMENT_DETECTED',
+    );
+
+    const countsAfterNamed = await withTenantTx(
+      runtimePool,
+      scope,
+      async (client) => {
+        const m = await client.query<{ c: string }>(
+          `SELECT count(*)::text AS c FROM bank_statement_movements WHERE fit_id IN ('OP-DEF-1', 'OP-DEF-PEND')`,
+        );
+        const e = await client.query<{ c: string }>(
+          `SELECT count(*)::text AS c FROM evidence WHERE kind = 'bank_tx' AND obligation_id = $1`,
+          [oblMatched.obligationId],
+        );
+        return { movements: Number(m.rows[0]!.c), evidence: Number(e.rows[0]!.c) };
+      },
+      { readOnly: true },
+    );
+    expect(countsAfterNamed).toEqual({ movements: 2, evidence: 1 });
+    expect(await listPendingBankOutflows(runtimePool, scope)).toHaveLength(1);
+
+    // Step 3: Two DISTINCT named accounts (`cta-alpha` and `cta-beta`) sharing fitId MUST stay strictly isolated!
+    await ingestBankStatementAndReconcile(runtimePool, scope, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      accountKey: 'cta-alpha',
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@defnamed.test',
+      transactions: [
+        {
+          id: 'OP-ISOLATED-900',
+          fitId: 'OP-ISOLATED-900',
+          direction: 'outflow',
+          amountClp: 210_000,
+          postedAt,
+          accountKey: 'cta-alpha',
+          description: 'Pago sin RUT cuenta alpha',
+          rawHash: crypto.createHash('sha256').update('iso-alpha-900').digest('hex'),
+        },
+      ],
+    });
+    await ingestBankStatementAndReconcile(runtimePool, scope, {
+      status: 'complete',
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+      accountKey: 'cta-beta',
+      payloadSha256: crypto.randomBytes(32).toString('hex'),
+      recordedBy: 'cfo@defnamed.test',
+      transactions: [
+        {
+          id: 'OP-ISOLATED-900',
+          fitId: 'OP-ISOLATED-900',
+          direction: 'outflow',
+          amountClp: 210_000,
+          postedAt,
+          accountKey: 'cta-beta',
+          description: 'Pago sin RUT cuenta beta',
+          rawHash: crypto.createHash('sha256').update('iso-beta-900').digest('hex'),
+        },
+      ],
+    });
+    const isolatedMovs = await withTenantTx(
+      runtimePool,
+      scope,
+      async (client) => {
+        const r = await client.query<{ account_key: string }>(
+          `SELECT account_key FROM bank_statement_movements WHERE fit_id = 'OP-ISOLATED-900' ORDER BY account_key`,
+        );
+        return r.rows.map((x) => x.account_key);
+      },
+      { readOnly: true },
+    );
+    expect(isolatedMovs).toEqual(['cta-alpha', 'cta-beta']);
+  });
 });

@@ -203,10 +203,24 @@ export interface MovementContentComparable {
   referenceFolio?: string | null | undefined;
 }
 
+function normalizeDescriptionComparable(raw: string | null | undefined): string {
+  if (!raw) return '';
+  return raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
 /**
  * Returns true when two movements that already share `(accountKey, fitId, direction, postedDay, amountClp)`
  * demonstrably represent DIFFERENT real-world transfers (e.g. two same-day same-amount transfers
  * sharing a bank operation number to different suppliers/descriptions).
+ *
+ * Cross-format re-imports (e.g. CSV description vs OFX `NAME - MEMO`) are treated as the SAME
+ * movement when both `(counterpartyRut, referenceFolio)` agree OR when one normalized description
+ * contains the other (without conflicting RUT/folio).
  */
 export function movementContentDisagrees(
   a: MovementContentComparable,
@@ -220,29 +234,43 @@ export function movementContentDisagrees(
   const bFolio = b.referenceFolio?.trim().replace(/^0+/, '') || '';
   if (aFolio && bFolio && aFolio !== bFolio) return true;
 
-  const aDesc = a.description?.trim().replace(/\s+/g, ' ').toLowerCase() || '';
-  const bDesc = b.description?.trim().replace(/\s+/g, ' ').toLowerCase() || '';
-  if (aDesc && bDesc && aDesc !== bDesc) return true;
-
   const aHash = a.rawHash?.trim() || null;
   const bHash = b.rawHash?.trim() || null;
-  if (aHash && bHash) {
-    if (aHash === bHash) {
-      if (
-        a.occurrenceIndex !== null &&
-        a.occurrenceIndex !== undefined &&
-        b.occurrenceIndex !== null &&
-        b.occurrenceIndex !== undefined &&
-        a.occurrenceIndex !== b.occurrenceIndex
-      ) {
-        return true;
-      }
-      return false;
+  if (aHash && bHash && aHash === bHash) {
+    if (
+      a.occurrenceIndex !== null &&
+      a.occurrenceIndex !== undefined &&
+      b.occurrenceIndex !== null &&
+      b.occurrenceIndex !== undefined &&
+      a.occurrenceIndex !== b.occurrenceIndex
+    ) {
+      return true;
     }
-    // Distinct rawHashes only represent the same movement across formats if BOTH sides share
-    // an identical non-empty counterparty/description signature.
-    const hasSharedSig = Boolean((aRut && aRut === bRut) || (aDesc && aDesc === bDesc));
-    if (!hasSharedSig) return true;
+    return false;
+  }
+
+  // When both counterparty RUT and reference folio explicitly agree (on an already-matching
+  // `(fitId, direction, postedDay, amountClp)`), wording differences between CSV and OFX
+  // (`NAME - MEMO`) MUST NOT split one real payment into two.
+  if (aRut && bRut && aRut === bRut && aFolio && bFolio && aFolio === bFolio) {
+    return false;
+  }
+
+  const aDesc = normalizeDescriptionComparable(a.description);
+  const bDesc = normalizeDescriptionComparable(b.description);
+  const descCompatible =
+    !aDesc || !bDesc || aDesc === bDesc || aDesc.includes(bDesc) || bDesc.includes(aDesc);
+  if (!descCompatible) return true;
+
+  if (aHash && bHash && aHash !== bHash) {
+    // Distinct rawHashes only represent the same movement across formats when corroborated by
+    // agreeing RUT, agreeing folio, or compatible non-empty descriptions.
+    const hasCorroboratingSig = Boolean(
+      (aRut && aRut === bRut) ||
+        (aFolio && aFolio === bFolio) ||
+        (aDesc && bDesc && descCompatible),
+    );
+    if (!hasCorroboratingSig) return true;
   }
 
   return false;

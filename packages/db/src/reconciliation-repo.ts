@@ -1809,7 +1809,7 @@ export async function ingestBankStatementAndReconcile(
           folios: tx.folios ?? [],
           invoiceFolios: tx.invoiceFolios ?? [],
           reversed: Boolean(tx.reversed),
-          allowCrossAccountDefaultMatch: txSnapshotAccountKey === null,
+          allowCrossAccountDefaultMatch: true,
           batchUsedMovementIds,
         });
         movementResByTxId.set(tx.id, { id: resolved.id, inserted: resolved.inserted });

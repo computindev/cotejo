@@ -921,7 +921,7 @@ export async function importStatementForBatchReconciliation(
           folios: tx.folios ?? [],
           invoiceFolios: tx.invoiceFolios ?? [],
           reversed: Boolean(tx.reversed),
-          allowCrossAccountDefaultMatch: isClpCurrency(currency) && accountKey !== 'default',
+          allowCrossAccountDefaultMatch: isClpCurrency(currency),
           batchUsedMovementIds,
         });
 

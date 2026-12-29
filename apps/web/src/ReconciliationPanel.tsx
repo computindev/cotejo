@@ -1,5 +1,6 @@
 import { useState, type CSSProperties } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Progress, ProgressIndicator, ProgressTrack } from '@ui-sdk/react/progress';
 import {
   assignPendingBankOutflow,
   fetchPendingBankOutflows,
@@ -11,6 +12,7 @@ import {
 import { ControlView } from './controles/ControlView';
 import { RECONCILIATION_REASONS, currentReason } from './controles/reasons';
 import { describeError, formatClp, formatDay, formatWhen } from './copy-es';
+import { UiSelect } from './ui/controls';
 
 const isNote = (item: ReconciliationItem) => item.documentType === 'dte_61';
 
@@ -19,10 +21,28 @@ function PaidBar({ item }: { item: ReconciliationItem }) {
   if (isNote(item)) return null;
   const paid = item.matchedPayments.reduce((sum, p) => sum + p.amountClp, 0);
   const full = Math.max(paid, item.netPayableClp, 1);
+  const statusText =
+    paid === 0
+      ? `Sin pagos de ${formatClp(item.netPayableClp)}`
+      : `Pagado ${formatClp(paid)} de ${formatClp(item.netPayableClp)}`;
   return (
     <div className="paid">
-      <span className="paid-bar" aria-hidden="true" style={{ '--paid': paid / full, '--due': item.netPayableClp / full } as CSSProperties}><i /></span>
-      <span>{paid === 0 ? `Sin pagos de ${formatClp(item.netPayableClp)}` : `Pagado ${formatClp(paid)} de ${formatClp(item.netPayableClp)}`}</span>
+      <Progress
+        className="paid-progress"
+        min={0}
+        max={full}
+        value={paid}
+        aria-label={`Avance de pago factura ${item.folio}`}
+        getValueLabel={() => statusText}
+      >
+        <ProgressTrack
+          className="paid-bar"
+          style={{ '--due': item.netPayableClp / full } as CSSProperties}
+        >
+          <ProgressIndicator className="paid-bar-indicator" />
+        </ProgressTrack>
+      </Progress>
+      <span>{statusText}</span>
       {item.linkedCreditNotes.map((note) => (
         <span key={note.obligationId} className="muted-text">Nota de crédito {note.folio}: −{formatClp(note.amountClp)}</span>
       ))}
@@ -48,16 +68,20 @@ function LinkCreditNote({ note, invoices }: { note: ReconciliationItem; invoices
       {invoices.length === 0 ? <p>No hay facturas de este proveedor. Carga las compras del mes en que se emitió.</p> : (
         <form className="note-form" onSubmit={(event) => {
           event.preventDefault();
+          if (!target) return;
           link.mutate({ targetObligationId: target, creditNoteObligationId: note.obligationId });
         }}>
-          <select className="select" required aria-label={`Factura que corrige la nota ${note.folio}`} value={target} onChange={(e) => setTarget(e.target.value)}>
-            <option value="">¿Qué factura corrige?</option>
-            {invoices.map((item) => (
-              <option key={item.obligationId} value={item.obligationId}>
-                Factura {item.folio} · {formatDay(item.issuedAt.slice(0, 10))} · {formatClp(item.netPayableClp)}
-              </option>
-            ))}
-          </select>
+          <UiSelect
+            ariaLabel={`Factura que corrige la nota ${note.folio}`}
+            placeholder="¿Qué factura corrige?"
+            required
+            value={target || null}
+            onValueChange={setTarget}
+            options={invoices.map((item) => ({
+              value: item.obligationId,
+              label: `Factura ${item.folio} · ${formatDay(item.issuedAt.slice(0, 10))} · ${formatClp(item.netPayableClp)}`,
+            }))}
+          />
           <button type="submit" className="btn btn-primary" disabled={!target || link.isPending}>
             {link.isPending ? 'Vinculando…' : 'Vincular'}
           </button>
@@ -118,20 +142,17 @@ function AssignPendingOutflowRow({
             assign.mutate({ unmatchedOutflowId: outflow.id, obligationId: target });
           }}
         >
-          <select
-            className="select"
+          <UiSelect
+            ariaLabel={`Factura para el pago ${outflow.fitId}`}
+            placeholder="¿A qué factura corresponde?"
             required
-            aria-label={`Factura para el pago ${outflow.fitId}`}
-            value={target}
-            onChange={(e) => setTarget(e.target.value)}
-          >
-            <option value="">¿A qué factura corresponde?</option>
-            {selectable.map((item) => (
-              <option key={item.obligationId} value={item.obligationId}>
-                Factura {item.folio} · {item.issuerRut} · Neto {formatClp(item.netPayableClp)}
-              </option>
-            ))}
-          </select>
+            value={target || null}
+            onValueChange={setTarget}
+            options={selectable.map((item) => ({
+              value: item.obligationId,
+              label: `Factura ${item.folio} · ${item.issuerRut} · Neto ${formatClp(item.netPayableClp)}`,
+            }))}
+          />
           <button type="submit" className="btn btn-primary" disabled={!target || assign.isPending}>
             {assign.isPending ? 'Asignando…' : 'Asignar pago'}
           </button>

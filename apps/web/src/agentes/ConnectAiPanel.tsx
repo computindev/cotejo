@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { Toggle, ToggleGroup } from '@ui-sdk/react/toggle';
 import { REDACTED_MCP_KEY_PLACEHOLDER, createMcpApiKey } from '../api';
 import { useCopy } from '../browser';
 import { describeError } from '../copy-es';
+import { UiCheckbox } from '../ui/controls';
 
 export type AiClient = 'claude' | 'cursor' | 'cli';
 
@@ -74,32 +76,30 @@ export function ConnectAiPanel() {
     <div className="page">
       <p className="lead">Conecta Claude o Cursor a esta empresa. Puede consultar y preparar solicitudes. No puede aprobar ni pagar.</p>
 
-      <fieldset className="chip-row" aria-label="Asistente">
+      <ToggleGroup<AiClient>
+        className="chip-row"
+        aria-label="Asistente"
+        value={[client]}
+        deselectable={false}
+        onValueChange={(next) => {
+          if (next[0]) setClient(next[0]);
+        }}
+      >
         {CLIENTS.map((c) => (
-          <button
-            key={c.id}
-            type="button"
-            className="btn"
-            aria-pressed={client === c.id}
-            onClick={() => setClient(c.id)}
-          >
+          <Toggle key={c.id} value={c.id} className="btn">
             {c.label}
-          </button>
+          </Toggle>
         ))}
-      </fieldset>
+      </ToggleGroup>
 
       <section className="card">
         <p>{selected.where}</p>
         {!createKey.data && (
-          <label className="check-row">
-            <input
-              type="checkbox"
-              className="checkbox"
-              checked={allowDrafts}
-              onChange={(e) => setAllowDrafts(e.target.checked)}
-            />
-            <span>Permitir que también prepare solicitudes para que una persona las apruebe</span>
-          </label>
+          <UiCheckbox
+            checked={allowDrafts}
+            onCheckedChange={setAllowDrafts}
+            label="Permitir que también prepare solicitudes para que una persona las apruebe"
+          />
         )}
         <pre className="payload-pre" data-testid="client-snippet">
           {snippet}

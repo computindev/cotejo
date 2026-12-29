@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Toggle, ToggleGroup } from '@ui-sdk/react/toggle';
 import { describeError, formatClp, formatWhen, SOURCE_COPY } from '../copy-es';
+import { UiSelect } from '../ui/controls';
 import {
   createRoutineTemplateApi,
   fetchEntityInvitations,
@@ -376,22 +378,28 @@ export function MulticompanyPanel({
                     : `Bloqueado: ${formatClp(summary.totals.blockedClp ?? 0)} · Incierto: ${formatClp(summary.totals.uncertainClp ?? 0)} · Verificado: ${formatClp(summary.totals.verifiedReadyClp ?? 0)}`}
                 </p>
               </div>
-              <div className="guia-btn-row" role="group" aria-label="Ordenar pendientes">
+              <ToggleGroup<MulticompanySortMode>
+                className="guia-btn-row"
+                aria-label="Ordenar pendientes"
+                value={[sortMode]}
+                deselectable={false}
+                onValueChange={(next) => {
+                  if (next[0]) {
+                    setSortMode(next[0]);
+                    setOffset(0);
+                  }
+                }}
+              >
                 {SORT_OPTIONS.map((opt) => (
-                  <button
+                  <Toggle
                     key={opt.id}
-                    type="button"
+                    value={opt.id}
                     className={`btn btn-sm ${sortMode === opt.id ? 'btn-primary' : ''}`}
-                    aria-pressed={sortMode === opt.id}
-                    onClick={() => {
-                      setSortMode(opt.id);
-                      setOffset(0);
-                    }}
                   >
                     {opt.label}
-                  </button>
+                  </Toggle>
                 ))}
-              </div>
+              </ToggleGroup>
             </div>
 
             {summary.items.length === 0 ? (
@@ -623,24 +631,19 @@ export function MulticompanyPanel({
                 </div>
                 {otherEntities.length > 0 && (
                   <div className="mc-replicate-controls">
-                    <select
-                      className="select select-compact"
-                      aria-label={`Destino para replicar ${tpl.templateKey}`}
+                    <UiSelect
+                      compact
+                      ariaLabel={`Destino para replicar ${tpl.templateKey}`}
                       value={
                         targetEntityKey ||
                         `${otherEntities[0]!.tenantId}:${otherEntities[0]!.legalEntityId}`
                       }
-                      onChange={(e) => setTargetEntityKey(e.target.value)}
-                    >
-                      {otherEntities.map((e) => (
-                        <option
-                          key={`${e.tenantId}:${e.legalEntityId}`}
-                          value={`${e.tenantId}:${e.legalEntityId}`}
-                        >
-                          {e.legalName} ({e.entityRut ?? ''})
-                        </option>
-                      ))}
-                    </select>
+                      onValueChange={setTargetEntityKey}
+                      options={otherEntities.map((e) => ({
+                        value: `${e.tenantId}:${e.legalEntityId}`,
+                        label: `${e.legalName} (${e.entityRut ?? ''})`,
+                      }))}
+                    />
                     <button
                       type="button"
                       className="btn btn-sm btn-primary"

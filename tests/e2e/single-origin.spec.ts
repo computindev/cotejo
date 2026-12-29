@@ -156,6 +156,8 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     await openExpertView(page, 'Conciliación');
     await expect(finding(page, 'Posible pago doble')).toContainText('Factura 4004');
     await expect(finding(page, 'Pago exacto')).toContainText('Factura 4001');
+    await expect(page.getByRole('progressbar', { name: 'Avance de pago factura 4001' })).toBeVisible();
+    await expect(page.getByRole('meter').first()).toBeVisible();
 
     await openExpertView(page, 'Duplicados');
     const lookalikes = finding(page, 'Se parece a otra factura');
@@ -173,16 +175,37 @@ test.describe('Cotejo Single-Origin Browser E2E', () => {
     await expect(finding(page, 'Aceptada')).toContainText('Factura 4001');
     await expect(finding(page, 'Sin plazo de reclamo')).toContainText('Nota de crédito 801');
     await expect(page.getByRole('button', { name: 'Revisar de nuevo' })).toBeVisible();
+    const scanSelect = page.getByRole('combobox', { name: 'Avisar cuando falten' });
+    await scanSelect.click();
+    await page
+      .getByRole('listbox', { name: 'Avisar cuando falten' })
+      .getByRole('option', { name: '1 día' })
+      .click();
+    await expect(scanSelect).toHaveAttribute('aria-expanded', 'false');
+    await expect(scanSelect).toContainText('1 día');
 
     await openExpertView(page, 'Políticas');
     await expect(finding(page, 'Proponen')).toContainText('Pagar al factoring');
     await expect(finding(page, 'En prueba')).toContainText('Retener el pago');
+    // Archiving uses @ui-sdk/react/alert-dialog and cancels cleanly via Escape without mutating state
+    await page.getByRole('button', { name: 'Archivar' }).first().click();
+    const archiveDialog = page.getByRole('alertdialog', { name: 'Archivar esta regla' });
+    await expect(archiveDialog).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(archiveDialog).toHaveCount(0);
 
     // Create a key and revoke it at once, so the seeded company stays clean
     await openExpertView(page, 'Claves');
     await expect(finding(page, 'Funcionan')).toContainText('ctk_dev_');
     const label = `Playwright E2E Temp Key ${Date.now()}`;
     await page.getByLabel('Quién la usará').fill(label);
+    const durationSelect = page.getByRole('combobox', { name: 'Cuánto dura' });
+    await durationSelect.click();
+    await page
+      .getByRole('listbox', { name: 'Cuánto dura' })
+      .getByRole('option', { name: '30 días' })
+      .click();
+    await expect(durationSelect).toContainText('30 días');
     await page.getByRole('button', { name: 'Crear clave' }).click();
     await expect(page.getByTestId('created-raw-key')).toContainText(/^ctk_/);
     await page.getByRole('button', { name: 'Ya la guardé' }).click();

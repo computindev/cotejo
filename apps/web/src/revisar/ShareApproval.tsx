@@ -4,6 +4,7 @@ import { mailtoUrl, useCopy, whatsappUrl } from '../browser';
 import { createDraft, type DraftCreated, type SemaforoItem } from '../cockpit-api';
 import { describeError, formatClp, formatWhen } from '../copy-es';
 import { Icon } from '../Icon';
+import { UiCheckbox } from '../ui/controls';
 
 export function ShareLinks({ subject, text }: { subject: string; text: string }) {
   const [copyState, copy] = useCopy();
@@ -109,15 +110,11 @@ export function ShareApproval({ item, companyName, onClose }: ShareApprovalProps
             Enlace listo. Vence el {formatWhen(draft.expiresAt)} y solo lo puede responder alguien
             de finanzas de tu empresa.
           </p>
-          <label className="check-row">
-            <input
-              type="checkbox"
-              className="checkbox"
-              checked={includeDetails}
-              onChange={(e) => setIncludeDetails(e.target.checked)}
-            />
-            <span>Incluir proveedor y monto</span>
-          </label>
+          <UiCheckbox
+            checked={includeDetails}
+            onCheckedChange={setIncludeDetails}
+            label="Incluir proveedor y monto"
+          />
           <ShareLinks
             subject={`Aprobación pendiente: factura ${item.folio}`}
             text={buildApprovalMessage({ item, draft, companyName, includeDetails })}

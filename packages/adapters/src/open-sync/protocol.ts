@@ -820,6 +820,13 @@ export interface RecoverableBackupSnapshot {
   readonly localDossierIds: readonly string[];
   readonly bindings: readonly DeviceBinding[];
   readonly supportGrants: readonly SupportAccessGrant[];
+  readonly tombstones?: readonly RevocationTombstone[];
+  readonly revokedSupportGrantIds?: readonly string[];
+  readonly replayWatermarks?: {
+    readonly seenMessageIdsByDevice: Readonly<Record<string, readonly string[]>>;
+    readonly lastSeqByDevice: Readonly<Record<string, number>>;
+    readonly lastRevisionByCase: Readonly<Record<string, number>>;
+  };
 }
 
 export interface RecoveryReport {
@@ -1215,6 +1222,13 @@ export function createOpenSyncSimulatedReceiver(
     return { ok: true, tombstone, deletedProjectionCount };
   };
 
+  const sanitizeAuditId = (val: unknown, schema: z.ZodType<string>): string | null => {
+    const parsedId = schema.safeParse(val);
+    if (!parsedId.success) return null;
+    if (containsSecretMaterial(parsedId.data, canaryMap, hasCanaries)) return null;
+    return parsedId.data;
+  };
+
   const evaluateParsedEnvelope = (
     rawObj: unknown,
   ):
@@ -1234,18 +1248,12 @@ export function createOpenSyncSimulatedReceiver(
     }
 
     const recordObj = rawObj as Record<string, unknown>;
-    const safeTenant = UuidSchema.safeParse(recordObj.tenantId).success
-      ? (recordObj.tenantId as string)
-      : null;
-    const safeEntity = UuidSchema.safeParse(recordObj.legalEntityId).success
-      ? (recordObj.legalEntityId as string)
-      : null;
-    const safeDevice = OpaqueDeviceIdSchema.safeParse(recordObj.deviceId).success
-      ? (recordObj.deviceId as string)
-      : null;
+    const safeTenant = sanitizeAuditId(recordObj.tenantId, UuidSchema);
+    const safeEntity = sanitizeAuditId(recordObj.legalEntityId, UuidSchema);
+    const safeDevice = sanitizeAuditId(recordObj.deviceId, OpaqueDeviceIdSchema);
     const auditCtx = { tenantId: safeTenant, legalEntityId: safeEntity, deviceId: safeDevice };
 
-    // 1. Reject cloud commands / remote directives immediately
+    // 1. Reject cloud commands / remote directives immediately (using sanitized audit identifiers)
     if (
       typeof recordObj.directive === 'string' ||
       typeof recordObj.command === 'string' ||
@@ -1256,12 +1264,12 @@ export function createOpenSyncSimulatedReceiver(
       return reject('CLOUD_COMMAND_FORBIDDEN', 'Remote cloud directives are forbidden by protocol', auditCtx);
     }
 
-    // 2. Reject secret / canary material BEFORE accepting any fields
+    // 2. Reject secret / canary material BEFORE accepting any fields; never log untrusted identifiers
     if (containsSecretMaterial(rawObj, canaryMap, hasCanaries)) {
       return reject(
         'SECRET_OR_SENSITIVE_MATERIAL_REJECTED',
         'Secret or sensitive material detected in sync envelope',
-        auditCtx,
+        {},
       );
     }
 
@@ -1614,8 +1622,8 @@ export function createOpenSyncSimulatedReceiver(
 
     rejectCloudDirective(input) {
       recordAudit('cloud_directive_rejected', 'CLOUD_COMMAND_FORBIDDEN', {
-        tenantId: input.tenantId,
-        legalEntityId: input.legalEntityId,
+        tenantId: sanitizeAuditId(input.tenantId, UuidSchema),
+        legalEntityId: sanitizeAuditId(input.legalEntityId, UuidSchema),
       });
       return {
         ok: false,
@@ -1934,11 +1942,30 @@ export function createOpenSyncSimulatedReceiver(
 
     exportBackupSnapshot(localDossierIds: readonly string[]): RecoverableBackupSnapshot {
       purgeExpiredRetention();
+      const seenMessageIds: Record<string, readonly string[]> = {};
+      for (const [dk, ids] of seenMessageIdsByDevice.entries()) {
+        seenMessageIds[dk] = [...ids];
+      }
+      const lastSeq: Record<string, number> = {};
+      for (const [dk, seq] of lastSeqByDevice.entries()) {
+        lastSeq[dk] = seq;
+      }
+      const lastRevision: Record<string, number> = {};
+      for (const [ck, rev] of lastRevisionByCase.entries()) {
+        lastRevision[ck] = rev;
+      }
       return {
         snapshotAt: nowIso(),
         localDossierIds: [...localDossierIds],
         bindings: [...bindingsByKey.values()].map((b) => ({ ...b })),
         supportGrants: [...supportGrantsById.values()].map((g) => ({ ...g })),
+        tombstones: [...tombstonesByDeviceKey.values()].map((t) => ({ ...t })),
+        revokedSupportGrantIds: [...revokedSupportGrantIds],
+        replayWatermarks: {
+          seenMessageIdsByDevice: seenMessageIds,
+          lastSeqByDevice: lastSeq,
+          lastRevisionByCase: lastRevision,
+        },
       };
     },
 
@@ -1947,6 +1974,84 @@ export function createOpenSyncSimulatedReceiver(
       const activeBindingsRestored: string[] = [];
       const blockedRevivalDeviceIds: string[] = [];
       const blockedRevivalSupportGrantIds: string[] = [];
+
+      // Restore permanent tombstones and revoked support IDs monotonically first
+      if (snapshot.tombstones) {
+        for (const t of snapshot.tombstones) {
+          if (
+            !UuidSchema.safeParse(t.tenantId).success ||
+            !UuidSchema.safeParse(t.legalEntityId).success ||
+            !OpaqueDeviceIdSchema.safeParse(t.deviceId).success ||
+            !Base64Url43Schema.safeParse(t.keyThumbprint).success ||
+            !IsoUtcMsSchema.safeParse(t.recordedAt).success ||
+            (t.terminalStatus !== 'revoked' &&
+              t.terminalStatus !== 'retired' &&
+              t.terminalStatus !== 'wiped')
+          ) {
+            continue;
+          }
+          const dk = deviceKey(t.tenantId, t.legalEntityId, t.deviceId);
+          if (!tombstonesByDeviceKey.has(dk)) {
+            tombstonesByDeviceKey.set(dk, { ...t });
+          }
+          if (!tombstonesByThumbprint.has(t.keyThumbprint)) {
+            tombstonesByThumbprint.set(t.keyThumbprint, { ...t });
+          }
+          if (!ownerByDeviceId.has(t.deviceId)) {
+            ownerByDeviceId.set(t.deviceId, {
+              tenantId: t.tenantId,
+              legalEntityId: t.legalEntityId,
+            });
+          }
+          if (!ownerByThumbprint.has(t.keyThumbprint)) {
+            ownerByThumbprint.set(t.keyThumbprint, {
+              tenantId: t.tenantId,
+              legalEntityId: t.legalEntityId,
+              deviceId: t.deviceId,
+            });
+          }
+        }
+      }
+
+      if (snapshot.revokedSupportGrantIds) {
+        for (const gid of snapshot.revokedSupportGrantIds) {
+          if (UuidSchema.safeParse(gid).success) {
+            revokedSupportGrantIds.add(gid);
+          }
+        }
+      }
+
+      // Restore replay, sequence, and revision watermarks monotonically (never rolling back newer live values)
+      if (snapshot.replayWatermarks) {
+        for (const [dk, ids] of Object.entries(snapshot.replayWatermarks.seenMessageIdsByDevice)) {
+          if (!Array.isArray(ids)) continue;
+          const liveSet = seenMessageIdsByDevice.get(dk) ?? new Set<string>();
+          for (const mid of ids) {
+            if (UuidV4LowerSchema.safeParse(mid).success) {
+              liveSet.add(mid);
+            }
+          }
+          if (liveSet.size > 0) {
+            seenMessageIdsByDevice.set(dk, liveSet);
+          }
+        }
+        for (const [dk, seq] of Object.entries(snapshot.replayWatermarks.lastSeqByDevice)) {
+          if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0) {
+            const liveSeq = lastSeqByDevice.get(dk) ?? 0;
+            if (seq > liveSeq) {
+              lastSeqByDevice.set(dk, seq);
+            }
+          }
+        }
+        for (const [ck, rev] of Object.entries(snapshot.replayWatermarks.lastRevisionByCase)) {
+          if (typeof rev === 'number' && Number.isSafeInteger(rev) && rev > 0) {
+            const liveRev = lastRevisionByCase.get(ck) ?? 0;
+            if (rev > liveRev) {
+              lastRevisionByCase.set(ck, rev);
+            }
+          }
+        }
+      }
 
       for (const rawB of snapshot.bindings) {
         const parsedB = DeviceBindingSchema.safeParse(rawB);

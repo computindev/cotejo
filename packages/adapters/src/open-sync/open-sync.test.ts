@@ -384,6 +384,46 @@ describe('strict sync ingestion: Ed25519 authenticity, monotonic sequence/revisi
     expect(JSON.stringify(canaryRes)).not.toContain(CANARY_SECRET);
     expect(JSON.stringify(receiver.getAuditEvents())).not.toContain(CANARY_SECRET);
 
+    // Secret / canary material in schema-valid identifiers (deviceId, tenantId, legalEntityId)
+    // and alongside cloud directives must NEVER leak into error responses or audit events
+    const CANARY_DEVICE_ID = 'canary-secret-device-123';
+    const CANARY_UUID_TENANT = '99999999-9999-4999-8999-999999999999';
+    const receiverWithIdCanaries = createOpenSyncSimulatedReceiver({
+      clock: () => now,
+      canaries: [CANARY_DEVICE_ID, CANARY_UUID_TENANT],
+    });
+
+    const idCanarySecretRes = receiverWithIdCanaries.ingestRawEnvelope(
+      JSON.stringify({
+        ...validEnv,
+        tenantId: CANARY_UUID_TENANT,
+        deviceId: CANARY_DEVICE_ID,
+      }),
+    );
+    expect(idCanarySecretRes).toMatchObject({
+      ok: false,
+      code: 'SECRET_OR_SENSITIVE_MATERIAL_REJECTED',
+    });
+
+    const idCanaryDirectiveRes = receiverWithIdCanaries.ingestRawEnvelope(
+      JSON.stringify({
+        ...validEnv,
+        tenantId: CANARY_UUID_TENANT,
+        deviceId: CANARY_DEVICE_ID,
+        directive: 'approve_for_payment',
+      }),
+    );
+    expect(idCanaryDirectiveRes).toMatchObject({
+      ok: false,
+      code: 'CLOUD_COMMAND_FORBIDDEN',
+    });
+
+    const serializedIdAudit = JSON.stringify(receiverWithIdCanaries.getAuditEvents());
+    expect(serializedIdAudit).not.toContain(CANARY_DEVICE_ID);
+    expect(serializedIdAudit).not.toContain(CANARY_UUID_TENANT);
+    expect(JSON.stringify(idCanarySecretRes)).not.toContain(CANARY_DEVICE_ID);
+    expect(JSON.stringify(idCanaryDirectiveRes)).not.toContain(CANARY_DEVICE_ID);
+
     // Undeclared financial/destination fields rejected without reflecting untrusted keys
     const withUndeclared = {
       ...validEnv,
@@ -916,6 +956,98 @@ describe('device lifecycle, queued revocation, disconnect, retire, wipe, deletio
     });
     expect(
       receiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(staleAfterRetention)),
+    ).toMatchObject({ ok: false, code: 'STALE_REVISION_REJECTED' });
+  });
+
+  it('preserves replay, sequence, and revision watermarks when restoring into a fresh receiver without rolling back newer live watermarks', () => {
+    const now = new Date('2026-04-01T12:02:00.000Z');
+    const sourceReceiver = createOpenSyncSimulatedReceiver({ clock: () => now });
+
+    const devA1 = makeDeviceFixture({
+      bindingId: 'aaaa0001-0000-4000-8000-000000000001',
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      deviceId: 'dev-alpha-01',
+      deviceLabel: 'Alpha Phone 1',
+      actorId: 'owner-alpha@synthetic.example',
+    });
+    const devA2 = makeDeviceFixture({
+      bindingId: 'aaaa0002-0000-4000-8000-000000000002',
+      tenantId: TENANT_ALPHA,
+      legalEntityId: ENTITY_ALPHA,
+      deviceId: 'dev-alpha-02',
+      deviceLabel: 'Alpha Phone 2',
+      actorId: 'owner-alpha@synthetic.example',
+    });
+    expect(sourceReceiver.bindDevice(devA1.binding).ok).toBe(true);
+    expect(sourceReceiver.bindDevice(devA2.binding).ok).toBe(true);
+
+    const caseId = '99990001-0000-4000-8000-000000000001';
+    const acceptedEnv = makeSignedEnvelope(devA1, {
+      messageId: 'a2000001-0000-4000-8000-000000000001',
+      sequence: 5,
+      caseId,
+      state: 'ready',
+      revision: 4,
+    });
+    expect(sourceReceiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(acceptedEnv)).ok).toBe(true);
+
+    const snapshot = sourceReceiver.exportBackupSnapshot(['dossier-01']);
+
+    // Restore snapshot into a brand-new receiver instance
+    const freshReceiver = createOpenSyncSimulatedReceiver({ clock: () => now });
+    const recovery = freshReceiver.recoverFromBackupSnapshot(snapshot);
+    expect(recovery.activeBindingsRestored).toEqual(expect.arrayContaining(['dev-alpha-01', 'dev-alpha-02']));
+
+    // 1. Exact replay of still-within-TTL accepted envelope is rejected
+    expect(
+      freshReceiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(acceptedEnv)),
+    ).toMatchObject({ ok: false, code: 'REPLAY_MESSAGE_ID' });
+
+    // 2. Non-monotonic sequence <= 5 from devA1 is rejected
+    const lowerSeqEnv = makeSignedEnvelope(devA1, {
+      messageId: 'a2000002-0000-4000-8000-000000000002',
+      sequence: 4,
+      caseId,
+      state: 'held',
+      revision: 5,
+    });
+    expect(
+      freshReceiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(lowerSeqEnv)),
+    ).toMatchObject({ ok: false, code: 'NON_MONOTONIC_SEQUENCE' });
+
+    // 3. Stale revision <= 4 from devA2 is rejected
+    const staleRevEnv = makeSignedEnvelope(devA2, {
+      messageId: 'a2000003-0000-4000-8000-000000000003',
+      sequence: 1,
+      caseId,
+      state: 'held',
+      revision: 3,
+    });
+    expect(
+      freshReceiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(staleRevEnv)),
+    ).toMatchObject({ ok: false, code: 'STALE_REVISION_REJECTED' });
+
+    // 4. Advance live state to seq 6 / rev 6, then restore the OLDER snapshot -> newer watermarks must NOT roll back
+    const newerEnv = makeSignedEnvelope(devA1, {
+      messageId: 'a2000004-0000-4000-8000-000000000004',
+      sequence: 6,
+      caseId,
+      state: 'held',
+      revision: 6,
+    });
+    expect(freshReceiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(newerEnv)).ok).toBe(true);
+
+    freshReceiver.recoverFromBackupSnapshot(snapshot);
+    const rolledBackAttempt = makeSignedEnvelope(devA2, {
+      messageId: 'a2000005-0000-4000-8000-000000000005',
+      sequence: 2,
+      caseId,
+      state: 'ready',
+      revision: 5,
+    });
+    expect(
+      freshReceiver.ingestRawEnvelope(serializeCanonicalOpenSyncEnvelope(rolledBackAttempt)),
     ).toMatchObject({ ok: false, code: 'STALE_REVISION_REJECTED' });
   });
 });

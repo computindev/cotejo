@@ -5,6 +5,7 @@ import { describeError, formatClp, formatWhen, SOURCE_COPY } from '../copy-es';
 import { UiSelect } from '../ui/controls';
 import {
   INITIAL_APPROVAL_FLOW_STATE,
+  canOpenApprovalPreview,
   consumeMidFlowSwitchNotice,
   makeEntityKey,
   markMidFlowEntityKey,
@@ -201,9 +202,11 @@ export function MulticompanyPanel({
     }
   }, [summary, approvalState.stage, approvalState.entityKey, approvalState.invalidationNotice?.reason]);
 
+  const canOpenPreview = canOpenApprovalPreview(approvalState);
+
   const handleOpenApprovalPreview = useCallback(
     async (itemRef: string, obligationId: string) => {
-      if (!activeEntityKey) return;
+      if (!activeEntityKey || !canOpenPreview) return;
       dispatchApproval({
         type: 'OPEN_PREVIEW',
         entityKey: activeEntityKey,
@@ -225,7 +228,7 @@ export function MulticompanyPanel({
         });
       }
     },
-    [activeEntityKey],
+    [activeEntityKey, canOpenPreview],
   );
 
   const handleSwitchEntityWithCleanup = useCallback(
@@ -582,6 +585,7 @@ export function MulticompanyPanel({
                           <button
                             type="button"
                             className="btn btn-sm btn-success"
+                            disabled={!canOpenPreview}
                             data-testid={`mc-open-approval-preview-${item.folio ?? item.itemRef}`}
                             onClick={() =>
                               void handleOpenApprovalPreview(item.itemRef, item.obligationId!)

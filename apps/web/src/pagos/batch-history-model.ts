@@ -7,6 +7,7 @@ import type {
   BatchHistoryItem,
   BatchLifecycleEvent,
   BatchLifecycleStatus,
+  BatchReconcileResponse,
   HistoryBatchRevisionId,
   PostExportReconciliationOutcome,
 } from './batch-history-api';
@@ -522,5 +523,26 @@ export function buildCompanySwitchHistoryNotice(): HistoryNotice {
       'Limpiamos los formularios pendientes de la empresa anterior. Cada empresa conserva su propio historial independiente.',
     mustRefreshSession: false,
     mustRefetchHistory: true,
+  };
+}
+
+/**
+ * Merges a confirmed `POST /api/payment-batches/:id/reconcile` payload into the cached
+ * `BatchHistoryDetail` so the UI immediately renders the updated settlement status and
+ * immutable lifecycle events even if a subsequent background detail refetch fails.
+ */
+export function mergeReconciliationIntoDetail(
+  prev: BatchHistoryDetail | undefined,
+  updated: BatchReconcileResponse,
+): BatchHistoryDetail | undefined {
+  if (!prev || prev.id !== updated.batchId) return prev;
+  return {
+    ...prev,
+    receipt: updated.receipt,
+    lifecycleStatus: updated.lifecycleStatus,
+    reconciliationRequired: updated.reconciliationRequired,
+    cannotRecallFromBank: updated.cannotRecallFromBank,
+    lifecycleEvents: updated.lifecycleEvents,
+    alerts: updated.alerts,
   };
 }

@@ -5,6 +5,7 @@ import { downloadText } from '../browser';
 import {
   approveBatchProposal,
   fetchApprovedIds,
+  fetchBatchProposal,
   fetchBatchProposals,
   previewBatch,
   type BatchProposalRecord,
@@ -27,6 +28,7 @@ import {
   findStalePendingProposalForObligations,
   nextBatchReviewMountId,
   proposalRecordToReplacementProposal,
+  resolveRequiredPendingProposal,
   rotateIdempotencyKey,
   snapshotFromPreview,
   type BatchIdempotencyState,
@@ -256,13 +258,10 @@ export function BatchReview({ onClose, onHistory, entityScopeKey }: BatchReviewP
           predicate: (q) => q.queryKey[0] !== 'batchReview',
         });
 
-        // Best-effort refresh of exact server proposal cutoff timestamp (`recordedAt`).
+        // Best-effort refresh of exact server proposal cutoff timestamp (`recordedAt`) by ID.
         if (proposalId && !outcome.evaluatedAt) {
-          const proposals = await fetchBatchProposals().catch(() => null);
-          const matched = proposals
-            ? findMatchingPendingProposal(proposals.proposals, { proposalId })
-            : null;
-          if (matched) {
+          const matched = await fetchBatchProposal(proposalId).catch(() => null);
+          if (matched && matched.status === 'proposed') {
             setPhaseOverride((prev) =>
               prev && prev.kind === 'blocked' && prev.proposalId === proposalId
                 ? {
@@ -278,10 +277,10 @@ export function BatchReview({ onClose, onHistory, entityScopeKey }: BatchReviewP
 
       if (outcome.error === 'BATCH_REVISION_REQUIRES_NEW_APPROVAL') {
         try {
-          const proposals = await fetchBatchProposals();
-          const matched = findMatchingPendingProposal(proposals.proposals, {
+          const matched = await resolveRequiredPendingProposal({
             proposalId: outcome.proposalId,
-            batchRevisionId: outcome.proposedBatchRevisionId,
+            expectedBatchRevisionId: outcome.proposedBatchRevisionId,
+            fetchById: fetchBatchProposal,
           });
           if (matched) {
             const hydrated = await hydratePendingProposalPhase(matched);

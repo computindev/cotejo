@@ -147,12 +147,19 @@ export function clearTransientApprovalState(
   };
 }
 
+export function canOpenApprovalPreview(state: ApprovalFlowState): boolean {
+  return !state.confirmInFlight;
+}
+
 export function reduceApprovalFlow(
   state: ApprovalFlowState,
   action: ApprovalFlowAction,
 ): ApprovalFlowState {
   switch (action.type) {
     case 'OPEN_PREVIEW':
+      if (state.confirmInFlight) {
+        return state;
+      }
       return {
         stage: 'loading_preview',
         entityKey: action.entityKey,
@@ -197,6 +204,9 @@ export function reduceApprovalFlow(
     }
 
     case 'PREVIEW_FAILED':
+      if (state.stage !== 'loading_preview' || state.confirmInFlight) {
+        return state;
+      }
       return clearTransientApprovalState({
         reason: 'ACCOUNT_OR_EVIDENCE_CHANGED',
         messageEs: action.messageEs,

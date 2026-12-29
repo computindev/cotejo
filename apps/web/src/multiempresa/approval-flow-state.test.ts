@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   INITIAL_APPROVAL_FLOW_STATE,
+  canOpenApprovalPreview,
   classifyServerApprovalError,
   formatBoundedAccountReference,
   formatDocumentLabel,
@@ -505,5 +506,87 @@ describe('multiempresa 4-step approval flow state machine (Issue #76)', () => {
       expect(codeOnly, file).not.toMatch(/\bindexedDB\b/);
       expect(codeOnly, file).not.toMatch(/\bdocument\.cookie\b/);
     }
+  });
+
+  it('ignores OPEN_PREVIEW and PREVIEW_FAILED while confirmInFlight is true and disables preview buttons (PR #94 P2)', () => {
+    const entityKey = makeEntityKey(TENANT_A, ENTITY_ANDINO_LOG);
+    const preview = makePreview();
+    const challenge = makeChallenge();
+    const receipt = makeReceipt();
+
+    let state = reduceApprovalFlow(INITIAL_APPROVAL_FLOW_STATE, {
+      type: 'OPEN_PREVIEW',
+      entityKey,
+      itemRef: 'item-4101',
+      obligationId: OBLIGATION_ID,
+    });
+    expect(canOpenApprovalPreview(state)).toBe(true);
+
+    state = reduceApprovalFlow(state, {
+      type: 'PREVIEW_LOADED',
+      entityKey,
+      obligationId: OBLIGATION_ID,
+      preview,
+    });
+    state = reduceApprovalFlow(state, { type: 'START_REAUTH' });
+    state = reduceApprovalFlow(state, {
+      type: 'REAUTH_VERIFIED',
+      entityKey,
+      challenge,
+      idempotencyKey: 'mc-confirm-key-1',
+    });
+    expect(canOpenApprovalPreview(state)).toBe(true);
+
+    // Confirmation POST starts -> preview controls MUST be disabled and OPEN_PREVIEW ignored!
+    state = reduceApprovalFlow(state, { type: 'CONFIRM_STARTED' });
+    expect(state.confirmInFlight).toBe(true);
+    expect(canOpenApprovalPreview(state)).toBe(false);
+
+    // Attempt to open preview for ANOTHER invoice while confirmInFlight === true
+    const otherObligationId = '66666666-6666-4666-8666-666666666666';
+    const afterOtherPreview = reduceApprovalFlow(state, {
+      type: 'OPEN_PREVIEW',
+      entityKey,
+      itemRef: 'item-4102',
+      obligationId: otherObligationId,
+    });
+    expect(afterOtherPreview).toBe(state);
+    expect(afterOtherPreview.stage).toBe('confirm');
+    expect(afterOtherPreview.confirmInFlight).toBe(true);
+    expect(afterOtherPreview.idempotencyKey).toBe('mc-confirm-key-1');
+    expect(afterOtherPreview.preview?.revisionId).toBe(REVISION_1);
+
+    // Attempt to open preview for the SAME invoice while confirmInFlight === true
+    const afterSamePreview = reduceApprovalFlow(afterOtherPreview, {
+      type: 'OPEN_PREVIEW',
+      entityKey,
+      itemRef: 'item-4101',
+      obligationId: OBLIGATION_ID,
+    });
+    expect(afterSamePreview).toBe(state);
+
+    // Late PREVIEW_FAILED while confirmInFlight === true must also be ignored
+    const afterLateFailure = reduceApprovalFlow(afterSamePreview, {
+      type: 'PREVIEW_FAILED',
+      messageEs: 'late failure',
+    });
+    expect(afterLateFailure).toBe(state);
+
+    // Server confirms -> cleanly transitions to receipt with ZERO spurious invalidation!
+    const finalState = reduceApprovalFlow(afterLateFailure, {
+      type: 'CONFIRM_SUCCEEDED',
+      entityKey,
+      receipt,
+    });
+    expect(finalState.stage).toBe('receipt');
+    expect(finalState.confirmInFlight).toBe(false);
+    expect(finalState.invalidationNotice).toBeNull();
+    expect(finalState.receipt?.id).toBe(receipt.id);
+    expect(canOpenApprovalPreview(finalState)).toBe(true);
+
+    // Verify MulticompanyPanel disables preview buttons via `disabled={!canOpenPreview}`
+    const panelSource = fs.readFileSync(path.join(THIS_DIR, 'MulticompanyPanel.tsx'), 'utf8');
+    expect(panelSource).toContain('disabled={!canOpenPreview}');
+    expect(panelSource).toContain('!canOpenPreview');
   });
 });

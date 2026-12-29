@@ -288,6 +288,26 @@ export function findStalePendingProposalForObligations(
   );
 }
 
+/**
+ * Retrieves an exact required pending replacement proposal by ID (regardless of how many
+ * newer proposals exist in history) and validates that it is still open (`proposed`) and
+ * bound to the exact live `proposedBatchRevisionId` required by the server.
+ */
+export async function resolveRequiredPendingProposal(input: {
+  readonly proposalId: string;
+  readonly expectedBatchRevisionId: BatchRevisionId;
+  readonly fetchById: (proposalId: string) => Promise<BatchProposalRecord>;
+}): Promise<BatchProposalRecord | null> {
+  const proposal = await input.fetchById(input.proposalId);
+  if (
+    proposal.status !== 'proposed' ||
+    proposal.proposedBatchRevisionId !== input.expectedBatchRevisionId
+  ) {
+    return null;
+  }
+  return proposal;
+}
+
 export type BatchInvalidationKind =
   | 'entity_changed'
   | 'permissions_changed'

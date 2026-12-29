@@ -13,6 +13,7 @@ import {
   BatchPreviewSchema,
   BatchProposalBlockedError,
   approveBatchProposal,
+  fetchBatchProposal,
   fetchBatchProposals,
   previewBatch,
   type BatchProposalRecord,
@@ -32,6 +33,7 @@ import {
   findStalePendingProposalForObligations,
   nextBatchReviewMountId,
   proposalRecordToReplacementProposal,
+  resolveRequiredPendingProposal,
   rotateIdempotencyKey,
   snapshotFromPreview,
   type BatchReviewPhase,
@@ -1297,5 +1299,79 @@ describe('BatchReviewView rendered states, accessibility & Playwright E2E select
     );
     expect(readyStaleHintHtml).toContain('data-testid="batch-stale-proposal-hint"');
     expect(readyStaleHintHtml).toContain('data-testid="batch-export-button"');
+  });
+
+  it('retrieves a required pending proposal beyond the latest 50 records by ID and rejects stale/superseded responses (PR #90 P2)', async () => {
+    const olderPending = makeProposalRecord({
+      id: PROPOSAL_ID_1,
+      status: 'proposed',
+      proposedBatchRevisionId: REV_30,
+    });
+    const newer50History = Array.from({ length: 50 }, (_, idx) =>
+      makeProposalRecord({
+        id: makeUuid(7000 + idx),
+        status: idx % 2 === 0 ? 'approved' : 'superseded',
+        proposedBatchRevisionId: REV_29,
+      }),
+    );
+
+    // Even when the latest 50 proposals omit `olderPending`, direct lookup by ID resolves it!
+    expect(
+      findMatchingPendingProposal(newer50History, {
+        proposalId: PROPOSAL_ID_1,
+        batchRevisionId: REV_30,
+      }),
+    ).toBeNull();
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(olderPending), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ...olderPending, status: 'superseded' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ ...olderPending, proposedBatchRevisionId: REV_29 }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const resolved = await resolveRequiredPendingProposal({
+      proposalId: PROPOSAL_ID_1,
+      expectedBatchRevisionId: REV_30,
+      fetchById: fetchBatchProposal,
+    });
+    expect(resolved?.id).toBe(PROPOSAL_ID_1);
+    expect(resolved?.proposedBatchRevisionId).toBe(REV_30);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      `/api/payment-batches/proposals/${PROPOSAL_ID_1}`,
+      expect.objectContaining({ credentials: 'include' }),
+    );
+
+    // Superseded or revision-mismatched proposals are rejected fail-closed (return null)
+    expect(
+      await resolveRequiredPendingProposal({
+        proposalId: PROPOSAL_ID_1,
+        expectedBatchRevisionId: REV_30,
+        fetchById: fetchBatchProposal,
+      }),
+    ).toBeNull();
+    expect(
+      await resolveRequiredPendingProposal({
+        proposalId: PROPOSAL_ID_1,
+        expectedBatchRevisionId: REV_30,
+        fetchById: fetchBatchProposal,
+      }),
+    ).toBeNull();
   });
 });

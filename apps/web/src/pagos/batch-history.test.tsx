@@ -1,3 +1,4 @@
+import { QueryClient } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, setActiveEntityGuardScope } from '../api';
@@ -18,6 +19,7 @@ import {
   canSubmitReconciliation,
   classifyHistoryError,
   createHistorySingleFlightGuard,
+  mergeReconciliationIntoDetail,
 } from './batch-history-model';
 import { BatchHistoryView, type BatchHistoryCardState } from './BatchHistoryView';
 
@@ -731,5 +733,80 @@ describe('BatchHistoryView rendered JSX, zero superseded download controls & Pla
     );
     expect(readOnlyHtml).toContain(`data-testid="batch-reconcile-readonly-${BATCH_A_ID}"`);
     expect(readOnlyHtml).not.toContain(`data-testid="batch-reconcile-submit-${BATCH_A_ID}"`);
+  });
+
+  it('merges confirmed reconciliation response into detail cache so updated settlement status renders even when post-reconciliation refetch rejects (PR #92 P2)', async () => {
+    const superseded = makeSupersededDetail();
+    const reconciled = makeReconciledDetail(
+      'settled_at_bank_confirmed',
+      'Cartola confirma cargo ejecutado en el banco',
+    );
+    const updatedPayload = {
+      batchId: BATCH_A_ID,
+      receipt: reconciled.receipt,
+      lifecycleStatus: reconciled.lifecycleStatus,
+      reconciliationRequired: reconciled.reconciliationRequired,
+      cannotRecallFromBank: reconciled.cannotRecallFromBank,
+      lifecycleEvents: reconciled.lifecycleEvents,
+      alerts: reconciled.alerts,
+    };
+
+    // Guard against wrong batchId or missing previous cache entry
+    expect(mergeReconciliationIntoDetail(undefined, updatedPayload)).toBeUndefined();
+    const otherBatch = makeCleanBatchDetail({ id: BATCH_B_ID });
+    expect(mergeReconciliationIntoDetail(otherBatch, updatedPayload)).toBe(otherBatch);
+
+    // Seed TanStack QueryClient with superseded detail, apply confirmed reconciliation response,
+    // then simulate a failing background refetch (503) — UI must still show the confirmed status!
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const detailKey = ['batchHistory', 'tenant:entity', 'detail', BATCH_A_ID] as const;
+    queryClient.setQueryData<BatchHistoryDetail>(detailKey, superseded);
+
+    queryClient.setQueryData<BatchHistoryDetail | undefined>(detailKey, (prev) =>
+      mergeReconciliationIntoDetail(prev, updatedPayload),
+    );
+
+    // Background refetch rejects with transient 503
+    await expect(
+      queryClient.fetchQuery({
+        queryKey: detailKey,
+        queryFn: async () => {
+          throw new ApiError({ status: 503, code: 'HTTP_503', message: 'upstream unavailable' });
+        },
+      }),
+    ).rejects.toBeInstanceOf(ApiError);
+
+    const cachedAfterFailedRefetch = queryClient.getQueryData<BatchHistoryDetail>(detailKey);
+    expect(cachedAfterFailedRefetch).toBeDefined();
+    expect(cachedAfterFailedRefetch?.lifecycleStatus).toBe('reconciliation_confirmed');
+    expect(cachedAfterFailedRefetch?.reconciliationRequired).toBe(false);
+    expect(cachedAfterFailedRefetch?.lifecycleEvents).toHaveLength(3);
+    expect(cachedAfterFailedRefetch?.items).toEqual(superseded.items);
+
+    const html = renderToStaticMarkup(
+      <BatchHistoryView
+        isListLoading={false}
+        listError={null}
+        globalNotice={null}
+        alerts={cachedAfterFailedRefetch!.alerts}
+        cards={[makeCardState(cachedAfterFailedRefetch!)]}
+        canReconcile={true}
+        onRefresh={noop}
+        onDownloadCsv={noop}
+        onSelectionChange={noop}
+        onRationaleChange={noop}
+        onSubmitReconcile={noop}
+      />,
+    );
+    expect(html).not.toContain(`data-testid="batch-reconcile-panel-${BATCH_A_ID}"`);
+    expect(html).toContain(`data-testid="batch-reconciled-summary-${BATCH_A_ID}"`);
+    expect(html).toContain(`data-testid="batch-settled-hold-${BATCH_A_ID}"`);
+    expect(html).toContain(
+      `data-testid="batch-timeline-event-reconciliation_confirmed-${BATCH_A_ID}"`,
+    );
+    expect(html).toContain('Pago confirmado en el banco');
+    queryClient.clear();
   });
 });

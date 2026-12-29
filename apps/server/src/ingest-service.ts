@@ -18,7 +18,6 @@ import {
   ingestBankStatementAndReconcile,
   ingestObligationsBatchAtomic,
   recordRpetcBatchAtomic,
-  recordSourceSnapshot,
   type TenantScope,
 } from '@cotejo/db';
 
@@ -79,6 +78,10 @@ export async function commitRcv(
     });
     if (mismatch) throw new WrongEntityUploadError(mismatch);
   }
+  const now = new Date();
+  const snapshotStatus: 'complete' | 'partial' =
+    input.forcePartial || parsed.warnings.length > 0 ? 'partial' : 'complete';
+
   const batch = await ingestObligationsBatchAtomic(pool, scope, {
     source,
     items: parsed.rows.map((row) => ({
@@ -93,19 +96,15 @@ export async function commitRcv(
       source,
       rawHash: row.rawHash,
     })),
+    rcvSnapshot: {
+      status: snapshotStatus,
+      effectiveAt: now,
+      validUntil: new Date(now.getTime() + SNAPSHOT_TTL_MS),
+      payloadSha256: parsed.payloadSha256,
+      recordedBy: input.recordedBy,
+    },
   });
 
-  const now = new Date();
-  const snapshotStatus: 'complete' | 'partial' =
-    input.forcePartial || parsed.warnings.length > 0 ? 'partial' : 'complete';
-  await recordSourceSnapshot(pool, scope, {
-    source: 'sii_rcv',
-    status: snapshotStatus,
-    effectiveAt: now,
-    validUntil: new Date(now.getTime() + SNAPSHOT_TTL_MS),
-    payloadSha256: parsed.payloadSha256,
-    recordedBy: input.recordedBy,
-  });
   await evaluateAndPersistDuplicates(pool, scope);
   await evaluateAndPersistClaimWindows(pool, scope);
 

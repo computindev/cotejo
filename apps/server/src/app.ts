@@ -19,6 +19,7 @@ import {
   RuleModeSchema,
 } from '@cotejo/core';
 import {
+  assignUnmatchedBankOutflow,
   buildSignedAuditBundle,
   createMcpApiKey,
   createRuleVersion,
@@ -31,6 +32,7 @@ import {
   listDuplicateStatus,
   listMcpApiKeys,
   listObligationsQueue,
+  listPendingBankOutflows,
   listReconciliationStatus,
   listRuleVersions,
   MCP_ALLOWED_SCOPES,
@@ -162,6 +164,10 @@ const IngestBankStatementBodySchema = z.object({
 
 const LinkCreditNoteBodySchema = z.object({
   creditNoteObligationId: z.string().uuid(),
+});
+
+const AssignPendingOutflowBodySchema = z.object({
+  obligationId: z.string().uuid(),
 });
 
 const ScanDuplicatesBodySchema = z.object({
@@ -609,6 +615,70 @@ export function createCotejoApp(options: CreateServerOptions) {
       items: status.items,
     });
   });
+
+  app.get('/api/reconciliation/pending-outflows', async (c) => {
+    const session = c.get('session');
+    const items = await listPendingBankOutflows(pool, session.scope);
+    return c.json({ count: items.length, items });
+  });
+
+  app.post(
+    '/api/reconciliation/pending-outflows/:id/assign',
+    requireRoles(FINANCIAL_MUTATION_ROLES),
+    async (c) => {
+      const session = c.get('session');
+      const parsedOutflowId = UuidParamSchema.safeParse(c.req.param('id'));
+      if (!parsedOutflowId.success) {
+        return c.json({ error: 'INVALID_OUTFLOW_ID' }, 400);
+      }
+      const rawJson = await parseJsonBody(c);
+      if (!rawJson.ok) {
+        return c.json({ error: 'INVALID_JSON' }, 400);
+      }
+      const body = AssignPendingOutflowBodySchema.safeParse(rawJson.data);
+      if (!body.success) {
+        return c.json({ error: 'INVALID_BODY', issues: body.error.issues }, 400);
+      }
+
+      try {
+        const assigned = await assignUnmatchedBankOutflow(pool, session.scope, {
+          unmatchedOutflowId: parsedOutflowId.data,
+          obligationId: body.data.obligationId,
+        });
+        return c.json(
+          {
+            evidenceId: assigned.evidenceId,
+            unmatchedOutflowId: assigned.unmatchedOutflowId,
+            obligationId: assigned.obligationId,
+            assessment: {
+              id: assigned.assessment.id,
+              controlKey: assigned.assessment.assessment.controlKey,
+              result: assigned.assessment.assessment.result,
+              reasonCode: assigned.assessment.assessment.reasonCode,
+              summary: assigned.assessment.assessment.summary,
+              netPayableClp: assigned.assessment.assessment.netPayableClp,
+              totalPaidClp: assigned.assessment.assessment.totalPaidClp,
+              remainingBalanceClp: assigned.assessment.assessment.remainingBalanceClp,
+              recordedAt: assigned.assessment.recordedAt,
+            },
+          },
+          201,
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.startsWith('OBLIGATION_NOT_FOUND:')) {
+          return c.json({ error: 'OBLIGATION_NOT_FOUND', detail: msg }, 404);
+        }
+        if (msg.startsWith('UNMATCHED_OUTFLOW_NOT_FOUND:')) {
+          return c.json({ error: 'UNMATCHED_OUTFLOW_NOT_FOUND', detail: msg }, 404);
+        }
+        if (msg.startsWith('INVALID_TARGET_OBLIGATION_TYPE:')) {
+          return c.json({ error: 'INVALID_TARGET_OBLIGATION_TYPE', detail: msg }, 400);
+        }
+        return c.json({ error: 'OUTFLOW_ASSIGN_FAILED', detail: msg }, 400);
+      }
+    },
+  );
 
   app.get('/api/duplicates', async (c) => {
     const session = c.get('session');

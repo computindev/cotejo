@@ -774,6 +774,60 @@ export interface AssignUnmatchedBankOutflowResult {
   assessment: PersistedReconciliationAssessment;
 }
 
+export interface PendingBankOutflowWithCandidates extends PendingBankOutflow {
+  candidateObligationIds: string[];
+  ambiguityReason: AmbiguousMatchReason | null;
+}
+
+/**
+ * Lists pending (unmatched or ambiguous) bank outflows for the active scope along with any
+ * candidate obligation IDs so a human can assign an ambiguous payment to its exact invoice.
+ */
+export async function listPendingBankOutflows(
+  pool: pg.Pool,
+  scope: TenantScope,
+): Promise<PendingBankOutflowWithCandidates[]> {
+  return withTenantTx(
+    pool,
+    scope,
+    async (client) => {
+      const now = await dbNow(client);
+      const ctx = await loadReconciliationContextInTx(client, now);
+      const pending = await loadPendingBankOutflowsInTx(client, now, ctx.bankEvidenceRows);
+      if (pending.length === 0) return [];
+
+      const matched = matchBankTransactionsToObligations({
+        obligations: ctx.obligations,
+        bankTransactions: pending.map(mapUnmatchedOutflowRowToInput),
+        creditNotes: ctx.creditNotes,
+        asOfRecordedAt: now,
+      });
+
+      const ambById = new Map(
+        matched.ambiguous.map((a) => [a.transactionId, a]),
+      );
+      const uniqueById = new Map(
+        matched.matches.map((m) => [m.transactionId, m.obligationId]),
+      );
+
+      return pending.map((row) => {
+        const amb = ambById.get(row.id);
+        const uniqueMatch = uniqueById.get(row.id);
+        return {
+          ...row,
+          candidateObligationIds: amb
+            ? amb.candidateObligationIds
+            : uniqueMatch
+              ? [uniqueMatch]
+              : [],
+          ambiguityReason: amb ? amb.reason : null,
+        };
+      });
+    },
+    { readOnly: true },
+  );
+}
+
 interface UnmatchedBankOutflowRow {
   id: string;
   source_snapshot_id: string;

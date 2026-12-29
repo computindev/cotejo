@@ -629,6 +629,43 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
           ).status,
         ).toBe(409);
       }
+
+      // Human assignment path via HTTP API: list pending outflows, enforce role & resolve ambiguity
+      const pendingBefore = JSON.parse(
+        (await co.get('/api/reconciliation/pending-outflows')).text,
+      ) as Json;
+      expect(pendingBefore.count).toBe(1);
+      const pendingTx = pendingBefore.items[0];
+      const item9061 = await co.byFolio('9061');
+      const item9062 = await co.byFolio('9062');
+      expect(pendingTx.candidateObligationIds.sort()).toEqual(
+        [item9061.obligationId, item9062.obligationId].sort(),
+      );
+      expect(pendingTx.ambiguityReason).toBe('MULTIPLE_OBLIGATIONS_MATCH_AMOUNT_AND_RUT');
+
+      // Viewer role is forbidden from assigning payments
+      expect(
+        (
+          await co.post(
+            `/api/reconciliation/pending-outflows/${pendingTx.id}/assign`,
+            { obligationId: item9061.obligationId },
+            { 'x-test-role': 'viewer' },
+          )
+        ).status,
+      ).toBe(403);
+
+      // Authenticated CFO assigns the payment to 9061 -> 9061 becomes pagada, 9062 is released to verde
+      const assigned = await co.post(
+        `/api/reconciliation/pending-outflows/${pendingTx.id}/assign`,
+        { obligationId: item9061.obligationId },
+      );
+      expect(assigned.status).toBe(201);
+      expect((await co.byFolio('9061')).readiness).toMatchObject({ light: 'gris', state: 'pagada' });
+      expect((await co.byFolio('9062')).readiness).toMatchObject({ light: 'verde', state: 'por_aprobar' });
+      const pendingAfter = JSON.parse(
+        (await co.get('/api/reconciliation/pending-outflows')).text,
+      ) as Json;
+      expect(pendingAfter.count).toBe(0);
     }
 
     // P1 #7: a file previewed for company A cannot be committed into company B (409 without writing)
@@ -680,6 +717,44 @@ describe('M10 uploads, Semáforo, payment batches, approval links and Ayuda (PG1
       });
       expect(dec).toMatchObject({ status: 409, json: { error: 'APPROVAL_BLOCKED' } });
       expect((await co.post('/api/export/payment-batch', { obligationIds: [item904.obligationId] })).status).toBe(409);
+
+      // Concurrent partial + complete RCV uploads serialize atomically (ingestion + sii_rcv snapshot
+      // in ONE transaction), so an unrelated complete upload never clears 904's partial hold.
+      const [concurrentPartial, unrelatedComplete] = await Promise.all([
+        co.upload('compras-parcial-2.csv', [
+          RCV_HEADER,
+          '33;33.333.333-3;Proveedor Parcial Dos SpA;9048;01/11/2026;01/11/2026;600000',
+          '61;33.333.333-3;Proveedor Parcial Dos SpA;69048;02/11/2026;02/11/2026;2.000,50',
+        ]),
+        co.upload('compras-otra.csv', [
+          RCV_HEADER,
+          '33;44.444.444-4;Otro Proveedor SpA;9049;01/11/2026;01/11/2026;500000',
+        ]),
+      ]);
+      expect(concurrentPartial.json.status).toBe('partial');
+      expect(unrelatedComplete.json.status).toBe('complete');
+
+      // One final unrelated complete upload clears latestRcvPartial, yet 904 & 9048 stay held!
+      const finalUnrelated = await co.upload('compras-otra-2.csv', [
+        RCV_HEADER,
+        '33;22.222.222-2;Tercer Proveedor SpA;9050;01/11/2026;01/11/2026;400000',
+      ]);
+      expect(finalUnrelated.json.status).toBe('complete');
+      for (const heldFolio of ['904', '9048']) {
+        expect((await co.byFolio(heldFolio)).readiness).toMatchObject({
+          light: 'amarillo',
+          state: 'retenida',
+          blockers: ['RCV_SNAPSHOT_PARTIAL'],
+        });
+      }
+      expect((await co.byFolio('9049')).readiness).toMatchObject({
+        light: 'verde',
+        state: 'por_aprobar',
+      });
+      expect((await co.byFolio('9050')).readiness).toMatchObject({
+        light: 'verde',
+        state: 'por_aprobar',
+      });
     }
 
     // P1 #9: POST /api/ingest/bank-statement rejects another company's bank statement with 422 without writing

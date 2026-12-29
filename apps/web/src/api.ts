@@ -1189,6 +1189,59 @@ export async function linkCreditNote(input: {
   return LinkCreditNoteResponseSchema.parse(await res.json());
 }
 
+export const PendingBankOutflowSchema = z.object({
+  id: z.string(),
+  fitId: z.string(),
+  amountClp: z.number(),
+  postedAt: z.string(),
+  counterpartyRut: z.string().nullable(),
+  counterpartyName: z.string(),
+  description: z.string(),
+  referenceFolio: z.string().nullable(),
+  candidateObligationIds: z.array(z.string()),
+  ambiguityReason: z.string().nullable(),
+});
+export type PendingBankOutflowItem = z.infer<typeof PendingBankOutflowSchema>;
+
+export const PendingBankOutflowsResponseSchema = z.object({
+  count: z.number().int().nonnegative(),
+  items: z.array(PendingBankOutflowSchema),
+});
+export type PendingBankOutflowsResponse = z.infer<typeof PendingBankOutflowsResponseSchema>;
+
+export async function fetchPendingBankOutflows(): Promise<PendingBankOutflowsResponse> {
+  const res = await fetch('/api/reconciliation/pending-outflows', { credentials: 'include' });
+  if (!res.ok) {
+    throw await parseApiError(res, 'Pending outflows fetch failed');
+  }
+  return PendingBankOutflowsResponseSchema.parse(await res.json());
+}
+
+export async function assignPendingBankOutflow(input: {
+  unmatchedOutflowId: string;
+  obligationId: string;
+}): Promise<{ evidenceId: string; unmatchedOutflowId: string; obligationId: string }> {
+  const res = await fetch(
+    `/api/reconciliation/pending-outflows/${encodeURIComponent(input.unmatchedOutflowId)}/assign`,
+    {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ obligationId: input.obligationId }),
+    },
+  );
+  if (!res.ok) {
+    throw await parseApiError(res, 'Pending outflow assignment failed');
+  }
+  return z
+    .object({
+      evidenceId: z.string(),
+      unmatchedOutflowId: z.string(),
+      obligationId: z.string(),
+    })
+    .parse(await res.json());
+}
+
 // ---------------------------------------------------------------------------
 // Scoped /mcp API Keys (Milestone 2 live endpoints in apps/server/src/app.ts)
 // ---------------------------------------------------------------------------

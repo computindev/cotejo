@@ -2051,6 +2051,17 @@ export interface IngestObligationsBatchInput {
   /** Default ingestion source for items that omit `source` (e.g., 'sii_rcv'). */
   source?: string;
   items: readonly IngestObligationsBatchItemInput[];
+  /**
+   * Optional `sii_rcv` snapshot recorded atomically inside the same serialized entity lock
+   * transaction as `obligation_ingestions` so concurrent RCV uploads never interleave.
+   */
+  rcvSnapshot?: {
+    status: SourceCoverageStatus;
+    effectiveAt: Date;
+    validUntil: Date;
+    payloadSha256: string;
+    recordedBy?: string | null;
+  };
 }
 
 export interface IngestObligationBatchItemResult {
@@ -2077,6 +2088,7 @@ export interface IngestObligationsBatchResult {
   duplicateCount: number;
   linkedUnmatchedCessionCount: number;
   supersededDecisionCount: number;
+  rcvSnapshotId?: string;
   results: IngestObligationBatchItemResult[];
 }
 
@@ -2132,6 +2144,27 @@ export async function ingestObligationsBatchAtomic(
     async (client) => {
       const recordedAt = await dbNow(client);
 
+      let rcvSnapshotId: string | undefined;
+      if (input.rcvSnapshot) {
+        rcvSnapshotId = crypto.randomUUID();
+        await client.query(
+          `INSERT INTO source_snapshots
+            (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key, recorded_by)
+           VALUES ($1, $2, $3, 'sii_rcv', $4, $5, $6, $7, $8, NULL, NULL, NULL, $9)`,
+          [
+            scope.tenantId,
+            scope.legalEntityId,
+            rcvSnapshotId,
+            input.rcvSnapshot.status,
+            input.rcvSnapshot.effectiveAt,
+            recordedAt,
+            input.rcvSnapshot.validUntil,
+            input.rcvSnapshot.payloadSha256,
+            normalizeOptionalText(input.rcvSnapshot.recordedBy, RECORDED_BY_MAX_LENGTH),
+          ],
+        );
+      }
+
       if (normalizedItems.length === 0) {
         return {
           recordedAt,
@@ -2141,6 +2174,7 @@ export async function ingestObligationsBatchAtomic(
           duplicateCount: 0,
           linkedUnmatchedCessionCount: 0,
           supersededDecisionCount: 0,
+          ...(rcvSnapshotId ? { rcvSnapshotId } : {}),
           results: [],
         };
       }
@@ -2769,6 +2803,7 @@ export async function ingestObligationsBatchAtomic(
         duplicateCount,
         linkedUnmatchedCessionCount: newEvidenceRows.length,
         supersededDecisionCount: supersededEventRows.length,
+        ...(rcvSnapshotId ? { rcvSnapshotId } : {}),
         results,
       };
     },

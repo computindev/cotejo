@@ -4,6 +4,7 @@ import {
   PORTABLE_EXPORT_FORMAT_MAJOR,
   PORTABLE_EXPORT_FORMAT_MINOR,
   PORTABLE_EXPORT_SCHEMA_ID,
+  RcvReadingSchema,
   RuleDefinitionSchema,
   TemplateRuleSpecSchema,
   anonymizeHistoricalActorRef,
@@ -13,6 +14,8 @@ import {
   sealPortableExportPayload,
   sha256HexPure,
   validatePortableExportPackageRaw,
+  type InstallationBankPaymentDismissalSummary,
+  type InstallationBankPaymentReviewSummary,
   type InstallationBatchSummary,
   type InstallationDomainSnapshot,
   type InstallationObligationSummary,
@@ -161,9 +164,10 @@ export async function exportPortableEntityBundle(
       window_end: Date | null;
       account_key: string | null;
       recorded_by: string | null;
+      rcv_reading: unknown;
     }>(
       `SELECT id, source, status, currency, effective_at, recorded_at, valid_until, payload_sha256,
-              window_start, window_end, account_key, recorded_by
+              window_start, window_end, account_key, recorded_by, rcv_reading
        FROM source_snapshots
        ORDER BY recorded_at ASC, id ASC`,
     );
@@ -499,11 +503,16 @@ export async function exportPortableEntityBundle(
       counterparty_name: string;
       description: string;
       reference_folio: string | null;
+      ruts: Array<{ rut: string; source: string }> | null;
+      folios: string[] | null;
+      invoice_folios: string[] | null;
+      reversed: boolean;
       recorded_at: Date;
     }>(
       `SELECT id, source_snapshot_id, account_key, currency, fit_id, dedup_key, raw_hash,
               occurrence_index, direction, movement_kind, amount_clp, posted_at,
-              counterparty_rut, counterparty_name, description, reference_folio, recorded_at
+              counterparty_rut, counterparty_name, description, reference_folio,
+              ruts, folios, invoice_folios, reversed, recorded_at
        FROM bank_statement_movements
        ORDER BY recorded_at ASC, id ASC`,
     );
@@ -529,7 +538,10 @@ export async function exportPortableEntityBundle(
         | 'assign_refund'
         | 'confirm_rejection'
         | 'mark_non_payable_expense'
+        | 'assign_supplier_unidentified'
+        | 'assign_advance'
         | null;
+      review_seq: string | null;
       cause_code: string;
       rationale: string | null;
       actor_id: string;
@@ -538,9 +550,42 @@ export async function exportPortableEntityBundle(
     }>(
       `SELECT id, movement_id, obligation_id, batch_id, allocation_kind, match_rule,
               allocated_amount_clp, candidate_obligation_ids, ambiguity_reason,
-              resolution_type, cause_code, rationale, actor_id, supersedes_allocation_id, recorded_at
+              resolution_type, review_seq, cause_code, rationale, actor_id,
+              supersedes_allocation_id, recorded_at
        FROM reconciliation_allocations
        ORDER BY recorded_at ASC, id ASC`,
+    );
+
+    const bankRevRes = await client.query<{
+      movement_id: string;
+      seq: string;
+      idempotency_key: string;
+      actor_id: string;
+      reason: string;
+      supplier_rut: string | null;
+      remainder_reason: string | null;
+      is_advance: boolean;
+      unlisted_advance: boolean;
+      confirmed_different_rut: boolean;
+      recorded_at: Date;
+    }>(
+      `SELECT movement_id, seq, idempotency_key, actor_id, reason, supplier_rut,
+              remainder_reason, is_advance, unlisted_advance, confirmed_different_rut, recorded_at
+       FROM bank_payment_reviews
+       ORDER BY seq ASC, movement_id ASC`,
+    );
+
+    const bankDismRes = await client.query<{
+      obligation_id: string;
+      movement_id: string;
+      review_seq: string;
+      actor_id: string;
+      reason: string;
+      recorded_at: Date;
+    }>(
+      `SELECT obligation_id, movement_id, review_seq, actor_id, reason, recorded_at
+       FROM bank_payment_dismissals
+       ORDER BY recorded_at ASC, obligation_id ASC, movement_id ASC, review_seq ASC`,
     );
 
     const recRunRes = await client.query<{
@@ -651,6 +696,7 @@ export async function exportPortableEntityBundle(
         windowEnd: toIsoNullable(r.window_end),
         accountKey: r.account_key,
         recordedByRef: r.recorded_by ? anonymizeHistoricalActorRef(r.recorded_by) : null,
+        rcvReading: r.rcv_reading === null ? null : RcvReadingSchema.parse(r.rcv_reading),
       })),
       obligations: oblRes.rows.map((r) => ({
         ...tag,
@@ -871,6 +917,10 @@ export async function exportPortableEntityBundle(
         counterpartyName: r.counterparty_name,
         description: r.description,
         referenceFolio: r.reference_folio,
+        ruts: Array.isArray(r.ruts) ? r.ruts : null,
+        folios: r.folios ?? [],
+        invoiceFolios: r.invoice_folios ?? [],
+        reversed: Boolean(r.reversed),
         recordedAt: toIso(r.recorded_at),
       })),
       reconciliationAllocations: recAllocRes.rows.map((r) => ({
@@ -885,6 +935,7 @@ export async function exportPortableEntityBundle(
         candidateObligationIds: r.candidate_obligation_ids ?? [],
         ambiguityReason: r.ambiguity_reason,
         resolutionType: r.resolution_type,
+        reviewSeq: r.review_seq !== null ? Number(r.review_seq) : null,
         causeCode: r.cause_code,
         rationale: r.rationale,
         actorRef: anonymizeHistoricalActorRef(r.actor_id),
@@ -927,6 +978,29 @@ export async function exportPortableEntityBundle(
         createdByActorRef: anonymizeHistoricalActorRef(r.created_by_actor_id),
         recordedAt: toIso(r.recorded_at),
       })),
+      bankPaymentReviews: bankRevRes.rows.map((r) => ({
+        ...tag,
+        movementId: r.movement_id,
+        seq: Number(r.seq),
+        idempotencyKey: r.idempotency_key,
+        actorRef: anonymizeHistoricalActorRef(r.actor_id),
+        reason: r.reason,
+        supplierRut: r.supplier_rut,
+        remainderReason: r.remainder_reason,
+        isAdvance: r.is_advance,
+        unlistedAdvance: r.unlisted_advance,
+        confirmedDifferentRut: r.confirmed_different_rut,
+        recordedAt: toIso(r.recorded_at),
+      })),
+      bankPaymentDismissals: bankDismRes.rows.map((r) => ({
+        ...tag,
+        obligationId: r.obligation_id,
+        movementId: r.movement_id,
+        reviewSeq: Number(r.review_seq),
+        actorRef: anonymizeHistoricalActorRef(r.actor_id),
+        reason: r.reason,
+        recordedAt: toIso(r.recorded_at),
+      })),
     };
 
     const counts: PortableSectionCounts = {
@@ -955,6 +1029,8 @@ export async function exportPortableEntityBundle(
       reconciliationAllocations: sections.reconciliationAllocations.length,
       reconciliationRuns: sections.reconciliationRuns.length,
       routineTemplates: sections.routineTemplates.length,
+      bankPaymentReviews: sections.bankPaymentReviews.length,
+      bankPaymentDismissals: sections.bankPaymentDismissals.length,
     };
 
     const payload: PortableEntityExportPayload = {
@@ -1131,6 +1207,8 @@ export async function restorePortableEntityBundle(
               (SELECT count(*) FROM payees) +
               (SELECT count(*) FROM payment_batches) +
               (SELECT count(*) FROM bank_statement_movements) +
+              (SELECT count(*) FROM bank_payment_reviews) +
+              (SELECT count(*) FROM bank_payment_dismissals) +
               (SELECT count(*) FROM reconciliation_allocations) +
               (SELECT count(*) FROM reconciliation_runs) +
               (SELECT count(*) FROM routine_templates)
@@ -1232,13 +1310,13 @@ export async function restorePortableEntityBundle(
           );
         }
 
-        // 3. source_snapshots (preserve exact valid_until, effective_at, recorded_at, currency)
+        // 3. source_snapshots (preserve exact valid_until, effective_at, recorded_at, currency, rcv_reading)
         for (const r of sections.sourceSnapshots) {
           await client.query(
             `INSERT INTO source_snapshots
               (tenant_id, legal_entity_id, id, source, status, currency, effective_at, recorded_at,
-               valid_until, payload_sha256, window_start, window_end, account_key, recorded_by)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+               valid_until, payload_sha256, window_start, window_end, account_key, recorded_by, rcv_reading)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb)`,
             [
               targetScope.tenantId,
               targetScope.legalEntityId,
@@ -1254,6 +1332,7 @@ export async function restorePortableEntityBundle(
               r.windowEnd,
               r.accountKey,
               r.recordedByRef,
+              r.rcvReading ? JSON.stringify(r.rcvReading) : null,
             ],
           );
         }
@@ -1646,15 +1725,16 @@ export async function restorePortableEntityBundle(
           );
         }
 
-        // 10. 019 bank statement reconciliation ledger (movements, topologically sorted allocations, runs)
+        // 10. 019 + unified bank statement reconciliation ledger
+        //     (movements -> bank_payment_reviews RETURNING seq -> allocations -> dismissals -> runs)
         for (const r of sections.bankStatementMovements) {
           await client.query(
             `INSERT INTO bank_statement_movements
               (tenant_id, legal_entity_id, id, source_snapshot_id, account_key, currency,
                fit_id, dedup_key, raw_hash, occurrence_index, direction, movement_kind,
                amount_clp, posted_at, counterparty_rut, counterparty_name, description,
-               reference_folio, recorded_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+               reference_folio, ruts, folios, invoice_folios, reversed, recorded_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20::text[], $21::text[], $22, $23)`,
             [
               targetScope.tenantId,
               targetScope.legalEntityId,
@@ -1674,22 +1754,62 @@ export async function restorePortableEntityBundle(
               r.counterpartyName,
               r.description,
               r.referenceFolio,
+              r.ruts ? JSON.stringify(r.ruts) : null,
+              r.folios,
+              r.invoiceFolios,
+              r.reversed,
               r.recordedAt,
             ],
           );
+        }
+
+        // Sequence-safe restore: preserve relative seq order via GENERATED ALWAYS AS IDENTITY
+        // and remap source `(movementId, seq)` -> restored `seq` for allocations & dismissals.
+        const sortedBankReviews = [...sections.bankPaymentReviews].sort((a, b) =>
+          a.seq !== b.seq ? a.seq - b.seq : a.movementId.localeCompare(b.movementId),
+        );
+        const restoredReviewSeqMap = new Map<string, number>();
+        for (const r of sortedBankReviews) {
+          const inserted = await client.query<{ seq: string }>(
+            `INSERT INTO bank_payment_reviews
+              (tenant_id, legal_entity_id, movement_id, idempotency_key, actor_id, reason,
+               supplier_rut, remainder_reason, is_advance, unlisted_advance,
+               confirmed_different_rut, recorded_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+             RETURNING seq`,
+            [
+              targetScope.tenantId,
+              targetScope.legalEntityId,
+              mapId(r.movementId),
+              r.idempotencyKey,
+              r.actorRef,
+              r.reason,
+              r.supplierRut,
+              r.remainderReason,
+              r.isAdvance,
+              r.unlistedAdvance,
+              r.confirmedDifferentRut,
+              r.recordedAt,
+            ],
+          );
+          restoredReviewSeqMap.set(`${r.movementId}:${r.seq}`, Number(inserted.rows[0]!.seq));
         }
 
         const sortedAllocations = topologicallySortReconciliationAllocations(
           sections.reconciliationAllocations,
         );
         for (const r of sortedAllocations) {
+          const mappedReviewSeq =
+            r.reviewSeq !== null && r.movementId
+              ? (restoredReviewSeqMap.get(`${r.movementId}:${r.reviewSeq}`) ?? null)
+              : null;
           await client.query(
             `INSERT INTO reconciliation_allocations
               (tenant_id, legal_entity_id, id, movement_id, obligation_id, batch_id,
                allocation_kind, match_rule, allocated_amount_clp, candidate_obligation_ids,
-               ambiguity_reason, resolution_type, cause_code, rationale, actor_id,
+               ambiguity_reason, resolution_type, review_seq, cause_code, rationale, actor_id,
                supersedes_allocation_id, recorded_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::uuid[], $11, $12, $13, $14, $15, $16, $17)`,
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::uuid[], $11, $12, $13, $14, $15, $16, $17, $18)`,
             [
               targetScope.tenantId,
               targetScope.legalEntityId,
@@ -1703,10 +1823,40 @@ export async function restorePortableEntityBundle(
               r.candidateObligationIds.map(mapId),
               r.ambiguityReason,
               r.resolutionType,
+              mappedReviewSeq,
               r.causeCode,
               r.rationale,
               r.actorRef,
               mapOptId(r.supersedesAllocationId),
+              r.recordedAt,
+            ],
+          );
+        }
+
+        for (const r of sections.bankPaymentDismissals) {
+          const mappedReviewSeq =
+            r.reviewSeq === 0
+              ? 0
+              : restoredReviewSeqMap.get(`${r.movementId}:${r.reviewSeq}`);
+          if (mappedReviewSeq === undefined) {
+            throw new AtomicRestoreAbortError(
+              'DANGLING_REFERENCE',
+              `Could not remap bank_payment_dismissals review_seq ${r.reviewSeq} for movement ${r.movementId}.`,
+            );
+          }
+          await client.query(
+            `INSERT INTO bank_payment_dismissals
+              (tenant_id, legal_entity_id, obligation_id, movement_id, review_seq,
+               actor_id, reason, recorded_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+            [
+              targetScope.tenantId,
+              targetScope.legalEntityId,
+              mapId(r.obligationId),
+              mapId(r.movementId),
+              mappedReviewSeq,
+              r.actorRef,
+              r.reason,
               r.recordedAt,
             ],
           );
@@ -1887,9 +2037,10 @@ export async function snapshotInstallationDomainState(
       window_start: Date | null;
       window_end: Date | null;
       account_key: string | null;
+      rcv_reading: unknown;
     }>(
       `SELECT source, status, currency, payload_sha256, effective_at, valid_until,
-              window_start, window_end, account_key
+              window_start, window_end, account_key, rcv_reading
        FROM source_snapshots
        ORDER BY recorded_at ASC, id ASC`,
     );
@@ -1903,6 +2054,10 @@ export async function snapshotInstallationDomainState(
       windowStart: toIsoNullable(r.window_start),
       windowEnd: toIsoNullable(r.window_end),
       accountKey: r.account_key,
+      rcvReadingDigestSha256:
+        r.rcv_reading === null
+          ? null
+          : sha256HexPure(canonicalizePortableJson(r.rcv_reading)),
     }));
 
     const oblRes = await client.query<{
@@ -2065,8 +2220,9 @@ export async function snapshotInstallationDomainState(
       movement_kind: string;
       amount_clp: string;
       posted_at: Date;
+      reversed: boolean;
     }>(
-      `SELECT id, account_key, currency, dedup_key, direction, movement_kind, amount_clp, posted_at
+      `SELECT id, account_key, currency, dedup_key, direction, movement_kind, amount_clp, posted_at, reversed
        FROM bank_statement_movements
        ORDER BY account_key ASC, currency ASC, dedup_key ASC`,
     );
@@ -2082,6 +2238,7 @@ export async function snapshotInstallationDomainState(
         movementKind: m.movement_kind,
         amountClp: Number(m.amount_clp),
         postedAt: toIso(m.posted_at),
+        reversed: Boolean(m.reversed),
       }),
     );
 
@@ -2092,11 +2249,12 @@ export async function snapshotInstallationDomainState(
       match_rule: string;
       allocated_amount_clp: string;
       resolution_type: string | null;
+      review_seq: string | null;
       cause_code: string;
       supersedes_allocation_id: string | null;
     }>(
       `SELECT movement_id, obligation_id, allocation_kind, match_rule, allocated_amount_clp,
-              resolution_type, cause_code, supersedes_allocation_id
+              resolution_type, review_seq, cause_code, supersedes_allocation_id
        FROM reconciliation_allocations
        ORDER BY recorded_at ASC, id ASC`,
     );
@@ -2112,7 +2270,57 @@ export async function snapshotInstallationDomainState(
           : null,
         movementDedupKey: a.movement_id ? (movDedupById.get(a.movement_id) ?? null) : null,
         hasSupersedes: a.supersedes_allocation_id !== null,
+        hasReviewSeq: a.review_seq !== null,
       }));
+
+    const revRes = await client.query<{
+      movement_id: string;
+      idempotency_key: string;
+      reason: string;
+      supplier_rut: string | null;
+      remainder_reason: string | null;
+      is_advance: boolean;
+      unlisted_advance: boolean;
+      confirmed_different_rut: boolean;
+      recorded_at: Date;
+    }>(
+      `SELECT movement_id, idempotency_key, reason, supplier_rut, remainder_reason,
+              is_advance, unlisted_advance, confirmed_different_rut, recorded_at
+       FROM bank_payment_reviews
+       ORDER BY seq ASC, movement_id ASC`,
+    );
+    const bankPaymentReviews: InstallationBankPaymentReviewSummary[] = revRes.rows.map((r) => ({
+      movementDedupKey: movDedupById.get(r.movement_id) ?? r.movement_id,
+      idempotencyKey: r.idempotency_key,
+      reason: r.reason,
+      supplierRut: r.supplier_rut,
+      remainderReason: r.remainder_reason,
+      isAdvance: r.is_advance,
+      unlistedAdvance: r.unlisted_advance,
+      confirmedDifferentRut: r.confirmed_different_rut,
+      recordedAt: toIso(r.recorded_at),
+    }));
+
+    const dismRes = await client.query<{
+      obligation_id: string;
+      movement_id: string;
+      review_seq: string;
+      reason: string;
+      recorded_at: Date;
+    }>(
+      `SELECT obligation_id, movement_id, review_seq, reason, recorded_at
+       FROM bank_payment_dismissals
+       ORDER BY recorded_at ASC, obligation_id ASC, movement_id ASC, review_seq ASC`,
+    );
+    const bankPaymentDismissals: InstallationBankPaymentDismissalSummary[] = dismRes.rows.map(
+      (d) => ({
+        obligationBusinessKey: oblBusinessKeyById.get(d.obligation_id) ?? d.obligation_id,
+        movementDedupKey: movDedupById.get(d.movement_id) ?? d.movement_id,
+        hasReviewSeq: Number(d.review_seq) > 0,
+        reason: d.reason,
+        recordedAt: toIso(d.recorded_at),
+      }),
+    );
 
     const runRes = await client.query<{
       account_key: string;
@@ -2182,6 +2390,8 @@ export async function snapshotInstallationDomainState(
       reconciliationAllocations,
       reconciliationRuns,
       routineTemplates,
+      bankPaymentReviews,
+      bankPaymentDismissals,
       activePermissionsCount: Number(permCountRes.rows[0]?.cnt ?? '0'),
       activeMcpKeysCount: options.activeMcpKeysCount ?? 0,
     };

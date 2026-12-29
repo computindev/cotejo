@@ -21,7 +21,7 @@ import {
 } from '@cotejo/core';
 import { withTenantTx, type TenantScope } from './client.js';
 import { invalidateActiveApprovalBindingsInTx } from './approval-binding-repo.js';
-import { RECORDED_BY_MAX_LENGTH, normalizeOptionalText } from './bitemporal-repo.js';
+import { RECORDED_BY_MAX_LENGTH, normalizeOptionalText } from './provenance.js';
 
 function normalizeRecordedBy(raw: string | null | undefined): string | null {
   return normalizeOptionalText(raw, RECORDED_BY_MAX_LENGTH);
@@ -49,6 +49,9 @@ export interface BankTxEvidencePayload {
   occurrenceIndex?: number;
   /** Optional bank account scope when mirrored from multi-account batch reconciliation. */
   accountKey?: string;
+  ruts?: Array<{ rut: string; source: string }>;
+  folios?: string[];
+  invoiceFolios?: string[];
 }
 
 export interface IngestBankTransactionRecord
@@ -64,6 +67,9 @@ export interface IngestBankStatementInput {
   validUntil: Date;
   payloadSha256: string;
   effectiveAt: Date;
+  windowStart?: Date | null;
+  windowEnd?: Date | null;
+  accountKey?: string | null;
   /** M10: optional provenance persisted to `source_snapshots.recorded_by`. */
   recordedBy?: string | null;
 }
@@ -77,6 +83,8 @@ export interface PersistedReconciliationAssessment {
 }
 
 export interface UnmatchedBankTransactionSummary {
+  /** Unified `bank_statement_movements.id` UUID (matches `BankPaymentSummary.id`). */
+  id: string;
   txId: string;
   transactionId: string;
   amountClp: number;
@@ -1874,10 +1882,17 @@ export async function ingestBankStatementAndReconcile(
       const now = await dbNow(client);
       const snapshotId = crypto.randomUUID();
 
+      const snapshotAccountKey = input.accountKey ?? null;
+      const movementAccountKey =
+        snapshotAccountKey !== null && snapshotAccountKey.trim().length > 0
+          ? snapshotAccountKey.trim()
+          : 'default';
+
       await client.query(
         `INSERT INTO source_snapshots
-          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, recorded_by)
-         VALUES ($1, $2, $3, 'bank_feed', $4, $5, $6, $7, $8, $9)`,
+          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until,
+           payload_sha256, window_start, window_end, account_key, recorded_by)
+         VALUES ($1, $2, $3, 'bank_feed', $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
         [
           scope.tenantId,
           scope.legalEntityId,
@@ -1887,6 +1902,9 @@ export async function ingestBankStatementAndReconcile(
           now,
           input.validUntil,
           input.payloadSha256,
+          input.windowStart ?? null,
+          input.windowEnd ?? null,
+          snapshotAccountKey,
           normalizeRecordedBy(input.recordedBy),
         ],
       );
@@ -1911,6 +1929,9 @@ export async function ingestBankStatementAndReconcile(
           counterpartyName: tx.counterpartyName ?? '',
           description: tx.description ?? '',
           referenceFolio: tx.referenceFolio ?? null,
+          ...(tx.ruts ? { ruts: tx.ruts } : {}),
+          ...(tx.folios ? { folios: tx.folios } : {}),
+          ...(tx.invoiceFolios ? { invoiceFolios: tx.invoiceFolios } : {}),
           matchedObligationId: tx.matchedObligationId ?? null,
           reversed: Boolean(tx.reversed),
         };
@@ -1971,6 +1992,68 @@ export async function ingestBankStatementAndReconcile(
         return occurrenceDedupKey(record.rawHash, record.occurrenceIndex);
       };
 
+      // Ensure every incoming movement is persisted into the unified `019` `bank_statement_movements`
+      // store (idempotent on (tenant_id, legal_entity_id, account_key, currency, dedup_key)) so
+      // human bank-payment reviews and dismissals can reference the canonical movement UUID.
+      const movementIdByTxId = new Map<string, string>();
+      for (const tx of normalizedIncoming) {
+        const record = incomingById.get(tx.id);
+        const txFitId = (tx.fitId ?? tx.id).trim();
+        const occKey = record ? occurrenceKeyFor(record) : null;
+        const movDedupKey = occKey ?? dedupKeyForTx({
+          fitId: txFitId,
+          ...(record?.rawHash ? { rawHash: record.rawHash } : {}),
+          id: tx.id,
+        });
+        const candidateMovId = crypto.randomUUID();
+        const movKind =
+          tx.direction === 'outflow' ? 'payment_outflow' : 'credit_inflow';
+        const insRes = await client.query<{ id: string }>(
+          `INSERT INTO bank_statement_movements
+            (tenant_id, legal_entity_id, id, source_snapshot_id, account_key, currency,
+             fit_id, dedup_key, raw_hash, occurrence_index, direction, movement_kind,
+             amount_clp, posted_at, counterparty_rut, counterparty_name, description,
+             reference_folio, ruts, folios, invoice_folios, reversed, recorded_at)
+           VALUES ($1, $2, $3, $4, $5, 'CLP', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18::jsonb, $19::text[], $20::text[], $21, $22)
+           ON CONFLICT (tenant_id, legal_entity_id, account_key, currency, dedup_key) DO NOTHING
+           RETURNING id`,
+          [
+            scope.tenantId,
+            scope.legalEntityId,
+            candidateMovId,
+            snapshotId,
+            movementAccountKey,
+            txFitId,
+            movDedupKey,
+            record?.rawHash ?? null,
+            record?.occurrenceIndex ?? null,
+            tx.direction,
+            movKind,
+            tx.amountClp,
+            tx.postedAt,
+            tx.counterpartyRut ?? null,
+            tx.counterpartyName ?? '',
+            tx.description ?? '',
+            tx.referenceFolio ?? null,
+            tx.ruts ? JSON.stringify(tx.ruts) : null,
+            tx.folios ?? [],
+            tx.invoiceFolios ?? [],
+            Boolean(tx.reversed),
+            now,
+          ],
+        );
+        let canonicalMovId = insRes.rows[0]?.id;
+        if (!canonicalMovId) {
+          const existingMov = await client.query<{ id: string }>(
+            `SELECT id FROM bank_statement_movements
+              WHERE account_key = $1 AND currency = 'CLP' AND dedup_key = $2`,
+            [movementAccountKey, movDedupKey],
+          );
+          canonicalMovId = existingMov.rows[0]?.id ?? candidateMovId;
+        }
+        movementIdByTxId.set(tx.id, canonicalMovId);
+      }
+
       let insertedEvidenceCount = 0;
       let deduplicatedEvidenceCount = 0;
 
@@ -1994,7 +2077,11 @@ export async function ingestBankStatementAndReconcile(
           continue;
         }
 
-        const evidenceId = crypto.randomUUID();
+        const canonicalMovId = movementIdByTxId.get(tx.id);
+        const evidenceId =
+          canonicalMovId && !ctx.validEvidenceIds.has(canonicalMovId)
+            ? canonicalMovId
+            : crypto.randomUUID();
         const payload: BankTxEvidencePayload = {
           txId: txFitId,
           fitId: txFitId,
@@ -2002,6 +2089,10 @@ export async function ingestBankStatementAndReconcile(
           ...(record.occurrenceIndex !== undefined
             ? { occurrenceIndex: record.occurrenceIndex }
             : {}),
+          ...(snapshotAccountKey !== null ? { accountKey: snapshotAccountKey } : {}),
+          ...(tx.ruts ? { ruts: tx.ruts } : {}),
+          ...(tx.folios ? { folios: tx.folios } : {}),
+          ...(tx.invoiceFolios ? { invoiceFolios: tx.invoiceFolios } : {}),
           direction: tx.direction,
           amountClp: tx.amountClp,
           postedAt: tx.postedAt.toISOString(),
@@ -2153,6 +2244,7 @@ export async function ingestBankStatementAndReconcile(
           .map((txId) => incomingById.get(txId)?.input)
           .filter((tx): tx is BankTransactionInput => Boolean(tx))
           .map((tx) => ({
+            id: movementIdByTxId.get(tx.id) ?? tx.id,
             txId: tx.fitId ?? tx.id,
             transactionId: tx.id,
             amountClp: tx.amountClp,

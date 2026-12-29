@@ -61,6 +61,8 @@ export const ReconciliationResolutionTypeSchema = z.enum([
   'assign_refund',
   'confirm_rejection',
   'mark_non_payable_expense',
+  'assign_supplier_unidentified',
+  'assign_advance',
 ]);
 export type ReconciliationResolutionType = z.infer<typeof ReconciliationResolutionTypeSchema>;
 

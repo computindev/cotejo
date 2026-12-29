@@ -448,7 +448,14 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
         return { isError: true, content: [{ type: 'text', text: entityCtx.errorText }] };
       }
 
-      const semaforo = await loadSemaforo(pool, scope, {
+      const {
+        paymentReviews: _paymentReviews,
+        automaticPayments: _automaticPayments,
+        companyRut: _companyRut,
+        suppliers: _suppliers,
+        paymentTargets: _paymentTargets,
+        ...semaforo
+      } = await loadSemaforo(pool, scope, {
         ...(light ? { light } : {}),
         ...(obligationId ? { obligationId } : {}),
         ...(folio ? { folio: canonicalizeFolio(folio) } : {}),
@@ -710,6 +717,7 @@ export function createCotejoMcpServer(options: CreateCotejoMcpOptions): McpServe
                 isCeded: cw.item.isCeded,
                 linkedCreditNoteCount: cw.item.linkedCreditNoteCount,
                 latestAssessment: cw.item.latestAssessment,
+                live: cw.item.live,
               },
               null,
               2,

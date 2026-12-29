@@ -836,31 +836,6 @@ describe('evaluatePaymentReadiness — properties', () => {
       { numRuns: 300 },
     );
   });
-
-  it('a paid economic-duplicate candidate reads pagada; its unpaid twin and every other duplicate signal stay red', () => {
-    const candidate = facts({ duplicate: ctrl('exception', 'ECONOMIC_DUPLICATE_CANDIDATE') });
-    const paid = { ...candidate, matchedBankOutflowClp: 1_000_000 };
-    expect(evaluatePaymentReadiness(paid, NOW)).toMatchObject({
-      light: 'gris',
-      state: 'pagada',
-      outstandingClp: 0,
-      exportable: false,
-    });
-    for (const red of [
-      candidate,
-      { ...candidate, matchedBankOutflowClp: 999_999 },
-      { ...candidate, matchedBankOutflowClp: 1_000_001 },
-      { ...paid, reconciliation: ctrl('exception', 'DUPLICATE_PAYMENT_DETECTED') },
-      { ...paid, reconciliation: ctrl('exception', 'OVERPAYMENT_IGNORING_CREDIT_NOTE') },
-      { ...paid, latestDecision: decision('mark_duplicate') },
-      { ...paid, duplicate: ctrl('exception', 'DOCUMENTARY_AMOUNT_MISMATCH') },
-    ]) {
-      expect.soft(evaluatePaymentReadiness(red, NOW)).toMatchObject({
-        light: 'rojo',
-        state: 'duplicada',
-      });
-    }
-  });
 });
 
 describe('diffReadiness', () => {

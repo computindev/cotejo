@@ -17,6 +17,7 @@ import {
 } from '@cotejo/core';
 import { z } from 'zod';
 import { computeEd25519JwkThumbprint, verifyReviewReceiptOffline } from '../review-receipt-crypto.js';
+import { parseIsoUtcMs } from '../shared/primitives.js';
 
 export const OPEN_SDK_SCHEMA_VERSION = 'cotejo.open_erp_sdk.v1' as const;
 export const OPEN_DRAFT_PROPOSAL_VERSION = 'cotejo.open_draft_proposal.v1' as const;
@@ -817,7 +818,7 @@ export function buildOpenDraftProposal(
     | { readonly issuer: OpenDraftTokenIssuer },
 ): OpenDraftProposalResponse {
   const req = OpenDraftProposalRequestSchema.parse(rawRequest);
-  const issuedAtEpochMs = Date.parse(req.issuedAt);
+  const issuedAtEpochMs = parseIsoUtcMs(req.issuedAt);
   const expiresAtEpochMs = issuedAtEpochMs + req.ttlSeconds * 1000;
   const expiresAt = new Date(expiresAtEpochMs).toISOString();
 

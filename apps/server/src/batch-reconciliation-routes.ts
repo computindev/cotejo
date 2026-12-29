@@ -7,7 +7,12 @@ import {
   parseBankStatementOfx,
   toBankTransactionInputs,
 } from '@cotejo/adapters';
-import { ReconciliationResolutionTypeSchema } from '@cotejo/core';
+import {
+  CauseCodeSchema,
+  CurrencyCodeSchema,
+  DEFAULT_CURRENCY_CODE,
+  ReconciliationResolutionTypeSchema,
+} from '@cotejo/core';
 import {
   getBatchReconciliationOverview,
   getEntityProfile,
@@ -31,13 +36,7 @@ const ImportBatchStatementBodySchema = z
     content: z.string().min(1),
     filename: z.string().trim().min(1).max(255).optional(),
     accountKey: z.string().trim().min(1).max(120).default('default'),
-    currency: z
-      .string()
-      .trim()
-      .min(2)
-      .max(5)
-      .regex(/^[A-Za-z]{2,5}$/)
-      .default('CLP'),
+    currency: CurrencyCodeSchema.default(DEFAULT_CURRENCY_CODE),
     windowStart: z.string().datetime({ offset: true }).optional(),
     windowEnd: z.string().datetime({ offset: true }).optional(),
     status: z.enum(['complete', 'partial', 'failed']).default('complete'),
@@ -60,12 +59,7 @@ const ResolveReconciliationBodySchema = z
       )
       .max(100)
       .default([]),
-    causeCode: z
-      .string()
-      .trim()
-      .min(2)
-      .max(120)
-      .regex(/^[A-Z0-9_.:-]+$/),
+    causeCode: CauseCodeSchema,
     rationale: z.string().trim().min(3).max(1000),
   })
   .strict()
@@ -205,7 +199,7 @@ export function registerBatchReconciliationRoutes(
 
       const result = await importStatementForBatchReconciliation(pool, session.scope, {
         accountKey: body.data.accountKey,
-        currency: body.data.currency.toUpperCase(),
+        currency: body.data.currency,
         windowStart,
         windowEnd,
         status: effectiveStatus,

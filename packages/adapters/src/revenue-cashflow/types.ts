@@ -1,7 +1,31 @@
-import crypto from 'node:crypto';
 import { Ed25519PublicJwkSchema, type Ed25519PublicJwk } from '@cotejo/core';
 import { z } from 'zod';
 import { computeEd25519JwkThumbprint } from '../review-receipt-crypto.js';
+import {
+  canonicalJsonString,
+  canonicalizeJsonValue,
+  formatUtcDateMs,
+  isValidCalendarDate,
+  parseIsoDateUtcMs,
+  parseIsoUtcMs,
+  safeAddInt,
+  safeSubInt,
+  sha256HexOfCanonical,
+  signCanonicalEd25519,
+  verifyCanonicalEd25519,
+} from '../shared/primitives.js';
+
+export {
+  canonicalJsonString,
+  canonicalizeJsonValue,
+  formatUtcDateMs,
+  isValidCalendarDate,
+  parseIsoDateUtcMs,
+  parseIsoUtcMs,
+  safeAddInt,
+  safeSubInt,
+  sha256HexOfCanonical,
+};
 
 export const OMITTED_REVENUE_13W_SCHEMA_VERSION = 'cotejo.omitted_revenue_13w.v1' as const;
 export const PROJECT_REVIEW_AUTH_VERSION = 'cotejo.project_review_authorization.v1' as const;
@@ -75,90 +99,6 @@ const Ed25519SigSchema = z
 const SafeIntSchema = z.number().int().safe();
 const NonNegativeSafeIntSchema = z.number().int().safe().nonnegative();
 const PositiveSafeIntSchema = z.number().int().safe().positive();
-
-export function isValidCalendarDate(dateStr: string): boolean {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
-  if (!match) return false;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
-  const d = new Date(Date.UTC(year, month - 1, day));
-  return (
-    d.getUTCFullYear() === year &&
-    d.getUTCMonth() === month - 1 &&
-    d.getUTCDate() === day
-  );
-}
-
-export function parseIsoUtcMs(iso: string): number {
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) {
-    throw new Error(`Invalid ISO UTC timestamp: ${iso}`);
-  }
-  return ms;
-}
-
-export function parseIsoDateUtcMs(dateStr: string): number {
-  if (!isValidCalendarDate(dateStr)) {
-    throw new Error(`Invalid ISO calendar date: ${dateStr}`);
-  }
-  const ms = Date.parse(`${dateStr}T00:00:00.000Z`);
-  if (!Number.isFinite(ms)) {
-    throw new Error(`Invalid ISO calendar date: ${dateStr}`);
-  }
-  return ms;
-}
-
-export function formatUtcDateMs(ms: number): string {
-  const d = new Date(ms);
-  const year = String(d.getUTCFullYear()).padStart(4, '0');
-  const month = String(d.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(d.getUTCDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
-
-export function canonicalizeJsonValue(value: unknown): unknown {
-  if (value === null || typeof value !== 'object') {
-    return value;
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => canonicalizeJsonValue(item));
-  }
-  const obj = value as Record<string, unknown>;
-  const sorted: Record<string, unknown> = {};
-  for (const key of Object.keys(obj).sort()) {
-    const val = obj[key];
-    if (val !== undefined) {
-      sorted[key] = canonicalizeJsonValue(val);
-    }
-  }
-  return sorted;
-}
-
-export function canonicalJsonString(value: unknown): string {
-  return JSON.stringify(canonicalizeJsonValue(value));
-}
-
-export function sha256HexOfCanonical(value: unknown): string {
-  return crypto.createHash('sha256').update(canonicalJsonString(value), 'utf8').digest('hex');
-}
-
-export function safeAddInt(a: number, b: number, label: string): number {
-  const sum = a + b;
-  if (!Number.isSafeInteger(sum)) {
-    throw new Error(`Safe integer overflow during ${label}: ${a} + ${b}`);
-  }
-  return sum;
-}
-
-export function safeSubInt(a: number, b: number, label: string): number {
-  const diff = a - b;
-  if (!Number.isSafeInteger(diff)) {
-    throw new Error(`Safe integer overflow during ${label}: ${a} - ${b}`);
-  }
-  return diff;
-}
 
 // ---------------------------------------------------------------------------
 // 1. Fail-Closed Action Guard
@@ -301,10 +241,7 @@ export function createSignedProjectReviewAuthorization(input: {
     throw new Error('ProjectReviewAuthorization expiresAt must be strictly after issuedAt');
   }
 
-  const privateKey = crypto.createPrivateKey(input.privateKeyPem);
-  const sig = crypto
-    .sign(null, Buffer.from(canonicalJsonString(payload), 'utf8'), privateKey)
-    .toString('base64url');
+  const sig = signCanonicalEd25519(payload, input.privateKeyPem);
 
   return ProjectReviewAuthorizationSchema.parse({
     ...payload,
@@ -422,19 +359,7 @@ export function verifyProjectReviewAuthorization(input: {
   }
 
   const { signature, ...unsignedPayload } = auth;
-  let signatureValid = false;
-  try {
-    const publicKey = crypto.createPublicKey({ key: authority.publicKeyJwk, format: 'jwk' });
-    signatureValid = crypto.verify(
-      null,
-      Buffer.from(canonicalJsonString(unsignedPayload), 'utf8'),
-      publicKey,
-      Buffer.from(signature, 'base64url'),
-    );
-  } catch {
-    signatureValid = false;
-  }
-  if (!signatureValid) {
+  if (!verifyCanonicalEd25519(unsignedPayload, signature, authority.publicKeyJwk)) {
     return {
       authorized: false,
       code: 'INVALID_SIGNATURE',
@@ -751,10 +676,7 @@ export function createSignedIndependentEvaluation(input: {
     throw new Error('IndependentRegulatedEvaluation validUntil must be strictly after issuedAt');
   }
 
-  const privateKey = crypto.createPrivateKey(input.privateKeyPem);
-  const sig = crypto
-    .sign(null, Buffer.from(canonicalJsonString(payload), 'utf8'), privateKey)
-    .toString('base64url');
+  const sig = signCanonicalEd25519(payload, input.privateKeyPem);
 
   return IndependentRegulatedEvaluationSchema.parse({
     ...payload,
@@ -897,19 +819,7 @@ export function evaluateRegulatedAccessGate(input: {
   }
 
   const { signature, ...unsigned } = ev;
-  let validSig = false;
-  try {
-    const pub = crypto.createPublicKey({ key: trusted.publicKeyJwk, format: 'jwk' });
-    validSig = crypto.verify(
-      null,
-      Buffer.from(canonicalJsonString(unsigned), 'utf8'),
-      pub,
-      Buffer.from(signature, 'base64url'),
-    );
-  } catch {
-    validSig = false;
-  }
-  if (!validSig) {
+  if (!verifyCanonicalEd25519(unsigned, signature, trusted.publicKeyJwk)) {
     return {
       allowed: false,
       channel,

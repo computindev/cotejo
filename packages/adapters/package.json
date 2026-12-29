@@ -13,6 +13,10 @@
       "types": "./src/rpetc/index.ts",
       "default": "./src/rpetc/index.ts"
     },
+    "./open-sync": {
+      "types": "./src/open-sync/index.ts",
+      "default": "./src/open-sync/index.ts"
+    },
     "./catalog": {
       "types": "./src/catalog/index.ts",
       "default": "./src/catalog/index.ts"

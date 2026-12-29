@@ -800,7 +800,20 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     const obl9099 = ((await lateRcvRes.json()) as { results: Array<{ obligationId: string }> })
       .results[0]!.obligationId;
 
-    // Re-importing the exact same statement deduplicates the movement (0 inserted) AND matches it now!
+    // Immediately upon RCV ingestion (even BEFORE re-importing the statement), the previously
+    // unallocated movement is rematched and `obl9099` is already `paid`!
+    const dossiersAfterLateRcv = (await (
+      await app.request('/api/reconciliation/batches', {
+        headers: { authorization: 'Bearer cfo-a' },
+      })
+    ).json()) as {
+      dossiers: Array<{ obligationId: string; status: string; remainingBalanceClp: number }>;
+    };
+    const d9099Immediate = dossiersAfterLateRcv.dossiers.find((d) => d.obligationId === obl9099)!;
+    expect(d9099Immediate.status).toBe('paid');
+    expect(d9099Immediate.remainingBalanceClp).toBe(0);
+
+    // Re-importing the exact same statement stays 100% idempotent (0 inserted, 1 deduplicated, 0 duplicate allocations)!
     const earlyImport2 = await app.request('/api/reconciliation/statements/import', {
       method: 'POST',
       headers: authA,
@@ -822,7 +835,7 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     };
     expect(earlyImport2Json.insertedMovements).toBe(0);
     expect(earlyImport2Json.deduplicatedMovements).toBe(1);
-    expect(earlyImport2Json.autoAllocationsCount).toBe(1);
+    expect(earlyImport2Json.autoAllocationsCount).toBe(0);
     const d9099 = earlyImport2Json.dossiers.find((d) => d.obligationId === obl9099)!;
     expect(d9099.status).toBe('paid');
     expect(d9099.remainingBalanceClp).toBe(0);
@@ -2007,5 +2020,69 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     };
     const semCAfter = semAfterResolve.items.find((i) => i.obligationId === obl9203)!;
     expect(semCAfter.readiness.blockers).not.toContain('AMBIGUOUS_BANK_PAYMENT');
+
+    // Regression (Codex P1): Statement imported BEFORE supplier's invoices exist (entirely
+    // unallocated movements in `bank_statement_movements`), followed by RCV ingestion WITHOUT
+    // any subsequent statement re-import -> MUST immediately persist payment matches AND holds
+    // so readiness blocks export right away!
+    const SUPPLIER_H_RUT = '76444333-0';
+    const preStmtRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${todayDateStr};TEF Factura 9301 pago anticipado;100000;0;OP-PRE-INV-9301;${SUPPLIER_H_RUT}`,
+          `${todayDateStr};Transferencia proveedor sin folio;100000;0;OP-PRE-AMB-9302;${SUPPLIER_H_RUT}`,
+        ].join('\n'),
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(preStmtRes.status).toBe(200);
+
+    // Ingest invoices AFTER statement import WITHOUT re-importing any statement
+    const rcvAfterStmt = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_H_RUT};Proveedor Theta Sintetico S.A.;9301;${etaDateA};100000`,
+          `33;${SUPPLIER_H_RUT};Proveedor Theta Sintetico S.A.;9302;${etaDateB};100000`,
+          `33;${SUPPLIER_H_RUT};Proveedor Theta Sintetico S.A.;9303;${etaDateC};100000`,
+        ].join('\n'),
+      }),
+    });
+    expect(rcvAfterStmt.status).toBe(200);
+    const thetaByFolio = new Map(
+      ((await rcvAfterStmt.json()) as { results: Array<{ obligationId: string; folio: string }> })
+        .results.map((r) => [r.folio, r.obligationId]),
+    );
+    const obl9301 = thetaByFolio.get('9301')!;
+    const obl9302 = thetaByFolio.get('9302')!;
+    const obl9303 = thetaByFolio.get('9303')!;
+
+    const semAfterPreStmtRcv = (await (
+      await app.request('/api/semaforo?limit=200', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{
+        obligationId: string;
+        readiness: { light: string; state: string; blockers: string[]; exportable: boolean };
+      }>;
+    };
+    const sem9301 = semAfterPreStmtRcv.items.find((i) => i.obligationId === obl9301)!;
+    expect(sem9301.readiness.light).toBe('gris');
+    expect(sem9301.readiness.state).toBe('pagada');
+    expect(sem9301.readiness.exportable).toBe(false);
+
+    for (const ambOblId of [obl9302, obl9303]) {
+      const semAmb = semAfterPreStmtRcv.items.find((i) => i.obligationId === ambOblId)!;
+      expect(semAmb.readiness.blockers).toContain('AMBIGUOUS_BANK_PAYMENT');
+      expect(semAmb.readiness.exportable).toBe(false);
+    }
   });
 });

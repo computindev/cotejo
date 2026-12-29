@@ -534,48 +534,52 @@ async function loadLedgerStateInTx(
 }
 
 /**
- * Computes any in-memory candidate-scope expansions for unresolved `ambiguous_hold` rows
- * when newly eligible invoices have arrived after the hold was persisted (even before a
- * subsequent bank statement re-import persists the superseding hold row).
+ * Computes any in-memory live proposals for BOTH unresolved `ambiguous_hold` rows AND
+ * entirely unallocated `bank_statement_movements` when newly eligible invoices/batches have
+ * arrived after the statement was imported (fail-closed safety net even before persistence).
  */
-function computeRefreshedUnresolvedHoldProposals(
+function computeLiveUnpersistedProposals(
   ledger: Awaited<ReturnType<typeof loadLedgerStateInTx>>,
 ): {
   activeHoldById: Map<string, PersistedAllocationRecord>;
-  refreshedProposals: ReturnType<typeof matchStatementMovementsToBatchesAndObligations>;
+  refreshedHoldProposals: ReturnType<typeof matchStatementMovementsToBatchesAndObligations>;
+  newUnallocatedProposals: ReturnType<typeof matchStatementMovementsToBatchesAndObligations>;
 } {
   const supersededIds = new Set<string>();
+  const resolvedMovementIds = new Set<string>();
   for (const a of ledger.allocations) {
     if (a.supersedesAllocationId) supersededIds.add(a.supersedesAllocationId);
+    if (a.movementId && a.allocationKind !== 'ambiguous_hold') {
+      resolvedMovementIds.add(a.movementId);
+    }
   }
   const activeHoldById = new Map<string, PersistedAllocationRecord>();
-  const heldMovementIds = new Set<string>();
   for (const a of ledger.allocations) {
     if (a.allocationKind === 'ambiguous_hold' && !supersededIds.has(a.id)) {
       activeHoldById.set(a.id, a);
-      if (a.movementId) heldMovementIds.add(a.movementId);
     }
   }
-  if (heldMovementIds.size === 0) {
-    return { activeHoldById, refreshedProposals: [] };
+  const candidateMovements = ledger.movements.filter((m) => !resolvedMovementIds.has(m.id));
+  if (candidateMovements.length === 0) {
+    return { activeHoldById, refreshedHoldProposals: [], newUnallocatedProposals: [] };
   }
-  const heldMovements = ledger.movements.filter((m) => heldMovementIds.has(m.id));
-  if (heldMovements.length === 0) {
-    return { activeHoldById, refreshedProposals: [] };
-  }
-  const refreshedProposals = matchStatementMovementsToBatchesAndObligations({
+  const proposals = matchStatementMovementsToBatchesAndObligations({
     obligations: ledger.obligations,
     creditNotes: ledger.creditNotes,
     exportedBatches: ledger.exportedBatches,
     existingAllocations: [...ledger.allocations, ...ledger.legacyOpeningAllocations],
-    newMovements: heldMovements,
+    newMovements: candidateMovements,
     movementPostedAtById: new Map([
       ...ledger.movements.map((m) => [m.id, m.postedAt] as const),
       ...ledger.legacyPostedAtById.entries(),
     ]),
-  }).filter((p) => p.allocationKind === 'ambiguous_hold' && Boolean(p.supersedesAllocationId));
+  });
 
-  return { activeHoldById, refreshedProposals };
+  const refreshedHoldProposals = proposals.filter(
+    (p) => p.allocationKind === 'ambiguous_hold' && Boolean(p.supersedesAllocationId),
+  );
+  const newUnallocatedProposals = proposals.filter((p) => !p.supersedesAllocationId);
+  return { activeHoldById, refreshedHoldProposals, newUnallocatedProposals };
 }
 
 /**
@@ -588,8 +592,9 @@ function evaluateLedgerDossiers(
   evaluatedAt: Date,
   defaults: { defaultAccountKey?: string; defaultCurrency?: string } = {},
 ) {
-  const { activeHoldById, refreshedProposals } = computeRefreshedUnresolvedHoldProposals(ledger);
-  const projectedRefreshedHolds: PersistedAllocationRecord[] = refreshedProposals.map((p) => {
+  const { activeHoldById, refreshedHoldProposals, newUnallocatedProposals } =
+    computeLiveUnpersistedProposals(ledger);
+  const projectedRefreshedHolds: PersistedAllocationRecord[] = refreshedHoldProposals.map((p) => {
     const prior = p.supersedesAllocationId ? activeHoldById.get(p.supersedesAllocationId) : null;
     return {
       id: prior ? `${prior.id}:refreshed` : `refreshed:${p.movementId}`,
@@ -609,6 +614,25 @@ function evaluateLedgerDossiers(
       recordedAt: prior?.recordedAt ?? evaluatedAt,
     };
   });
+  const projectedNewUnallocated: PersistedAllocationRecord[] = newUnallocatedProposals.map(
+    (p, idx) => ({
+      id: `live-unallocated:${p.movementId}:${idx}`,
+      movementId: p.movementId,
+      obligationId: p.obligationId,
+      batchId: p.batchId,
+      allocationKind: p.allocationKind,
+      matchRule: p.matchRule,
+      allocatedAmountClp: p.allocatedAmountClp,
+      candidateObligationIds: p.candidateObligationIds,
+      ambiguityReason: p.ambiguityReason,
+      resolutionType: null,
+      causeCode: p.causeCode,
+      rationale: null,
+      actorId: 'system',
+      supersedesAllocationId: null,
+      recordedAt: evaluatedAt,
+    }),
+  );
   return evaluateBatchReconciliationDossiers({
     obligations: ledger.obligations,
     creditNotes: ledger.creditNotes,
@@ -618,6 +642,7 @@ function evaluateLedgerDossiers(
     allocations: [
       ...ledger.allocations,
       ...projectedRefreshedHolds,
+      ...projectedNewUnallocated,
       ...ledger.legacyOpeningAllocations,
     ],
     movementPostedAtById: ledger.legacyPostedAtById,
@@ -1044,6 +1069,247 @@ async function mirrorBankTxEvidenceInTx(
   );
 }
 
+async function reconcileUnallocatedAndHeldMovementsInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  now: Date,
+  actorId: string,
+  options: {
+    snapshotCurrencyOverride?: ReadonlyMap<string, string>;
+    insertedMetaById?: ReadonlyMap<string, { rawHash: string | null; occurrenceIndex: number | null }>;
+  } = {},
+): Promise<{
+  ledgerBefore: Awaited<ReturnType<typeof loadLedgerStateInTx>>;
+  autoAllocationsCount: number;
+  ambiguousHoldsCount: number;
+  affectedObligationIds: Set<string>;
+}> {
+  const ledgerBefore = await loadLedgerStateInTx(client, now, options.snapshotCurrencyOverride);
+
+  const movById = new Map(ledgerBefore.movements.map((m) => [m.id, m]));
+  let autoAllocationsCount = 0;
+  let ambiguousHoldsCount = 0;
+  const affectedObligationIds = new Set<string>();
+
+  // Reconcile any unallocated outflow movement whose identity matches an existing legacy-only
+  // `evidence` (`kind = 'bank_tx'`) payment BEFORE running the matcher, so replaying a
+  // previously ingested legacy debit alongside new movements is counted EXACTLY ONCE (never
+  // double-counted as both an opening balance and a fresh movement).
+  const alreadyAllocatedMovIds = new Set(
+    ledgerBefore.allocations.map((a) => a.movementId).filter((id): id is string => Boolean(id)),
+  );
+  const linkedLegacySyntheticIds = new Set<string>();
+  const newlyLinkedLegacyAllocs: PersistedAllocationRecord[] = [];
+  const consumedLegacyEvIds = new Set<string>();
+
+  if (ledgerBefore.legacyUnrepresentedEvidence.length > 0) {
+    for (const mov of ledgerBefore.movements) {
+      if (mov.direction !== 'outflow' || alreadyAllocatedMovIds.has(mov.id)) continue;
+      const meta = ledgerBefore.movementMetaById.get(mov.id);
+      const movFit = mov.fitId.trim();
+      const movAcct = mov.accountKey.trim() || null;
+      const movHash = meta?.rawHash?.trim() || null;
+      const movOcc = meta?.occurrenceIndex ?? null;
+      const synthetic = isSyntheticFitId(movFit);
+
+      const matchesLegacyEv = (
+        ev: (typeof ledgerBefore.legacyUnrepresentedEvidence)[number],
+      ): boolean => {
+        if (consumedLegacyEvIds.has(ev.evidenceId)) return false;
+        if (ev.accountKey && movAcct && ev.accountKey !== movAcct) return false;
+        if (synthetic && movHash && movOcc !== null) {
+          return ev.rawHash === movHash && (ev.occurrenceIndex ?? 0) === movOcc;
+        }
+        return movFit.length > 0 && ev.fitId === movFit;
+      };
+
+      const matchedEv =
+        ledgerBefore.legacyUnrepresentedEvidence.find(
+          (ev) => matchesLegacyEv(ev) && movAcct !== null && ev.accountKey === movAcct,
+        ) ?? ledgerBefore.legacyUnrepresentedEvidence.find(matchesLegacyEv);
+      if (!matchedEv) continue;
+
+      consumedLegacyEvIds.add(matchedEv.evidenceId);
+      linkedLegacySyntheticIds.add(matchedEv.syntheticAllocId);
+      alreadyAllocatedMovIds.add(mov.id);
+
+      const allocId = crypto.randomUUID();
+      await client.query(
+        `INSERT INTO reconciliation_allocations
+          (tenant_id, legal_entity_id, id, movement_id, obligation_id, batch_id,
+           allocation_kind, match_rule, allocated_amount_clp, candidate_obligation_ids,
+           ambiguity_reason, resolution_type, cause_code, rationale, actor_id, supersedes_allocation_id, recorded_at)
+         VALUES ($1, $2, $3, $4, $5, NULL, 'payment_match', 'unique_exact_net_amount_and_rut', $6, $7::uuid[],
+                 NULL, NULL, 'LINKED_EXISTING_LEGACY_BANK_TX_EVIDENCE', NULL, $8, NULL, $9)`,
+        [
+          scope.tenantId,
+          scope.legalEntityId,
+          allocId,
+          mov.id,
+          matchedEv.obligationId,
+          matchedEv.amountClp,
+          [matchedEv.obligationId],
+          actorId,
+          now,
+        ],
+      );
+      autoAllocationsCount += 1;
+      affectedObligationIds.add(matchedEv.obligationId);
+      newlyLinkedLegacyAllocs.push({
+        id: allocId,
+        movementId: mov.id,
+        obligationId: matchedEv.obligationId,
+        batchId: null,
+        allocationKind: 'payment_match',
+        matchRule: 'unique_exact_net_amount_and_rut',
+        allocatedAmountClp: matchedEv.amountClp,
+        candidateObligationIds: [matchedEv.obligationId],
+        ambiguityReason: null,
+        resolutionType: null,
+        causeCode: 'LINKED_EXISTING_LEGACY_BANK_TX_EVIDENCE',
+        rationale: null,
+        actorId,
+        supersedesAllocationId: null,
+        recordedAt: now,
+      });
+    }
+  }
+
+  const remainingLegacyOpeningAllocs = ledgerBefore.legacyOpeningAllocations.filter(
+    (a) => !linkedLegacySyntheticIds.has(a.id),
+  );
+
+  // Pass ALL persisted movements so both previously unallocated movements (e.g., statements
+  // imported before their invoices arrived) AND unresolved `ambiguous_hold` movements are
+  // reconsidered deterministically; `matchStatementMovementsToBatchesAndObligations` skips
+  // movements that already have a binding allocation/resolution.
+  const proposals = matchStatementMovementsToBatchesAndObligations({
+    obligations: ledgerBefore.obligations,
+    creditNotes: ledgerBefore.creditNotes,
+    exportedBatches: ledgerBefore.exportedBatches,
+    existingAllocations: [
+      ...ledgerBefore.allocations,
+      ...newlyLinkedLegacyAllocs,
+      ...remainingLegacyOpeningAllocs,
+    ],
+    newMovements: ledgerBefore.movements,
+    movementPostedAtById: new Map([
+      ...ledgerBefore.movements.map((m) => [m.id, m.postedAt] as const),
+      ...ledgerBefore.legacyPostedAtById.entries(),
+    ]),
+  });
+
+  for (const prop of proposals) {
+    const allocId = crypto.randomUUID();
+    await client.query(
+      `INSERT INTO reconciliation_allocations
+        (tenant_id, legal_entity_id, id, movement_id, obligation_id, batch_id,
+         allocation_kind, match_rule, allocated_amount_clp, candidate_obligation_ids,
+         ambiguity_reason, resolution_type, cause_code, rationale, actor_id, supersedes_allocation_id, recorded_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::uuid[], $11, NULL, $12, NULL, $13, $14, $15)`,
+      [
+        scope.tenantId,
+        scope.legalEntityId,
+        allocId,
+        prop.movementId,
+        prop.obligationId,
+        prop.batchId,
+        prop.allocationKind,
+        prop.matchRule,
+        prop.allocatedAmountClp,
+        prop.candidateObligationIds,
+        prop.ambiguityReason,
+        prop.causeCode,
+        actorId,
+        prop.supersedesAllocationId ?? null,
+        now,
+      ],
+    );
+
+    if (prop.allocationKind === 'ambiguous_hold') {
+      ambiguousHoldsCount += 1;
+      for (const cid of prop.candidateObligationIds) affectedObligationIds.add(cid);
+    } else {
+      autoAllocationsCount += 1;
+      if (prop.obligationId) {
+        affectedObligationIds.add(prop.obligationId);
+        const mov = movById.get(prop.movementId);
+        if (
+          mov &&
+          (prop.allocationKind === 'payment_match' ||
+            prop.allocationKind === 'grouped_payment_split')
+        ) {
+          const meta =
+            options.insertedMetaById?.get(mov.id) ?? ledgerBefore.movementMetaById.get(mov.id);
+          await mirrorBankTxEvidenceInTx(client, scope, now, {
+            obligationId: prop.obligationId,
+            movement: mov,
+            rawHash: meta?.rawHash ?? null,
+            occurrenceIndex: meta?.occurrenceIndex ?? null,
+            allocatedAmountClp: prop.allocatedAmountClp,
+            matchStrategy:
+              prop.matchRule === 'unique_folio_and_rut'
+                ? 'folio_and_rut'
+                : prop.matchRule === 'unique_exact_net_amount_and_rut'
+                  ? 'exact_net_amount_and_rut'
+                  : 'explicit_link',
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    ledgerBefore,
+    autoAllocationsCount,
+    ambiguousHoldsCount,
+    affectedObligationIds,
+  };
+}
+
+/**
+ * Reconsiders unallocated and held `bank_statement_movements` inside the caller's serialized
+ * transaction whenever new obligations arrive (e.g., bank statement imported BEFORE supplier
+ * RCV invoices), persisting matched allocations, mirroring `bank_tx` evidence, refreshing
+ * hold candidate scopes, and re-evaluating affected Control #2 assessments immediately.
+ */
+export async function rematchBatchStatementMovementsInTx(
+  client: pg.PoolClient,
+  scope: TenantScope,
+  now: Date,
+  actorId = 'system',
+): Promise<{ autoAllocationsCount: number; ambiguousHoldsCount: number }> {
+  const hasCandidateMovRes = await client.query<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1
+         FROM bank_statement_movements m
+        WHERE m.tenant_id = $1
+          AND m.legal_entity_id = $2
+          AND m.recorded_at <= $3
+          AND NOT EXISTS (
+            SELECT 1
+              FROM reconciliation_allocations a
+             WHERE a.tenant_id = m.tenant_id
+               AND a.legal_entity_id = m.legal_entity_id
+               AND a.movement_id = m.id
+               AND a.allocation_kind <> 'ambiguous_hold'
+          )
+     ) AS exists`,
+    [scope.tenantId, scope.legalEntityId, now],
+  );
+  if (!hasCandidateMovRes.rows[0]?.exists) {
+    return { autoAllocationsCount: 0, ambiguousHoldsCount: 0 };
+  }
+
+  const { autoAllocationsCount, ambiguousHoldsCount, affectedObligationIds } =
+    await reconcileUnallocatedAndHeldMovementsInTx(client, scope, now, actorId);
+
+  if (affectedObligationIds.size > 0) {
+    await reevaluateAffectedControl2InTx(client, scope, now, [...affectedObligationIds], actorId);
+  }
+  return { autoAllocationsCount, ambiguousHoldsCount };
+}
+
 /**
  * Imports a bank statement for a specific `(accountKey, currency, windowStart..windowEnd)`
  * inside ONE serialized PG17 FORCE RLS transaction, deduplicating re-imports identically,
@@ -1152,179 +1418,15 @@ export async function importStatementForBatchReconciliation(
       }
 
       const snapshotCurrencyOverride = new Map<string, string>([[snapshotId, currency]]);
-      const ledgerBefore = await loadLedgerStateInTx(client, now, snapshotCurrencyOverride);
-
-      const movById = new Map(ledgerBefore.movements.map((m) => [m.id, m]));
-      let autoAllocationsCount = 0;
-      let ambiguousHoldsCount = 0;
-      const affectedObligationIds = new Set<string>();
-
-      // Reconcile any unallocated outflow movement whose identity matches an existing legacy-only
-      // `evidence` (`kind = 'bank_tx'`) payment BEFORE running the matcher, so replaying a
-      // previously ingested legacy debit alongside new movements is counted EXACTLY ONCE (never
-      // double-counted as both an opening balance and a fresh movement).
-      const alreadyAllocatedMovIds = new Set(
-        ledgerBefore.allocations.map((a) => a.movementId).filter((id): id is string => Boolean(id)),
-      );
-      const linkedLegacySyntheticIds = new Set<string>();
-      const newlyLinkedLegacyAllocs: PersistedAllocationRecord[] = [];
-      const consumedLegacyEvIds = new Set<string>();
-
-      if (ledgerBefore.legacyUnrepresentedEvidence.length > 0) {
-        for (const mov of ledgerBefore.movements) {
-          if (mov.direction !== 'outflow' || alreadyAllocatedMovIds.has(mov.id)) continue;
-          const meta = ledgerBefore.movementMetaById.get(mov.id);
-          const movFit = mov.fitId.trim();
-          const movAcct = mov.accountKey.trim() || null;
-          const movHash = meta?.rawHash?.trim() || null;
-          const movOcc = meta?.occurrenceIndex ?? null;
-          const synthetic = isSyntheticFitId(movFit);
-
-          const matchesLegacyEv = (
-            ev: (typeof ledgerBefore.legacyUnrepresentedEvidence)[number],
-          ): boolean => {
-            if (consumedLegacyEvIds.has(ev.evidenceId)) return false;
-            if (ev.accountKey && movAcct && ev.accountKey !== movAcct) return false;
-            if (synthetic && movHash && movOcc !== null) {
-              return ev.rawHash === movHash && (ev.occurrenceIndex ?? 0) === movOcc;
-            }
-            return movFit.length > 0 && ev.fitId === movFit;
-          };
-
-          const matchedEv =
-            ledgerBefore.legacyUnrepresentedEvidence.find(
-              (ev) => matchesLegacyEv(ev) && movAcct !== null && ev.accountKey === movAcct,
-            ) ?? ledgerBefore.legacyUnrepresentedEvidence.find(matchesLegacyEv);
-          if (!matchedEv) continue;
-
-          consumedLegacyEvIds.add(matchedEv.evidenceId);
-          linkedLegacySyntheticIds.add(matchedEv.syntheticAllocId);
-          alreadyAllocatedMovIds.add(mov.id);
-
-          const allocId = crypto.randomUUID();
-          await client.query(
-            `INSERT INTO reconciliation_allocations
-              (tenant_id, legal_entity_id, id, movement_id, obligation_id, batch_id,
-               allocation_kind, match_rule, allocated_amount_clp, candidate_obligation_ids,
-               ambiguity_reason, resolution_type, cause_code, rationale, actor_id, supersedes_allocation_id, recorded_at)
-             VALUES ($1, $2, $3, $4, $5, NULL, 'payment_match', 'unique_exact_net_amount_and_rut', $6, $7::uuid[],
-                     NULL, NULL, 'LINKED_EXISTING_LEGACY_BANK_TX_EVIDENCE', NULL, $8, NULL, $9)`,
-            [
-              scope.tenantId,
-              scope.legalEntityId,
-              allocId,
-              mov.id,
-              matchedEv.obligationId,
-              matchedEv.amountClp,
-              [matchedEv.obligationId],
-              actorId,
-              now,
-            ],
-          );
-          autoAllocationsCount += 1;
-          affectedObligationIds.add(matchedEv.obligationId);
-          newlyLinkedLegacyAllocs.push({
-            id: allocId,
-            movementId: mov.id,
-            obligationId: matchedEv.obligationId,
-            batchId: null,
-            allocationKind: 'payment_match',
-            matchRule: 'unique_exact_net_amount_and_rut',
-            allocatedAmountClp: matchedEv.amountClp,
-            candidateObligationIds: [matchedEv.obligationId],
-            ambiguityReason: null,
-            resolutionType: null,
-            causeCode: 'LINKED_EXISTING_LEGACY_BANK_TX_EVIDENCE',
-            rationale: null,
-            actorId,
-            supersedesAllocationId: null,
-            recordedAt: now,
-          });
-        }
-      }
-
-      const remainingLegacyOpeningAllocs = ledgerBefore.legacyOpeningAllocations.filter(
-        (a) => !linkedLegacySyntheticIds.has(a.id),
-      );
-
-      // Pass ALL persisted movements so previously unallocated movements (e.g., statements
-      // imported before their invoices arrived) are reconsidered; `matchStatementMovementsToBatchesAndObligations`
-      // skips every movement that already has an allocation or ambiguous_hold.
-      const proposals = matchStatementMovementsToBatchesAndObligations({
-        obligations: ledgerBefore.obligations,
-        creditNotes: ledgerBefore.creditNotes,
-        exportedBatches: ledgerBefore.exportedBatches,
-        existingAllocations: [
-          ...ledgerBefore.allocations,
-          ...newlyLinkedLegacyAllocs,
-          ...remainingLegacyOpeningAllocs,
-        ],
-        newMovements: ledgerBefore.movements,
-        movementPostedAtById: new Map([
-          ...ledgerBefore.movements.map((m) => [m.id, m.postedAt] as const),
-          ...ledgerBefore.legacyPostedAtById.entries(),
-        ]),
+      const {
+        ledgerBefore,
+        autoAllocationsCount,
+        ambiguousHoldsCount,
+        affectedObligationIds,
+      } = await reconcileUnallocatedAndHeldMovementsInTx(client, scope, now, actorId, {
+        snapshotCurrencyOverride,
+        insertedMetaById,
       });
-
-      for (const prop of proposals) {
-        const allocId = crypto.randomUUID();
-        await client.query(
-          `INSERT INTO reconciliation_allocations
-            (tenant_id, legal_entity_id, id, movement_id, obligation_id, batch_id,
-             allocation_kind, match_rule, allocated_amount_clp, candidate_obligation_ids,
-             ambiguity_reason, resolution_type, cause_code, rationale, actor_id, supersedes_allocation_id, recorded_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::uuid[], $11, NULL, $12, NULL, $13, $14, $15)`,
-          [
-            scope.tenantId,
-            scope.legalEntityId,
-            allocId,
-            prop.movementId,
-            prop.obligationId,
-            prop.batchId,
-            prop.allocationKind,
-            prop.matchRule,
-            prop.allocatedAmountClp,
-            prop.candidateObligationIds,
-            prop.ambiguityReason,
-            prop.causeCode,
-            actorId,
-            prop.supersedesAllocationId ?? null,
-            now,
-          ],
-        );
-
-        if (prop.allocationKind === 'ambiguous_hold') {
-          ambiguousHoldsCount += 1;
-          for (const cid of prop.candidateObligationIds) affectedObligationIds.add(cid);
-        } else {
-          autoAllocationsCount += 1;
-          if (prop.obligationId) {
-            affectedObligationIds.add(prop.obligationId);
-            const mov = movById.get(prop.movementId);
-            if (
-              mov &&
-              (prop.allocationKind === 'payment_match' ||
-                prop.allocationKind === 'grouped_payment_split')
-            ) {
-              const meta =
-                insertedMetaById.get(mov.id) ?? ledgerBefore.movementMetaById.get(mov.id);
-              await mirrorBankTxEvidenceInTx(client, scope, now, {
-                obligationId: prop.obligationId,
-                movement: mov,
-                rawHash: meta?.rawHash ?? null,
-                occurrenceIndex: meta?.occurrenceIndex ?? null,
-                allocatedAmountClp: prop.allocatedAmountClp,
-                matchStrategy:
-                  prop.matchRule === 'unique_folio_and_rut'
-                    ? 'folio_and_rut'
-                    : prop.matchRule === 'unique_exact_net_amount_and_rut'
-                      ? 'exact_net_amount_and_rut'
-                      : 'explicit_link',
-              });
-            }
-          }
-        }
-      }
 
       // Re-evaluate Control #2 on obligations touched by new movements (and exported batch items)
       for (const batch of ledgerBefore.exportedBatches) {
@@ -1818,41 +1920,54 @@ export async function countUnresolvedBatchAmbiguitiesByObligationInTx(
     counts.set(row.obligation_id, Number(row.n));
   }
 
-  // Also check whether any unresolved `ambiguous_hold` in this entity scope now expands onto
-  // newly ingested obligations (e.g. invoice C ingested via RCV after hold [A, B] was recorded,
-  // even before a subsequent statement re-import persists the superseding hold row).
-  const hasAnyHoldRes = await client.query<{ exists: boolean }>(
+  // Fail-closed read-side safety net: check whether ANY unresolved `ambiguous_hold` OR
+  // entirely unallocated `bank_statement_movements` row in this entity scope now matches or
+  // expands onto any of `obligationIds` (even if an obligation/batch/CN arrived without
+  // triggering statement re-import).
+  const hasCandidateMovRes = await client.query<{ exists: boolean }>(
     `SELECT EXISTS (
        SELECT 1
-         FROM reconciliation_allocations hold
-        WHERE hold.tenant_id = $1
-          AND hold.legal_entity_id = $2
-          AND hold.allocation_kind = 'ambiguous_hold'
+         FROM bank_statement_movements m
+        WHERE m.tenant_id = $1
+          AND m.legal_entity_id = $2
           AND NOT EXISTS (
             SELECT 1
-              FROM reconciliation_allocations res
-             WHERE res.tenant_id = hold.tenant_id
-               AND res.legal_entity_id = hold.legal_entity_id
-               AND res.supersedes_allocation_id = hold.id
+              FROM reconciliation_allocations a
+             WHERE a.tenant_id = m.tenant_id
+               AND a.legal_entity_id = m.legal_entity_id
+               AND a.movement_id = m.id
+               AND a.allocation_kind <> 'ambiguous_hold'
           )
      ) AS exists`,
     [scope.tenantId, scope.legalEntityId],
   );
-  if (hasAnyHoldRes.rows[0]?.exists) {
+  if (hasCandidateMovRes.rows[0]?.exists) {
     const tsRes = await client.query<{ ts: Date }>('SELECT clock_timestamp() AS ts');
     const ledger = await loadLedgerStateInTx(client, tsRes.rows[0]!.ts);
-    const { activeHoldById, refreshedProposals } = computeRefreshedUnresolvedHoldProposals(ledger);
-    if (refreshedProposals.length > 0) {
-      const targetSet = new Set(obligationIds);
-      for (const prop of refreshedProposals) {
-        const prior = prop.supersedesAllocationId
-          ? activeHoldById.get(prop.supersedesAllocationId)
-          : null;
-        const priorCands = new Set(prior?.candidateObligationIds ?? []);
-        for (const candId of prop.candidateObligationIds) {
-          if (targetSet.has(candId) && !priorCands.has(candId)) {
-            counts.set(candId, (counts.get(candId) ?? 0) + 1);
-          }
+    const { activeHoldById, refreshedHoldProposals, newUnallocatedProposals } =
+      computeLiveUnpersistedProposals(ledger);
+    const targetSet = new Set(obligationIds);
+    for (const prop of refreshedHoldProposals) {
+      const prior = prop.supersedesAllocationId
+        ? activeHoldById.get(prop.supersedesAllocationId)
+        : null;
+      const priorCands = new Set(prior?.candidateObligationIds ?? []);
+      for (const candId of prop.candidateObligationIds) {
+        if (targetSet.has(candId) && !priorCands.has(candId)) {
+          counts.set(candId, (counts.get(candId) ?? 0) + 1);
+        }
+      }
+    }
+    for (const prop of newUnallocatedProposals) {
+      const ids =
+        prop.allocationKind === 'ambiguous_hold'
+          ? prop.candidateObligationIds
+          : prop.obligationId
+            ? [prop.obligationId]
+            : [];
+      for (const candId of ids) {
+        if (targetSet.has(candId)) {
+          counts.set(candId, (counts.get(candId) ?? 0) + 1);
         }
       }
     }

@@ -203,13 +203,14 @@ async function loadLedgerStateInTx(
     id: string;
     status: SourceCoverageStatus;
     account_key: string | null;
+    currency: string;
     window_start: Date | null;
     window_end: Date | null;
     effective_at: Date;
     valid_until: Date;
     recorded_at: Date;
   }>(
-    `SELECT id, status, account_key, window_start, window_end, effective_at, valid_until, recorded_at
+    `SELECT id, status, account_key, currency, window_start, window_end, effective_at, valid_until, recorded_at
        FROM source_snapshots
       WHERE source = 'bank_feed'
         AND recorded_at <= $1
@@ -335,7 +336,7 @@ async function loadLedgerStateInTx(
   const snapshots: StatementScopeSnapshot[] = snapRes.rows.map((s) => ({
     id: s.id,
     accountKey: s.account_key?.trim() || 'default',
-    currency: snapshotCurrencyBySnap.get(s.id) ?? 'CLP',
+    currency: snapshotCurrencyBySnap.get(s.id) ?? (s.currency?.trim().toUpperCase() || 'CLP'),
     status: s.status,
     windowStart: s.window_start,
     windowEnd: s.window_end,
@@ -481,6 +482,7 @@ async function reevaluateAffectedControl2InTx(
     `SELECT id, source, status, effective_at, recorded_at, valid_until
        FROM source_snapshots
       WHERE source = 'bank_feed'
+        AND currency = 'CLP'
       ORDER BY recorded_at DESC, id ASC`,
   );
   const evRes = await client.query<{
@@ -842,8 +844,8 @@ export async function importStatementForBatchReconciliation(
 
       await client.query(
         `INSERT INTO source_snapshots
-          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key, recorded_by)
-         VALUES ($1, $2, $3, 'bank_feed', $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+          (tenant_id, legal_entity_id, id, source, status, effective_at, recorded_at, valid_until, payload_sha256, window_start, window_end, account_key, currency, recorded_by)
+         VALUES ($1, $2, $3, 'bank_feed', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
         [
           scope.tenantId,
           scope.legalEntityId,
@@ -856,6 +858,7 @@ export async function importStatementForBatchReconciliation(
           input.windowStart ?? null,
           input.windowEnd ?? null,
           accountKey,
+          currency,
           actorId,
         ],
       );

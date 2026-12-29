@@ -350,6 +350,10 @@ export interface MatchBatchMovementsInput {
   /** Optional map of movementId -> postedAt for historical movements referenced by `existingAllocations`. */
   movementPostedAtById?: ReadonlyMap<string, Date>;
   toleranceClp?: number;
+  /** Maximum days after `obligation.issuedAt` allowed for amount-only matching (default: 90). */
+  matchWindowDays?: number;
+  /** Maximum days before `obligation.issuedAt` allowed for amount-only prepayment matching (default: 7). */
+  prepaymentWindowDays?: number;
 }
 
 /**
@@ -362,6 +366,13 @@ export function matchStatementMovementsToBatchesAndObligations(
   input: MatchBatchMovementsInput,
 ): ProposedStatementAllocation[] {
   const toleranceClp = input.toleranceClp ?? 0;
+  const MS_PER_DAY = 24 * 60 * 60 * 1000;
+  const matchWindowMs = (input.matchWindowDays ?? 90) * MS_PER_DAY;
+  const prepaymentWindowMs = (input.prepaymentWindowDays ?? 7) * MS_PER_DAY;
+  const isWithinDateWindow = (postedAt: Date, issuedAt: Date): boolean => {
+    const deltaMs = postedAt.getTime() - issuedAt.getTime();
+    return deltaMs >= -prepaymentWindowMs && deltaMs <= matchWindowMs;
+  };
 
   const payableObligations = input.obligations
     .filter((o) => !NON_PAYABLE_TYPES.has(o.documentType))
@@ -613,6 +624,9 @@ export function matchStatementMovementsToBatchesAndObligations(
         if (!wasPaidOrExported) return false;
         if (txRut && o.rut !== txRut) return false;
         if (txFolio) return o.folio === txFolio;
+        // Without folio: require compatible date window (never let an old historical return
+        // predating the invoice match a future obligation by amount alone!)
+        if (!isWithinDateWindow(mov.postedAt, o.obligation.issuedAt)) return false;
         // Without folio: match exact netPaid or exported netPayable amount
         const matchesPaid = o.netPaidClp > 0 && Math.abs(o.netPaidClp - mov.amountClp) <= toleranceClp;
         const matchesExported =
@@ -818,6 +832,7 @@ export function matchStatementMovementsToBatchesAndObligations(
                   .filter(
                     (o) =>
                       o.rut === txRut &&
+                      isWithinDateWindow(mov.postedAt, o.obligation.issuedAt) &&
                       (o.netPaidClp > mov.amountClp + toleranceClp ||
                         (batchesByObl.has(o.obligation.id) &&
                           o.netPayableClp > mov.amountClp + toleranceClp)),
@@ -984,6 +999,7 @@ export function matchStatementMovementsToBatchesAndObligations(
         ? oblIndex.filter(
             (o) =>
               o.rut === txRut &&
+              isWithinDateWindow(mov.postedAt, o.obligation.issuedAt) &&
               (Math.abs(o.netPayableClp - mov.amountClp) <= toleranceClp ||
                 (o.remainingClp > 0 && Math.abs(o.remainingClp - mov.amountClp) <= toleranceClp)),
           )
@@ -999,7 +1015,12 @@ export function matchStatementMovementsToBatchesAndObligations(
       if (txRut && batchCandidates.length === 1) {
         const batchItemIds = new Set(batchCandidates[0]!.items.map((i) => i.obligationId));
         const allOpenForSupplier = oblIndex
-          .filter((o) => o.rut === txRut && o.remainingClp > 0)
+          .filter(
+            (o) =>
+              o.rut === txRut &&
+              o.remainingClp > 0 &&
+              isWithinDateWindow(mov.postedAt, o.obligation.issuedAt),
+          )
           .map((o) => ({ obligationId: o.obligation.id, remainingClp: o.remainingClp }));
         const outsideBatchOpen = allOpenForSupplier.filter((o) => !batchItemIds.has(o.obligationId));
         if (outsideBatchOpen.length > 0 && allOpenForSupplier.length >= 2) {
@@ -1084,11 +1105,12 @@ export function matchStatementMovementsToBatchesAndObligations(
       continue;
     }
 
-    // Rule 3: Exact net-payable (or exact remaining installment) amount + normalized RUT (single obligation)
+    // Rule 3: Exact net-payable (or exact remaining installment) amount + normalized RUT within date window
     if (txRut) {
       const exactAmountCandidates = oblIndex.filter(
         (o) =>
           o.rut === txRut &&
+          isWithinDateWindow(mov.postedAt, o.obligation.issuedAt) &&
           (Math.abs(o.netPayableClp - mov.amountClp) <= toleranceClp ||
             (o.remainingClp > 0 && Math.abs(o.remainingClp - mov.amountClp) <= toleranceClp)),
       );
@@ -1100,7 +1122,12 @@ export function matchStatementMovementsToBatchesAndObligations(
         // also sums to `mov.amountClp`. If a competing grouped subset exists (or search
         // truncation could hide one), route to `ambiguous_hold` rather than guessing!
         const allOpenSupplierObls = oblIndex
-          .filter((o) => o.rut === txRut && o.remainingClp > 0)
+          .filter(
+            (o) =>
+              o.rut === txRut &&
+              o.remainingClp > 0 &&
+              isWithinDateWindow(mov.postedAt, o.obligation.issuedAt),
+          )
           .map((o) => ({ obligationId: o.obligation.id, remainingClp: o.remainingClp }));
         if (allOpenSupplierObls.length >= 2) {
           const competingSubsets = findMatchingSubsets(
@@ -1163,9 +1190,14 @@ export function matchStatementMovementsToBatchesAndObligations(
         continue;
       }
 
-      // Rule 4: Supplier grouped payment (multiple open obligations for same RUT summing to exact outflow amount)
+      // Rule 4: Supplier grouped payment (multiple open obligations for same RUT within date window summing to exact outflow amount)
       const openSupplierObls = oblIndex
-        .filter((o) => o.rut === txRut && o.remainingClp > 0)
+        .filter(
+          (o) =>
+            o.rut === txRut &&
+            o.remainingClp > 0 &&
+            isWithinDateWindow(mov.postedAt, o.obligation.issuedAt),
+        )
         .map((o) => ({ obligationId: o.obligation.id, remainingClp: o.remainingClp }));
 
       if (openSupplierObls.length >= 2) {
@@ -1230,9 +1262,14 @@ export function matchStatementMovementsToBatchesAndObligations(
         }
       }
 
-      // Partial payment for a supplier that has open obligations without a folio -> ambiguous hold!
+      // Partial payment for a supplier that has open obligations within date window without a folio -> ambiguous hold!
       const supplierOpenIds = oblIndex
-        .filter((o) => o.rut === txRut && o.remainingClp > 0)
+        .filter(
+          (o) =>
+            o.rut === txRut &&
+            o.remainingClp > 0 &&
+            isWithinDateWindow(mov.postedAt, o.obligation.issuedAt),
+        )
         .map((o) => o.obligation.id);
       if (supplierOpenIds.length === 1 && mov.amountClp < oblById.get(supplierOpenIds[0]!)!.remainingClp) {
         // Unique open obligation for that supplier receiving a partial payment (abono) without folio:
@@ -1268,11 +1305,12 @@ export function matchStatementMovementsToBatchesAndObligations(
       }
     }
 
-    // Rule 5: Unattributed outflow (no RUT) matching one or more exported batch items by exact amount -> ambiguous hold!
+    // Rule 5: Unattributed outflow (no RUT) matching one or more exported batch items by exact amount within date window -> ambiguous hold!
     const exportedExactAmountObls = oblIndex.filter(
       (o) =>
         batchesByObl.has(o.obligation.id) &&
         o.remainingClp > 0 &&
+        isWithinDateWindow(mov.postedAt, o.obligation.issuedAt) &&
         Math.abs(o.remainingClp - mov.amountClp) <= toleranceClp,
     );
     if (exportedExactAmountObls.length > 0) {

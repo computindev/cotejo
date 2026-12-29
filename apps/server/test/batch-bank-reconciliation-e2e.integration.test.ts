@@ -1320,5 +1320,89 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     const recon9104Run = reconAfterRun.items.find((i) => i.obligationId === obl9104)!;
     expect(recon9104Run.latestAssessment?.result).toBe('clean');
     expect(recon9104Run.latestAssessment?.reasonCode).not.toBe('DUPLICATE_PAYMENT_DETECTED');
+
+    // Regression (Codex P2): currency isolation across shared `source_snapshots` consumers
+    // (`loadReadinessFactsInTx`, `loadReconciliationContextInTx`, `reevaluateAffectedControl2InTx`):
+    // (a) Uploading a `partial` USD statement MUST NOT override complete CLP coverage in `/api/semaforo` or `/api/reconciliation`!
+    const partialUsdRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${dMinus1};USD wire fee;120;0;OP-USD-PARTIAL-01;`,
+        ].join('\n'),
+        accountKey: 'cta-usd-02',
+        currency: 'USD',
+        windowStart,
+        windowEnd,
+        status: 'partial',
+      }),
+    });
+    expect(partialUsdRes.status).toBe(200);
+
+    const semAfterPartialUsd = (await (
+      await app.request('/api/semaforo', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      coverage: { bank_feed: { status: string } | null };
+    };
+    expect(semAfterPartialUsd.coverage.bank_feed?.status).toBe('complete');
+
+    const reconAfterPartialUsd = (await (
+      await app.request('/api/reconciliation', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      latestBankSnapshot: { status: string } | null;
+    };
+    expect(reconAfterPartialUsd.latestBankSnapshot?.status).toBe('complete');
+
+    // (b) Conversely, when CLP has a `partial` statement, uploading a `complete` USD statement
+    // MUST NOT clear the CLP partial-statement hold in `/api/semaforo` or `/api/reconciliation`!
+    const partialClpRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${dMinus1};Comision CLP parcial;50;0;OP-CLP-PARTIAL-01;`,
+        ].join('\n'),
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'partial',
+      }),
+    });
+    expect(partialClpRes.status).toBe(200);
+
+    const completeUsdRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${dMinus1};USD wire complete;200;0;OP-USD-COMPLETE-01;`,
+        ].join('\n'),
+        accountKey: 'cta-usd-02',
+        currency: 'USD',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(completeUsdRes.status).toBe(200);
+
+    const semAfterCompleteUsd = (await (
+      await app.request('/api/semaforo', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      coverage: { bank_feed: { status: string } | null };
+    };
+    expect(semAfterCompleteUsd.coverage.bank_feed?.status).toBe('partial');
+
+    const reconAfterCompleteUsd = (await (
+      await app.request('/api/reconciliation', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      latestBankSnapshot: { status: string } | null;
+    };
+    expect(reconAfterCompleteUsd.latestBankSnapshot?.status).toBe('partial');
   });
 });

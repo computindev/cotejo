@@ -243,6 +243,7 @@ export async function loadReadinessFactsInTx(
       WHERE tenant_id = $1
         AND legal_entity_id = $2
         AND source = ANY($3::text[])
+        AND (source <> 'bank_feed' OR currency = 'CLP')
       ORDER BY source, recorded_at DESC, id DESC`,
     [scope.tenantId, scope.legalEntityId, COVERAGE_SOURCES],
   );

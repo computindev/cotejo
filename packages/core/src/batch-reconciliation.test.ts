@@ -1786,4 +1786,66 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
     expect(totB.differenceExportedVsNetObservedClp).toBe(0);
     expect(totB.unassignedExportedBatchesTotalClp).toBe(50_000);
   });
+
+  it('rejects amount-only matching (single and supplier-subset) when the bank movement falls outside the invoice date window', () => {
+    // Regression for Codex P1: a June 2025 outflow (no folio) for the same supplier & amount
+    // MUST NOT auto-match a June 2026 single invoice OR a June 2026 supplier subset!
+    const tHistorical = new Date('2025-06-01T10:00:00Z');
+    const tCurrentIssued = new Date('2026-06-01T10:00:00Z');
+
+    const oblSingle = makeObligation({
+      id: 'obl-dw-single',
+      folio: '9981',
+      issuerRut: '76111222-8',
+      amountClp: 100_000,
+      issuedAt: tCurrentIssued,
+      effectiveAt: tCurrentIssued,
+      recordedAt: tCurrentIssued,
+    });
+    const movYearOld = makeMovement({
+      id: 'mov-dw-old',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      description: 'Transferencia historica sin folio',
+      postedAt: tHistorical,
+      recordedAt: tCurrentIssued,
+    });
+
+    const singleProps = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblSingle],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movYearOld],
+    });
+    expect(singleProps).toHaveLength(0);
+
+    // Same for supplier-grouped subset matching (40k + 60k = 100k issued June 2026 vs June 2025 transfer)
+    const oblSubA = makeObligation({
+      id: 'obl-dw-sub-a',
+      folio: '9982',
+      issuerRut: '76111222-8',
+      amountClp: 40_000,
+      issuedAt: tCurrentIssued,
+      effectiveAt: tCurrentIssued,
+      recordedAt: tCurrentIssued,
+    });
+    const oblSubB = makeObligation({
+      id: 'obl-dw-sub-b',
+      folio: '9983',
+      issuerRut: '76111222-8',
+      amountClp: 60_000,
+      issuedAt: tCurrentIssued,
+      effectiveAt: tCurrentIssued,
+      recordedAt: tCurrentIssued,
+    });
+    const subsetProps = matchStatementMovementsToBatchesAndObligations({
+      obligations: [oblSubA, oblSubB],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movYearOld],
+    });
+    expect(subsetProps).toHaveLength(0);
+  });
 });

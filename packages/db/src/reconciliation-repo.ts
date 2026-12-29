@@ -882,6 +882,7 @@ async function loadReconciliationContextInTx(client: pg.PoolClient, cutoff: Date
     `SELECT id, source, status, effective_at, recorded_at, valid_until
        FROM source_snapshots
       WHERE source = 'bank_feed'
+        AND currency = 'CLP'
         AND recorded_at <= $1
       ORDER BY recorded_at DESC, id ASC`,
     [cutoff],
@@ -2027,6 +2028,7 @@ async function queryReconciliationItemsInTx(
     `SELECT id, status, effective_at, valid_until, recorded_at
        FROM source_snapshots
       WHERE source = 'bank_feed'
+        AND currency = 'CLP'
       ORDER BY recorded_at DESC
       LIMIT 1`,
   );

@@ -463,7 +463,7 @@ async function reevaluateAffectedControl2InTx(
   }>(
     `SELECT id, obligation_id, source_snapshot_id, payload, effective_at, recorded_at
        FROM evidence
-      WHERE kind = 'rpetc_cession'
+      WHERE kind = 'sii_rpetc_cession'
         AND obligation_id = ANY($1::uuid[])`,
     [uniqueIds],
   );
@@ -536,7 +536,11 @@ async function reevaluateAffectedControl2InTx(
     recordedAt: r.recorded_at,
     validUntil: r.valid_until,
   }));
-  const validSnapshotIds = new Set(snapshots.map((s) => s.id));
+  const validSnapshotIds = new Set([
+    ...snapshots.map((s) => s.id),
+    ...evRes.rows.map((e) => e.source_snapshot_id),
+    ...cesRes.rows.map((c) => c.source_snapshot_id),
+  ]);
 
   const creditNotes: CreditNoteAdjustment[] = cnRes.rows.map((r) => ({
     id: r.from_obligation_id,
@@ -585,7 +589,10 @@ async function reevaluateAffectedControl2InTx(
     rawBankTxInputs,
     confirmedRefundsByObl,
   );
-  const validEvidenceIds = new Set(evRes.rows.map((e) => e.id));
+  const validEvidenceIds = new Set([
+    ...evRes.rows.map((e) => e.id),
+    ...cesRes.rows.map((c) => c.id),
+  ]);
 
   const priorByObl = new Map<string, PriorDecision[]>();
   for (const d of decRes.rows) {

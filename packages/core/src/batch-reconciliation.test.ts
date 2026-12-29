@@ -1107,4 +1107,51 @@ describe('batch-reconciliation domain engine (Issue #21)', () => {
       expect(d.mayRepeatPayment).toBe(false);
     }
   });
+
+  it('holds partial return inflows without folio (e.g. 40-CLP return on paid 100-CLP invoice) as ambiguous_hold instead of dropping them', () => {
+    const obl = makeObligation({ id: 'obl-pr', folio: '9931', issuerRut: '76111222-8', amountClp: 100_000 });
+    const movPay = makeMovement({
+      id: 'mov-pr-pay',
+      amountClp: 100_000,
+      counterpartyRut: '76111222-8',
+      referenceFolio: '9931',
+      description: 'TEF Factura 9931',
+      postedAt: T1,
+      recordedAt: T1,
+    });
+    const movPartialRet = makeMovement({
+      id: 'mov-pr-ret',
+      direction: 'inflow',
+      amountClp: 40_000,
+      counterpartyRut: '76111222-8',
+      description: 'Devolucion parcial proveedor sin folio',
+      postedAt: T2,
+      recordedAt: T2,
+    });
+
+    const props = matchStatementMovementsToBatchesAndObligations({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      existingAllocations: [],
+      newMovements: [movPay, movPartialRet],
+    });
+    expect(props).toHaveLength(2);
+    expect(props[1]!.allocationKind).toBe('ambiguous_hold');
+    expect(props[1]!.causeCode).toBe('PARTIAL_REFUND_WITHOUT_FOLIO_REQUIRES_HUMAN_REVIEW');
+    expect(props[1]!.candidateObligationIds).toEqual(['obl-pr']);
+
+    const evaluated = evaluateBatchReconciliationDossiers({
+      obligations: [obl],
+      creditNotes: [],
+      exportedBatches: [],
+      snapshots: [makeSnapshot({ windowStart: T0, windowEnd: T2, recordedAt: T2 })],
+      movements: [movPay, movPartialRet],
+      allocations: toPersisted(props, T2),
+      evaluatedAt: T2,
+    });
+    expect(evaluated.unresolvedAmbiguities).toHaveLength(1);
+    expect(evaluated.dossiers[0]!.status).toBe('unknown');
+    expect(evaluated.dossiers[0]!.mayRepeatPayment).toBe(false);
+  });
 });

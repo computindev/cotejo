@@ -1014,5 +1014,97 @@ describe('Issue #21: Batch-vs-Bank-Statement Reconciliation E2E (PG17 + FORCE RL
     const sem9101After = semAfterLegacyRefund.items.find((i) => i.obligationId === obl9101)!;
     expect(sem9101After.readiness.paidClp).toBe(0);
     expect(sem9101After.readiness.state).not.toBe('pagada');
+
+    // Regression (Codex P1): `reevaluateAffectedControl2InTx` MUST load `sii_rpetc_cession`
+    // evidence so a post-cession `dte_61` credit note raises `CREDIT_NOTE_INOPONIBLE_POST_CESSION`
+    // rather than silently deducting the credit note!
+    const cessionDay = new Date(now.getTime() - 4 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const postCessionCnDateStr = fmtClDate(new Date(now.getTime() - 1 * 24 * 60 * 60 * 1000));
+    const cededRcv = await app.request('/api/ingest/rcv', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        csv: [
+          'Tipo Doc;RUT Proveedor;Razon Social;Folio;Fecha Docto;Monto Total',
+          `33;${SUPPLIER_C_RUT};Proveedor Gamma Sintetico S.A.;9102;${earlierIssueDateStr};300000`,
+          `61;${SUPPLIER_C_RUT};Proveedor Gamma Sintetico S.A.;69102;${postCessionCnDateStr};50000`,
+        ].join('\n'),
+      }),
+    });
+    expect(cededRcv.status).toBe(200);
+    const cededByFolio = new Map(
+      ((await cededRcv.json()) as { results: Array<{ obligationId: string; folio: string }> })
+        .results.map((r) => [r.folio, r.obligationId]),
+    );
+    const obl9102 = cededByFolio.get('9102')!;
+    const cn9102 = cededByFolio.get('69102')!;
+
+    // Persist SII RPETC cession on 9102 dated BEFORE the credit note
+    const cededRpetc = siiCessionsTxt(
+      [{ issuerRut: SUPPLIER_C_RUT, folio: '9102', cededOn: cessionDay }],
+      {
+        rut: ENTITY_RUT,
+        from: new Date(now.getTime() - 20 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+        to: new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
+      },
+    );
+    expect(
+      (
+        await app.request('/api/ingest/rpetc', {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({
+            format: 'csv',
+            content: cededRpetc,
+            status: 'complete',
+            validForHours: 24,
+            downloadedAt: new Date().toISOString(),
+            attestFreshDownload: true,
+          }),
+        })
+      ).status,
+    ).toBe(200);
+
+    // Link post-cession credit note to 9102
+    expect(
+      (
+        await app.request(`/api/obligations/${obl9102}/credit-notes`, {
+          method: 'POST',
+          headers: authA,
+          body: JSON.stringify({ creditNoteObligationId: cn9102 }),
+        })
+      ).status,
+    ).toBe(201);
+
+    // Import a payment for 9102 via `/api/reconciliation/statements/import` -> triggers `reevaluateAffectedControl2InTx`
+    const cededPayRes = await app.request('/api/reconciliation/statements/import', {
+      method: 'POST',
+      headers: authA,
+      body: JSON.stringify({
+        content: [
+          'Fecha;Descripcion;Cargo;Abono;Nro Operacion;RUT Contraparte',
+          `${issueDateStr};TEF Factura 9102;250000;0;OP-CED-9102;${SUPPLIER_C_RUT}`,
+        ].join('\n'),
+        accountKey: 'cta-clp-01',
+        currency: 'CLP',
+        windowStart,
+        windowEnd,
+        status: 'complete',
+      }),
+    });
+    expect(cededPayRes.status).toBe(200);
+
+    // Latest Control #2 assessment for 9102 MUST be `exception` with `CREDIT_NOTE_INOPONIBLE_POST_CESSION`!
+    const reconList = (await (
+      await app.request('/api/reconciliation', { headers: { authorization: 'Bearer cfo-a' } })
+    ).json()) as {
+      items: Array<{
+        obligationId: string;
+        latestAssessment: { result: string; reasonCode: string } | null;
+      }>;
+    };
+    const recon9102 = reconList.items.find((i) => i.obligationId === obl9102)!;
+    expect(recon9102.latestAssessment?.result).toBe('exception');
+    expect(recon9102.latestAssessment?.reasonCode).toBe('CREDIT_NOTE_INOPONIBLE_POST_CESSION');
   });
 });

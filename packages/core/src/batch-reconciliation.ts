@@ -575,6 +575,50 @@ export function matchStatementMovementsToBatchesAndObligations(
               ? 'AMBIGUOUS_GROUPED_REFUND_REQUIRES_HUMAN_REVIEW'
               : 'AMBIGUOUS_REFUND_REQUIRES_HUMAN_REVIEW',
         });
+      } else if (!txFolio) {
+        // Plausible partial return/rejection without folio:
+        // e.g. a 40-CLP return naming a supplier whose paid/exported invoice is 100 CLP, or a
+        // grouped return inflow smaller than an exported multi-item batch. Hold for human review
+        // instead of silently dropping the return and leaving the obligation marked `paid`.
+        const partialReturnOblIds = txRut
+          ? oblIndex
+              .filter(
+                (o) =>
+                  o.rut === txRut &&
+                  (o.netPaidClp > mov.amountClp + toleranceClp ||
+                    (batchIdByObl.has(o.obligation.id) &&
+                      o.netPayableClp > mov.amountClp + toleranceClp)),
+              )
+              .map((o) => o.obligation.id)
+          : GROUPED_BATCH_RE.test(mov.description)
+            ? Array.from(
+                new Set(
+                  sortedBatches
+                    .filter(
+                      (b) =>
+                        b.currency === mov.currency &&
+                        b.items.length >= 2 &&
+                        b.totalAmountClp > mov.amountClp + toleranceClp &&
+                        mov.postedAt.getTime() >= b.recordedAt.getTime() - 2 * 24 * 60 * 60 * 1000,
+                    )
+                    .flatMap((b) => b.items.map((i) => i.obligationId)),
+                ),
+              )
+            : [];
+
+        if (partialReturnOblIds.length > 0) {
+          proposals.push({
+            movementId: mov.id,
+            obligationId: null,
+            batchId: null,
+            allocationKind: 'ambiguous_hold',
+            matchRule: 'ambiguous_hold',
+            allocatedAmountClp: mov.amountClp,
+            candidateObligationIds: Array.from(new Set(partialReturnOblIds)).sort(),
+            ambiguityReason: 'MULTIPLE_OUTFLOWS_MATCH_REFUND',
+            causeCode: 'PARTIAL_REFUND_WITHOUT_FOLIO_REQUIRES_HUMAN_REVIEW',
+          });
+        }
       }
       continue;
     }

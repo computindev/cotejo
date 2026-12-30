@@ -6,17 +6,17 @@
 
 | Campo | Valor |
 | --- | --- |
-| Versión candidata | `0.1.0-pilot-rc4` |
-| SHA candidato evaluado | `f126ec4d3935627fae5e33536772c072945a68d0` |
-| Huella del artefacto (`bundleSha256`) | `a470c3add98f39e25994375554bc209f9eca8852ac1972d5d6293d33bfbeeb41` |
-| Fecha de evaluación (UTC) | `2026-12-29T22:15:00.000Z` |
+| Versión candidata | `0.1.0-pilot-rc5` |
+| SHA candidato evaluado | `70a9ac0e6beb4af31541233a04880dc9c22cccfe` |
+| Huella del artefacto (`bundleSha256`) | `f768732a1c62b06afcf5b564cec002cb09aeda73c89209468627bab077f80e9f` |
+| Fecha de evaluación (UTC) | `2026-12-30T15:15:00.000Z` |
 | Contrato de compuerta | `evaluatePilotReadinessGate` (`schemaVersion: 1`) |
-| Huella del acta (`actSha256`) | `8a2d846d151e44a2927d5385d4ee8d24c72b017292320cebf04b291088c6d776` |
+| Huella del acta (`actSha256`) | `9f21af682df1f585875561f2f08c31efb693e6f82fa2577b5097185f86fc6112` |
 | Procedimiento reproducible | [INCIDENT-RECOVERY-RUNBOOK.md](INCIDENT-RECOVERY-RUNBOOK.md) · `pnpm verify:autonomous-exit` · `pnpm verify:drills --offline` |
 
 ## Estado de prerrequisitos en la candidata evaluada
 
-- **Prerrequisitos técnicos integrados y verificados en `main` (`f126ec4`, 0 bloqueos técnicos pendientes):**
+- **Prerrequisitos técnicos integrados y verificados en `main` (`70a9ac0`, 0 bloqueos técnicos pendientes):**
   - `#78` (`7637dec`) — Documentación veraz del estado de demo y piloto (`scripts/verify-docs-truth.mjs`).
   - `#74` (`5947e5a`) — Recibo verificable de revisión (`cotejo.review_receipt.v1`) y corte por lote.
   - `#75` (`afe9efe`) — Continuidad entre ciclos, conciliación de nóminas y devoluciones bancarias.
@@ -29,6 +29,7 @@
   - `#79` (`cd4e113`) — Vigencia acreditada por fuente, no-renovación sin evidencia fresca y matriz única de formatos (`scripts/verify-file-format-matrix.mjs`).
   - `#98` (`752da4b`) — Endurecimiento de servidor en rol de borrador MCP, CSRF/límites de cuerpo y verificación de invitación.
   - `#100` (`f126ec4`) — Endurecimiento de identidad FITID bancaria, retenciones de disponibilidad, ventanas RCV/banco, exportación CSV y rol por defecto de borrador MCP.
+  - `#102` (`70a9ac0`) — Emparejamiento por límite de palabra en descripciones bancarias, reclamo inmutable 1-a-1 `default` -> cuenta nombrada (`bank_movement_account_claims`) y exclusión documentada en exportación portátil v1.2.
 - **Compuertas humanas externas pendientes (mantienen el piloto cerrado):**
   - Revisión humana independiente de las 6 fronteras críticas: `0/6` firmadas fuera de automatización.
   - `#15` — Usabilidad guiada con participantes humanos reales: `0/5` sesiones humanas completadas (solo protocolo sintético ejecutado).
@@ -36,7 +37,7 @@
 ## Alcance evaluado
 
 - Operación autónoma por archivos en distribución `self-hosted` verificada, sin cuenta alojada, sin llave de proveedor, sin modelo externo y con salida de red externa bloqueada.
-- Suite integral del repositorio sobre la candidata `f126ec4`: modelos formales (`tla-ts`, 7/7), pruebas unitarias y de propiedades (`fast-check`), PostgreSQL 17 `FORCE RLS` como `app_runtime`, CSRF, API, MCP, navegador real (Playwright), verificadores offline (`pnpm verify:drills --offline`, 9/9), portabilidad/restauración v1.2 (`pnpm verify:portability`), caducidad, revocación y caída durante revisión.
+- Suite integral del repositorio sobre la candidata `70a9ac0`: modelos formales (`tla-ts`, 7/7), pruebas unitarias y de propiedades (`fast-check`), PostgreSQL 17 `FORCE RLS` como `app_runtime`, CSRF, API, MCP, navegador real (Playwright), verificadores offline (`pnpm verify:drills --offline`, 9/9), portabilidad/restauración v1.2 (`pnpm verify:portability`), caducidad, revocación y caída durante revisión.
 - Ensayo reproducible de incidentes (`pnpm verify:autonomous-exit`): pérdida de equipo, restauración en base limpia, retiro de versión con rollback firmado, revocación de emergencia y pausa segura con vuelta al proceso manual.
 - **Separación estricta:** la verificación técnica automatizada (`8/8` suites, `4/4` fases de ensayo) no equivale a revisión humana independiente de seguridad. Las 6 fronteras sujetas a revisión humana independiente fuera de automatización son:
   - `autonomous_offline_distribution`
@@ -70,5 +71,5 @@ Esta acta queda invalidada de inmediato y exige volver a ejecutar la suite integ
 ## Decisión de habilitación
 
 - **Decisión actual:** `HOLD_CLOSED` (salida a piloto cerrada).
-- **Motivos de bloqueo vigentes:** `MISSING_INDEPENDENT_BOUNDARY_REVIEW` (`0/6` revisiones humanas independientes firmadas) y validación humana `#15` en `0/5` (sin bloqueos técnicos pendientes en la candidata `f126ec4`).
+- **Motivos de bloqueo vigentes:** `MISSING_INDEPENDENT_BOUNDARY_REVIEW` (`0/6` revisiones humanas independientes firmadas) y validación humana `#15` en `0/5` (sin bloqueos técnicos pendientes en la candidata `70a9ac0`).
 - **Condición de apertura:** completar la revisión humana independiente vigente de las 6 fronteras requeridas sobre esta candidata (o una candidata re-sellada con su SHA y `bundleSha256` definitivos), completar la validación humana `#15` y resolver cualquier hallazgo crítico por canal privado ([SECURITY.md](../SECURITY.md)) antes de emitir una versión con decisión `GO_PILOT`.

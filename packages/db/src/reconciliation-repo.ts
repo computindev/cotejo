@@ -120,9 +120,17 @@ async function mirrorMovementAllocationInTx(
     const acctKey = params.accountKey !== undefined ? normalizeAccountKey(params.accountKey) : null;
     const postedDay = params.postedAt ? movementDayKey(params.postedAt) : '';
     if (isSyntheticFitId(fitId) && params.rawHash && params.occurrenceIndex != null) {
-      const res = await client.query<{ id: string; account_key: string }>(
-        `SELECT m.id, m.account_key
+      const res = await client.query<{
+        id: string;
+        account_key: string;
+        claimed_account_key: string | null;
+      }>(
+        `SELECT m.id, m.account_key, c.claimed_account_key
            FROM bank_statement_movements m
+           LEFT JOIN bank_movement_account_claims c
+             ON c.tenant_id = m.tenant_id
+            AND c.legal_entity_id = m.legal_entity_id
+            AND c.movement_id = m.id
           WHERE m.currency = 'CLP'
             AND m.direction = 'outflow'
             AND m.raw_hash = $1
@@ -143,17 +151,17 @@ async function mirrorMovementAllocationInTx(
           ORDER BY m.recorded_at ASC, m.id ASC`,
         [params.rawHash.trim(), params.occurrenceIndex],
       );
+      const effectiveAcct = (r: { account_key: string; claimed_account_key: string | null }) =>
+        normalizeAccountKey(r.claimed_account_key ?? r.account_key);
       const acctFiltered =
         acctKey && acctKey !== 'default'
           ? res.rows.filter(
-              (r) =>
-                normalizeAccountKey(r.account_key) === acctKey ||
-                normalizeAccountKey(r.account_key) === 'default',
+              (r) => effectiveAcct(r) === acctKey || effectiveAcct(r) === 'default',
             )
           : res.rows;
       const exactAcct =
         acctKey && acctKey !== 'default'
-          ? acctFiltered.filter((r) => normalizeAccountKey(r.account_key) === acctKey)
+          ? acctFiltered.filter((r) => effectiveAcct(r) === acctKey)
           : acctFiltered;
       const pool = exactAcct.length > 0 ? exactAcct : acctFiltered;
       if (pool.length === 1) {
@@ -163,6 +171,7 @@ async function mirrorMovementAllocationInTx(
       const res = await client.query<{
         id: string;
         account_key: string;
+        claimed_account_key: string | null;
         amount_clp: string;
         posted_at: Date;
         raw_hash: string | null;
@@ -171,9 +180,14 @@ async function mirrorMovementAllocationInTx(
         description: string;
         reference_folio: string | null;
       }>(
-        `SELECT m.id, m.account_key, m.amount_clp, m.posted_at, m.raw_hash,
-                m.occurrence_index, m.counterparty_rut, m.description, m.reference_folio
+        `SELECT m.id, m.account_key, c.claimed_account_key, m.amount_clp, m.posted_at,
+                m.raw_hash, m.occurrence_index, m.counterparty_rut, m.description,
+                m.reference_folio
            FROM bank_statement_movements m
+           LEFT JOIN bank_movement_account_claims c
+             ON c.tenant_id = m.tenant_id
+            AND c.legal_entity_id = m.legal_entity_id
+            AND c.movement_id = m.id
           WHERE m.currency = 'CLP'
             AND m.direction = 'outflow'
             AND m.fit_id = $1
@@ -196,7 +210,7 @@ async function mirrorMovementAllocationInTx(
       );
       const candidates = res.rows.filter((r) => {
         if (postedDay && movementDayKey(r.posted_at) !== postedDay) return false;
-        const rAcct = normalizeAccountKey(r.account_key);
+        const rAcct = normalizeAccountKey(r.claimed_account_key ?? r.account_key);
         if (acctKey && acctKey !== 'default' && rAcct !== 'default' && rAcct !== acctKey) {
           return false;
         }
@@ -219,7 +233,9 @@ async function mirrorMovementAllocationInTx(
       });
       const exactAcct =
         acctKey && acctKey !== 'default'
-          ? candidates.filter((r) => normalizeAccountKey(r.account_key) === acctKey)
+          ? candidates.filter(
+              (r) => normalizeAccountKey(r.claimed_account_key ?? r.account_key) === acctKey,
+            )
           : candidates;
       const pool = exactAcct.length > 0 ? exactAcct : candidates;
       // Fail closed: ONLY bind when exactly ONE unallocated movement matches unambiguously.
@@ -933,6 +949,7 @@ async function resolveUnmatchedOutflowsToMovementsInTx(
     id: string;
     source_snapshot_id: string;
     account_key: string;
+    claimed_account_key: string | null;
     fit_id: string;
     raw_hash: string | null;
     occurrence_index: number | null;
@@ -942,13 +959,19 @@ async function resolveUnmatchedOutflowsToMovementsInTx(
     description: string;
     reference_folio: string | null;
   }>(
-    `SELECT id, source_snapshot_id, account_key, fit_id, raw_hash, occurrence_index,
-            amount_clp, posted_at, counterparty_rut, description, reference_folio
-       FROM bank_statement_movements
-      WHERE direction = 'outflow'
-        AND currency = 'CLP'
-        AND recorded_at <= $1
-      ORDER BY posted_at ASC, recorded_at ASC, id ASC`,
+    `SELECT m.id, m.source_snapshot_id, m.account_key, c.claimed_account_key,
+            m.fit_id, m.raw_hash, m.occurrence_index,
+            m.amount_clp, m.posted_at, m.counterparty_rut, m.description, m.reference_folio
+       FROM bank_statement_movements m
+       LEFT JOIN bank_movement_account_claims c
+         ON c.tenant_id = m.tenant_id
+        AND c.legal_entity_id = m.legal_entity_id
+        AND c.movement_id = m.id
+        AND c.recorded_at <= $1
+      WHERE m.direction = 'outflow'
+        AND m.currency = 'CLP'
+        AND m.recorded_at <= $1
+      ORDER BY m.posted_at ASC, m.recorded_at ASC, m.id ASC`,
     [cutoff],
   );
 
@@ -989,7 +1012,7 @@ async function resolveUnmatchedOutflowsToMovementsInTx(
       if (claimedMovIds.has(m.id)) return false;
       if (Number(m.amount_clp) !== rowAmt) return false;
       if (movementDayKey(m.posted_at) !== rowDay) return false;
-      const mAcct = normalizeAccountKey(m.account_key);
+      const mAcct = normalizeAccountKey(m.claimed_account_key ?? m.account_key);
       if (rowAcct !== 'default' && mAcct !== 'default' && mAcct !== rowAcct) return false;
       if (rowSynthetic) {
         return (m.raw_hash?.trim() || null) === rowHash && (m.occurrence_index ?? 0) === rowOcc;
@@ -1038,11 +1061,15 @@ async function resolveUnmatchedOutflowsToMovementsInTx(
           ),
       ),
       candidates.filter(
-        (m) => normalizeAccountKey(m.account_key) === rowAcct && hashMatches(m),
+        (m) =>
+          (normalizeAccountKey(m.claimed_account_key ?? m.account_key) === rowAcct ||
+            normalizeAccountKey(m.account_key) === rowAcct) &&
+          hashMatches(m),
       ),
       candidates.filter(
         (m) =>
-          normalizeAccountKey(m.account_key) === rowAcct &&
+          (normalizeAccountKey(m.claimed_account_key ?? m.account_key) === rowAcct ||
+            normalizeAccountKey(m.account_key) === rowAcct) &&
           sigExactMatch(
             rowSig,
             normSig({
@@ -1052,7 +1079,11 @@ async function resolveUnmatchedOutflowsToMovementsInTx(
             }),
           ),
       ),
-      candidates.filter((m) => normalizeAccountKey(m.account_key) === rowAcct),
+      candidates.filter(
+        (m) =>
+          normalizeAccountKey(m.claimed_account_key ?? m.account_key) === rowAcct ||
+          normalizeAccountKey(m.account_key) === rowAcct,
+      ),
       candidates,
     ];
 
@@ -1136,6 +1167,7 @@ export async function loadPendingBankOutflowsInTx(
   const reviewedMovRes = await client.query<{
     movement_id: string;
     account_key: string;
+    claimed_account_key: string | null;
     fit_id: string;
     raw_hash: string | null;
     occurrence_index: number | null;
@@ -1145,10 +1177,16 @@ export async function loadPendingBankOutflowsInTx(
     description: string;
     reference_folio: string | null;
   }>(
-    `SELECT DISTINCT m.id AS movement_id, m.account_key, m.fit_id, m.raw_hash,
+    `SELECT DISTINCT m.id AS movement_id, m.account_key, c.claimed_account_key,
+                     m.fit_id, m.raw_hash,
                      m.occurrence_index, m.amount_clp, m.posted_at,
                      m.counterparty_rut, m.description, m.reference_folio
        FROM bank_statement_movements m
+       LEFT JOIN bank_movement_account_claims c
+         ON c.tenant_id = m.tenant_id
+        AND c.legal_entity_id = m.legal_entity_id
+        AND c.movement_id = m.id
+        AND c.recorded_at <= $1
        JOIN bank_payment_reviews r
          ON r.tenant_id = m.tenant_id
         AND r.legal_entity_id = m.legal_entity_id
@@ -1204,7 +1242,7 @@ export async function loadPendingBankOutflowsInTx(
       const legacyReviewed = reviewedMovRes.rows.some((rm) => {
         if (Number(rm.amount_clp) !== amountClp) return false;
         if (movementDayKey(rm.posted_at) !== rowDay) return false;
-        const rAcct = normalizeAccountKey(rm.account_key);
+        const rAcct = normalizeAccountKey(rm.claimed_account_key ?? rm.account_key);
         if (acctKey !== 'default' && rAcct !== 'default' && rAcct !== acctKey) return false;
         if (rowSynthetic) {
           return rm.raw_hash === row.raw_hash && rm.occurrence_index === row.occurrence_index;
@@ -1764,11 +1802,11 @@ export async function ingestBankStatementAndReconcile(
       const rawBankTxInputs: BankTransactionInput[] =
         ctx.bankEvidenceRows.map(mapBankTxEvidenceToInput);
 
-      // M10 overlap-safe dedup: synthetic (row-index) FITIDs are deduplicated ENTITY-WIDE by
-      // (rawHash, occurrence-within-statement), so an overlapping cartola never re-inserts an
-      // already-ingested movement, while two genuine identical payments inside the same
-      // statement (occurrences #0 and #1) are both preserved.
-      const persistedOccurrenceKeys = buildPersistedOccurrenceKeys(ctx.bankEvidenceRows);
+      // M10 overlap-safe dedup: for pre-unification legacy rows lacking `movementId`, synthetic
+      // (row-index) FITIDs fall back to `(rawHash, occurrence-within-statement)` dedup, while
+      // unified movements are deduplicated strictly by canonical `movementId` so distinct
+      // named accounts (`alpha` vs `beta`) never suppress each other even for synthetic FITIDs.
+      const unindexedPersistedOccKeys = buildPersistedOccurrenceKeys(unindexedLegacyEvRows);
       const occurrenceKeyFor = (record: {
         input: BankTransactionInput;
         rawHash?: string;
@@ -1828,10 +1866,10 @@ export async function ingestBankStatementAndReconcile(
         const canonicalMovId = movRes?.id ?? null;
 
         const occKey = occurrenceKeyFor(record);
-        let alreadyPersisted =
-          occKey !== null
-            ? persistedOccurrenceKeys.has(occKey)
-            : Boolean(canonicalMovId && persistedMovementIds.has(canonicalMovId));
+        let alreadyPersisted = Boolean(
+          (canonicalMovId && persistedMovementIds.has(canonicalMovId)) ||
+            (occKey !== null && unindexedPersistedOccKeys.has(occKey)),
+        );
         if (!alreadyPersisted && unindexedLegacyEvRows.length > 0) {
           const legacyHit = matchMovementIdentityToEvidence(
             {
@@ -1924,7 +1962,7 @@ export async function ingestBankStatementAndReconcile(
         });
 
         if (canonicalMovId) persistedMovementIds.add(canonicalMovId);
-        if (occKey !== null) persistedOccurrenceKeys.add(occKey);
+        if (!canonicalMovId && occKey !== null) unindexedPersistedOccKeys.add(occKey);
         ctx.validEvidenceIds.add(evidenceId);
         insertedEvidenceCount += 1;
 
@@ -1959,9 +1997,11 @@ export async function ingestBankStatementAndReconcile(
           .map((p) => p.movementId)
           .filter((id): id is string => typeof id === 'string' && id.length > 0),
       );
-      const pendingOccKeys = new Set(
+      const unlinkedPendingOccKeys = new Set(
         existingPending
-          .filter((p) => isSyntheticFitId(p.fitId) && p.rawHash && p.occurrenceIndex !== null)
+          .filter(
+            (p) => !p.movementId && isSyntheticFitId(p.fitId) && p.rawHash && p.occurrenceIndex !== null,
+          )
           .map((p) => occurrenceDedupKey(p.rawHash!, p.occurrenceIndex!)),
       );
 
@@ -1978,10 +2018,10 @@ export async function ingestBankStatementAndReconcile(
         const movRes = movementResByTxId.get(tx.id);
         const canonicalMovId = movRes?.id ?? null;
 
-        let alreadyInEvidence =
-          occKey !== null
-            ? persistedOccurrenceKeys.has(occKey)
-            : Boolean(canonicalMovId && persistedMovementIds.has(canonicalMovId));
+        let alreadyInEvidence = Boolean(
+          (canonicalMovId && persistedMovementIds.has(canonicalMovId)) ||
+            (occKey !== null && unindexedPersistedOccKeys.has(occKey)),
+        );
         if (!alreadyInEvidence && unindexedLegacyEvRows.length > 0) {
           const legacyHit = matchMovementIdentityToEvidence(
             {
@@ -2009,10 +2049,10 @@ export async function ingestBankStatementAndReconcile(
         if (alreadyInEvidence) continue;
 
         if (tx.direction === 'outflow' && !tx.reversed) {
-          const alreadyPending =
-            occKey !== null
-              ? pendingOccKeys.has(occKey)
-              : Boolean(canonicalMovId && pendingMovementIds.has(canonicalMovId));
+          const alreadyPending = Boolean(
+            (canonicalMovId && pendingMovementIds.has(canonicalMovId)) ||
+              (occKey !== null && unlinkedPendingOccKeys.has(occKey)),
+          );
           if (!alreadyPending) {
             await client.query(
               `INSERT INTO unmatched_bank_outflows
@@ -2037,7 +2077,7 @@ export async function ingestBankStatementAndReconcile(
               ],
             );
             if (canonicalMovId) pendingMovementIds.add(canonicalMovId);
-            if (occKey !== null) pendingOccKeys.add(occKey);
+            if (!canonicalMovId && occKey !== null) unlinkedPendingOccKeys.add(occKey);
           }
         }
         unmatchedForEval.push({ ...tx, matchedObligationId: null });

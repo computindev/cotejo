@@ -218,17 +218,31 @@ const MIN_CONTAINED_DESCRIPTION_LENGTH = 6;
 
 /**
  * Compares two normalized descriptions (lowercase ASCII `[a-z0-9]+` tokens separated by single
- * spaces) using whole-word boundaries and minimum specificity on strict containment so:
- * - `"Proveedor A"` vs `"Proveedor AB"` and `"factura 80"` vs `"factura 801"` do NOT match,
- * - bare 1-word generic prefixes like `"TEF"` vs `"TEF Proveedor B"` do NOT match, while
- * - legitimate CSV `"Transferencia Proveedor A"` vs OFX
- *   `"PROVEEDOR A SPA - Transferencia Proveedor A"` STILL matches cleanly.
+ * spaces) using whole-word boundaries on strict containment, and enforces a minimum specificity
+ * floor (`>= 2` tokens and `>= 6` chars) when neither `counterpartyRut` nor `referenceFolio`
+ * corroborates the match, so:
+ * - `"Proveedor A"` vs `"Proveedor AB"` and `"factura 80"` vs `"factura 801"` NEVER match
+ *   (even when RUT matches),
+ * - bare 1-word generic prefixes like `"TEF"` vs `"TEF Proveedor B"` do NOT match when RUT and
+ *   folio are absent, while
+ * - legitimate 1-word CSV memos with matching RUT (e.g. `"Arriendo"` vs
+ *   `"INMOBILIARIA SPA - Arriendo 76123456-0"`) and multi-word CSV -> OFX pairs
+ *   (`"Transferencia Proveedor A"` vs `"PROVEEDOR A SPA - Transferencia Proveedor A"`) STILL merge.
  */
-function isWordBoundaryDescriptionCompatible(aDesc: string, bDesc: string): boolean {
+function isWordBoundaryDescriptionCompatible(
+  aDesc: string,
+  bDesc: string,
+  requireSpecificityFloor: boolean,
+): boolean {
   if (!aDesc || !bDesc || aDesc === bDesc) return true;
   const [shorter, longer] = aDesc.length <= bDesc.length ? [aDesc, bDesc] : [bDesc, aDesc];
-  if (shorter.length < MIN_CONTAINED_DESCRIPTION_LENGTH) return false;
-  if (shorter.split(' ').length < MIN_CONTAINED_DESCRIPTION_TOKENS) return false;
+  if (
+    requireSpecificityFloor &&
+    (shorter.length < MIN_CONTAINED_DESCRIPTION_LENGTH ||
+      shorter.split(' ').length < MIN_CONTAINED_DESCRIPTION_TOKENS)
+  ) {
+    return false;
+  }
   return ` ${longer} `.includes(` ${shorter} `);
 }
 
@@ -269,16 +283,23 @@ export function movementContentDisagrees(
     return false;
   }
 
+  const rutAgrees = Boolean(aRut && bRut && aRut === bRut);
+  const folioAgrees = Boolean(aFolio && bFolio && aFolio === bFolio);
+
   // When both counterparty RUT and reference folio explicitly agree (on an already-matching
   // `(fitId, direction, postedDay, amountClp)`), wording differences between CSV and OFX
   // (`NAME - MEMO`) MUST NOT split one real payment into two.
-  if (aRut && bRut && aRut === bRut && aFolio && bFolio && aFolio === bFolio) {
+  if (rutAgrees && folioAgrees) {
     return false;
   }
 
   const aDesc = normalizeDescriptionComparable(a.description);
   const bDesc = normalizeDescriptionComparable(b.description);
-  const descCompatible = isWordBoundaryDescriptionCompatible(aDesc, bDesc);
+  const descCompatible = isWordBoundaryDescriptionCompatible(
+    aDesc,
+    bDesc,
+    !rutAgrees && !folioAgrees,
+  );
   if (!descCompatible) return true;
 
   if (aHash && bHash && aHash !== bHash) {

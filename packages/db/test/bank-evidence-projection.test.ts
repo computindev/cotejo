@@ -109,4 +109,46 @@ describe('movementContentDisagrees — word-boundary & minimum-specificity descr
       ),
     ).toBe(false);
   });
+
+  it('waives the 2-token/6-char specificity floor when RUT or folio agrees while still enforcing whole-word boundaries', () => {
+    // Legitimate 1-word CSV memo vs OFX NAME - MEMO with matching RUT MUST merge
+    expect(
+      movementContentDisagrees(
+        {
+          counterpartyRut: '76123456-0',
+          description: 'Arriendo',
+          rawHash: 'hash-csv-arriendo',
+        },
+        {
+          counterpartyRut: '76.123.456-0',
+          description: 'INMOBILIARIA SPA - Arriendo 76123456-0',
+          rawHash: 'hash-ofx-arriendo',
+        },
+      ),
+    ).toBe(false);
+
+    // Without RUT and without folio, bare 1-word generic prefix MUST still be blocked
+    expect(
+      movementContentDisagrees(
+        { description: 'TEF', rawHash: 'hash-tef-uncorroborated' },
+        { description: 'TEF Proveedor B', rawHash: 'hash-tef-b-uncorroborated' },
+      ),
+    ).toBe(true);
+
+    // Partial-word prefix MUST stay blocked even when RUT matches
+    expect(
+      movementContentDisagrees(
+        {
+          counterpartyRut: '76123456-0',
+          description: 'Proveedor A',
+          rawHash: 'hash-rut-prov-a',
+        },
+        {
+          counterpartyRut: '76123456-0',
+          description: 'Proveedor AB',
+          rawHash: 'hash-rut-prov-ab',
+        },
+      ),
+    ).toBe(true);
+  });
 });

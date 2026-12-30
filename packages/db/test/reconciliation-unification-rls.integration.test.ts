@@ -108,6 +108,7 @@ describe('PostgreSQL 17 Unified Bank Payment Reviews, Dismissals, RCV Reading & 
           ORDER BY c.relname`,
         [
           [
+            'bank_movement_account_claims',
             'bank_payment_dismissals',
             'bank_payment_reviews',
             'bank_statement_movements',
@@ -124,7 +125,7 @@ describe('PostgreSQL 17 Unified Bank Payment Reviews, Dismissals, RCV Reading & 
     expect(rlsProof.env.current_usr).toBe('app_runtime');
     expect(rlsProof.env.tenant_guc).toBe(scopeA.tenantId);
     expect(rlsProof.env.entity_guc).toBe(scopeA.legalEntityId);
-    expect(rlsProof.tables).toHaveLength(5);
+    expect(rlsProof.tables).toHaveLength(6);
     for (const tbl of rlsProof.tables) {
       expect(tbl.relrowsecurity).toBe(true);
       expect(tbl.relforcerowsecurity).toBe(true);
@@ -194,20 +195,27 @@ describe('PostgreSQL 17 Unified Bank Payment Reviews, Dismissals, RCV Reading & 
     });
     expect(dismissed).not.toBeNull();
 
-    // Cross-tenant isolation: Tenant B sees 0 rows in both tables under FORCE RLS
+    // Cross-tenant isolation: Tenant B sees 0 rows in all three tables under FORCE RLS
     const tenantBCounts = await withTenantTx(runtimePool, scopeB, async (client) => {
       const r1 = await client.query<{ c: string }>('SELECT count(*)::text AS c FROM bank_payment_reviews');
       const r2 = await client.query<{ c: string }>('SELECT count(*)::text AS c FROM bank_payment_dismissals');
-      return { reviews: Number(r1.rows[0]!.c), dismissals: Number(r2.rows[0]!.c) };
+      const r3 = await client.query<{ c: string }>('SELECT count(*)::text AS c FROM bank_movement_account_claims');
+      return {
+        reviews: Number(r1.rows[0]!.c),
+        dismissals: Number(r2.rows[0]!.c),
+        claims: Number(r3.rows[0]!.c),
+      };
     });
-    expect(tenantBCounts).toEqual({ reviews: 0, dismissals: 0 });
+    expect(tenantBCounts).toEqual({ reviews: 0, dismissals: 0, claims: 0 });
 
-    // Append-only immutability: app_runtime MUST be denied UPDATE and DELETE on both tables
+    // Append-only immutability: app_runtime MUST be denied UPDATE and DELETE on all three tables
     for (const sql of [
       `UPDATE bank_payment_reviews SET reason = 'tampered'`,
       `DELETE FROM bank_payment_reviews`,
       `UPDATE bank_payment_dismissals SET reason = 'tampered'`,
       `DELETE FROM bank_payment_dismissals`,
+      `UPDATE bank_movement_account_claims SET claimed_account_key = 'tampered'`,
+      `DELETE FROM bank_movement_account_claims`,
     ]) {
       await expect(
         withTenantTx(runtimePool, scopeA, async (client) => {
@@ -2614,5 +2622,391 @@ describe('PostgreSQL 17 Unified Bank Payment Reviews, Dismissals, RCV Reading & 
       { readOnly: true },
     );
     expect(isolatedMovs).toEqual(['cta-alpha', 'cta-beta']);
+  });
+
+  it('Round 3 P2-A: enforces word-boundary and minimum-specificity description matching across separate imports without breaking CSV -> OFX merges', async () => {
+    const scope = await seedEntity('WordBoundary SpA', '77428811-5');
+    const now = new Date();
+    const postedAt = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+
+    const importOne = async (params: {
+      accountKey: string;
+      fitId: string;
+      amountClp: number;
+      description: string;
+      rawTag: string;
+    }) => {
+      await ingestBankStatementAndReconcile(runtimePool, scope, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        accountKey: params.accountKey,
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+        recordedBy: 'cfo@p2a.test',
+        transactions: [
+          {
+            id: params.fitId,
+            fitId: params.fitId,
+            direction: 'outflow',
+            amountClp: params.amountClp,
+            postedAt,
+            accountKey: params.accountKey,
+            description: params.description,
+            rawHash: crypto.createHash('sha256').update(params.rawTag).digest('hex'),
+          },
+        ],
+      });
+    };
+
+    const countMovements = async (fitId: string): Promise<number> =>
+      withTenantTx(
+        runtimePool,
+        scope,
+        async (client) => {
+          const r = await client.query<{ c: string }>(
+            `SELECT count(*)::text AS c FROM bank_statement_movements WHERE fit_id = $1`,
+            [fitId],
+          );
+          return Number(r.rows[0]!.c);
+        },
+        { readOnly: true },
+      );
+
+    // 1. "Proveedor A" vs "Proveedor AB" (no RUT/folio, same account/fitId/day/amount) -> 2 distinct movements!
+    await importOne({
+      accountKey: 'cta-p2a',
+      fitId: 'OP-WB-1',
+      amountClp: 150_000,
+      description: 'Proveedor A',
+      rawTag: 'wb-prov-a',
+    });
+    await importOne({
+      accountKey: 'cta-p2a',
+      fitId: 'OP-WB-1',
+      amountClp: 150_000,
+      description: 'Proveedor AB',
+      rawTag: 'wb-prov-ab',
+    });
+    expect(await countMovements('OP-WB-1')).toBe(2);
+
+    // 2. "factura 80" vs "factura 801" -> 2 distinct movements!
+    await importOne({
+      accountKey: 'cta-p2a',
+      fitId: 'OP-WB-2',
+      amountClp: 180_000,
+      description: 'factura 80',
+      rawTag: 'wb-fac-80',
+    });
+    await importOne({
+      accountKey: 'cta-p2a',
+      fitId: 'OP-WB-2',
+      amountClp: 180_000,
+      description: 'factura 801',
+      rawTag: 'wb-fac-801',
+    });
+    expect(await countMovements('OP-WB-2')).toBe(2);
+
+    // 3. Bare generic 1-word prefix "TEF" vs "TEF Proveedor B" -> 2 distinct movements!
+    await importOne({
+      accountKey: 'cta-p2a',
+      fitId: 'OP-WB-3',
+      amountClp: 220_000,
+      description: 'TEF',
+      rawTag: 'wb-tef',
+    });
+    await importOne({
+      accountKey: 'cta-p2a',
+      fitId: 'OP-WB-3',
+      amountClp: 220_000,
+      description: 'TEF Proveedor B',
+      rawTag: 'wb-tef-b',
+    });
+    expect(await countMovements('OP-WB-3')).toBe(2);
+
+    // 4. Legitimate CSV "Transferencia Proveedor A" vs OFX "PROVEEDOR A SPA - Transferencia Proveedor A" -> STILL merges into 1!
+    await importOne({
+      accountKey: 'cta-p2a',
+      fitId: 'OP-WB-4',
+      amountClp: 310_000,
+      description: 'Transferencia Proveedor A',
+      rawTag: 'wb-csv-prov-a',
+    });
+    await importOne({
+      accountKey: 'cta-p2a',
+      fitId: 'OP-WB-4',
+      amountClp: 310_000,
+      description: 'PROVEEDOR A SPA - Transferencia Proveedor A',
+      rawTag: 'wb-ofx-prov-a',
+    });
+    expect(await countMovements('OP-WB-4')).toBe(1);
+
+    // Pending bank outflows reflect exact distinct movements: 2 + 2 + 2 + 1 = 7
+    const pending = await listPendingBankOutflows(runtimePool, scope);
+    expect(pending).toHaveLength(7);
+  });
+
+  it('Round 3 P2-B: enforces 1-to-1 default -> named-account claim across default -> alpha -> alpha -> beta in both statement import and batch reconciliation paths (FORCE RLS)', async () => {
+    const now = new Date();
+    const postedAt = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000);
+
+    // (a) Statement import path (`ingestBankStatementAndReconcile`): real FITID + synthetic FITID
+    {
+      const scope = await seedEntity('DefaultClaim Stmt SpA', '77428822-3');
+      const otherScope = await seedEntity('DefaultClaim Stmt Other SpA', '77428823-1');
+
+      const realRawHash = crypto.createHash('sha256').update('p2b-stmt-real-900').digest('hex');
+      const synthRawHash = crypto.createHash('sha256').update('p2b-stmt-synth-row').digest('hex');
+      const synthFitId = 'csv-0123456789abcdef';
+
+      const buildTxs = (accountKey: string | null) => [
+        {
+          id: 'OP-CLAIM-REAL',
+          fitId: 'OP-CLAIM-REAL',
+          direction: 'outflow' as const,
+          amountClp: 410_000,
+          postedAt,
+          ...(accountKey ? { accountKey } : {}),
+          description: 'Transferencia Proveedor Claim Real',
+          rawHash: realRawHash,
+        },
+        {
+          id: synthFitId,
+          fitId: synthFitId,
+          direction: 'outflow' as const,
+          amountClp: 125_000,
+          postedAt,
+          ...(accountKey ? { accountKey } : {}),
+          description: 'Transferencia Proveedor Claim Synth',
+          rawHash: synthRawHash,
+        },
+      ];
+
+      const queryCounts = async () =>
+        withTenantTx(
+          runtimePool,
+          scope,
+          async (client) => {
+            const real = await client.query<{ id: string; account_key: string }>(
+              `SELECT id, account_key FROM bank_statement_movements WHERE fit_id = 'OP-CLAIM-REAL' ORDER BY recorded_at ASC, id ASC`,
+            );
+            const synth = await client.query<{ id: string; account_key: string }>(
+              `SELECT id, account_key FROM bank_statement_movements WHERE fit_id = $1 ORDER BY recorded_at ASC, id ASC`,
+              [synthFitId],
+            );
+            const claims = await client.query<{
+              movement_id: string;
+              claimed_account_key: string;
+            }>(
+              `SELECT movement_id, claimed_account_key FROM bank_movement_account_claims ORDER BY recorded_at ASC, movement_id ASC`,
+            );
+            return { real: real.rows, synth: synth.rows, claims: claims.rows };
+          },
+          { readOnly: true },
+        );
+
+      // Step 1: `default` (accountKey omitted) -> 1 real movement + 1 synth movement, 0 claims
+      await ingestBankStatementAndReconcile(runtimePool, scope, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+        recordedBy: 'cfo@p2b.test',
+        transactions: buildTxs(null),
+      });
+      const afterDefault = await queryCounts();
+      expect(afterDefault.real).toHaveLength(1);
+      expect(afterDefault.real[0]!.account_key).toBe('default');
+      expect(afterDefault.synth).toHaveLength(1);
+      expect(afterDefault.synth[0]!.account_key).toBe('default');
+      expect(afterDefault.claims).toHaveLength(0);
+
+      // Step 2: `alpha` -> reuses default rows (still 1 each) and records 1-to-1 claim by `alpha`
+      await ingestBankStatementAndReconcile(runtimePool, scope, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        accountKey: 'alpha',
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+        recordedBy: 'cfo@p2b.test',
+        transactions: buildTxs('alpha'),
+      });
+      const afterAlpha1 = await queryCounts();
+      expect(afterAlpha1.real).toHaveLength(1);
+      expect(afterAlpha1.synth).toHaveLength(1);
+      expect(afterAlpha1.claims).toHaveLength(2);
+      expect(afterAlpha1.claims.every((c) => c.claimed_account_key === 'alpha')).toBe(true);
+
+      // Step 3: `alpha` re-import -> strictly idempotent (still 1 each)
+      await ingestBankStatementAndReconcile(runtimePool, scope, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        accountKey: 'alpha',
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+        recordedBy: 'cfo@p2b.test',
+        transactions: buildTxs('alpha'),
+      });
+      const afterAlpha2 = await queryCounts();
+      expect(afterAlpha2.real).toHaveLength(1);
+      expect(afterAlpha2.synth).toHaveLength(1);
+      expect(afterAlpha2.claims).toHaveLength(2);
+
+      // Step 4: `beta` -> sees default rows are claimed by `alpha`, skips fallback, inserts row 2 under `beta`!
+      await ingestBankStatementAndReconcile(runtimePool, scope, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        accountKey: 'beta',
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+        recordedBy: 'cfo@p2b.test',
+        transactions: buildTxs('beta'),
+      });
+      const afterBeta1 = await queryCounts();
+      expect(afterBeta1.real.map((r) => r.account_key)).toEqual(['default', 'beta']);
+      expect(afterBeta1.synth.map((r) => r.account_key)).toEqual(['default', 'beta']);
+      expect(afterBeta1.claims).toHaveLength(2);
+      expect(afterBeta1.claims.every((c) => c.claimed_account_key === 'alpha')).toBe(true);
+
+      // Step 5: `beta` re-import -> stays at 2 each (idempotent)
+      await ingestBankStatementAndReconcile(runtimePool, scope, {
+        status: 'complete',
+        effectiveAt: now,
+        validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        accountKey: 'beta',
+        payloadSha256: crypto.randomBytes(32).toString('hex'),
+        recordedBy: 'cfo@p2b.test',
+        transactions: buildTxs('beta'),
+      });
+      const afterBeta2 = await queryCounts();
+      expect(afterBeta2.real).toHaveLength(2);
+      expect(afterBeta2.synth).toHaveLength(2);
+
+      // Pending outflows reflect all 4 distinct payments (2 real + 2 synth)
+      const pending = await listPendingBankOutflows(runtimePool, scope);
+      expect(pending).toHaveLength(4);
+
+      // Cross-tenant isolation under FORCE RLS: other entity sees 0 claims
+      const otherClaims = await withTenantTx(
+        runtimePool,
+        otherScope,
+        async (client) => {
+          const r = await client.query<{ c: string }>(
+            `SELECT count(*)::text AS c FROM bank_movement_account_claims`,
+          );
+          return Number(r.rows[0]!.c);
+        },
+        { readOnly: true },
+      );
+      expect(otherClaims).toBe(0);
+
+      // RLS WITH CHECK rejects claiming a non-`default` (`beta`) movement directly
+      const betaMovId = afterBeta1.real.find((r) => r.account_key === 'beta')!.id;
+      const snapId = await withTenantTx(
+        runtimePool,
+        scope,
+        async (client) => {
+          const r = await client.query<{ id: string }>(
+            `SELECT id FROM source_snapshots ORDER BY recorded_at DESC LIMIT 1`,
+          );
+          return r.rows[0]!.id;
+        },
+        { readOnly: true },
+      );
+      await expect(
+        withTenantTx(runtimePool, scope, async (client) => {
+          await client.query(
+            `INSERT INTO bank_movement_account_claims
+              (tenant_id, legal_entity_id, movement_id, claimed_account_key, source_snapshot_id)
+             VALUES ($1, $2, $3, 'gamma', $4)`,
+            [scope.tenantId, scope.legalEntityId, betaMovId, snapId],
+          );
+        }),
+      ).rejects.toMatchObject({ code: '42501' });
+    }
+
+    // (b) Batch reconciliation import path (`importStatementForBatchReconciliation`)
+    {
+      const scope = await seedEntity('DefaultClaim Batch SpA', '77428824-K');
+      const batchRawHash = crypto.createHash('sha256').update('p2b-batch-real-900').digest('hex');
+
+      const importBatchForAccount = async (accountKey: string) =>
+        importStatementForBatchReconciliation(runtimePool, scope, {
+          accountKey,
+          currency: 'CLP',
+          windowStart: new Date(now.getTime() - 30 * 86_400_000),
+          windowEnd: now,
+          status: 'complete',
+          effectiveAt: now,
+          validUntil: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+          payloadSha256: crypto.randomBytes(32).toString('hex'),
+          recordedBy: 'cfo@p2b-batch.test',
+          transactions: [
+            {
+              id: 'OP-BATCH-CLAIM',
+              fitId: 'OP-BATCH-CLAIM',
+              direction: 'outflow',
+              amountClp: 530_000,
+              postedAt,
+              description: 'Transferencia Batch Claim Proveedor',
+              rawHash: batchRawHash,
+            },
+          ],
+        });
+
+      const queryBatchMovs = async () =>
+        withTenantTx(
+          runtimePool,
+          scope,
+          async (client) => {
+            const m = await client.query<{ account_key: string }>(
+              `SELECT account_key FROM bank_statement_movements WHERE fit_id = 'OP-BATCH-CLAIM' ORDER BY recorded_at ASC, id ASC`,
+            );
+            const c = await client.query<{ claimed_account_key: string }>(
+              `SELECT claimed_account_key FROM bank_movement_account_claims ORDER BY recorded_at ASC`,
+            );
+            return {
+              accounts: m.rows.map((r) => r.account_key),
+              claims: c.rows.map((r) => r.claimed_account_key),
+            };
+          },
+          { readOnly: true },
+        );
+
+      // Step 1: `default` -> inserts row 1 (total = 1)
+      const r1 = await importBatchForAccount('default');
+      expect(r1.insertedMovements).toBe(1);
+      expect(r1.deduplicatedMovements).toBe(0);
+      expect(await queryBatchMovs()).toEqual({ accounts: ['default'], claims: [] });
+
+      // Step 2: `alpha` -> reuses row 1 (total = 1) and records claim by `alpha`
+      const r2 = await importBatchForAccount('alpha');
+      expect(r2.insertedMovements).toBe(0);
+      expect(r2.deduplicatedMovements).toBe(1);
+      expect(await queryBatchMovs()).toEqual({ accounts: ['default'], claims: ['alpha'] });
+
+      // Step 3: `alpha` re-import -> strictly idempotent (total = 1)
+      const r3 = await importBatchForAccount('alpha');
+      expect(r3.insertedMovements).toBe(0);
+      expect(r3.deduplicatedMovements).toBe(1);
+      expect(await queryBatchMovs()).toEqual({ accounts: ['default'], claims: ['alpha'] });
+
+      // Step 4: `beta` -> sees row 1 is claimed by `alpha`, skips default fallback, inserts row 2 under `beta` (total = 2)!
+      const r4 = await importBatchForAccount('beta');
+      expect(r4.insertedMovements).toBe(1);
+      expect(r4.deduplicatedMovements).toBe(0);
+      expect(await queryBatchMovs()).toEqual({
+        accounts: ['default', 'beta'],
+        claims: ['alpha'],
+      });
+
+      // Step 5: `beta` re-import -> stays at 2 (idempotent)
+      const r5 = await importBatchForAccount('beta');
+      expect(r5.insertedMovements).toBe(0);
+      expect(r5.deduplicatedMovements).toBe(1);
+      expect(await queryBatchMovs()).toEqual({
+        accounts: ['default', 'beta'],
+        claims: ['alpha'],
+      });
+    }
   });
 });

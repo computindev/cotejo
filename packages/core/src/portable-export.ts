@@ -80,6 +80,7 @@ export interface PortableScopeManifestEntry {
   readonly category: string;
   readonly includedInPortableExport: boolean;
   readonly tablesOrArtifacts: readonly string[];
+  readonly excludedTablesInCurrentMinor?: readonly string[];
   readonly destinationBehaviorEs: string;
 }
 
@@ -150,8 +151,9 @@ export const PORTABLE_EXPORT_SCOPE_MANIFEST: readonly PortableScopeManifestEntry
       'reconciliation_allocations',
       'reconciliation_runs',
     ],
+    excludedTablesInCurrentMinor: ['bank_movement_account_claims'],
     destinationBehaviorEs:
-      'Se restauran movimientos por cuenta/moneda (con RUTs, folios y reversiones), revisiones y descartes humanos de pagos bancarios, asignaciones inmutables, bloqueos por ambiguedad, devoluciones/rechazos y corridas de conciliacion (payment_instructions_emitted=0) en orden topologico.',
+      'Se restauran movimientos por cuenta/moneda (con RUTs, folios y reversiones), revisiones y descartes humanos de pagos bancarios, asignaciones inmutables, bloqueos por ambiguedad, devoluciones/rechazos y corridas de conciliacion (payment_instructions_emitted=0) en orden topologico. Exclusion conocida v1.2 (planificada para v1.3): `bank_movement_account_claims` (reclamos 1-a-1 `default` -> cuenta nombrada) no se serializa en el formato v1.2 para preservar compatibilidad de esquema; los reclamos se reconstruyen automaticamente al re-importar cartolas nombradas en destino.',
   },
   {
     category: 'vault_credentials_and_secrets',

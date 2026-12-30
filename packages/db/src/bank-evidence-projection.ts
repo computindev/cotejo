@@ -213,6 +213,39 @@ function normalizeDescriptionComparable(raw: string | null | undefined): string 
     .trim();
 }
 
+const MIN_CONTAINED_DESCRIPTION_TOKENS = 2;
+const MIN_CONTAINED_DESCRIPTION_LENGTH = 6;
+
+/**
+ * Compares two normalized descriptions (lowercase ASCII `[a-z0-9]+` tokens separated by single
+ * spaces) using whole-word boundaries on strict containment, and enforces a minimum specificity
+ * floor (`>= 2` tokens and `>= 6` chars) when neither `counterpartyRut` nor `referenceFolio`
+ * corroborates the match, so:
+ * - `"Proveedor A"` vs `"Proveedor AB"` and `"factura 80"` vs `"factura 801"` NEVER match
+ *   (even when RUT matches),
+ * - bare 1-word generic prefixes like `"TEF"` vs `"TEF Proveedor B"` do NOT match when RUT and
+ *   folio are absent, while
+ * - legitimate 1-word CSV memos with matching RUT (e.g. `"Arriendo"` vs
+ *   `"INMOBILIARIA SPA - Arriendo 76123456-0"`) and multi-word CSV -> OFX pairs
+ *   (`"Transferencia Proveedor A"` vs `"PROVEEDOR A SPA - Transferencia Proveedor A"`) STILL merge.
+ */
+function isWordBoundaryDescriptionCompatible(
+  aDesc: string,
+  bDesc: string,
+  requireSpecificityFloor: boolean,
+): boolean {
+  if (!aDesc || !bDesc || aDesc === bDesc) return true;
+  const [shorter, longer] = aDesc.length <= bDesc.length ? [aDesc, bDesc] : [bDesc, aDesc];
+  if (
+    requireSpecificityFloor &&
+    (shorter.length < MIN_CONTAINED_DESCRIPTION_LENGTH ||
+      shorter.split(' ').length < MIN_CONTAINED_DESCRIPTION_TOKENS)
+  ) {
+    return false;
+  }
+  return ` ${longer} `.includes(` ${shorter} `);
+}
+
 /**
  * Returns true when two movements that already share `(accountKey, fitId, direction, postedDay, amountClp)`
  * demonstrably represent DIFFERENT real-world transfers (e.g. two same-day same-amount transfers
@@ -220,7 +253,8 @@ function normalizeDescriptionComparable(raw: string | null | undefined): string 
  *
  * Cross-format re-imports (e.g. CSV description vs OFX `NAME - MEMO`) are treated as the SAME
  * movement when both `(counterpartyRut, referenceFolio)` agree OR when one normalized description
- * contains the other (without conflicting RUT/folio).
+ * contains the other on whole-word boundaries with sufficient specificity (without conflicting
+ * RUT/folio).
  */
 export function movementContentDisagrees(
   a: MovementContentComparable,
@@ -249,17 +283,23 @@ export function movementContentDisagrees(
     return false;
   }
 
+  const rutAgrees = Boolean(aRut && bRut && aRut === bRut);
+  const folioAgrees = Boolean(aFolio && bFolio && aFolio === bFolio);
+
   // When both counterparty RUT and reference folio explicitly agree (on an already-matching
   // `(fitId, direction, postedDay, amountClp)`), wording differences between CSV and OFX
   // (`NAME - MEMO`) MUST NOT split one real payment into two.
-  if (aRut && bRut && aRut === bRut && aFolio && bFolio && aFolio === bFolio) {
+  if (rutAgrees && folioAgrees) {
     return false;
   }
 
   const aDesc = normalizeDescriptionComparable(a.description);
   const bDesc = normalizeDescriptionComparable(b.description);
-  const descCompatible =
-    !aDesc || !bDesc || aDesc === bDesc || aDesc.includes(bDesc) || bDesc.includes(aDesc);
+  const descCompatible = isWordBoundaryDescriptionCompatible(
+    aDesc,
+    bDesc,
+    !rutAgrees && !folioAgrees,
+  );
   if (!descCompatible) return true;
 
   if (aHash && bHash && aHash !== bHash) {
@@ -461,23 +501,90 @@ export async function resolveOrInsertBankMovementInTx(
     return { id, inserted: false, dedupKey };
   };
 
+  /**
+   * Records an immutable 1-to-1 claim binding a `'default'`-account movement row to `accountKey`.
+   * Returns true iff `accountKey` owns the claim (either freshly inserted or already recorded).
+   */
+  const recordDefaultAccountClaim = async (movementId: string): Promise<boolean> => {
+    if (accountKey === 'default') return true;
+    const claimIns = await client.query<{ claimed_account_key: string }>(
+      `INSERT INTO bank_movement_account_claims
+        (tenant_id, legal_entity_id, movement_id, claimed_account_key, source_snapshot_id, recorded_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (tenant_id, legal_entity_id, movement_id) DO NOTHING
+       RETURNING claimed_account_key`,
+      [scope.tenantId, scope.legalEntityId, movementId, accountKey, input.snapshotId, now],
+    );
+    if (claimIns.rows[0]) {
+      return claimIns.rows[0].claimed_account_key === accountKey;
+    }
+    const existingClaim = await client.query<{ claimed_account_key: string }>(
+      `SELECT claimed_account_key
+         FROM bank_movement_account_claims
+        WHERE movement_id = $1
+        LIMIT 1`,
+      [movementId],
+    );
+    return existingClaim.rows[0]?.claimed_account_key === accountKey;
+  };
+
   if (synthetic) {
     const dedupKey = occurrenceDedupKey(rawHash!, occIdx!);
+    const existingSameAcctSynth = await client.query<{ id: string }>(
+      `SELECT id FROM bank_statement_movements
+        WHERE account_key = $1 AND currency = $2 AND dedup_key = $3
+        ORDER BY recorded_at ASC, id ASC`,
+      [accountKey, currency, dedupKey],
+    );
+    const sameAcctHit = existingSameAcctSynth.rows.find((r) => !usedIds?.has(r.id));
+    if (sameAcctHit) {
+      usedIds?.add(sameAcctHit.id);
+      return { id: sameAcctHit.id, inserted: false, dedupKey };
+    }
+
     if (input.allowCrossAccountDefaultMatch && isClpCurrency(currency)) {
-      const existingCross = await client.query<{ id: string }>(
-        accountKey === 'default'
-          ? `SELECT id FROM bank_statement_movements
-              WHERE currency = 'CLP' AND dedup_key = $1
-              ORDER BY recorded_at ASC, id ASC`
-          : `SELECT id FROM bank_statement_movements
-              WHERE account_key = 'default' AND currency = 'CLP' AND dedup_key = $1
-              ORDER BY recorded_at ASC, id ASC`,
-        [dedupKey],
-      );
-      const hit = existingCross.rows.find((r) => !usedIds?.has(r.id));
-      if (hit) {
-        usedIds?.add(hit.id);
-        return { id: hit.id, inserted: false, dedupKey };
+      if (accountKey === 'default') {
+        const existingCross = await client.query<{ id: string }>(
+          `SELECT id FROM bank_statement_movements
+            WHERE currency = 'CLP' AND dedup_key = $1
+            ORDER BY recorded_at ASC, id ASC`,
+          [dedupKey],
+        );
+        const hit = existingCross.rows.find((r) => !usedIds?.has(r.id));
+        if (hit) {
+          usedIds?.add(hit.id);
+          return { id: hit.id, inserted: false, dedupKey };
+        }
+      } else {
+        const existingCross = await client.query<{
+          id: string;
+          claimed_account_key: string | null;
+        }>(
+          `SELECT m.id, c.claimed_account_key
+             FROM bank_statement_movements m
+             LEFT JOIN bank_movement_account_claims c
+               ON c.tenant_id = m.tenant_id
+              AND c.legal_entity_id = m.legal_entity_id
+              AND c.movement_id = m.id
+            WHERE m.account_key = 'default'
+              AND m.currency = 'CLP'
+              AND m.dedup_key = $1
+              AND (c.claimed_account_key IS NULL OR c.claimed_account_key = $2)
+            ORDER BY CASE WHEN c.claimed_account_key = $2 THEN 0 ELSE 1 END,
+                     m.recorded_at ASC,
+                     m.id ASC`,
+          [dedupKey, accountKey],
+        );
+        for (const candidate of existingCross.rows) {
+          if (usedIds?.has(candidate.id)) continue;
+          const claimed =
+            candidate.claimed_account_key === accountKey ||
+            (await recordDefaultAccountClaim(candidate.id));
+          if (claimed) {
+            usedIds?.add(candidate.id);
+            return { id: candidate.id, inserted: false, dedupKey };
+          }
+        }
       }
     }
     return insertWithKey(dedupKey);
@@ -497,6 +604,7 @@ export async function resolveOrInsertBankMovementInTx(
     counterparty_rut: string | null;
     description: string;
     reference_folio: string | null;
+    claimed_account_key?: string | null;
   };
   const sameContent = (r: ExistingMovRow): boolean =>
     r.direction === input.direction &&
@@ -519,8 +627,13 @@ export async function resolveOrInsertBankMovementInTx(
       },
     );
 
-  const findUnusedMatch = (rows: readonly ExistingMovRow[]): ExistingMovRow | undefined => {
-    const candidates = rows.filter((r) => !usedIds?.has(r.id) && sameContent(r));
+  const findUnusedMatch = (
+    rows: readonly ExistingMovRow[],
+    skipIds?: ReadonlySet<string>,
+  ): ExistingMovRow | undefined => {
+    const candidates = rows.filter(
+      (r) => !usedIds?.has(r.id) && !skipIds?.has(r.id) && sameContent(r),
+    );
     if (candidates.length === 0) return undefined;
     if (rawHash) {
       const exactHashOcc = candidates.find(
@@ -553,26 +666,62 @@ export async function resolveOrInsertBankMovementInTx(
   }
 
   if (fitId && input.allowCrossAccountDefaultMatch && isClpCurrency(currency)) {
-    const existingCross = (
-      await client.query<ExistingMovRow>(
-        accountKey === 'default'
-          ? `SELECT id, dedup_key, direction, amount_clp, posted_at, raw_hash,
-                    occurrence_index, counterparty_rut, description, reference_folio
-               FROM bank_statement_movements
-              WHERE currency = 'CLP' AND fit_id = $1
-              ORDER BY recorded_at ASC, id ASC`
-          : `SELECT id, dedup_key, direction, amount_clp, posted_at, raw_hash,
-                    occurrence_index, counterparty_rut, description, reference_folio
-               FROM bank_statement_movements
-              WHERE account_key = 'default' AND currency = 'CLP' AND fit_id = $1
-              ORDER BY recorded_at ASC, id ASC`,
-        [fitId],
-      )
-    ).rows;
-    const matchedCross = findUnusedMatch(existingCross);
-    if (matchedCross) {
-      usedIds?.add(matchedCross.id);
-      return { id: matchedCross.id, inserted: false, dedupKey: matchedCross.dedup_key };
+    if (accountKey === 'default') {
+      const existingCross = (
+        await client.query<ExistingMovRow>(
+          `SELECT id, dedup_key, direction, amount_clp, posted_at, raw_hash,
+                  occurrence_index, counterparty_rut, description, reference_folio
+             FROM bank_statement_movements
+            WHERE currency = 'CLP' AND fit_id = $1
+            ORDER BY recorded_at ASC, id ASC`,
+          [fitId],
+        )
+      ).rows;
+      const matchedCross = findUnusedMatch(existingCross);
+      if (matchedCross) {
+        usedIds?.add(matchedCross.id);
+        return { id: matchedCross.id, inserted: false, dedupKey: matchedCross.dedup_key };
+      }
+    } else {
+      const existingCross = (
+        await client.query<ExistingMovRow>(
+          `SELECT m.id, m.dedup_key, m.direction, m.amount_clp, m.posted_at, m.raw_hash,
+                  m.occurrence_index, m.counterparty_rut, m.description, m.reference_folio,
+                  c.claimed_account_key
+             FROM bank_statement_movements m
+             LEFT JOIN bank_movement_account_claims c
+               ON c.tenant_id = m.tenant_id
+              AND c.legal_entity_id = m.legal_entity_id
+              AND c.movement_id = m.id
+            WHERE m.account_key = 'default'
+              AND m.currency = 'CLP'
+              AND m.fit_id = $1
+              AND (c.claimed_account_key IS NULL OR c.claimed_account_key = $2)
+            ORDER BY CASE WHEN c.claimed_account_key = $2 THEN 0 ELSE 1 END,
+                     m.recorded_at ASC,
+                     m.id ASC`,
+          [fitId, accountKey],
+        )
+      ).rows;
+
+      const claimedBySelf = existingCross.filter((r) => r.claimed_account_key === accountKey);
+      const matchedClaimed = findUnusedMatch(claimedBySelf);
+      if (matchedClaimed) {
+        usedIds?.add(matchedClaimed.id);
+        return { id: matchedClaimed.id, inserted: false, dedupKey: matchedClaimed.dedup_key };
+      }
+
+      const unclaimed = existingCross.filter((r) => !r.claimed_account_key);
+      const rejectedClaimIds = new Set<string>();
+      for (;;) {
+        const candidate = findUnusedMatch(unclaimed, rejectedClaimIds);
+        if (!candidate) break;
+        if (await recordDefaultAccountClaim(candidate.id)) {
+          usedIds?.add(candidate.id);
+          return { id: candidate.id, inserted: false, dedupKey: candidate.dedup_key };
+        }
+        rejectedClaimIds.add(candidate.id);
+      }
     }
   }
 

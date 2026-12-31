@@ -149,6 +149,13 @@ const LEDGER_TABLES = {
     'public.entity_sync_heartbeats',
     'public.external_notice_dispatches',
   ],
+  '20261229120000_reconciliation_unification_and_rcv_reading.sql': [
+    'public.bank_payment_reviews',
+    'public.bank_payment_dismissals',
+  ],
+  '20261230150000_bank_movement_account_claims.sql': [
+    'public.bank_movement_account_claims',
+  ],
 };
 
 const TENANT_CHECK =

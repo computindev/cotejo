@@ -54,6 +54,13 @@ const MIGRATION_TABLES = {
     'entity_sync_heartbeats',
     'external_notice_dispatches',
   ],
+  '20261229120000_reconciliation_unification_and_rcv_reading.sql': [
+    'bank_payment_reviews',
+    'bank_payment_dismissals',
+  ],
+  '20261230150000_bank_movement_account_claims.sql': [
+    'bank_movement_account_claims',
+  ],
 } as const;
 type Migration = keyof typeof MIGRATION_TABLES;
 const ALL_LEDGER_TABLES = Object.values(MIGRATION_TABLES).flat();

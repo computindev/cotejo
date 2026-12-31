@@ -25,6 +25,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -162,6 +163,12 @@ async function waitForHealth(origin, timeoutMs = 15_000) {
 
 function spawnIsolatedServer({ port, dbName, authSecret, draftSecret }) {
   const origin = `http://127.0.0.1:${port}`;
+  const egressLogFile = path.join(os.tmpdir(), `cotejo-egress-portability-${dbName}-${port}.log`);
+  try {
+    fs.unlinkSync(egressLogFile);
+  } catch {
+    // ignore if absent
+  }
   const env = {
     PATH: process.env.PATH,
     HOME: process.env.HOME,
@@ -174,7 +181,7 @@ function spawnIsolatedServer({ port, dbName, authSecret, draftSecret }) {
     DRAFT_SIGNING_SECRET: draftSecret,
     DATABASE_URL: `postgres://app_runtime:app_runtime_dev_only@${PG_HOST}:${PG_PORT}/${dbName}`,
     DATABASE_AUTH_URL: `postgres://auth_runtime:auth_runtime_dev_only@${PG_HOST}:${PG_PORT}/${dbName}`,
-    COTEJO_EGRESS_GUARD_ENABLED: '1',
+    COTEJO_EGRESS_LOG_FILE: egressLogFile,
   };
   const proc = spawn(process.execPath, ['--import', EGRESS_PRELOAD, SERVER_ENTRY], {
     cwd: REPO_ROOT,
@@ -182,17 +189,29 @@ function spawnIsolatedServer({ port, dbName, authSecret, draftSecret }) {
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderrBuf = '';
-  let egressAttempts = 0;
+  let stderrEgressAttempts = 0;
   proc.stderr.on('data', (chunk) => {
     const s = chunk.toString('utf8');
     stderrBuf += s;
-    if (s.includes('EGRESS_BLOCKED')) egressAttempts += 1;
+    if (s.includes('EGRESS_BLOCKED')) stderrEgressAttempts += 1;
   });
+  const countLogAttempts = () => {
+    if (!fs.existsSync(egressLogFile)) return 0;
+    const raw = fs.readFileSync(egressLogFile, 'utf8').trim();
+    return raw ? raw.split('\n').filter(Boolean).length : 0;
+  };
   return {
     origin,
     proc,
-    getEgressAttempts: () => egressAttempts,
+    getEgressAttempts: () => Math.max(stderrEgressAttempts, countLogAttempts()),
     getStderr: () => stderrBuf,
+    cleanupLog: () => {
+      try {
+        fs.unlinkSync(egressLogFile);
+      } catch {
+        // best-effort cleanup
+      }
+    },
     stop: async () => {
       if (!proc.killed) {
         proc.kill('SIGTERM');
@@ -648,8 +667,12 @@ try {
   const csvB = await expB.text();
   assert.ok(csvB.includes('9103'));
 
-  assert.equal(srvA.getEgressAttempts(), 0, 'Server A attempted outbound network egress!');
-  assert.equal(srvB.getEgressAttempts(), 0, 'Server B attempted outbound network egress!');
+  await srvA.stop();
+  await srvB.stop();
+  const egressAttemptsA = srvA.getEgressAttempts();
+  const egressAttemptsB = srvB.getEgressAttempts();
+  assert.equal(egressAttemptsA, 0, 'Server A attempted outbound network egress!');
+  assert.equal(egressAttemptsB, 0, 'Server B attempted outbound network egress!');
 
   console.log(
     JSON.stringify(
@@ -658,7 +681,7 @@ try {
         schemaId: bundle.schemaId,
         formatVersion: bundle.formatVersion,
         isolatedDatabases: [dbA, dbB],
-        outboundEgressAttempts: { serverA: srvA.getEgressAttempts(), serverB: srvB.getEgressAttempts() },
+        outboundEgressAttempts: { serverA: egressAttemptsA, serverB: egressAttemptsB },
         crossInstallationParity: parity,
         sessionAOnBStatus: sessionAOnB.status,
         liveMcpKeyAOnBStatus: liveKeyAOnB.status,
@@ -680,6 +703,8 @@ try {
 } finally {
   await srvA?.stop();
   await srvB?.stop();
+  srvA?.cleanupLog();
+  srvB?.cleanupLog();
   for (const dbName of [dbA, dbB]) {
     try {
       psqlExec(

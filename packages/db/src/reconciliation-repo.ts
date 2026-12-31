@@ -768,6 +768,35 @@ export async function linkCreditNoteToObligation(
           actorId: 'system:credit-note-link',
           now,
         });
+        // Also supersede any unbound active `approve_for_payment` decisions on the target
+        // obligation so a net-amount reduction from a credit note NEVER exports under a
+        // prior approval for a different amount.
+        const activeDecisions = await client.query<{ id: string }>(
+          `SELECT latest.id
+             FROM (
+               SELECT DISTINCT ON (d.id) d.id, de.status
+                 FROM decisions d
+                 JOIN decision_events de
+                   ON de.tenant_id = d.tenant_id
+                  AND de.legal_entity_id = d.legal_entity_id
+                  AND de.decision_id = d.id
+                WHERE d.tenant_id = $1
+                  AND d.legal_entity_id = $2
+                  AND d.obligation_id = $3
+                  AND d.action = 'approve_for_payment'
+                ORDER BY d.id, de.recorded_at DESC, de.id DESC
+             ) latest
+            WHERE latest.status = 'active'`,
+          [scope.tenantId, scope.legalEntityId, input.targetObligationId],
+        );
+        for (const dec of activeDecisions.rows) {
+          await client.query(
+            `INSERT INTO decision_events
+              (tenant_id, legal_entity_id, id, decision_id, status, caused_by_assessment_id, reason, recorded_at)
+             VALUES ($1, $2, $3, $4, 'superseded_by_recheck', NULL, 'CREDIT_NOTE_LINKED_AMOUNT_CHANGED', $5)`,
+            [scope.tenantId, scope.legalEntityId, crypto.randomUUID(), dec.id, now],
+          );
+        }
       }
 
       const ctx = await loadReconciliationContextInTx(client, now);

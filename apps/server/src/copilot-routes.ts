@@ -24,7 +24,12 @@ import {
   type SemaforoResponse,
 } from '@cotejo/db';
 import { createCotejoMcpServer, READ_ONLY_MCP_TOOLS } from '@cotejo/mcp';
-import { parseJsonBody, sessionHasCapability, type CotejoHono } from './http.js';
+import {
+  parseJsonBody,
+  REVIEW_PROPOSAL_ROLES,
+  sessionSatisfiesRoleAndCapability,
+  type CotejoHono,
+} from './http.js';
 
 type McpToolName = (typeof READ_ONLY_MCP_TOOLS)[number];
 
@@ -404,14 +409,20 @@ export function registerCopilotRoutes(app: CotejoHono, options: CopilotRoutesOpt
     }
 
     // The same MCP server external agents get: read tools and drafts, no binding writes.
-    // Enforce invitation capability ceiling: omit `mcp:draft` when caller lacks `review`.
+    // Enforce both role AND invitation capability ceiling: omit `mcp:draft` unless caller
+    // holds a review-proposal role (`REVIEW_PROPOSAL_ROLES`) and `review` capability.
+    const canProposeDraft = sessionSatisfiesRoleAndCapability(
+      session,
+      REVIEW_PROPOSAL_ROLES,
+      'review',
+    );
     const server = createCotejoMcpServer({
       pool,
       scope: session.scope,
       webBaseUrl,
       draftSigningSecret,
       requestedByUser: session.actorId,
-      scopes: sessionHasCapability(session, 'review') ? ['mcp:read', 'mcp:draft'] : ['mcp:read'],
+      scopes: canProposeDraft ? ['mcp:read', 'mcp:draft'] : ['mcp:read'],
     });
     const client = new Client({ name: 'cotejo-ayuda', version: '0.0.1' });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();

@@ -30,6 +30,7 @@ import {
   type PortableRejectionCode,
   type PortableSectionCounts,
 } from '@cotejo/core';
+import { evaluateBoundDecisionsStatusInTx } from './approval-binding-repo.js';
 import { withTenantTx, type TenantScope } from './client.js';
 
 export interface ExportPortableEntityOptions {
@@ -326,6 +327,57 @@ export async function exportPortableEntityBundle(
        FROM decision_events
        ORDER BY recorded_at ASC, id ASC`,
     );
+
+    // Evaluate live bound-approval status at export time so approvals whose binding,
+    // permission, or account verification already expired/drifted on the source installation
+    // are materialized as non-active in the exported decision_events (v1.2 excludes
+    // `approval_bindings`, so leaving them `active` would revive them on restore).
+    const exportedAtDate = new Date(exportedAt);
+    const boundStatusesAtExport = await evaluateBoundDecisionsStatusInTx(
+      client,
+      scope,
+      decRes.rows.filter((d) => d.action === 'approve_for_payment').map((d) => d.id),
+      exportedAtDate,
+    );
+    const latestEvtByDecision = new Map<
+      string,
+      { status: 'active' | 'superseded_by_recheck' | 'revoked'; recordedAtMs: number }
+    >();
+    for (const ev of decEvtRes.rows) {
+      latestEvtByDecision.set(ev.decision_id, {
+        status: ev.status,
+        recordedAtMs: ev.recorded_at.getTime(),
+      });
+    }
+    const materializedBoundInvalidations: Array<{
+      id: string;
+      decision_id: string;
+      status: 'superseded_by_recheck' | 'revoked';
+      caused_by_assessment_id: null;
+      reason: string;
+      recorded_at: Date;
+    }> = [];
+    for (const dec of decRes.rows) {
+      if (dec.action !== 'approve_for_payment') continue;
+      const boundStatus = boundStatusesAtExport.get(dec.id);
+      if (!boundStatus || boundStatus.valid) continue;
+      const latest = latestEvtByDecision.get(dec.id);
+      if (!latest || latest.status !== 'active') continue;
+      const effectiveMs = Math.max(exportedAtDate.getTime(), latest.recordedAtMs + 1);
+      materializedBoundInvalidations.push({
+        id: deriveRestoredUuid(
+          scope.tenantId,
+          scope.legalEntityId,
+          `portable-export-bound-invalidation:${dec.id}`,
+        ),
+        decision_id: dec.id,
+        status: boundStatus.effectiveStatus === 'revoked' ? 'revoked' : 'superseded_by_recheck',
+        caused_by_assessment_id: null,
+        reason: `PORTABLE_EXPORT_BOUND_APPROVAL_INVALIDATED:${boundStatus.reasons.join(',') || 'EXPIRED'}`,
+        recorded_at: new Date(effectiveMs),
+      });
+    }
+    const exportedDecisionEvents = [...decEvtRes.rows, ...materializedBoundInvalidations];
 
     const payeeRes = await client.query<{
       id: string;
@@ -795,7 +847,7 @@ export async function exportPortableEntityBundle(
         rationale: r.rationale,
         recordedAt: toIso(r.recorded_at),
       })),
-      decisionEvents: decEvtRes.rows.map((r) => ({
+      decisionEvents: exportedDecisionEvents.map((r) => ({
         ...tag,
         id: r.id,
         decisionId: r.decision_id,
@@ -1654,6 +1706,66 @@ export async function restorePortableEntityBundle(
               r.creditNoteDeductionClp,
               r.netAmountClp,
               r.recordedAt,
+            ],
+          );
+        }
+
+        // Fail-closed: portable export v1.2 intentionally omits `approval_bindings`,
+        // scoped permissions, and step-up sessions. Any restored `approve_for_payment`
+        // decision that is still `active` and NOT already part of an exported payment batch
+        // MUST be superseded on restore so fresh human re-approval is required at the
+        // destination (preventing expired bound approvals from ever reviving on restore).
+        const activeUnbatchedApprovals = await client.query<{
+          id: string;
+          max_recorded_at: Date;
+        }>(
+          `SELECT latest.id, latest.recorded_at AS max_recorded_at
+             FROM (
+               SELECT DISTINCT ON (d.id)
+                      d.id,
+                      d.obligation_id,
+                      de.status,
+                      de.recorded_at
+                 FROM decisions d
+                 JOIN decision_events de
+                   ON de.tenant_id = d.tenant_id
+                  AND de.legal_entity_id = d.legal_entity_id
+                  AND de.decision_id = d.id
+                WHERE d.tenant_id = $1
+                  AND d.legal_entity_id = $2
+                  AND d.action = 'approve_for_payment'
+                ORDER BY d.id, de.recorded_at DESC, de.id DESC
+             ) latest
+            WHERE latest.status = 'active'
+              AND NOT EXISTS (
+                SELECT 1
+                  FROM payment_batch_items pbi
+                 WHERE pbi.tenant_id = $1
+                   AND pbi.legal_entity_id = $2
+                   AND pbi.obligation_id = latest.obligation_id
+              )`,
+          [targetScope.tenantId, targetScope.legalEntityId],
+        );
+        for (const pending of activeUnbatchedApprovals.rows) {
+          const eventId = deriveRestoredUuid(
+            targetScope.tenantId,
+            targetScope.legalEntityId,
+            `portable-restore-reapproval-required:${pending.id}`,
+          );
+          await client.query(
+            `INSERT INTO decision_events
+              (tenant_id, legal_entity_id, id, decision_id, status, caused_by_assessment_id, reason, recorded_at)
+             VALUES (
+               $1, $2, $3, $4, 'superseded_by_recheck', NULL,
+               'PORTABLE_RESTORE_REQUIRES_FRESH_REAPPROVAL',
+               GREATEST(clock_timestamp(), $5::timestamptz + interval '1 millisecond')
+             )`,
+            [
+              targetScope.tenantId,
+              targetScope.legalEntityId,
+              eventId,
+              pending.id,
+              pending.max_recorded_at,
             ],
           );
         }

@@ -590,18 +590,26 @@ export async function loadReadinessFactsInTx(
     action: ReadinessDecisionFact['action'];
     status: ReadinessDecisionFact['status'];
     decision_recorded_at: Date;
+    decision_assessment_result: string;
+    decision_assessment_clean_valid_until: Date | null;
   }>(
     `SELECT DISTINCT ON (d.obligation_id)
         d.id,
         d.obligation_id,
         d.action,
         de.status,
-        d.recorded_at AS decision_recorded_at
+        d.recorded_at AS decision_recorded_at,
+        da.result AS decision_assessment_result,
+        da.clean_valid_until AS decision_assessment_clean_valid_until
        FROM decisions d
        JOIN decision_events de
          ON de.tenant_id = d.tenant_id
         AND de.legal_entity_id = d.legal_entity_id
         AND de.decision_id = d.id
+       JOIN assessments da
+         ON da.tenant_id = d.tenant_id
+        AND da.legal_entity_id = d.legal_entity_id
+        AND da.id = d.assessment_id
       WHERE d.tenant_id = $1
         AND d.legal_entity_id = $2
         AND d.obligation_id = ANY($3::uuid[])
@@ -1044,10 +1052,22 @@ export async function loadReadinessFactsInTx(
         ces!.latest_recorded_at.getTime() >= cession.recordedAt.getTime());
     const dec = decById.get(row.id);
     const boundStatus = dec ? boundStatusByDecId.get(dec.id) : undefined;
+    // Fail-closed: an `approve_for_payment` decision whose originally approved assessment A1
+    // is no longer `clean` or has expired (`clean_valid_until <= evaluatedAt`) MUST NEVER
+    // revive when a fresh RPETC file later produces a new clean assessment A2.
+    const approvedAssessmentExpired =
+      dec !== undefined &&
+      dec.action === 'approve_for_payment' &&
+      dec.status === 'active' &&
+      (dec.decision_assessment_result !== 'clean' ||
+        dec.decision_assessment_clean_valid_until === null ||
+        dec.decision_assessment_clean_valid_until.getTime() <= evaluatedAt.getTime());
     const effectiveDecStatus =
       dec && dec.status === 'active' && boundStatus && !boundStatus.valid
         ? boundStatus.effectiveStatus
-        : dec?.status;
+        : approvedAssessmentExpired
+          ? 'superseded_by_recheck'
+          : dec?.status;
     const batch = batchById.get(row.id);
     const rowDay = row.issued_at.toISOString().slice(0, 10);
     const unlinkedCreditNoteCount =

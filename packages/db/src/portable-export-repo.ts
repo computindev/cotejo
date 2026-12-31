@@ -1742,7 +1742,7 @@ export async function restorePortableEntityBundle(
                   FROM payment_batch_items pbi
                  WHERE pbi.tenant_id = $1
                    AND pbi.legal_entity_id = $2
-                   AND pbi.obligation_id = latest.obligation_id
+                   AND pbi.decision_id = latest.id
               )`,
           [targetScope.tenantId, targetScope.legalEntityId],
         );

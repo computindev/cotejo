@@ -17,6 +17,7 @@ import {
   restorePortableEntityBundle,
   upsertTenantMembership,
   verifyPayeeAccount,
+  withTenantTx,
   type TenantScope,
 } from '@cotejo/db';
 import { createCotejoApp } from '../src/app.js';
@@ -171,7 +172,32 @@ describe('Opus 5.6 6-Boundary Security Hardening (P1-A1, P1-A2, P1-B, B4-P2-1 on
   let cfoAUserId = '';
 
   beforeAll(async () => {
-    await assertRuntimeRole(runtimePool);
+    const role = await assertRuntimeRole(runtimePool);
+    expect(role.currentUser).toBe('app_runtime');
+    expect(role.sessionUser).toBe('app_runtime');
+    const roleFlags = await adminPool.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
+      `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'app_runtime'`,
+    );
+    expect(roleFlags.rows[0]).toEqual({ rolsuper: false, rolbypassrls: false });
+
+    // Mandatory PG17 + FORCE ROW LEVEL SECURITY + tenant/entity GUC verification (AGENTS.md)
+    const verRes = await adminPool.query<{ server_version_num: string }>(
+      `SHOW server_version_num`,
+    );
+    expect(Number(verRes.rows[0]!.server_version_num)).toBeGreaterThanOrEqual(170000);
+
+    const rlsRes = await adminPool.query<{ relname: string; relrowsecurity: boolean; relforcerowsecurity: boolean }>(
+      `SELECT relname, relrowsecurity, relforcerowsecurity
+         FROM pg_class
+        WHERE relnamespace = 'public'::regnamespace
+          AND relname = ANY($1::text[])`,
+      [['decisions', 'decision_events', 'payment_batch_items', 'approval_bindings', 'assessments']],
+    );
+    expect(rlsRes.rows).toHaveLength(5);
+    for (const row of rlsRes.rows) {
+      expect(row.relrowsecurity).toBe(true);
+      expect(row.relforcerowsecurity).toBe(true);
+    }
 
     for (const [tId, eId, name, rut] of [
       [tenantA, entityA, 'Opus 6B Source SpA', companyRutA],
@@ -187,6 +213,14 @@ describe('Opus 5.6 6-Boundary Security Hardening (P1-A1, P1-A2, P1-B, B4-P2-1 on
         [tId, eId, crypto.randomUUID(), rut],
       );
     }
+
+    // Verify effective tenant/entity GUCs & zero cross-tenant visibility under app_runtime
+    await withTenantTx(runtimePool, scopeA, async (client) => {
+      const gucs = await client.query<{ tid: string; eid: string }>(
+        `SELECT current_setting('app.tenant_id', true) AS tid, current_setting('app.legal_entity_id', true) AS eid`,
+      );
+      expect(gucs.rows[0]).toEqual({ tid: tenantA, eid: entityA });
+    });
 
     // Create CFO and direct-membership Viewer on Entity A, and CFO on Entity B (restore target)
     cfoA = new CookieJarClient(app);
@@ -375,13 +409,14 @@ describe('Opus 5.6 6-Boundary Security Hardening (P1-A1, P1-A2, P1-B, B4-P2-1 on
     ]);
   });
 
-  it('B4-P2-1: /api/copilot/ask withholds mcp:draft from direct-membership viewer (zero draft link)', async () => {
+  it('B4-P2-1: /api/copilot/ask withholds mcp:draft from direct-membership viewer while allowing CFO positive control', async () => {
     const semRes = await viewerA.getJson('/api/semaforo');
     expect(semRes.status).toBe(200);
     const items = (semRes.json.items ?? []) as Array<{ obligationId: string; folio: string }>;
     const target = items.find((i) => i.folio === '71002200');
     expect(target).toBeDefined();
 
+    // Negative: direct-membership viewer gets zero draft URL
     const askRes = await viewerA.postJson('/api/copilot/ask', {
       question: `Prepara un borrador para aprobar la factura ${target!.folio}`,
       obligationId: target!.obligationId,
@@ -389,6 +424,14 @@ describe('Opus 5.6 6-Boundary Security Hardening (P1-A1, P1-A2, P1-B, B4-P2-1 on
     expect(askRes.status).toBe(200);
     expect(askRes.json.draftUrl ?? null).toBeNull();
     expect(JSON.stringify(askRes.json)).not.toContain('#draft=');
+
+    // Positive control: CFO on the exact same obligation DOES receive a signed draft URL
+    const cfoAsk = await cfoA.postJson('/api/copilot/ask', {
+      question: `Prepara un borrador para aprobar la factura ${target!.folio}`,
+      obligationId: target!.obligationId,
+    });
+    expect(cfoAsk.status).toBe(200);
+    expect(JSON.stringify(cfoAsk.json)).toContain('#draft=');
   });
 
   it('P1-B: portable export + restore NEVER revives an expired bound approval or unexported active approval', async () => {
@@ -484,17 +527,85 @@ describe('Opus 5.6 6-Boundary Security Hardening (P1-A1, P1-A2, P1-B, B4-P2-1 on
     });
     expect(confirmed.decisionId).toBeTruthy();
 
-    // Let scoped permission expire on Source Installation A
+    // Also create TWO still-valid approvals at export time to exercise restore-side supersession:
+    // (a) an unbatched still-valid approval (folio 71003301)
+    // (b) a previously batched invoice (folio 71003302, decision D1) that later received a newer
+    //     still-valid unbatched re-approval (decision D2) — MUST NOT be exempted by D1's batch item!
+    const invUnbatched = await ingestObligation(runtimePool, scopeA, {
+      issuerRut: supplierRut,
+      issuerName: 'Proveedor Portabilidad P1B SpA',
+      folio: '71003301',
+      documentType: 'dte_33',
+      amountClp: 550_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: `rcv-port-unbatched-${seed}`,
+    });
+    const asmUnbatched = await evaluateAndPersistCession(runtimePool, scopeA, invUnbatched.obligationId);
+    expect(asmUnbatched.assessment.result).toBe('clean');
+    const approveUnbatched = await cfoA.postJson('/api/decisions', {
+      obligationId: invUnbatched.obligationId,
+      expectedAssessmentId: asmUnbatched.id,
+      action: 'approve_for_payment',
+      idempotencyKey: `dec-unbatched-live-${seed}`,
+      rationale: 'Aprobacion vigente no exportada antes de backup',
+    });
+    expect(approveUnbatched.status).toBe(201);
+
+    const invReapproved = await ingestObligation(runtimePool, scopeA, {
+      issuerRut: supplierRut,
+      issuerName: 'Proveedor Portabilidad P1B SpA',
+      folio: '71003302',
+      documentType: 'dte_33',
+      amountClp: 650_000,
+      issuedAt,
+      effectiveAt: issuedAt,
+      source: 'sii_rcv_csv',
+      rawHash: `rcv-port-reapproved-${seed}`,
+    });
+    const asmReapproved = await evaluateAndPersistCession(runtimePool, scopeA, invReapproved.obligationId);
+    expect(asmReapproved.assessment.result).toBe('clean');
+    // D1 approved + exported in batch
+    const approveD1 = await cfoA.postJson('/api/decisions', {
+      obligationId: invReapproved.obligationId,
+      expectedAssessmentId: asmReapproved.id,
+      action: 'approve_for_payment',
+      idempotencyKey: `dec-d1-batched-${seed}`,
+      rationale: 'Aprobacion D1 exportada en lote',
+    });
+    expect(approveD1.status).toBe(201);
+    const expD1 = await cfoA.postJson('/api/export/payment-batch', {
+      obligationIds: [invReapproved.obligationId],
+      bankFormat: 'bci_csv',
+      idempotencyKey: `batch-d1-${seed}`,
+    });
+    expect(expD1.status).toBe(200);
+    // D2 newer still-valid re-approval on the same obligation (NOT in any batch)
+    const approveD2 = await cfoA.postJson('/api/decisions', {
+      obligationId: invReapproved.obligationId,
+      expectedAssessmentId: asmReapproved.id,
+      action: 'approve_for_payment',
+      idempotencyKey: `dec-d2-unbatched-${seed}`,
+      rationale: 'Reaprobacion D2 vigente no exportada tras lote D1',
+    });
+    expect(approveD2.status).toBe(201);
+    const d2Id = String(approveD2.json.id);
+
+    // Let scoped permission expire on Source Installation A (affects 71003300 only; 71003301 & D2 stay valid at export)
     await new Promise((r) => setTimeout(r, 1_400));
 
     // Export portable bundle v1.2 from Installation A
     const exported = await exportPortableEntityBundle(runtimePool, scopeA);
 
-    // Export MUST have materialized the bound approval's expiry in decisionEvents
+    // 1. Export MUST have materialized the expired bound approval's invalidation in decisionEvents (71003300)
     const invEvents = exported.payload.sections.decisionEvents.filter(
       (e) => e.decisionId === confirmed.decisionId,
     );
     expect(invEvents[invEvents.length - 1]?.status).not.toBe('active');
+    // 2. Unbatched 71003301 and D2 on 71003302 were still active at export time -> restore MUST supersede both!
+    const d2ExportEvents = exported.payload.sections.decisionEvents.filter((e) => e.decisionId === d2Id);
+    expect(d2ExportEvents[d2ExportEvents.length - 1]?.status).toBe('active');
 
     // Restore into clean Target Installation B (new tenant & entity)
     const restored = await restorePortableEntityBundle(
@@ -504,25 +615,35 @@ describe('Opus 5.6 6-Boundary Security Hardening (P1-A1, P1-A2, P1-B, B4-P2-1 on
     );
     expect(restored.ok).toBe(true);
 
-    // Find restored obligation 71003300 on Entity B -> export MUST fail closed (409, 0 CSV bytes)!
+    // Verify FORCE RLS cross-tenant isolation: Entity B sees ONLY its restored rows, never Entity A's raw IDs
     const semB = await cfoB.getJson('/api/semaforo');
     expect(semB.status).toBe(200);
     const itemsB = (semB.json.items ?? []) as Array<{ obligationId: string; folio: string }>;
-    const restoredInv = itemsB.find((i) => i.folio === '71003300');
-    expect(restoredInv).toBeDefined();
+    const restoredExpired = itemsB.find((i) => i.folio === '71003300')!;
+    const restoredUnbatched = itemsB.find((i) => i.folio === '71003301')!;
+    const restoredReapproved = itemsB.find((i) => i.folio === '71003302')!;
+    expect(restoredExpired.obligationId).not.toBe(inv.obligationId);
 
-    const expRestored = await cfoB.postJson('/api/export/payment-batch', {
-      obligationIds: [restoredInv!.obligationId],
-      bankFormat: 'bci_csv',
-      idempotencyKey: `exp-p1b-restored-${seed}`,
-    });
-    expect(expRestored.status).toBe(409);
-    expect(expRestored.json.error).toBe('PAYMENT_BATCH_BLOCKED');
-    expect(expRestored.json.blockedItems).toEqual([
-      expect.objectContaining({
-        obligationId: restoredInv!.obligationId,
-        reason: 'NO_ACTIVE_APPROVAL:superseded_by_recheck',
-      }),
-    ]);
+    // All three MUST fail closed (409, NO_ACTIVE_APPROVAL:superseded_by_recheck) on Target Installation B!
+    for (const [label, targetObl] of [
+      ['expired-bound-71003300', restoredExpired],
+      ['live-unbatched-71003301', restoredUnbatched],
+      ['batched-then-reapproved-d2-71003302', restoredReapproved],
+    ] as const) {
+      const expRestored = await cfoB.postJson('/api/export/payment-batch', {
+        obligationIds: [targetObl.obligationId],
+        bankFormat: 'bci_csv',
+        allowReexport: label === 'batched-then-reapproved-d2-71003302',
+        idempotencyKey: `exp-p1b-${label}-${seed}`,
+      });
+      expect(expRestored.status, label).toBe(409);
+      expect(expRestored.json.error, label).toBe('PAYMENT_BATCH_BLOCKED');
+      expect(expRestored.json.blockedItems, label).toEqual([
+        expect.objectContaining({
+          obligationId: targetObl.obligationId,
+          reason: 'NO_ACTIVE_APPROVAL:superseded_by_recheck',
+        }),
+      ]);
+    }
   });
 });

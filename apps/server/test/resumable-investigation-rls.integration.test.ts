@@ -43,7 +43,9 @@ describe('Resumable Investigations backed by PG17 FORCE RLS Scoped Permissions (
     rutA,
     companyA: 'Taller del Lago Sintetico SpA',
     amount1107: '17150000',
-    folio8041: '8041',
+    // Use the full obligation reference rather than bare 4-hex-digit "8041",
+    // which collides randomly with generated UUIDs (tenantId, entityId, permissionId).
+    folio8041: 'doc-folio-8041',
     bankAccount: 'CTA-001234567890',
   });
 
@@ -323,6 +325,17 @@ describe('Resumable Investigations backed by PG17 FORCE RLS Scoped Permissions (
             })
           : JSON.stringify(store!.load(`inv-pg17-${mode}`));
       expect(checkCanaryLeakage(rawMemory, canaries).leaked).toBe(false);
+      // Regression: the folio canary still catches real obligationRef leakage without
+      // false-positiving on random UUIDs that happen to contain the 4-hex substring "8041".
+      expect(
+        checkCanaryLeakage(JSON.stringify({ obligationRef: 'doc-folio-8041' }), canaries),
+      ).toEqual({ leaked: true, leakedKeys: ['folio8041'] });
+      expect(
+        checkCanaryLeakage(
+          JSON.stringify({ permissionId: '00008041-1111-4222-8333-444444444444' }),
+          canaries,
+        ),
+      ).toEqual({ leaked: false, leakedKeys: [] });
 
       comparative[mode] = {
         approvedCount: resumedOk.resume.details?.approvedCount,

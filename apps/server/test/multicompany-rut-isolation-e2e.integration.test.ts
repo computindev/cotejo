@@ -260,13 +260,15 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     const ing1Ceded = await ingestObligation(runtimePool, scope1, {
       issuerRut: supplierRut,
       issuerName: 'Proveedor Cedido Uno SpA',
-      folio: '9102',
+      // Use an 8-digit synthetic DTE folio so canary matching cannot randomly collide
+      // with 4-hex-char substrings inside generated UUIDs (noticeId / correlationId).
+      folio: '91028877',
       documentType: 'dte_33',
       amountClp: 2_890_000,
       issuedAt: issuedOld,
       effectiveAt: issuedOld,
       source: 'sii_rcv_csv',
-      rawHash: `hash-9102-${suffix}`,
+      rawHash: `hash-91028877-${suffix}`,
     });
     obl1CededId = ing1Ceded.obligationId;
     await recordCessionEvidence(runtimePool, scope1, {
@@ -706,9 +708,9 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     };
     expect(mcpMismatchJson.result.isError).toBe(true);
     expect(mcpMismatchJson.result.content[0]!.text).toContain('ACTIVE_ENTITY_RUT_MISMATCH');
-    expect(mcpMismatchJson.result.content[0]!.text).not.toContain('9102');
+    expect(mcpMismatchJson.result.content[0]!.text).not.toContain('91028877');
 
-    // 2c. Matching `expectedEntityRut` returns activeEntity + Entity 1's own exception (9102), NEVER Entity 2/3
+    // 2c. Matching `expectedEntityRut` returns activeEntity + Entity 1's own exception (91028877), NEVER Entity 2/3
     const mcpToolMatch = await app.request('http://localhost:4100/mcp', {
       method: 'POST',
       headers: {
@@ -732,7 +734,7 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
         .content[0]!.text,
     ) as { activeEntity: { entityRut: string }; items: Array<{ folio: string }> };
     expect(mcpMatchPayload.activeEntity.entityRut).toBe(rut1);
-    expect(mcpMatchPayload.items.map((i) => i.folio)).toEqual(['9102']);
+    expect(mcpMatchPayload.items.map((i) => i.folio)).toEqual(['91028877']);
 
     // -----------------------------------------------------------------------
     // 3. Sorting, pagination totals, #12 approval revision binding, device_offline & external notice
@@ -743,7 +745,7 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     );
     expect(summaryUrgency.status).toBe(200);
     const urgencyFolios = (summaryUrgency.json.items as Array<{ folio: string }>).map((i) => i.folio);
-    expect(urgencyFolios).toEqual(['9102', '9101']);
+    expect(urgencyFolios).toEqual(['91028877', '9101']);
 
     // Regression #3 (P2): pagination slices items AFTER computing whole-entity totals over ALL items
     const paged0 = await reviewer1.agent.req(
@@ -751,7 +753,7 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
       '/api/multicompany/mobile-summary?sort=urgency&limit=1&offset=0',
     );
     expect(paged0.status).toBe(200);
-    expect((paged0.json.items as Array<{ folio: string }>).map((i) => i.folio)).toEqual(['9102']);
+    expect((paged0.json.items as Array<{ folio: string }>).map((i) => i.folio)).toEqual(['91028877']);
     expect(paged0.json.totals).toMatchObject({
       totalPendingCount: 2,
       blockedClp: 2_890_000,
@@ -895,7 +897,7 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     );
     expect(summaryResp.status).toBe(200);
     const respFolios = (summaryResp.json.items as Array<{ folio: string }>).map((i) => i.folio);
-    expect(respFolios).toEqual(['9102', '9101']);
+    expect(respFolios).toEqual(['91028877', '9101']);
 
     // Report device_offline heartbeat -> mobile summary surfaces equipo apagado & blocks confirmation
     expect(
@@ -928,7 +930,7 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     const canaries: Record<string, string> = {
       companyRut: rut1,
       companyName: 'Comercial Lago Uno SpA',
-      invoiceFolio: '9102',
+      invoiceFolio: '91028877',
       amountClp: '2890000',
       bankAccount: '00-999-888777-00',
       siiPassword: 'ClaveSinteticaNoFiltrar',
@@ -939,6 +941,15 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
     expect(verifyExternalNoticeZeroLeakage(notice, canaries)).toEqual({
       leaked: false,
       leakedKeys: [],
+    });
+    expect(
+      verifyExternalNoticeZeroLeakage(
+        { ...notice, messageEs: `${notice.messageEs} folio 91028877` },
+        canaries,
+      ),
+    ).toEqual({
+      leaked: true,
+      leakedKeys: ['invoiceFolio'],
     });
     expect(notice.requiresAuthentication).toBe(true);
     expect(notice.containsAuthorityToken).toBe(false);
@@ -1070,7 +1081,7 @@ describe('Issue #22 Server & MCP E2E: Multi-company RUT isolation, roles, templa
       const blocked = await reviewer1.agent.req('GET', blockedPath);
       expect(blocked.status).toBe(403);
       expect(JSON.stringify(blocked.json)).not.toContain('9101');
-      expect(JSON.stringify(blocked.json)).not.toContain('9102');
+      expect(JSON.stringify(blocked.json)).not.toContain('91028877');
     }
 
     // Reviewer 1's /api/session no longer lists Entity 1 (activeScope = null, only Entity 2 remains)
